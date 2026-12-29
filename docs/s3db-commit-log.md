@@ -852,6 +852,12 @@ niegan entonces con la misma detección, antes de escribir nada: sellar otra vez
 la cadena. La restauración mira el destino y también los nombres que trae la copia, que pudo hacer una versión anterior.
 Lo que el almacén esconde no se busca por su nombre: estas operaciones van por el mismo listado y no lo tocan.
 
+**Borrar por prefijo tampoco distingue una base.** Sin `log/`, y con `FORMAT`, se abriría vacía y sin error.
+`delete_prefix` y `MultiIndex::clear` se niegan si hay algún objeto de una base bajo el prefijo, y miran el listado
+entero antes de borrar nada. No tienen clave para abrir un `FORMAT` cifrado, así que lo toman siempre por el de una
+base. Vuelven a mirar cada página antes de borrarla, porque al borrar un objeto aparece lo que el almacén escondía debajo.
+`s3db-inspect rm` se niega con un objeto de una base. Ninguna llamada pública borra una base entera.
+
 ## 12. Coste
 
 | Operación | Peticiones |

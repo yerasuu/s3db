@@ -59,6 +59,11 @@ delete_prefix(b, "pages/").await?;                           // returns a SweepR
 R2 and MinIO it leaves a small object that reads and listings take for none, see
 [conditional deletes](configuration-and-backends.md#conditional-deletes).
 
+`delete_prefix` refuses a prefix with a database of `s3db::db` under it, or what is left of one (`ErrorKind::Refused`),
+before deleting anything. It takes an encrypted object `<something>/FORMAT` for one, as it has no key to tell: if it is
+an entry of yours, delete it first with `delete_object`, which looks at nothing. On MinIO, a database hidden below
+another object is only found, and left whole, once that object is gone.
+
 `put_json` takes any key, also one below another object's (`a.json/b.json` next to `a.json`), which MinIO stores and
 [leaves out of listings](configuration-and-backends.md#looking-for-hidden-entries). Don't create those.
 

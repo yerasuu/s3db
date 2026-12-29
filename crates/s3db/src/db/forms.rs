@@ -1,0 +1,91 @@
+//! How the objects of a database are told from any others, by their key and by what `FORMAT`
+//! holds. `s3db-inspect` compiles this file too, to know what it is about to delete.
+
+use crate::msgpack;
+use rmp_serde::decode::Error;
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+
+pub(super) const MAX_ROOT_PARTS: usize = 8;
+const MAX_ROOT_PART_LEN: usize = 64;
+/// What a database has directly under its root. The root of another one there would put
+/// its objects among this one's records, or below an object of this one.
+const TAKEN: [&str; 5] = ["FORMAT", "log", "ckpt", "sst", "blob"];
+
+/// Why no database can be at `root`. `None` if one can.
+pub(super) fn root_fault(root: &str) -> Option<String> {
+    let parts = root.split('/').count();
+    if parts > MAX_ROOT_PARTS {
+        return Some(format!(
+            "the root of a database has {parts} parts, the maximum is {MAX_ROOT_PARTS}"
+        ));
+    }
+    if !root.split('/').all(is_root_part) {
+        return Some(format!(
+            "invalid root of a database: each part between `/` has 1 to {MAX_ROOT_PART_LEN} characters of [A-Za-z0-9_-]"
+        ));
+    }
+    // Not the first one, which has no database above it.
+    let is_taken = root.split('/').skip(1).any(|part| TAKEN.contains(&part));
+    is_taken.then(|| {
+        format!(
+            "invalid root of a database: {root:?} may be inside another one, only its first part can be any of {TAKEN:?}"
+        )
+    })
+}
+
+/// No dots, so that a root can't be the key of an entry (`….json`) either.
+pub(super) fn is_root_part(part: &str) -> bool {
+    let is_name = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+    (1..=MAX_ROOT_PART_LEN).contains(&part.len()) && part.bytes().all(is_name)
+}
+
+/// The root of the database that `key` would be the `FORMAT` of.
+pub(super) fn root_of_format(key: &str) -> Option<&str> {
+    key.strip_suffix("/FORMAT").filter(|root| root_fault(root).is_none())
+}
+
+/// The root of the database that the object at `key` is of, by the form of the key alone.
+/// `None` for its `FORMAT`, a name that an entry of the application can have too.
+pub(super) fn root_of_data(key: &str) -> Option<&str> {
+    let (directory, name) = key.rsplit_once('/')?;
+    let (above, last) = directory.rsplit_once('/')?;
+    let root = match last {
+        "ckpt" if is_number(name, 20) => above,
+        "sst" if name.strip_suffix(".sst").is_some_and(is_unique_name) => above,
+        "blob" if is_unique_name(name) => above,
+        _ if is_number(last, 16) && is_number(name, 4) => above.strip_suffix("/log")?,
+        _ => return None,
+    };
+    root_fault(root).is_none().then_some(root)
+}
+
+fn is_number(text: &str, digits: usize) -> bool {
+    text.len() == digits && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Whether `name` is `<20 digits>-<32 hex>`. The SSTables of `s3db::lsm`, also in an
+/// `sst/`, have fewer of both.
+fn is_unique_name(name: &str) -> bool {
+    name.split_once('-').is_some_and(|(lsn, random)| {
+        is_number(lsn, 20) && random.len() == 32 && random.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
+/// What every version of `FORMAT` has, whatever else a newer one adds.
+#[derive(Deserialize)]
+struct AnyFormat {
+    format: u32,
+}
+
+/// The number of the format that `plain`, an open `FORMAT`, says.
+pub(super) fn format_number(plain: &[u8]) -> Result<u32, Error> {
+    msgpack::from_slice::<AnyFormat>(plain).map(|found| found.format)
+}
+
+/// Whether `plain` may be an open `FORMAT`: also one of a newer version, or a damaged one.
+/// `false` only for what certainly is something else, as an entry with that name.
+pub(super) fn may_be_format(plain: &[u8]) -> bool {
+    // Without encryption, damage opens as well, and an entry is always a whole value.
+    format_number(plain).is_ok() || msgpack::from_slice::<IgnoredAny>(plain).is_err()
+}

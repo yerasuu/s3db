@@ -32,7 +32,8 @@ Passphrases come only from the environment: `S3DB_PASSPHRASE` (for a keyring buc
 | `compat check`, `compat apply`, `compat config` | see below | `apply` only |
 
 `rm` removes the raw object: it leaves no tombstone and no archive. Use `Collection::delete` from your application
-for entries.
+for entries. It refuses an object of a database of `s3db::db`, which would be lost or open without part of its data. To
+tell an entry named `FORMAT` from the object that every such database has, it opens it, which needs `S3DB_PASSPHRASE`.
 
 ```sh
 S3DB_PASSPHRASE=... s3db-inspect --local ./data names users

@@ -257,6 +257,54 @@ async fn rm_needs_explicit_confirmation() {
     assert!(backend(dir.path()).get("widgets/w1.json").await.unwrap().1.is_none());
 }
 
+/// Without one of its objects a database is lost, or worse, opens without part of what it had.
+#[tokio::test]
+async fn rm_leaves_the_objects_of_a_database_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    seeded(dir.path()).await;
+    let bucket = backend(dir.path());
+    let cipher = s3db::bootstrap::open_cipher(&bucket, PASSPHRASE).await.unwrap();
+    let objects = [
+        "app/main/FORMAT",
+        "app/main/log/0000000000000000/0001",
+        "app/main/ckpt/00000000000000000007",
+        "app/main/blob/00000000000000000007-0123456789abcdef0123456789abcdef",
+    ];
+    // What every `FORMAT` begins with: a map with the number of its format.
+    let format = b"\x81\xa6format\x01";
+    for key in objects {
+        let sealed = cipher.seal(key, format, s3db::CompressionStrategy::None).unwrap();
+        assert_eq!(bucket.put_cas(key, sealed, None).await.unwrap(), Cas::Ok);
+    }
+    for key in objects {
+        let refused = run(dir.path(), Some(PASSPHRASE), &["rm", key, "--yes"]);
+        assert!(!refused.success, "{key}");
+        assert!(refused.stderr.contains("\"app/main\""), "{}", refused.stderr);
+        assert!(bucket.get(key).await.unwrap().1.is_some(), "{key}");
+    }
+}
+
+/// A collection that adds nothing to its names can have an entry called so.
+#[tokio::test]
+async fn rm_deletes_an_entry_called_format_with_the_key_that_tells_what_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    seeded(dir.path()).await;
+    let bucket = backend(dir.path());
+    let cipher = s3db::bootstrap::open_cipher(&bucket, PASSPHRASE).await.unwrap();
+    let bare = Collection::new_with_suffix("app", "");
+    let created = bare.put(&bucket, &cipher, "FORMAT", &Widget { count: 1 }, None).await;
+    assert_eq!(created.unwrap(), Cas::Ok);
+
+    let refused = run(dir.path(), None, &["rm", "app/FORMAT", "--yes"]);
+    assert!(!refused.success);
+    assert!(refused.stderr.contains("S3DB_PASSPHRASE"), "{}", refused.stderr);
+    assert!(bucket.get("app/FORMAT").await.unwrap().1.is_some());
+
+    let deleted = run(dir.path(), Some(PASSPHRASE), &["rm", "app/FORMAT", "--yes"]);
+    assert!(deleted.success, "{}", deleted.stderr);
+    assert!(bucket.get("app/FORMAT").await.unwrap().1.is_none());
+}
+
 #[tokio::test]
 async fn an_unknown_command_explains_itself() {
     let dir = tempfile::tempdir().unwrap();

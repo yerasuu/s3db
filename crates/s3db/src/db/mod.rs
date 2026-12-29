@@ -45,6 +45,7 @@ mod bin;
 mod committer;
 mod error;
 mod format;
+mod forms;
 mod keys;
 mod log;
 mod patience;
@@ -69,8 +70,8 @@ use format::{Creator, Place, creation_in_doubt, is_refusal};
 use keys::Root;
 use log::Log;
 pub(crate) use presence::{
-    Trace, is_called_format, may_take_for_entries, refuse_databases, refuse_databases_in, trace_in_key, trace_in_store,
-    trace_in_value,
+    Trace, is_called_format, may_reach_database, may_take_for_entries, refuse_databases, refuse_databases_in,
+    refuse_deleting_databases, trace_in_key, trace_in_store, trace_in_value,
 };
 use state::Shared;
 use std::sync::Arc;

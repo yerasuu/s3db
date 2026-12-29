@@ -27,6 +27,8 @@
 mod compat;
 #[path = "../decode_error.rs"]
 mod decode_error;
+#[path = "../db/forms.rs"]
+mod forms;
 #[path = "../msgpack.rs"]
 mod msgpack;
 mod shared;
@@ -63,7 +65,9 @@ commands:
   schema <collection>     a Collection's migration bookkeeping
   verify <prefix>         try to decrypt everything under a prefix, report what fails
                           (large stream-sealed objects are listed, not checked)
-  rm <key> --yes          delete one object
+  rm <key> --yes          delete one object. Refused for one of a database of
+                          s3db::db, which it would break. One called FORMAT is
+                          opened to tell, and needs S3DB_PASSPHRASE
   rebind <key> --from <old-key> [--apply]
                           re-seal an object that was moved without being
                           re-sealed: opens it under <old-key> as AAD and
@@ -217,7 +221,7 @@ async fn run() -> Result<()> {
         "hidden" => hidden(&backend, operands).await,
         "schema" => schema(&backend, encryption, operands).await,
         "verify" => verify(&backend, encryption, operands).await,
-        "rm" => rm(&backend, operands).await,
+        "rm" => rm(&backend, encryption, operands).await,
         "rebind" => rebind(&backend, encryption, operands).await,
         "migrate-bootstrap" => migrate_bootstrap(&backend, operands).await,
         "repair-counters" => repair_counters(&backend, operands).await,
@@ -639,16 +643,47 @@ fn verify_sstable(cipher: &Cipher, key: &str, object: &[u8]) -> Result<()> {
     Ok(())
 }
 
-async fn rm(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
+async fn rm(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[String]) -> Result<()> {
     let key = operand(operands, 0, "<key>")?;
     if operands.get(1).map(String::as_str) != Some("--yes") {
         bail!("refusing to delete {key} without --yes");
     }
+    refuse_database(backend, encryption, key).await?;
     let outcome = backend.delete(key).await?;
     println!(
         "delete {key}: attempted {}, confirmed {}",
         outcome.attempted, outcome.confirmed
     );
+    Ok(())
+}
+
+/// Fails if `key` is of a database of `s3db::db`: without one of its objects it can't be
+/// opened, or opens without part of what it had.
+async fn refuse_database(backend: &Arc<dyn Backend>, encryption: Encryption, key: &str) -> Result<()> {
+    if let Some(root) = forms::root_of_data(key) {
+        bail!("refusing to delete {key}: it is part of the s3db::db database at {root:?}, or of what is left of it");
+    }
+    let Some(root) = forms::root_of_format(key) else {
+        return Ok(());
+    };
+    let (sealed, etag) = backend.get_uncached(key).await?;
+    if etag.is_none() {
+        return Ok(());
+    }
+    // An entry of the application can be called so too, and only its value tells.
+    let cipher = cipher_for(backend, encryption).await.with_context(|| {
+        format!(
+            "refusing to delete {key}: it may be the FORMAT of an s3db::db database at {root:?}, and has to be opened"
+        )
+    })?;
+    if cipher
+        .open(key, &sealed)
+        .map_or(true, |plain| forms::may_be_format(&plain))
+    {
+        bail!(
+            "refusing to delete {key}: it is the FORMAT of an s3db::db database at {root:?}, or can't be told from one"
+        );
+    }
     Ok(())
 }
 

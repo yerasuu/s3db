@@ -3,6 +3,7 @@
 
 use super::NewDatabase;
 use super::bin::Id;
+use super::forms::format_number;
 use super::keys::Root;
 use super::patience::{MAX_TURNS, gave_up, is_definitive, pause};
 use crate::backend::{Backend, Cas, for_database, is_permanent};
@@ -11,7 +12,6 @@ use crate::error::{ErrorKind, check, fail};
 use crate::msgpack;
 use crate::resilience::in_doubt;
 use anyhow::{Context, Result};
-use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 const VERSION: u32 = 1;
@@ -24,12 +24,6 @@ pub(super) struct Format {
     pub(super) database: Id,
     pub(super) key_window: u64,
     retention: u64,
-}
-
-/// What every version of `FORMAT` has, whatever else a newer one adds.
-#[derive(Deserialize)]
-struct AnyFormat {
-    format: u32,
 }
 
 impl Format {
@@ -46,7 +40,7 @@ impl Format {
             .with_context(|| format!("couldn't open {key}: it is damaged, or sealed under another key"))
             .map_err(|e| ErrorKind::Corrupt.tag(e))?;
         // Before the strict decoding, which would take a field of a newer version for damage.
-        let AnyFormat { format } = decode(key, &plain)?;
+        let format = format_number(&plain).map_err(|e| damaged(key, e))?;
         check!(
             Config,
             format <= VERSION,
@@ -63,23 +57,12 @@ impl Format {
     }
 }
 
-/// Whether `sealed`, stored at `key`, may be the `FORMAT` of a database: also one of a newer
-/// version, or that can't be read. `false` only for what certainly is something else, as an
-/// entry called `FORMAT` of a collection that adds nothing to its names.
-pub(super) fn may_be_format(key: &str, sealed: &[u8], cipher: &Cipher) -> bool {
-    cipher
-        .open(key, sealed)
-        .map_or(true, |plain| may_be_opened_format(key, &plain))
-}
-
-/// [`may_be_format`] for one that is open.
-pub(super) fn may_be_opened_format(key: &str, plain: &[u8]) -> bool {
-    // Without encryption, damage opens as well, and an entry is always a whole value.
-    decode::<AnyFormat>(key, plain).is_ok() || decode::<IgnoredAny>(key, plain).is_err()
-}
-
 pub(super) fn decode<T: serde::de::DeserializeOwned>(key: &str, plain: &[u8]) -> Result<T> {
-    msgpack::from_slice(plain).map_err(|e| ErrorKind::Corrupt.context(e, format!("{key} is damaged")))
+    msgpack::from_slice(plain).map_err(|e| damaged(key, e))
+}
+
+fn damaged(key: &str, error: rmp_serde::decode::Error) -> anyhow::Error {
+    ErrorKind::Corrupt.context(error, format!("{key} is damaged"))
 }
 
 /// Who created the database that [`Place::load`] found.

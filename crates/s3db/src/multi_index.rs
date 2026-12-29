@@ -395,6 +395,11 @@ impl MultiIndex {
 
     /// Drops every membership of `raw`. Resumable, like every prefix sweep —
     /// check [`SweepReport::is_complete`].
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ErrorKind::Refused`] if there is a database of [`crate::db`] among them, as
+    /// [`crate::delete_prefix`] does.
     pub async fn clear(&self, backend: &dyn Backend, raw: &str) -> Result<SweepReport> {
         sweep_prefix(backend, &self.members_prefix(raw)?).await
     }

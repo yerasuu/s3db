@@ -70,6 +70,17 @@
   a restore with `OnExisting::Overwrite` wrote over them, either of which destroys it. A restore also refuses a backup
   that has the objects of a database, as earlier releases copy them. If one of those left such a restore halfway, give
   it up with `abandon_restore`. These collections cost one more listing for each call, and any other nothing.
+- **`delete_prefix`, `MultiIndex::clear` and `s3db-inspect rm` refuse to delete the objects of such a database**, or of
+  what is left of one. They took part of it without noticing: after deleting only its `log/`, for instance, it opened
+  empty with no error. The first two fail with `ErrorKind::Refused`, and look at everything under the prefix before
+  deleting anything, so a prefix with more than 1000 keys is now listed twice, unless no database can be there (a part
+  with a dot in it, as in `a.b/`). On a store that hides nested keys, as MinIO does, a database hidden below another
+  object is only found once that object is deleted: the database stays whole, and the error says how much went before.
+  - `delete_prefix` and `clear` take an encrypted object `<something>/FORMAT` for a database, since they have no key
+    to open it. If it is an entry of your application, delete it first with `delete_object`. `rm` opens it, and so
+    needs `S3DB_PASSPHRASE` for an object with that name.
+  - There is no call yet that deletes a database whole. `delete_object` and `Backend::delete` look at nothing,
+    as before.
 
 ### Retries
 

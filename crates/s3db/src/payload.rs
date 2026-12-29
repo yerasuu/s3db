@@ -8,6 +8,7 @@ use crate::backend::{
     Backend, Cas, DeleteOutcome, ListPage, before_creating, delete_marking, delete_or_mark, is_refused,
 };
 use crate::cipher::{Cipher, CompressionStrategy};
+use crate::db::{may_reach_database, refuse_deleting_databases};
 use crate::error::{ErrorKind, UnreadableObject, is_corrupt, of_record, undecodable};
 use crate::index_hash::HashedEntry;
 use crate::record_format::{ensure_known, is_newer_record};
@@ -591,6 +592,15 @@ const CONF_PREFIX: &str = ".conf/";
 /// `.conf/encryption.json` holds the only copy of the wrapped data key, and
 /// without it nothing in the bucket can be decrypted again. An old backup goes with
 /// [`crate::backup::delete_backup`].
+///
+/// [`ErrorKind::Refused`] when there is a database of [`crate::db`] under `prefix`, or what is
+/// left of one: without some of its objects it can't be opened, or opens without its rows. The
+/// whole prefix is listed for that before the first delete, so one of more than 1000 keys is
+/// listed twice. Nothing was deleted then, unless the store hid the database below another
+/// object (see [`Backend::hides_nested_keys`]): that one is gone, and what was listed with it. An
+/// object named `FORMAT` directly under what could be the root of a database counts as one if
+/// it is encrypted, as there is no key here to tell. If it is an entry of the application,
+/// delete it with [`delete_object`] first.
 pub async fn delete_prefix(backend: &dyn Backend, prefix: &str) -> Result<SweepReport> {
     if prefix.is_empty() {
         crate::error::fail!(
@@ -622,23 +632,27 @@ pub(crate) async fn sweep_matching(
     matches: impl Fn(&str) -> bool,
 ) -> Result<SweepReport> {
     let mut report = SweepReport::default();
-    for _pass in 0..MAX_SWEEP_PASSES {
+    let may_reach_database = may_reach_database(prefix);
+    for pass in 0..MAX_SWEEP_PASSES {
         let mut listed_anything = false;
         let mut confirmed_this_pass = 0usize;
         // Paged rather than one big listing: a sweep is exactly the operation
         // most likely to run over a prefix far larger than the caller wants
         // to hold in memory, and the page cursor moves past keys already
         // deleted, so paging costs nothing here.
-        let mut after: Option<String> = None;
-        loop {
-            let page = backend.list_page(prefix, after.as_deref(), SWEEP_PAGE_KEYS).await?;
-            if page.entries.is_empty() {
-                break;
+        let mut page = backend.list_page(prefix, None, SWEEP_PAGE_KEYS).await?;
+        if may_reach_database && pass == 0 {
+            // All of them before the first delete, or what comes before the database would be
+            // gone by the time it is found.
+            refuse_databases_from(backend, prefix, &page, &matches).await?;
+        }
+        while !page.entries.is_empty() {
+            if may_reach_database {
+                // Again, since deleting an object shows what a store hid below it.
+                refuse_deleting_databases(backend, matching(&page, &matches), report.confirmed).await?;
             }
             let ListPage { entries, next_after } = page;
             let mut keys: Vec<String> = entries.into_iter().map(|(key, _size)| key).collect();
-            let exhausted = next_after.is_none();
-            after = next_after.or_else(|| keys.last().cloned());
             keys.retain(|key| matches(key));
             if !keys.is_empty() {
                 listed_anything = true;
@@ -647,9 +661,10 @@ pub(crate) async fn sweep_matching(
                 report.confirmed += outcome.confirmed;
                 confirmed_this_pass += outcome.confirmed;
             }
-            if exhausted {
+            let Some(after) = next_after else {
                 break;
-            }
+            };
+            page = backend.list_page(prefix, Some(&after), SWEEP_PAGE_KEYS).await?;
         }
         if !listed_anything {
             report.remaining = 0;
@@ -662,6 +677,32 @@ pub(crate) async fn sweep_matching(
     }
     report.remaining = count_matching(backend, prefix, &matches).await?.objects as usize;
     Ok(report)
+}
+
+/// Those of `page` that `matches` takes, with their sizes.
+fn matching<'a>(
+    page: &'a ListPage,
+    matches: &'a impl Fn(&str) -> bool,
+) -> impl Iterator<Item = (&'a str, u64)> + Clone {
+    let listed = page.entries.iter().map(|(key, size)| (key.as_str(), *size));
+    listed.filter(|(key, _)| matches(key))
+}
+
+/// [`refuse_deleting_databases`] for `first`, the first page under `prefix`, and those after it.
+async fn refuse_databases_from(
+    backend: &dyn Backend,
+    prefix: &str,
+    first: &ListPage,
+    matches: &impl Fn(&str) -> bool,
+) -> Result<()> {
+    refuse_deleting_databases(backend, matching(first, matches), 0).await?;
+    let mut after = first.next_after.clone();
+    while let Some(from) = after {
+        let page = backend.list_page(prefix, Some(&from), SWEEP_PAGE_KEYS).await?;
+        refuse_deleting_databases(backend, matching(&page, matches), 0).await?;
+        after = page.next_after;
+    }
+    Ok(())
 }
 
 /// What [`count_prefix`] found.

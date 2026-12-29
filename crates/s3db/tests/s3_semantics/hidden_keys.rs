@@ -1259,6 +1259,31 @@ async fn a_hidden_database_is_found_by_name_before_sealing_again() {
     }
 }
 
+/// The object above goes, as it is all that is listed, and then the database is.
+#[tokio::test]
+async fn a_database_that_a_delete_uncovers_is_left_alone() {
+    for count in [0, 1000] {
+        let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+        fake.store("par/main", b"of the application");
+        // So that the page with the object above isn't the last one.
+        for n in 0..count {
+            fake.store(&format!("par/main-{n:04}"), b"of the application");
+        }
+        let database = ["par/main/FORMAT", "par/main/log/0000000000000000/0001"];
+        for key in database {
+            fake.store(key, b"of a database");
+        }
+        let error = s3db::delete_prefix(s3.as_ref(), "par/").await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
+        assert!(format!("{error:#}").contains("\"par/main\""), "{error:#}");
+        let left = fake.keys();
+        assert!(
+            database.iter().all(|key| left.iter().any(|left| left == key)),
+            "{left:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_listing_without_either_object_tells_nothing() {
     let (_fake, s3) = Fake::start(Endpoint::ListsNothing).await;

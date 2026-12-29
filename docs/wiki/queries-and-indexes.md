@@ -88,7 +88,8 @@ BY_STATE.remove(b, "queued", "job-1").await?;
 
 `members`, `count` and `contains` open each entry they count. `members_unverified` and `count_unverified` go by key
 names only, which anyone with write access to the bucket can create: **never decide on access with them**.
-`members_with` returns payloads, `clear` drops all members of a value.
+`members_with` returns payloads, `clear` drops all members of a value, and refuses (`ErrorKind::Refused`) if there is a
+database of `s3db::db` among them.
 
 ## Hot unique index: `ShardedIndex`
 

@@ -1,7 +1,8 @@
 //! Whether a bucket holds a database, for what goes over its objects and would break it.
 
-use super::format::{FIRST_LSN, may_be_format, may_be_opened_format};
-use super::keys::{Root, may_begin_with, may_end_in, root_of_data, root_of_format};
+use super::format::FIRST_LSN;
+use super::forms::{may_be_format, root_of_data, root_of_format};
+use super::keys::{Root, may_begin_with, may_end_in};
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::collection::Collection;
@@ -51,7 +52,7 @@ pub(crate) fn is_called_format(key: &str) -> bool {
 
 /// By what the object at `key` would hold: `plain`, before sealing it.
 pub(crate) fn trace_in_value(key: &str, plain: &[u8]) -> Option<Trace> {
-    let root = root_of_format(key).filter(|_| may_be_opened_format(key, plain))?;
+    let root = root_of_format(key).filter(|_| may_be_format(plain))?;
     Some(Trace {
         root: root.to_string(),
         key: key.to_string(),
@@ -95,7 +96,8 @@ async fn trace_of_format(backend: &dyn Backend, cipher: &Cipher, root: &Root) ->
     let key = root.format();
     let may_be_one = match read_object(backend, &key).await? {
         StoredObject::Gone => false,
-        StoredObject::Found { sealed, .. } => may_be_format(&key, &sealed, cipher),
+        // One that can't be opened may be under another key.
+        StoredObject::Found { sealed, .. } => cipher.open(&key, &sealed).map_or(true, |plain| may_be_format(&plain)),
         StoredObject::Damaged => true,
     };
     Ok(may_be_one.then(|| Trace {
@@ -189,4 +191,43 @@ pub(crate) async fn refuse_databases_in(
             None => return Ok(()),
         }
     }
+}
+
+/// Whether the object of a database can be under `prefix`, matched as text. Without it there
+/// is nothing to look for.
+pub(crate) fn may_reach_database(prefix: &str) -> bool {
+    may_begin_with(prefix)
+}
+
+/// Refuses to delete `objects`, a page of what is under a prefix, if any is of a database or of
+/// what is left of one: without part of its objects it is lost, or opens without the rows it
+/// had. `deleted` is how many others already are.
+///
+/// There is no cipher to tell a `FORMAT` from an entry with that name, so an encrypted one is
+/// always taken for the first.
+///
+/// # Errors
+///
+/// As [`refuse_databases`].
+pub(crate) async fn refuse_deleting_databases<'a>(
+    backend: &dyn Backend,
+    objects: impl Iterator<Item = (&'a str, u64)> + Clone,
+    deleted: usize,
+) -> Result<()> {
+    let Some(found) = trace_among(backend, &Cipher::disabled(), objects, false).await? else {
+        return Ok(());
+    };
+    let so_far = match deleted {
+        0 => "Nothing was deleted".to_string(),
+        // The store hid it, or it was created meanwhile.
+        deleted => format!("It wasn't listed at first, and {deleted} other objects were deleted before it was"),
+    };
+    let own = match found.is_format {
+        true => ". If that object is an entry of yours, delete it by its own key first",
+        false => "",
+    };
+    Err(found.refusal(
+        "the prefix",
+        &format!("deleting only some of its objects would break it, and nothing here deletes one whole. {so_far}{own}"),
+    ))
 }
