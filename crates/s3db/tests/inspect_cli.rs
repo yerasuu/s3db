@@ -302,6 +302,45 @@ async fn verify_passes_a_bucket_with_tables_large_objects_and_leftovers() {
     }
 }
 
+/// A length in a validly sealed index that reaches far past the object. On 32 bits, adding it to the block's offset
+/// overflows; on 64 bits it is only out of bounds.
+#[tokio::test]
+async fn verify_reports_a_forged_block_length_as_damage() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = dir.path().join("bucket");
+    seeded(&bucket).await;
+    let sstable = flushed_table(&bucket, &dir.path().join("t.wal")).await;
+    let cipher = s3db::bootstrap::open_cipher(&backend(&bucket), PASSPHRASE)
+        .await
+        .unwrap();
+
+    // The footer is sealed with the bucket's own key, so that only what it says is wrong.
+    let mut object = std::fs::read(bucket.join(&sstable)).unwrap();
+    let end = object.len() - 8;
+    let start = end - u64::from_le_bytes(object[end..].try_into().unwrap()) as usize;
+    let aad = format!("{sstable}#footer");
+    let mut footer = cipher.open(&aad, &object[start..end]).unwrap();
+    let index_start = 4 + u32::from_le_bytes(footer[..4].try_into().unwrap()) as usize;
+    let mut index: Vec<s3db::lsm::sstable::BlockIndexEntry> = rmp_serde::from_slice(&footer[index_start..]).unwrap();
+    index[0].len = u32::MAX;
+    footer.truncate(index_start);
+    footer.extend(rmp_serde::to_vec_named(&index).unwrap());
+    let forged = cipher.seal(&aad, &footer, s3db::CompressionStrategy::None).unwrap();
+    object.truncate(start);
+    object.extend_from_slice(&forged);
+    object.extend_from_slice(&(forged.len() as u64).to_le_bytes());
+    std::fs::write(bucket.join(&sstable), object).unwrap();
+
+    let out = run(&bucket, Some(PASSPHRASE), &["verify", ""]);
+    assert!(!out.success, "{}", out.stdout);
+    assert!(
+        out.stdout.contains(&format!("FAIL {sstable}: block 0 is cut short")),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+}
+
 /// Writes one SSTable of several blocks into the bucket and returns its key.
 async fn flushed_table(bucket: &std::path::Path, wal: &std::path::Path) -> String {
     let store: std::sync::Arc<dyn Backend> = std::sync::Arc::new(backend(bucket));

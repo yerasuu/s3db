@@ -556,7 +556,10 @@ fn verify_sstable(cipher: &Cipher, key: &str, object: &[u8]) -> Result<()> {
     for (number, block) in index.iter().enumerate() {
         // Each block sits right after the previous one, behind a 4-byte length.
         let start = end + 4;
-        end = start + block.len as usize;
+        // The stored length alone can wrap a 32-bit `usize`; a sum that doesn't fit is past any object's end.
+        end = start
+            .checked_add(block.len as usize)
+            .with_context(|| format!("block {number} is cut short"))?;
         if block.offset != start as u64 {
             bail!("block {number} is not where the index says");
         }

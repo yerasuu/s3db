@@ -45,6 +45,8 @@
 - On 32-bit targets, a damaged or forged length in an SSTable is refused with `ErrorKind::Corrupt`. The bloom filter
   and block lengths could overflow (a panic), and a footer length over 4 GiB was cut to its low half. A value length
   near 4 GiB in a local log could overflow too (a panic in debug builds).
+- `s3db-inspect verify`: on 32-bit targets, a forged block length in an SSTable could overflow (a panic in debug
+  builds). The block is reported as cut short.
 
 ### Upgrade check
 
