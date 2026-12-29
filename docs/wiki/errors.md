@@ -28,7 +28,7 @@ fn status(err: &anyhow::Error) -> u16 {
 | `Refused` | the store will turn this request down again: key too long, unsupported operation, bad credential |
 | `Unconfirmed` | no answer or no confirmation: the write or delete may or may not have happened. Retry later |
 | `Unavailable` | the store couldn't be reached in time and nothing was sent: nothing is written, nor will be. Retry later. Only `s3db::db` gives it |
-| `Overloaded` | a local limit is reached, such as the queue of `SpooledBackend::enqueue`: nothing was accepted. Retry later |
+| `Overloaded` | a local limit is reached, such as the queue of `SpooledBackend::enqueue` or that of the commits of a `Database`: nothing was accepted. Retry later |
 | `Corrupt` | stored data can't be authenticated or decoded (damaged, replaced, other key, wrong schema) |
 | `Other` | not classified, e.g. a plain I/O or network error |
 
@@ -69,6 +69,8 @@ async fn is_committed(database: &Database, batch: Batch) -> anyhow::Result<bool>
   may send it again, and answer `true`.
 - **An error of `settle` never means that the commit isn't stored.** While it can't tell, it is `Unconfirmed` with the
   same `Unknown`, also if the store refuses the read.
+- `Conflict` is a condition of the batch (`require_absent`, `require_version`) that doesn't hold. Read the row again with
+  `Database::latest`, and build another batch from it.
 - Don't repeat a commit that ended `Unconfirmed` without settling it, unless writing it twice is fine.
 - Dropping the call before it returns is like running out of time, without the error that tells which.
 

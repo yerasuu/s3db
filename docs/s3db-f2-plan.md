@@ -18,7 +18,7 @@ S0 → S1 → S2 → S3 → S4 → S5 → S6 → S7 ┐
 | S1 ✅ | Crear y abrir una base | P–M | S0 |
 | S2 ✅ | Commits de una transacción, lectura del registro, instantáneas | M–G | S1 |
 | S3 ✅ | Los tres resultados | M | S2 |
-| S4 | Commit en grupo y condiciones | M | S3 |
+| S4 ✅ | Commit en grupo y condiciones | M | S3 |
 | S5 | Vaciar a SST y leer mezclando | G | S4 |
 | S6 | Puntos de control | M | S5 |
 | S7 | Recorte y el escritor que se queda atrás | M | S6 |
@@ -157,14 +157,16 @@ Hecho: secciones 4.6 a 4.8, 5.6 y 5.7 nuevas, y precisiones en las demás. D10, 
   `Refused`, y al volver se resuelve; cortacircuitos abierto tras un `PUT` que sí llegó, con `build_resilient_backend`:
   nunca un error definitivo; apagar el ejecutor.
 
-### S4. Commit en grupo y condiciones
+### S4. Commit en grupo y condiciones ✅
 
 - **Qué**: un registro lleva muchas transacciones. Secciones 4.2 (cuánto cabe), 4.8 (cola), 5.1 y 6.1.
-- **Ficheros**: `src/db/{committer,batch,state,mod}.rs`, `tests/db/group_commit.rs`.
+- **Ficheros**: `src/db/{committer,batch,state,ticket,error,mod}.rs`, `src/db/queue.rs` (el orden, el sitio y la espera),
+  `tests/db/group_commit.rs`.
 - **Público**: `[PUB] Batch::require_absent(table, key)` y `require_version(table, key, Version)`; `[PUB] Options` gana
-  la espera del lote y los límites de la cola.
+  la espera del lote y los límites de la cola: `with_batch_wait`, `with_max_queued_bytes` y `with_max_queued_commits`.
 - **Reglas**: cola estricta, un registro en vuelo; validar contra el estado y contra las anteriores del lote; al perder,
-  revalidar todo y volver delante; condición rota, `Conflict`; cola llena, esperar sitio hasta el plazo y `Overloaded`.
+  revalidar todo y volver delante; condición rota, `Conflict`, pero solo tras seguir la cola (sección 6.1), y si la rompe
+  otra del lote, cuando el registro esté escrito (sección 5.1); cola llena, esperar sitio hasta el plazo y `Overloaded`.
 - **Pruebas**: `N` commits a la vez dan menos de `N` registros; lo que no cabe en 1 MiB pasa al siguiente en orden; dos
   «crear si no existe» en un lote: gana uno; un contador leído y escrito por 2 o 3 manejadores con fallos no pierde
   incrementos; se conserva el orden de quien envía; plazo agotado para parte de un lote en vuelo; cola llena; muerte en

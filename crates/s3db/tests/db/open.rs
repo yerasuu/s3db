@@ -72,7 +72,11 @@ async fn create_at(backend: Arc<dyn Backend>, root: &str) -> anyhow::Result<Data
 }
 
 pub async fn open(backend: Arc<dyn Backend>) -> anyhow::Result<Database> {
-    Database::open(backend, cipher(), "app/main", Options::default()).await
+    open_with(backend, Options::default()).await
+}
+
+pub async fn open_with(backend: Arc<dyn Backend>, options: Options) -> anyhow::Result<Database> {
+    Database::open(backend, cipher(), "app/main", options).await
 }
 
 fn kind(opened: anyhow::Result<Database>) -> ErrorKind {

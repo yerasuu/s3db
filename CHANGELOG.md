@@ -35,6 +35,13 @@
 - **Tables of rows, with keys and values of any bytes.** `Database::create_table` creates one, and `Database::commit`
   writes a `Batch` of puts and deletes, whole or not at all, and returns its `Version` once it is stored for good. The
   commits of a handle keep the order they were asked in, and several processes can write at once.
+- **Commits asked for at once share a request to the store.** Each still ends on its own, with its own `Version`.
+  `Options::with_batch_wait` is how long one waits for others, 5 ms if not set. The queue of a handle has a limit, by
+  default 64 MiB and 10 000 commits: with it full, a commit waits for room and ends as `ErrorKind::Overloaded` if there is
+  none within its timeout. `Options::with_max_queued_bytes` and `with_max_queued_commits` change it.
+- **A batch can have conditions**: `Batch::require_absent`, for a row that has to be new, and `Batch::require_version`,
+  for one that must not have changed since it was read. If one doesn't hold nothing is written, and the commit fails with
+  `ErrorKind::Conflict`.
 - **A commit ends stored, not stored, or not known, and it says which.** `commit` and `create_table` take a timeout.
   An error other than `ErrorKind::Unconfirmed` means that nothing was written, nor will be; if the store couldn't be
   reached in time, it is the new `ErrorKind::Unavailable`. With `Unconfirmed` the error has a `db::Unknown`, and

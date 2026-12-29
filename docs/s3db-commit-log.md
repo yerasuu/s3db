@@ -212,8 +212,10 @@ El pie lleva el de cada bloque (sección 4.7), así que el registro responde de 
 
 **Cuánto cabe.** Una transacción cuyos `writes` codificados pasan de 64 KiB va en `data`. Un registro se cierra al
 llegar a 1 MiB o a 1 000 transacciones: la que no cabe, y las que van detrás, esperan al siguiente, sin adelantarse. La
-primera entra siempre. El resumen de `data` cuenta para el tamaño. Son parámetros de quien escribe, no del formato:
-quien lee admite cualquiera. Un registro no está sujeto a `MAX_OBJECT_BYTES`.
+primera entra siempre. Tampoco se mezclan con un cambio (sección 4.4), que también cierra el registro. El tamaño se
+cuenta por arriba: claves y valores, 16 bytes por escritura y 16 por transacción. El resumen de `data` cuenta para él.
+Son parámetros de quien escribe, no del formato: quien lee admite cualquiera. Un registro no está sujeto a
+`MAX_OBJECT_BYTES`.
 
 Las escrituras de una tabla que no existe hacen el registro `Corrupt`: pasarlas por alto sería perderlas en silencio.
 También una clave de idempotencia que ya está en `keys`, o dos veces en el registro: quien valida (sección 6.3) nunca la
@@ -356,11 +358,13 @@ pueden subir después sin que una versión anterior tome por daño lo que escrib
 | Tablas de una base | 4 096 |
 | Clave de una fila | de 1 a 1 024 bytes cualesquiera |
 | Valor | de 0 bytes a 1 MiB |
-| Transacción | 16 MiB sumando claves y valores, y 10 000 escrituras y condiciones |
+| Transacción | 16 MiB sumando claves y valores, con las claves de las condiciones, y 10 000 escrituras y condiciones |
 | Transacción sin escrituras | no se admite en F2 |
 | Cola de un manejador | 64 MiB y 10 000 transacciones, contando la que está en vuelo. Configurable, no por debajo de 16 MiB |
 
-Llena la cola, quien llama espera sitio hasta su plazo y entonces recibe `Overloaded`. La cola y la espera para llenar
+Llena la cola, quien llama espera sitio hasta su plazo y entonces recibe `Overloaded`. El sitio se da por orden de
+llegada, y lo que está en vuelo ocupa el suyo hasta que se resuelve, aunque quien lo pidió se haya ido. Crear una tabla
+cuenta como una transacción. La cola y la espera para llenar
 un lote son opciones del proceso, no de la base: no cambian el estado que resulta del registro (sección 4.1).
 
 ## 5. Escribir
@@ -371,7 +375,7 @@ registro en vuelo**, siempre para `n+1`.
 ### 5.1 El ciclo
 
 ```
-con las transacciones de la cola, hasta llenar un lote o agotar la espera (5 ms de partida, configurable):
+con las transacciones de la cola, hasta llenar un lote o agotar la espera (5 ms, configurable, desde que llegó la primera):
   1. validar cada una contra el estado en n Y contra las anteriores del mismo lote  (sección 6)
   2. registro R = {id nuevo, lsn n+1, previous, transacciones que valen}; sellarlo y guardar esos bytes
   3. crear log/<n+1> con esos bytes, si no existe
@@ -386,7 +390,7 @@ con las transacciones de la cola, hasta llenar un lote o agotar la espera (5 ms 
        resto de otro       → sección 5.3
   5. aplicar el registro ajeno (n pasa a n+1); retirar del lote lo que diga la sección 5.4;
      volver a 1 con el resto, por delante de lo que llegó después
-  6. aplicar R; contestar Ok(n+1, índice) a cada transacción
+  6. aplicar R; contestar Ok(n+1, índice) a cada transacción, y Conflict a las que chocaron con otra del lote
 ```
 
 - **Todo «ya existe» pasa por el paso 4**, también el del primer intento: un proxy o el propio cliente HTTP pueden
@@ -399,6 +403,11 @@ con las transacciones de la cola, hasta llenar un lote o agotar la espera (5 ms 
   mira si dice lo mismo. `settle` solo conoce el `id`, así que contesta `true`.
 - **El lote se valida contra sí mismo.** Dos transacciones del mismo registro que leyeron la misma fila y la
   escriben chocan igual que si fueran de procesos distintos.
+- **A la que choca solo con otra del lote no se le contesta hasta que R está escrito.** La otra puede acabar rechazada, o
+  perder la posición cuando quien la pidió ya no espera: el `Conflict` hablaría de una fila que nunca existió. Es la
+  misma regla que para las claves repetidas en un lote (sección 6.3). Si R no se escribe, vuelve a la cola, a su sitio.
+- **El último registro conocido se fija antes de validar.** Una lectura al día puede avanzar el estado a mitad: validar
+  contra uno más nuevo solo lleva a una posición ocupada, y a validar otra vez; al revés se saltaría un commit.
 - Al perder se revalida **todo** lo que lee o tiene condición.
 - **La cola es estricta**: nada adelanta a lo que llegó antes. El turno se toma antes de buscar las tablas (sección
   4.4): si no, un commit pedido después podría pasar por delante de uno que sigue la cola para encontrar la suya. Si la
@@ -540,7 +549,11 @@ Para una transacción con instantánea `s` que iría en la posición `p`:
 
 - **Condición** (crear si no existe, sustituir la versión `v`): se comprueba contra el estado justo antes de ella. Una
   fila borrada no existe: crear vale, y sustituir la versión del borrado es `Conflict`. Se puede poner sobre una clave
-  que la transacción no escribe.
+  que la transacción no escribe. Sus propias escrituras no cuentan, y si pone varias, tienen que cumplirse todas.
+  **Antes de dar una por rota se sigue la cola una vez**, como para una tabla que no se conoce (sección 4.4): el
+  manejador no la sigue por su cuenta, y quien espera a que otro proceso borre una fila recibiría `Conflict` siempre.
+  Cuesta un `GET`, que vale para todas las que ya esperaban. Si no se puede leer, el error es el de la lectura. Las que
+  van detrás esperan con ella; las que van delante se envían antes.
 - **Serializable**: ninguna clave ni rango que leyó lo escribió nadie en `(s, p)`, incluidas las anteriores del lote.
   Leer una clave ausente cuenta como leerla. Un recorrido cuenta como el rango pedido, no como las filas que dio.
 - **Instantánea**: ninguna clave **que escribe habiéndola leído** la escribió nadie en `(s, p)`.
@@ -839,6 +852,7 @@ como lo segundo.
 |---|---|
 | Commit sin disputa | 1 `PUT` |
 | Commit que pierde `k` veces | `k+1` `PUT` y `k` `GET` |
+| Commit con una condición rota | 1 `GET` que contesta «no está», salvo que choque con otra de su registro |
 | Lectura al día | 1 `GET` que contesta «no está» |
 | Abrir | 3 `GET`, 2 listados y un `GET` por registro desde `flushed` |
 | Recorte | 1 `GET` y 1 `PUT` por registro, en segundo plano |

@@ -49,6 +49,7 @@ mod keys;
 mod log;
 mod patience;
 mod presence;
+mod queue;
 mod record;
 mod snapshot;
 mod state;
@@ -62,6 +63,7 @@ use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::error::check;
 use anyhow::Result;
+use batch::MAX_BATCH_BYTES;
 use committer::Committer;
 use format::{Creator, Place, creation_in_doubt, is_refusal};
 use keys::Root;
@@ -94,11 +96,71 @@ impl NewDatabase {
     }
 }
 
-/// How this process uses a database. Another one may open it with others. There is none
-/// yet.
-#[derive(Debug, Clone, Default)]
+/// How this process uses a database. Another one may open it with others.
+///
+/// ```
+/// use s3db::db::Options;
+/// use std::time::Duration;
+///
+/// // For commits made one after another, which have nobody to share a request with.
+/// let options = Options::default().with_batch_wait(Duration::ZERO);
+/// ```
+#[derive(Debug, Clone)]
 #[non_exhaustive]
-pub struct Options {}
+pub struct Options {
+    batch_wait: Duration,
+    max_queued_bytes: usize,
+    max_queued_commits: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            batch_wait: Duration::from_millis(5),
+            max_queued_bytes: 64 * 1024 * 1024,
+            max_queued_commits: 10_000,
+        }
+    }
+}
+
+impl Options {
+    /// For how long a commit waits for others to go to the store with it, in one request. 5 ms if
+    /// not set. The time it spent behind another request counts.
+    ///
+    /// It has to be well below the timeouts of the commits: one whose timeout ends first is never
+    /// sent.
+    #[must_use]
+    pub fn with_batch_wait(mut self, wait: Duration) -> Self {
+        self.batch_wait = wait;
+        self
+    }
+
+    /// How many bytes of keys and values the commits of a handle and its clones may hold while
+    /// they wait or are on their way. 64 MiB if not set, and 16 MiB at least, which is what a
+    /// [`Batch`] can have. A commit for which there is no room waits for it.
+    #[must_use]
+    pub fn with_max_queued_bytes(mut self, bytes: usize) -> Self {
+        self.max_queued_bytes = bytes;
+        self
+    }
+
+    /// The same for how many commits there may be, tables being created included. 10 000 if not
+    /// set, and 1 at least.
+    #[must_use]
+    pub fn with_max_queued_commits(mut self, commits: usize) -> Self {
+        self.max_queued_commits = commits;
+        self
+    }
+
+    fn validate(&self) -> Result<()> {
+        check!(
+            InvalidInput,
+            self.max_queued_bytes >= MAX_BATCH_BYTES && self.max_queued_commits > 0,
+            "the queue of a database has room for {MAX_BATCH_BYTES} bytes and one commit at least"
+        );
+        Ok(())
+    }
+}
 
 /// An open database. Cloning it is cheap, and the clones are the same handle.
 ///
@@ -135,7 +197,7 @@ impl Database {
     ///
     /// [`ErrorKind`](crate::ErrorKind):
     ///
-    /// - `InvalidInput`: `root` or `new` is not valid.
+    /// - `InvalidInput`: `root`, `new` or `options` is not valid.
     /// - `Config`: a newer version of this crate made the database, or `backend` is the
     ///   `files` engine.
     /// - `Refused`: there is an object at `root` or at a prefix of it (`a` for `a/b`), or
@@ -174,8 +236,9 @@ impl Database {
         cipher: Arc<Cipher>,
         root: &str,
         new: Option<&NewDatabase>,
-        Options {}: Options,
+        options: Options,
     ) -> Result<Self> {
+        options.validate()?;
         let root = Root::new(root)?;
         let place = Place {
             backend: backend.as_ref(),
@@ -197,7 +260,7 @@ impl Database {
                 _ => error,
             })?;
         }
-        Ok(Database(Arc::new(Committer::new(log))))
+        Ok(Database(Arc::new(Committer::new(log, options))))
     }
 
     /// Creates the table `name`, unless there is one already, which is fine too: also one that
@@ -214,6 +277,11 @@ impl Database {
     }
 
     /// Writes all of `batch` or nothing, and returns once it is stored for good.
+    ///
+    /// Commits of a handle and its clones that are asked for at once go to the store in one
+    /// request, but each still ends on its own. So make them at once rather than one after
+    /// another where there are many. How long they wait for each other is
+    /// [`Options::with_batch_wait`].
     ///
     /// The commits of a handle and of its clones go one after another, in the order in which
     /// these calls are first polled. None overtakes another, not even one that is still
@@ -234,6 +302,9 @@ impl Database {
     ///
     /// - `InvalidInput`: `batch` is empty or breaks one of the limits of [`Batch`].
     /// - `NotFound`: there is no table of that name.
+    /// - `Conflict`: one of the conditions of `batch` doesn't hold, also after looking for the
+    ///   commits of others. [`Self::snapshot`] has what broke it.
+    /// - `Overloaded`: the queue of the handle was full for all of `timeout`.
     /// - `Unavailable`: `timeout` was over, or the store kept failing, before anything was sent.
     ///   Also if the circuit breaker of [`crate::ThrottledBackend`] is open.
     /// - `Refused`: the store turned it down.

@@ -3,6 +3,7 @@
 
 use super::bin::Id;
 use super::patience::is_definitive;
+use crate::backend::{is_permanent, permanent};
 use crate::error::ErrorKind;
 use std::fmt::Display;
 
@@ -77,6 +78,14 @@ impl Display for Unknown {
 }
 
 impl std::error::Error for Unknown {}
+
+/// `error` for one more of those it is the answer to: its class, its text and whether it is
+/// permanent. An error can't be cloned.
+pub(super) fn same_failure(error: &anyhow::Error) -> anyhow::Error {
+    let text = anyhow::anyhow!("{error:#}");
+    let same = if is_permanent(error) { permanent(text) } else { text };
+    ErrorKind::of(error).tag(same)
+}
 
 /// `error` for a caller whose write was never sent, or can't be stored any more. A request that
 /// got no answer was another one, so it can't leave this one in doubt.

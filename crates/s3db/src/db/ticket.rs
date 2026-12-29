@@ -3,16 +3,20 @@
 //! "nothing was written" is never written later.
 
 use super::Version;
-use super::batch::Batch;
+use super::batch::{Batch, Resolved};
 use super::error::Unknown;
+use super::queue::{Queue, Size};
 use crate::error::ErrorKind;
 use anyhow::Result;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 pub(super) enum Work {
     Commit(Batch),
+    /// A commit whose tables are known.
+    Write(Resolved),
     CreateTable(String),
     /// Have something at this position, whatever it is.
     Close(u64),
@@ -37,6 +41,10 @@ fn advance(stage: &Shared, next: impl FnOnce(&Stage) -> Stage) -> Stage {
 }
 
 pub(super) struct Ticket {
+    /// Its place in the queue, for good.
+    pub(super) number: u64,
+    pub(super) since: Instant,
+    pub(super) size: Size,
     pub(super) work: Work,
     pub(super) caller: Caller,
 }
@@ -51,21 +59,31 @@ pub(super) struct Caller {
 pub(super) struct Waiter {
     answer: oneshot::Receiver<Result<Version>>,
     stage: Shared,
+    queue: Arc<Queue>,
+    number: u64,
 }
 
 impl Ticket {
-    pub(super) fn new(work: Work) -> (Self, Waiter) {
+    pub(super) fn new(number: u64, work: Work, size: Size, queue: &Arc<Queue>) -> (Self, Waiter) {
         let (sender, receiver) = oneshot::channel();
         let stage = Arc::new(Mutex::new(Stage::Queued));
-        let caller = Caller {
-            answer: sender,
-            stage: Arc::clone(&stage),
+        let ticket = Ticket {
+            number,
+            since: Instant::now(),
+            size,
+            work,
+            caller: Caller {
+                answer: sender,
+                stage: Arc::clone(&stage),
+            },
         };
         let waiter = Waiter {
             answer: receiver,
             stage,
+            queue: Arc::clone(queue),
+            number,
         };
-        (Ticket { work, caller }, waiter)
+        (ticket, waiter)
     }
 }
 
@@ -85,9 +103,9 @@ impl Caller {
         self.moves_to(Stage::Sent(record))
     }
 
-    /// Another record has the position. `false` if it can't go to the next one, as the caller
-    /// left: they were told that it may be in that position and nowhere else.
-    pub(super) fn lost(&self) -> bool {
+    /// Nothing of it is on its way any more. `false` if it can't be sent again, as the caller
+    /// left.
+    pub(super) fn waits_again(&self) -> bool {
         self.moves_to(Stage::Queued)
     }
 
@@ -114,19 +132,25 @@ impl Waiter {
             Ok(Err(_)) => "the runtime that was committing was shut down".to_string(),
             Err(_) => format!("no answer in {timeout:?}"),
         };
-        let stage = self.leave();
+        let (stage, found_no_room) = self.leave();
         // It may have come between the deadline and leaving. None comes after that.
         if let Ok(answer) = self.answer.try_recv() {
             return answer;
         }
         Err(match stage {
             Stage::Sent(record) => record.because(cause),
+            Stage::Queued | Stage::Gone if found_no_room => ErrorKind::Overloaded.tag(anyhow::anyhow!(
+                "nothing was written: the queue of commits is full, and there was no room in {timeout:?}"
+            )),
             Stage::Queued | Stage::Gone => ErrorKind::Unavailable.tag(anyhow::anyhow!("nothing was written: {cause}")),
         })
     }
 
-    fn leave(&self) -> Stage {
-        advance(&self.stage, |_| Stage::Gone)
+    /// The stage it was in, and whether it was still waiting for room in the queue.
+    fn leave(&self) -> (Stage, bool) {
+        // In this order, or the task could put it back in the queue after it was taken out.
+        let stage = advance(&self.stage, |_| Stage::Gone);
+        (stage, self.queue.leave(self.number))
     }
 }
 

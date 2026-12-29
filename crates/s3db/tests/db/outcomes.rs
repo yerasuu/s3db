@@ -8,7 +8,7 @@ use crate::open::open;
 use crate::store::{Dying, Fault, Op, Store, put, redb};
 use anyhow::{Error, Result};
 use s3db::backend::is_permanent;
-use s3db::db::{Database, NewDatabase, Options, Unknown, Version};
+use s3db::db::{Batch, Database, NewDatabase, Options, Unknown, Version};
 use s3db::metrics::NoopMetrics;
 use s3db::{
     Backend, Cas, Cipher, ErrorKind, ResilienceConfig, RetryBackend, ThrottledBackend, build_resilient_backend,
@@ -20,7 +20,7 @@ use tokio::sync::oneshot;
 const SHORT: Duration = Duration::from_secs(5);
 
 #[track_caller]
-fn unknown(error: &Error) -> Unknown {
+pub fn unknown(error: &Error) -> Unknown {
     assert_eq!(ErrorKind::of(error), ErrorKind::Unconfirmed, "{error:#}");
     assert!(!is_permanent(error), "{error:#}");
     *error.downcast_ref::<Unknown>().unwrap()
@@ -28,7 +28,7 @@ fn unknown(error: &Error) -> Unknown {
 
 /// An error that says that nothing is stored, nor will be.
 #[track_caller]
-fn assert_not_stored(result: Result<Version>, kind: ErrorKind) {
+pub fn assert_not_stored(result: Result<Version>, kind: ErrorKind) {
     let error = result.unwrap_err();
     assert_eq!(ErrorKind::of(&error), kind, "{error:#}");
     assert!(error.downcast_ref::<Unknown>().is_none(), "{error:#}");
@@ -40,7 +40,7 @@ async fn ids(backend: &dyn Backend) -> Vec<Vec<u8>> {
 }
 
 /// Every value written, in order.
-async fn values(backend: &dyn Backend) -> Vec<String> {
+pub async fn values(backend: &dyn Backend) -> Vec<String> {
     let txns = records(backend).await.into_iter().flat_map(|record| record.txns);
     let writes = txns.flat_map(|txn| txn.writes);
     writes
@@ -48,8 +48,17 @@ async fn values(backend: &dyn Backend) -> Vec<String> {
         .collect()
 }
 
+/// A commit that can't be sent with those asked for before it, as there is a change in between.
+async fn behind(database: &Database, batch: Batch, timeout: Duration) -> Result<Version> {
+    let (_, commit) = tokio::join!(
+        database.create_table("between", timeout),
+        database.commit(batch, timeout)
+    );
+    commit
+}
+
 /// Holds a request until told to go on.
-fn hold() -> (oneshot::Sender<()>, Fault) {
+pub fn hold() -> (oneshot::Sender<()>, Fault) {
     let (release, held) = oneshot::channel();
     let fault = Fault::After(Box::pin(async move {
         let _ = held.await;
@@ -71,7 +80,7 @@ async fn a_deadline_in_the_queue_writes_nothing_and_one_on_its_way_is_unknown() 
     store.next(Op::Put, &key(2), held);
     let (first, second, table) = tokio::join!(
         database.commit(one("t", "k", "first"), SHORT),
-        database.commit(one("t", "k", "second"), SHORT),
+        behind(&database, one("t", "k", "second"), SHORT),
         database.create_table("u", SHORT),
     );
     let first = unknown(&first.unwrap_err());
@@ -129,7 +138,7 @@ async fn a_dropped_commit_is_like_one_whose_deadline_is_over() {
     let (release, held) = hold();
     store.next(Op::Put, &key(2), held);
     let on_its_way = tokio::time::timeout(SHORT, database.commit(one("t", "k", "on its way"), WAIT));
-    let queued = tokio::time::timeout(SHORT, database.commit(one("t", "k", "queued"), WAIT));
+    let queued = tokio::time::timeout(SHORT, behind(&database, one("t", "k", "queued"), WAIT));
     let (on_its_way, queued) = tokio::join!(on_its_way, queued);
     assert!(on_its_way.is_err() && queued.is_err());
     release.send(()).unwrap();
@@ -177,7 +186,7 @@ async fn a_store_that_goes_down_and_comes_back_leaves_no_error_behind() {
     store.go_down(Dying::Before);
     let (first, second) = tokio::join!(
         database.commit(one("t", "k", "first"), SHORT),
-        database.commit(one("t", "k", "second"), SHORT),
+        behind(&database, one("t", "k", "second"), SHORT),
     );
     let first = unknown(&first.unwrap_err());
     assert_not_stored(second, ErrorKind::Unavailable);
@@ -208,7 +217,7 @@ async fn a_revoked_credential_leaves_unknown_only_what_was_sent() {
         store.next(Op::Get, &key(2), Fault::Refuse);
         let (first, second) = tokio::join!(
             database.commit(one("t", "k", "first"), WAIT),
-            database.commit(one("t", "k", "second"), WAIT),
+            behind(&database, one("t", "k", "second"), WAIT),
         );
         let first = unknown(&first.unwrap_err());
         assert_not_stored(second, ErrorKind::Refused);
@@ -295,7 +304,7 @@ async fn what_is_found_in_the_position_decides_who_is_in_doubt() {
         for round in 0..2 {
             let (first, second) = tokio::join!(
                 database.commit(one("t", "k", "first"), WAIT),
-                database.commit(one("t", "k", "second"), WAIT),
+                behind(&database, one("t", "k", "second"), WAIT),
             );
             assert_not_stored(second, queued);
             match sent {
@@ -329,15 +338,15 @@ async fn an_own_record_that_was_altered_is_not_taken_for_the_one_sent() {
     store.next(Op::Put, &key(2), Fault::AlterThenFail(alter));
     let (altered, next) = tokio::join!(
         database.commit(one("t", "k", "requested"), WAIT),
-        database.commit(one("t", "next", "v"), WAIT),
+        behind(&database, one("t", "next", "v"), WAIT),
     );
     assert_eq!(unknown(&altered.unwrap_err()).lsn(), 2);
-    assert_eq!(next.unwrap().lsn(), 3);
+    assert_eq!(next.unwrap().lsn(), 4);
 
     // The next record follows what is stored, so the log can still be read.
     let reopened = Database::open(backend, cipher, "app/main", Options::default());
     for snapshot in [database.snapshot(), reopened.await.unwrap().snapshot()] {
-        assert_eq!(snapshot.lsn(), 3);
+        assert_eq!(snapshot.lsn(), 4);
         assert_eq!(read(&snapshot, "t", "k").await.unwrap(), "Requested");
     }
 }
@@ -565,7 +574,7 @@ fn a_runtime_that_is_shut_down_leaves_a_handle_that_works() {
         };
         let (second, third, ()) = tokio::join!(
             database.commit(one("t", "k", "second"), WAIT),
-            database.commit(one("t", "k", "third"), WAIT),
+            behind(&database, one("t", "k", "third"), WAIT),
             shut_down,
         );
         let second = unknown(&second.unwrap_err());

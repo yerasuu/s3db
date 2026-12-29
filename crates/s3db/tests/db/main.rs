@@ -5,6 +5,7 @@ mod commit;
 mod commit_faults;
 mod commit_processes;
 mod format_bytes;
+mod group_commit;
 mod log;
 mod open;
 mod open_faults;

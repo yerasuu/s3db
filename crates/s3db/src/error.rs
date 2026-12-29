@@ -57,8 +57,9 @@ pub enum ErrorKind {
     NotFound,
     /// Someone else holds, changed or already started what this call needed: a
     /// lease held or lost, a read snapshot that expired, a run already in
-    /// progress, an id already taken, a key still in use, or a value that kept
-    /// changing until the call gave up. Reading the state again
+    /// progress, an id already taken, a key still in use, a value that kept
+    /// changing until the call gave up, or a condition of a
+    /// [`crate::db::Batch`] that doesn't hold. Reading the state again
     /// and retrying may succeed.
     Conflict,
     /// The store turned the request down and will turn it down again
@@ -76,7 +77,7 @@ pub enum ErrorKind {
     /// any more. Retry later. Only [`crate::db`] tells it from [`Self::Unconfirmed`].
     Unavailable,
     /// A limit of this crate on what it holds locally is reached, such as the queue of
-    /// [`crate::SpooledBackend::enqueue`]. Nothing was accepted: retry once there is room.
+    /// [`crate::SpooledBackend::enqueue`] or that of the commits of [`crate::db`]. Nothing was accepted: retry once there is room.
     Overloaded,
     /// Stored data can't be authenticated or decoded: damaged, truncated,
     /// replaced, sealed under another key, or a table row that doesn't match the

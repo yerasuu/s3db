@@ -187,6 +187,14 @@ impl Shared {
         }
     }
 
+    /// The version of the row after the last position known. `None` if it isn't there, also if
+    /// it was deleted.
+    pub(super) fn version(&self, table: u32, key: &[u8]) -> Option<Version> {
+        let state = self.read();
+        let last = state.rows.tables.get(&table)?.get(key)?.last()?;
+        last.value.is_some().then_some(last.version)
+    }
+
     /// Keeps what the last position known has until [`Self::release`]d.
     pub(super) fn hold(&self) -> (u64, Arc<Tables>) {
         let mut state = self.write();
