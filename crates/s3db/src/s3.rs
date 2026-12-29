@@ -7,12 +7,16 @@
 //! client either way.
 //!
 //! Everything this crate promises rests on those two conditions, and a server that ignores
-//! them answers as if they had been met. So the first [`Backend::put_cas`] of each
-//! [`S3Backend`] finds out, whatever the endpoint: it creates a small object under
-//! `.conf/s3-delete-probe/`, tries to create it again and to replace it under a wrong etag,
-//! and removes it, four requests in all. If either attempt is stored, every `put_cas` fails
-//! with [`ErrorKind::Refused`] and writes nothing. If the endpoint can't be asked, that one
-//! write fails and the next one asks again. Reads never ask, nor does
+//! them answers as if they had been met. Others check them only against writes that are
+//! over, and take all of several made at the same time, of which one stays. So the first
+//! [`Backend::put_cas`] of each [`S3Backend`] finds out, whatever the endpoint: it creates a
+//! small object under `.conf/s3-delete-probe/`, tries to create it again and to replace it
+//! under a wrong etag, has four writers at once create another one and then replace the
+//! first under its etag, and removes both. That is 17 requests in all: 11 `PUT`, 4 `HEAD`
+//! and 2 `DELETE`. If either attempt is stored, or more than one of the writers wins (twice,
+//! for a creation), every `put_cas` fails with [`ErrorKind::Refused`] and writes nothing. If
+//! the endpoint can't be asked, or a write of a race gets no answer, that one write fails and
+//! the next one asks again. Reads never ask, nor does
 //! [`Backend::put_stream`], which has no condition. The credentials need write access to
 //! that prefix, and delete access or the object stays there.
 //!

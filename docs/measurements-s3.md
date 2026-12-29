@@ -19,8 +19,9 @@ Consecuencias:
   escritores recibirían `Ok` por la misma posición y uno de los dos commits se perdería sin aviso.
 - El `s3db` de hoy tiene el mismo problema aquí: `put_cas` devuelve `Cas::Ok` a varios escritores y queda un solo
   cuerpo.
-- La comprobación del driver (`s3/conditional_put.rs`) **no lo detecta**: pregunta en secuencia, y en secuencia el
-  servidor cumple.
+- La comprobación que hacía entonces el driver (`s3/conditional_put.rs`) **no lo detectaba**: preguntaba en secuencia, y
+  en secuencia el servidor cumple. Desde #550 pregunta también con cuatro escritores a la vez y rechaza escribir aquí:
+  ver [la comprobación nueva](#la-comprobación-nueva).
 
 ### Carreras por crear una clave nueva (cuerpos de 1 KiB)
 
@@ -108,7 +109,27 @@ pasa a un ritmo mayor.
   simultáneo, ni con subidas por partes.
 - No se ha medido AWS S3 (no hay bucket y no se va a medir) ni R2.
 
+## La comprobación nueva
+
+Desde #550, antes de la primera escritura condicional el driver pone a cuatro escritores a crear la misma clave, y
+después a cuatro a sustituir otra con el mismo `etag`. Contra este servidor, el mismo día, con backends nuevos:
+
+| Carrera | N | Conexiones | Rondas | Ganadores por ronda |
+|---|---|---|---|---|
+| Crear | 2 | ya abiertas / sin abrir | 20 / 20 | 2 en todas |
+| Crear | 4 | ya abiertas / sin abrir | 20 / 20 | 4 en todas |
+| Sustituir (saltándose la de crear) | 2 | ya abiertas / sin abrir | 10 / 10 | 2 en todas |
+| Sustituir (saltándose la de crear) | 4 | ya abiertas / sin abrir | 10 / 10 | 4 en todas |
+
+Los 80 backends rechazaron escribir. Bastaban dos escritores y no hacía falta abrir antes las conexiones; el driver usa
+cuatro y las abre por si otro servidor es más rápido o más desigual. La sustitución y las variantes de N y conexiones se
+midieron con una versión modificada del driver que no está en el repositorio, porque la normal para al fallar la primera
+carrera.
+
 ## Repetirlo
+
+En un servidor que el driver rechaza, como este, la medida se para en la primera escritura (`Refused`). Las tablas de
+arriba se tomaron con `59de021b`, anterior a la comprobación nueva.
 
 Con las variables `S3DB_REAL_S3_*` de [configuration-and-backends](wiki/configuration-and-backends.md):
 

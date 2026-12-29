@@ -45,6 +45,13 @@ impl Run {
     pub async fn warm_up(&self) {
         let key = self.key("warm-up");
         let created = self.writer.put_cas(&key, b"warm".to_vec(), None).await;
+        if let Err(error) = &created {
+            assert_ne!(
+                ErrorKind::of(error),
+                ErrorKind::Refused,
+                "the driver refuses to write to this server, or its credentials can't, so there is nothing to measure"
+            );
+        }
         assert_eq!(expect("warm-up create", created), Cas::Ok);
         expect("warm-up read", self.reader.get(&key).await);
         assert!(!wire::seen().is_empty(), "no response was seen in the SDK's trace");

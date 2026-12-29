@@ -78,7 +78,7 @@ que fallar.
 
 | # | Requisito | S3, R2, MinIO | `redb` |
 |---|---|---|---|
-| R1 | Crear solo si no existe, atómico entre procesos: de dos creaciones simultáneas, una falla | `If-None-Match: *`. Ya se sondea en la primera escritura (`s3/conditional_put.rs`) y sin él no se escribe | Transacción |
+| R1 | Crear solo si no existe, atómico entre procesos: de dos creaciones simultáneas, una falla | `If-None-Match: *`, también entre escrituras **simultáneas**. Se sondea en la primera escritura, con cuatro escritores a la vez (`s3/conditional_put.rs`), y si gana más de uno no se escribe | Transacción |
 | R2 | Sustituir solo si no cambió | `If-Match` en `PUT`, sondeado igual. Solo lo usa el recorte | Transacción |
 | R3 | Tras un `Ok`, y tras un «ya existe», cualquier `get` de cualquier proceso ve el objeto entero | Consistencia fuerte de S3 y de R2 por la API S3; nunca a través de un dominio con caché | Sí |
 | R4 | `Ok` solo si es duradero | El `200` | Commit con durabilidad inmediata, que es la de por defecto |
@@ -86,6 +86,13 @@ que fallar.
 | R6 | Borrar sin condición una clave | Sí | Sí |
 | R7 | Distinguir «no se escribió» de «no se sabe» | Tabla de la sección 5.2 | Sí |
 | R8 | `get` de una clave ausente lo dice, sin confundirla con un fallo | Hace falta `s3:ListBucket`: sin él, S3 contesta `403` | Sí |
+
+**R1 y R2 tienen que cumplirse entre escrituras que se solapan.** No basta con que el servidor rechace una condición
+que rompió una escritura ya terminada: MEGA S4 hace eso y, aun así, contesta `Ok` a todas las que llegan a la vez y
+guarda una ([medidas](measurements-s3.md)). Ahí dos commits recibirían la misma posición y uno se perdería sin aviso,
+así que ese servidor no puede llevar un registro y el driver rechaza las escrituras (`Refused`). El sondeo no lo
+demuestra: solo descarta los servidores que fallan casi siempre. Uno que falle de vez en cuando puede pasarlo. Un
+driver propio tiene que dar la misma garantía, y nadie la sondea por él.
 
 **No hace falta borrado condicional.** Lo único que se borra son objetos `sst/`, `blob/` y `ckpt/`, y un borrado que
 llega tarde nunca hace daño: los dos primeros no repiten nombre, y un punto de control solo se borra cuando hay otro

@@ -12,7 +12,8 @@ use s3db::{
     RecoveryReport, ResilienceConfig, ResilientBackend, RetryBackend, Segment, ShardedIndex, UpdateOp, build_backend,
     build_resilient_backend, get_json, put_json, recover_stale_updates, run_update,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -59,6 +60,12 @@ enum Endpoint {
     IgnoresIfNoneMatch,
     /// `If-Match` on `PUT` is ignored.
     IgnoresIfMatch,
+    /// The condition in this header of a `PUT` is checked when the request arrives and not
+    /// again when it is stored, as MEGA S4 was seen to do: right for one write after
+    /// another, and every one of those that overlap is stored.
+    TakesOverlapping(&'static str),
+    /// A `PUT` for a key that another one is under way for is answered with this.
+    TakesOneAtATime(u16, &'static str),
     /// A failed condition of a `PUT` is this answer instead of a `412`.
     ConflictIs(u16, &'static str),
     /// The first request is a `403`, the rest are answered as AWS does.
@@ -91,6 +98,10 @@ enum Endpoint {
 
 /// What the keys start with that the driver tries out conditional writes at.
 const PUT_PROBE: &str = ".conf/s3-delete-probe/put-";
+
+/// How long a write is under way where that matters: enough for others sent at the same
+/// time to arrive meanwhile, also on a busy machine.
+const WRITE_TAKES: Duration = Duration::from_millis(100);
 
 /// Keys the fake puts in one page of a listing.
 const PAGE: usize = 2;
@@ -142,6 +153,8 @@ struct Fake {
     /// Key to body and version, the version being its etag.
     objects: Mutex<BTreeMap<String, (Vec<u8>, usize)>>,
     writes: AtomicUsize,
+    /// Keys with a `PUT` under way.
+    writing: Mutex<HashSet<String>>,
     /// `METHOD key` of every request, in order.
     seen: Mutex<Vec<String>>,
 }
@@ -164,6 +177,7 @@ impl Fake {
             mishaps: Mutex::default(),
             objects: Mutex::default(),
             writes: AtomicUsize::new(1),
+            writing: Mutex::default(),
             seen: Mutex::default(),
         });
         let accepting = Arc::clone(&fake);
@@ -201,9 +215,14 @@ impl Fake {
 
     /// Stores `body` as another writer would, and returns its etag.
     fn store(&self, key: &str, body: &[u8]) -> String {
-        // The driver's own must not move the etags that tests count on.
+        // The driver's own must not move the etags that tests count on. As on S3, theirs is a
+        // digest of the body, so one written over with the same keeps it.
         let version = match key.starts_with(PUT_PROBE) {
-            true => 0,
+            true => {
+                let mut digest = DefaultHasher::new();
+                body.hash(&mut digest);
+                digest.finish() as usize
+            }
             false => self.writes.fetch_add(1, Ordering::Relaxed),
         };
         self.objects
@@ -265,7 +284,7 @@ impl Fake {
             let mut response = match mishap {
                 Some(Mishap::Fail) => error(500, "InternalError"),
                 Some(Mishap::Answer(status, code)) => error(status, code),
-                _ => self.answer(&request),
+                _ => self.answer_in_time(&request).await,
             };
             if matches!(mishap, Some(Mishap::LoseReply)) {
                 response = error(500, "InternalError");
@@ -295,7 +314,27 @@ impl Fake {
         }
     }
 
-    fn answer(&self, request: &Request) -> Response {
+    async fn answer_in_time(&self, request: &Request) -> Response {
+        let found = self.objects.lock().unwrap().get(&request.key).cloned();
+        match self.endpoint {
+            Endpoint::TakesOverlapping(header) if request.method == "PUT" && request.headers.contains_key(header) => {
+                tokio::time::sleep(WRITE_TAKES).await;
+                self.answer(request, found)
+            }
+            Endpoint::TakesOneAtATime(status, code) if request.method == "PUT" => {
+                if !self.writing.lock().unwrap().insert(request.key.clone()) {
+                    return error(status, code);
+                }
+                tokio::time::sleep(WRITE_TAKES).await;
+                self.writing.lock().unwrap().remove(&request.key);
+                self.answer(request, found)
+            }
+            _ => self.answer(request, found),
+        }
+    }
+
+    /// `stored` is what the conditions of `request` are checked against.
+    fn answer(&self, request: &Request, stored: Option<(Vec<u8>, usize)>) -> Response {
         if self.endpoint == Endpoint::NoSuchBucket {
             return error(404, "NoSuchBucket");
         }
@@ -325,7 +364,6 @@ impl Fake {
         if request.query.contains_key("list-type") {
             return self.list(&request.query);
         }
-        let stored = self.objects.lock().unwrap().get(&request.key).cloned();
         let current = stored.as_ref().map(|(_, version)| etag(*version));
         let if_match = match (self.endpoint, request.method.as_str()) {
             (Endpoint::DeletesAnyway | Endpoint::DeniesDeletingProbes | Endpoint::HidesNested, "DELETE") => None,

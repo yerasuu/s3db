@@ -7,6 +7,9 @@
 //! from the `AWS_*` or R2 configuration of whoever runs them, which may point at
 //! data that matters. See "Testing against your server" in
 //! `docs/wiki/configuration-and-backends.md`.
+//!
+//! On a server the driver refuses to write to, those that need a conditional write
+//! fail and say so: nothing of what they are about was checked there.
 
 mod real_s3_server;
 
@@ -22,6 +25,7 @@ use s3db::{
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWrite;
@@ -180,6 +184,19 @@ async fn create(backend: &dyn Backend, key: &str, body: &[u8]) -> String {
     etag_of(backend, key).await
 }
 
+/// An object to read, without a conditional write where there is another way, so that
+/// reading is checked as well on a server that the driver refuses to write to.
+async fn seed(backend: &dyn Backend, key: &str, body: &[u8]) {
+    #[cfg(feature = "streaming")]
+    {
+        let source = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(source.path(), body).unwrap();
+        backend.put_stream(key, source.path()).await.unwrap();
+    }
+    #[cfg(not(feature = "streaming"))]
+    create(backend, key, body).await;
+}
+
 fn kind<T: std::fmt::Debug>(result: Result<T>) -> ErrorKind {
     ErrorKind::of(&result.unwrap_err())
 }
@@ -201,6 +218,60 @@ async fn the_checks_of_conditions_leave_nothing_behind() {
         assert!(left.is_empty(), "left behind: {left:?}");
     })
     .await;
+}
+
+/// A server can check the conditions of one write after another and still take several at
+/// once, all but one of which are lost. The driver has to find out before its first write,
+/// each time, or else the server has to prove here that it lets one win.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a real S3 server, see S3DB_REAL_S3_ENDPOINT"]
+async fn simultaneous_writes_have_one_winner_or_are_all_refused() {
+    const BACKENDS: usize = 5;
+    const WRITERS: usize = 16;
+    let mut refusals = 0;
+    for _ in 0..BACKENDS {
+        let refused = Arc::new(AtomicBool::new(false));
+        let outcome = Arc::clone(&refused);
+        on_server(|backend| async move {
+            let listing = connect();
+            let before = listing.list_prefix(PROBES).await.unwrap();
+            let first = backend.put_cas("first", b"v".to_vec(), None).await;
+            let after = listing.list_prefix(PROBES).await.unwrap();
+            assert!(
+                after.iter().all(|entry| before.contains(entry)),
+                "a probe was left behind"
+            );
+            if let Err(error) = first {
+                assert_eq!(ErrorKind::of(&error), ErrorKind::Refused);
+                let text = format!("{error:#}");
+                assert!(
+                    text.contains("doesn't honour conditional writes"),
+                    "refused for something else"
+                );
+                println!("refused: {text}");
+                assert_eq!(backend.keys("").await, BTreeSet::new(), "written all the same");
+                outcome.store(true, Ordering::Relaxed);
+                return;
+            }
+            let etag = etag_of(&*backend, "first").await;
+            for (key, expected) in [("new", None), ("first", Some(etag))] {
+                let writes = (0..WRITERS).map(|writer| {
+                    let body = format!("writer {writer}").into_bytes();
+                    backend.put_cas(key, body, expected.as_deref())
+                });
+                let answers = futures::future::join_all(writes).await;
+                let winners = answers.iter().filter(|answer| matches!(answer, Ok(Cas::Ok))).count();
+                assert!(winners <= 1, "{winners} writers won {key}");
+            }
+        })
+        .await;
+        refusals += usize::from(refused.load(Ordering::Relaxed));
+    }
+    println!("{refusals} of {BACKENDS} new backends refused to write");
+    assert!(
+        refusals == 0 || refusals == BACKENDS,
+        "the driver doesn't always find out"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -270,7 +341,7 @@ async fn an_etag_that_names_more_than_one_version_changes_nothing() {
 #[ignore = "needs a real S3 server, see S3DB_REAL_S3_ENDPOINT"]
 async fn a_range_fails_by_what_is_wrong_with_it() {
     on_server(|backend| async move {
-        create(&*backend, "a", b"0123456789").await;
+        seed(&*backend, "a", b"0123456789").await;
         assert_eq!(backend.get_range("a", 2, 3).await.unwrap(), b"234");
         assert_eq!(backend.get_range("a", 0, 10).await.unwrap(), b"0123456789");
         assert_eq!(backend.get_range("a", 10, 0).await.unwrap(), b"");

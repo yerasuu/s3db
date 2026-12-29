@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Data loss on some S3 servers
+
+- **A server that accepts several simultaneous conditional writes is refused.** Some S3-compatible servers check
+  `If-None-Match` and `If-Match` only against writes that are over: when several overlap they answer all of them with a
+  success and keep one. MEGA S4 does, with both headers, every time it was tried. **s3db 0.8.1 and earlier lose data on
+  such a server without a sign**: two writers of the same entry, index claim or lock are both told that they won. The
+  check of 0.8.1 before the first write didn't notice, as it sent one request after another.
+  - Now four writers meet at one key, for each header, before the first conditional write of each `s3` or `r2` backend.
+    If more than one wins, every conditional write fails with `ErrorKind::Refused`, says why, and writes nothing.
+    Reads, listings and plain deletes go on working, so the data can be copied to another server.
+  - **If you use such a server, move to one that checks the headers atomically**, as AWS S3 and R2 document.
+    What was already lost can't be told now. Until then, with 0.8.x, let a single process write, one write at a time.
+  - The check takes 17 small requests instead of 4, and leaves two objects instead of one under
+    `.conf/s3-delete-probe/` if the credentials can't delete there. It needs no other permission than before.
+  - A server that fails only now and then can still pass. See
+    [Conditional writes](docs/wiki/configuration-and-backends.md#conditional-writes).
+
 ### Expiry
 
 - **`set_expiry` and `clear_expiry` no longer succeed on an entry that is then deleted.** It happened if `MoveTimes`

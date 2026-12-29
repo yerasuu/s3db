@@ -5,6 +5,7 @@ use s3db::backend::is_permanent;
 use s3db::config::S3Params;
 use s3db::resilience::RetryBackend;
 use s3db::{Backend, Cas, DeleteOutcome, ErrorKind, RecoveryReport, S3Backend, SpooledBackend};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -21,12 +22,13 @@ async fn server(reply: impl Fn(usize) -> (u16, String) + Send + 'static) -> (S3B
     let seen = Seen::default();
     let log = seen.clone();
     tokio::spawn(async move {
-        let mut is_created = false;
+        // How often each object of the driver's check was written.
+        let mut probes = HashMap::<String, usize>::new();
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
             let mut chunk = [0u8; 4096];
-            let (line, body) = loop {
+            let (line, head, body) = loop {
                 let read = stream.read(&mut chunk).await.unwrap();
                 assert!(read > 0, "the request ended early");
                 request.extend_from_slice(&chunk[..read]);
@@ -40,18 +42,24 @@ async fn server(reply: impl Fn(usize) -> (u16, String) + Send + 'static) -> (S3B
                     .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
                     .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
                 if body.len() >= length {
-                    break (head.lines().next().unwrap().to_string(), body.to_string());
+                    break (
+                        head.lines().next().unwrap().to_string(),
+                        head.to_ascii_lowercase(),
+                        body.to_string(),
+                    );
                 }
             };
+            let mut etag = String::new();
             let (status, body) = if line.contains("/.conf/s3-delete-probe/put-") {
-                // Of its three writes to one key, the first creates it.
-                let status = if line.starts_with("PUT") && is_created {
-                    412
-                } else {
-                    200
+                let target = line.split([' ', '?']).nth(1).unwrap().to_string();
+                let writes = probes.entry(target).or_default();
+                let is_stale = match head.split_once("\nif-match:") {
+                    Some((_, named)) => !named.trim_start().starts_with(&format!("\"probe-{writes}\"")),
+                    None => head.contains("\nif-none-match:") && *writes > 0,
                 };
-                is_created = line.starts_with("PUT");
-                (status, String::new())
+                *writes += usize::from(line.starts_with("PUT") && !is_stale);
+                etag = format!("etag: \"probe-{writes}\"\r\n");
+                (if is_stale { 412 } else { 200 }, String::new())
             } else {
                 let n = {
                     let mut log = log.lock().unwrap();
@@ -62,7 +70,7 @@ async fn server(reply: impl Fn(usize) -> (u16, String) + Send + 'static) -> (S3B
             };
             let response = format!(
                 "HTTP/1.1 {status} x\r\ncontent-type: application/xml\r\ncontent-length: {}\r\n\
-                 connection: close\r\n\r\n{body}",
+                 {etag}connection: close\r\n\r\n{body}",
                 body.len()
             );
             stream.write_all(response.as_bytes()).await.unwrap();

@@ -4,7 +4,7 @@
 #[cfg(feature = "streaming")]
 use s3db::ErrorKind;
 use s3db::{Backend, BackendConfig, Cas, DeleteOutcome, RetryBackend, S3Params, build_backend};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -47,8 +47,8 @@ struct Stub {
     behaviour: Behaviour,
     seen: Mutex<Vec<Seen>>,
     object: Mutex<Option<Vec<u8>>>,
-    /// Those that a probe of the driver has written.
-    probes: Mutex<HashSet<String>>,
+    /// Those that a probe of the driver has written, and how often.
+    probes: Mutex<HashMap<String, usize>>,
     /// One permit per request that reached the point it is described to
     /// stop at.
     arrived: Semaphore,
@@ -104,12 +104,20 @@ impl Stub {
             // The driver's checks for conditional writes and deletes, on objects
             // of their own: passed, and left out of what the tests count.
             if request.head.contains(PROBES) {
-                let target = request.head.split(' ').nth(1).unwrap().to_string();
-                let is_new = request.method == "PUT" && self.probes.lock().unwrap().insert(target);
-                let is_create = request.head.contains("\nif-none-match:");
-                let reply = match request.head.contains("\nif-match:") || (is_create && !is_new) {
-                    true => status(412, "Precondition Failed", "PreconditionFailed"),
-                    false => "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_string(),
+                let target = request.head.split([' ', '?']).nth(1).unwrap().to_string();
+                let reply = {
+                    let mut probes = self.probes.lock().unwrap();
+                    let writes = probes.entry(target).or_default();
+                    let is_stale = match request.head.split_once("\nif-match:") {
+                        Some((_, named)) => !named.trim_start().starts_with(&format!("\"probe-{writes}\"")),
+                        None => request.head.contains("\nif-none-match:") && *writes > 0,
+                    };
+                    if is_stale {
+                        status(412, "Precondition Failed", "PreconditionFailed")
+                    } else {
+                        *writes += usize::from(request.method == "PUT");
+                        format!("HTTP/1.1 200 OK\r\nETag: \"probe-{writes}\"\r\nContent-Length: 0\r\n\r\n")
+                    }
                 };
                 socket.write_all(reply.as_bytes()).await.unwrap();
                 continue;

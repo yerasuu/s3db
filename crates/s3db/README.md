@@ -95,7 +95,7 @@ in clear text. Protect the file.
 
 | `driver` | Store | Notes |
 |---|---|---|
-| `s3` | Amazon S3, S3-compatible servers (`endpoint_url`) | the server must honour conditional `PUT` (`If-Match`, `If-None-Match`); s3db checks it before its first write and refuses to write if it doesn't |
+| `s3` | Amazon S3, S3-compatible servers (`endpoint_url`) | the server must honour conditional `PUT` (`If-Match`, `If-None-Match`), also for simultaneous writes; s3db checks it before its first write and refuses to write if it doesn't |
 | `r2` | Cloudflare R2 | one write per second to a key |
 | `local` | a directory | `engine = "redb"` (recommended), or `"files"`, deprecated but **still the default when omitted** |
 

@@ -300,27 +300,35 @@ such a store, don't remove the history of what `list_deleted_names` gives withou
 ## Conditional writes
 
 s3db keeps writers from overwriting each other with `If-None-Match: *` and `If-Match` on `PUT`. AWS S3 and R2 document
-both. A server that ignores them answers as if the condition had been met, and data is lost without a sign, so the
-`s3`/`r2` drivers check it on the first conditional write of each backend: they create a small object under
-`.conf/s3-delete-probe/`, try to create it again and to replace it under a wrong etag, and remove it. That is four
-requests, once per backend; writes that come meanwhile wait for it.
+both. A server that ignores them answers as if the condition had been met, and data is lost without a sign. So it is on
+one that checks them only against writes that are over: of several made at the same time it accepts all and keeps one.
+MEGA S4 was [measured](../measurements-s3.md) to do that with both headers, and **s3db 0.8.1 and earlier lose data on
+such a server** when writers meet at a key.
 
-- **If either attempt is accepted**, every conditional write of that backend fails with `ErrorKind::Refused` and writes
-  nothing. There is no setting to go on regardless. Use a server, or a version of it, that supports both headers, and
-  build the backend again. Reads, listings, plain deletes and `put_stream` work as before.
-- **If the check itself fails** (no answer, denied access), so does that write, and the next one checks again.
+The `s3`/`r2` drivers check both on the first conditional write of each backend. They create a small object under
+`.conf/s3-delete-probe/`, try to create it again and to replace it under a wrong etag; then four writers at once try to
+create another object, and four to replace the first one. Both objects are removed. That is 17 requests (11 `PUT`, 4
+`HEAD`, 2 `DELETE`), about eight round trips, once per backend; writes that come meanwhile wait for it.
+
+- **If either attempt is accepted, or more than one of the four writers**, every conditional write of that backend
+  fails with `ErrorKind::Refused` and writes nothing. There is no setting to go on regardless. Use a server, or a
+  version of it, that supports both headers, and build the backend again. The error says which header it was, and
+  whether it was ignored or only failed for writes made at the same time. Reads, listings, plain deletes and
+  `put_stream` work as before.
+- **If the check itself fails** (no answer to one of its writes, denied access), so does that write, and the next one
+  checks again.
 - **The credentials of whoever writes need write access to that prefix**, however few others they are limited to. Without
-  delete access the check still works, but leaves one small object there for each backend that writes. A process that
-  dies halfway leaves one too. All of them are safe to delete.
+  delete access the check still works, but leaves two small objects there for each backend that writes. A process that
+  dies halfway leaves them too. All of them are safe to delete.
 - Read-only users are never asked for anything: reading and listing don't check.
 - A write queued with [`enqueue`](cache-and-spool.md#write-spool) stays there while the server is refused, and is delivered
   once the same endpoint supports the headers.
 - If the server answers `429` (R2 takes one write per second to a key) or `409`, the check waits a second and asks
-  again, so the first write can take a few seconds.
+  again, so the first write can take a few seconds. For a writer that lost to another one, either is a right answer.
 - The check covers the drivers of this crate. A `Backend` of your own has to give `put_cas` those semantics itself.
 
-What it can't see: a server that honours the headers for one request after another but not for two at the same time, or
-several servers behind one endpoint that differ.
+What it can't see: a server that only seldom accepts two writes at the same time, or only through different machines of
+its own, and several servers behind one endpoint that differ.
 
 ## Conditional deletes
 
@@ -449,7 +457,9 @@ variable or profile.
 | `S3DB_REAL_S3_ALLOW_HTTP` | `1` to accept an `http://` endpoint |
 
 Requests are path-style. Each test keeps its keys below a random `s3db-test-<id>/` prefix and deletes what it wrote,
-also when it fails; a run that is killed leaves them there. The driver's own checks write and delete under
+also when it fails; a run that is killed leaves them there. On a server that is [refused](#conditional-writes), the
+tests that need a conditional write fail with that error, and `simultaneous_writes_have_one_winner_or_are_all_refused`
+passes if every new backend is refused. The driver's own checks write and delete under
 `.conf/s3-delete-probe/`, outside that prefix. Use a bucket kept for tests all the same.
 
 With a throwaway RustFS, reachable from this machine only and gone when stopped:
