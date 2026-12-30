@@ -1035,8 +1035,17 @@ plazo: no confirma nada, y se puede soltar a medias. Ningún error suyo dice si 
 
 Uno que llega tarde, cuando ya se borró, no hace daño: quien lo cargue encuentra detrás un resto y busca otro.
 
-Si el de `n` está dañado en el almacén, no se sustituye: es `Corrupt` hasta que haya otro registro, y el siguiente se
-guarda en su posición.
+**Si el de `n` está dañado, se sustituye**, con `If-Match` del etag leído. En una base parada no hay otra posición donde
+guardar uno, y mientras tanto solo quedaría el penúltimo. Dañado es solo que su digest no coincida (sección 4.5): eso lo
+prueba sin abrirlo, y nadie pierde nada, porque nadie puede leerlo. Todo lo demás se deja como está:
+
+- Uno entero que no abre: puede estar sellado con otra clave. `Corrupt`.
+- Uno entero que dice otra cosa, o que es de otra base o de otra posición: o miente él o miente el registro, y es lo único
+  que queda para averiguarlo. `Corrupt`. Con otro registro más, el siguiente se guarda en su posición.
+- Uno de un formato más nuevo: `Config`.
+- Uno dañado, si `FORMAT` ya no es el de esta base: puede ser de la que se creó después. `Corrupt`, o `Refused` si se borró.
+
+Una sustitución que llega tarde encuentra otro etag y no escribe nada.
 
 ### 8.3 Recortar
 
@@ -1308,7 +1317,7 @@ anterior.
 | Leer una fila vaciada, o de un commit de más de 64 KiB | 1 `GET` del bloque por cada objeto cuyo filtro no la descarta, hasta dar con la última versión; ninguno si el bloque sigue en memoria (sección 7.4). La primera vez, además, 1 `GET` del pie de cada uno que abarca la clave |
 | Commit con condiciones sobre filas vaciadas | Lo mismo que leerlas, y cada bloque una vez para todo el lote |
 | Vaciar | 1 `GET` que contesta «no está», 1 `PUT` por SST y 1 `PUT`; solo el `GET` si no hay nada que hacer. Por cada `data`, además, 1 `GET` del pie y los de sus bloques, varios por petición |
-| Punto de control | 1 `GET` que contesta «no está» y 1 `PUT`; si ya estaba, 1 `GET` más |
+| Punto de control | 1 `GET` que contesta «no está» y 1 `PUT`; si ya estaba, 1 `GET` más; y si estaba dañado, en total 3 `GET` y 2 `PUT` |
 | Abrir | 4 `GET`, 2 listados y un `GET` por registro desde `flushed`, y los que se piden de más como en la lectura al día. Por cada punto de control dañado, 1 `GET` y 1 listado más. Sin ningún registro, 1 listado más |
 | Recorte | 1 `GET` y 1 `PUT` por registro. Además, 1 `GET` de cada uno de los dos puntos de control, 1 del registro del más viejo, 1 listado, 1 borrado si hay anteriores, y como mucho unos 20 `GET` para encontrar dónde seguir y 32 de restos. Si hay algo que recortar, 1 listado de `sst/` por cada 1 000 objetos y 1 `GET` del pie de cada SST con filas de esos registros |
 | Borrar la base | Unos `2·log2(n)` `GET` para encontrar el final, 2 `GET` y 2 `PUT` para el cierre y `FORMAT`, y, por directorio listado, 1 `PUT` y 1 borrado de más. Con `destroy`, 1 `GET` y 1 `PUT` por registro sin recortar, y dos listados de `log/`. Con `destroy_leaving_nothing`, 1 `GET` y 1 borrado por cada 1 000 posiciones |

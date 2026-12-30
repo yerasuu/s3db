@@ -221,6 +221,14 @@ enum Load {
     Damaged(anyhow::Error),
 }
 
+/// What there is where this handle is storing a checkpoint.
+enum There {
+    Nothing,
+    Same,
+    /// Not what anybody stored: its digest is of something else. With its etag.
+    Damaged(String),
+}
+
 impl Log {
     /// Follows the log and stores its state. The position that it is of, or 0 if there are no
     /// records.
@@ -239,21 +247,32 @@ impl Log {
         } else {
             checkpoint.seal(&key, &self.cipher)?
         };
+        // The etag of what is damaged there, and nothing else is ever replaced.
+        let mut damaged: Option<String> = None;
         let mut turn = 0;
         loop {
-            let create = self.backend.put_cas(&key, sealed.clone(), None);
-            let error = match answered(create, sealed.len()).await {
+            let put = self.backend.put_cas(&key, sealed.clone(), damaged.as_deref());
+            let error = match answered(put, sealed.len()).await {
                 Ok(Cas::Ok) => {
                     self.past.has_checkpoint(lsn, flushed, &plain);
                     return Ok(lsn);
                 }
-                Ok(Cas::Conflict) => anyhow::anyhow!("the store says that {key} exists, and then doesn't have it"),
+                Ok(Cas::Conflict) => anyhow::anyhow!("the store says that {key} changed, and it is the same"),
                 Err(error) if is_definitive(&error) => return Err(error),
                 Err(error) => error,
             };
-            if self.has_same(&key, &plain).await? {
-                self.past.has_checkpoint(lsn, flushed, &plain);
-                return Ok(lsn);
+            match self.look_at(&key, &plain).await? {
+                There::Nothing => damaged = None,
+                There::Same => {
+                    self.past.has_checkpoint(lsn, flushed, &plain);
+                    return Ok(lsn);
+                }
+                There::Damaged(etag) => {
+                    if damaged.is_none() {
+                        self.may_replace(&key).await?;
+                    }
+                    damaged = Some(etag);
+                }
             }
             turn += 1;
             if turn == MAX_TURNS {
@@ -263,12 +282,18 @@ impl Log {
         }
     }
 
-    /// Whether the checkpoint at `key` is stored, by this handle or by another one. It has to say
+    /// Whether the checkpoint at `key` is stored, by this handle or by another one. If it is whole it has to say
     /// what is in `plain`: if it doesn't, one of the two would lose what the other has.
-    async fn has_same(&self, key: &str, plain: &[u8]) -> Result<bool> {
+    ///
+    /// Also one that is whole and doesn't open is an error: it may be sealed under a key that this process
+    /// wasn't given.
+    async fn look_at(&self, key: &str, plain: &[u8]) -> Result<There> {
         let (stored, etag) = insist(key, || self.backend.get_uncached(key)).await?;
-        if etag.is_none() {
-            return Ok(false);
+        let Some(etag) = etag else {
+            return Ok(There::Nothing);
+        };
+        if sealed_in_checkpoint(&stored).is_none() {
+            return Ok(There::Damaged(etag));
         }
         let stored = unseal(&self.cipher, key, &stored)?;
         if stored != plain {
@@ -278,7 +303,20 @@ impl Log {
                 "{key} doesn't say the same as the log up to there: one of the two is damaged"
             );
         }
-        Ok(true)
+        Ok(There::Same)
+    }
+
+    /// An error if the damaged checkpoint at `key` may be of another database: one that was created here since this
+    /// one was destroyed, which a handle that was left behind doesn't know.
+    async fn may_replace(&self, key: &str) -> Result<()> {
+        check!(
+            Corrupt,
+            self.place().still_has(self.database).await?,
+            "{key} is damaged, and it isn't replaced: {} isn't that of this database any more",
+            self.root.format()
+        );
+        tracing::warn!(target: "s3db::db", key, "replacing a damaged checkpoint");
+        Ok(())
     }
 
     /// Goes on to the newest checkpoint, if there is any after the position `after`. If `trimmed`

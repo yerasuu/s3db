@@ -556,8 +556,9 @@ impl Database {
     ///
     /// - `Unconfirmed`: the store kept failing.
     /// - `Refused`: it turned a request down.
-    /// - `Corrupt`: the log can't be read, by damage, or there is a checkpoint of that position that is
-    ///   damaged or says something else. A damaged one is no obstacle once there is another commit.
+    /// - `Corrupt`: the log can't be read, by damage, or there is a checkpoint of that position that says
+    ///   something else, or that is sealed under a key that this handle doesn't have. It stays as it is, and
+    ///   is no obstacle once there is another commit. One that is damaged is replaced.
     /// - `Config`: a newer version of this crate writes to the database.
     pub async fn checkpoint(&self) -> Result<u64> {
         self.0.log.checkpoint().await

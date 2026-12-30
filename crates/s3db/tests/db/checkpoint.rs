@@ -859,8 +859,6 @@ async fn a_checkpoint_that_says_something_else_is_not_taken_for_the_own_one() {
         ("other options", forged(7, &other), ErrorKind::Corrupt, true),
         ("unknown field", extended(1), ErrorKind::Corrupt, false),
         ("newer", extended(2), ErrorKind::Config, false),
-        ("junk", b"junk".to_vec(), ErrorKind::Corrupt, false),
-        ("empty", Vec::new(), ErrorKind::Corrupt, false),
     ] {
         overwrite(backend.as_ref(), &key(7), body).await;
         let error = database.checkpoint().await.unwrap_err();
@@ -1130,9 +1128,9 @@ async fn a_checkpoint_that_is_replaced_while_it_is_loaded_leads_to_the_next_one(
 }
 
 /// What became of a checkpoint, from what it was. `None` if it was deleted.
-type Damage = fn(&[u8]) -> Option<Vec<u8>>;
+pub type Damage = fn(&[u8]) -> Option<Vec<u8>>;
 
-const DAMAGES: [(&str, Damage); 5] = [
+pub const DAMAGES: [(&str, Damage); 5] = [
     ("missing", |_| None),
     ("empty", |_| Some(Vec::new())),
     ("junk", |_| Some(b"junk".to_vec())),
@@ -1145,7 +1143,7 @@ const DAMAGES: [(&str, Damage); 5] = [
     }),
 ];
 
-async fn damage(backend: &dyn Backend, lsn: u64, damage: Damage) {
+pub async fn damage(backend: &dyn Backend, lsn: u64, damage: Damage) {
     let (sound, _) = backend.get(&key(lsn)).await.unwrap();
     match damage(&sound) {
         None => drop(backend.delete(&key(lsn)).await.unwrap()),

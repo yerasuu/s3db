@@ -44,11 +44,12 @@ async fn a_checkpoint_is_stored_once_whatever_happens_to_its_requests() {
 /// What it stores is what was read back, not what was sent.
 #[tokio::test(start_paused = true)]
 async fn a_checkpoint_that_was_altered_on_its_way_is_not_stored() {
-    let (_dir, _backend, store, database) = through_store().await;
+    let (_dir, backend, store, database) = through_store().await;
     let alter = Fault::AlterThenFail(|body| body[40] ^= 1);
     store.next(Op::Put, &key(1), alter);
-    let error = database.checkpoint().await.unwrap_err();
-    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+    // It is sent again.
+    assert_eq!(database.checkpoint().await.unwrap(), 1);
+    assert_eq!(stored(backend.as_ref(), 1).await.applied, 1);
 }
 
 #[tokio::test(start_paused = true)]

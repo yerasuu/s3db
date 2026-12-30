@@ -161,6 +161,9 @@
   it is of. From then on opening reads the newest checkpoint, the commits whose rows weren't flushed by then and the later
   ones, not the whole log. Call it after `flush`: nothing calls it by itself. A checkpoint that is damaged, or that a
   listing leaves out, never makes a database look as if it had less: opening takes longer, or fails.
+- **`Database::checkpoint` replaces a damaged checkpoint of the same position.** It failed with `ErrorKind::Corrupt` until
+  there was another commit. Only one whose digest is wrong is replaced: one that is whole and says something else, is under
+  another key or is of a newer version stays as it is, and is an error.
 - **`Database::trim` drops from the log the commits that the stored checkpoints make needless**, and the older checkpoints,
   and returns how many commits it dropped. Call it after `flush` and `checkpoint`: nothing calls it by itself. No row is
   lost. Each commit leaves an object of some 200 bytes for good, so that no write that arrives late takes its place. A
