@@ -25,12 +25,16 @@ async fn server(reply: impl Fn(usize) -> (u16, String) + Send + 'static) -> (S3B
     tokio::spawn(async move {
         // How often each object of the driver's check was written.
         let mut probes = HashMap::<String, usize>::new();
-        loop {
+        'connections: loop {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
             let mut chunk = [0u8; 4096];
             let (line, head, body) = loop {
                 let read = stream.read(&mut chunk).await.unwrap();
+                // A client may open a connection and close it unused, which mustn't end the server.
+                if read == 0 && request.is_empty() {
+                    continue 'connections;
+                }
                 assert!(read > 0, "the request ended early");
                 request.extend_from_slice(&chunk[..read]);
                 let text = String::from_utf8_lossy(&request);
