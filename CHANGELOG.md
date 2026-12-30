@@ -92,11 +92,12 @@
   tells whether a trimmed commit is stored.
 - **A database that lost its log doesn't open as an empty one** if `flush` or a large batch had stored any object under
   `sst/`: `Database::open` and `open_or_create` fail with `ErrorKind::Corrupt`, also with `FORMAT` gone, and nothing is
-  created over what is left. `Database::destroy` is the way to delete one.
+  created over what is left. `Database::destroy` is the way to delete one, but not with both `FORMAT` and the whole log
+  gone: nothing says then which database it was, and what is left has to be deleted with the tools of the store.
 - **How to use it, and what it can't do yet, is in the wiki**: [databases](docs/wiki/databases.md).
 - **`Database::destroy` deletes a whole database**, for good, and nothing else does. It needs the id of the database
   (`Database::id`, `Database::id_at`, the new type `DatabaseId`), so that a mistyped root isn't taken for it, and works on
-  a damaged one too. First it ends the log, so that no handle that is up to date commits any more (`ErrorKind::Refused`),
+  a damaged one too. If its `FORMAT` is missing, everything left in its log has to be readable and of that same id. First it ends the log, so that no handle that is up to date commits any more (`ErrorKind::Refused`),
   then the database can't be opened, and only then is anything deleted: cut short at any point it never opens empty, and
   another call goes on. With `Remains::Fence` an object of some 200 bytes stays for each commit, and no handle can ever
   commit to it. With `Remains::Nothing` nothing stays, and the root can be used again: only for when no process has the

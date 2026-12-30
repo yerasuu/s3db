@@ -272,6 +272,19 @@ impl<'a> Opened<'a> {
         Ok(header.id)
     }
 
+    /// The database that it says it is of, at the position `lsn`.
+    pub(super) fn database_at(&self, lsn: u64) -> Result<Id> {
+        let Header { requires, database, .. } = self.header;
+        self.id_at(database, lsn)?;
+        check!(
+            Config,
+            requires <= FENCE,
+            "{} needs format {requires}, and this version of s3db knows up to {VERSION}: use a newer one",
+            self.key
+        );
+        Ok(database)
+    }
+
     /// Whether it is a [`Fence`], whole and of that place.
     pub(super) fn is_fence_of(&self, database: Id, lsn: u64) -> bool {
         self.header.requires == FENCE

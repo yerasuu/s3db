@@ -10,7 +10,7 @@ use super::format::decode;
 use super::log::Log;
 use super::patience::{MAX_TURNS, answered, gave_up, insist, is_definitive, pause};
 use super::record::{IdempotencyKey, Opened, Sst, SstName, VERSION, is_remnant};
-use super::sst::open;
+use super::sst::{open, open_as};
 use super::state::State;
 use super::thread::computed;
 use crate::backend::Cas;
@@ -180,6 +180,11 @@ fn check_header(key: &str, plain: &[u8], of: Id) -> Result<()> {
         "{key} needs format {requires}, and this version of s3db knows up to {VERSION}: use a newer one"
     );
     Ok(())
+}
+
+/// An error unless what is `stored` at `key` is a checkpoint of the database `of`.
+pub(super) fn check_is_of(cipher: &Cipher, key: &str, stored: &[u8], of: Id) -> Result<()> {
+    check_header(key, &open_as(cipher, key, key, stored)?, of)
 }
 
 /// What came of a checkpoint that was listed.

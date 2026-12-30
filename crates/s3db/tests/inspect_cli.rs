@@ -2229,3 +2229,34 @@ async fn destroy_database_needs_the_id() {
     let left = keys(dir.path(), "").await;
     assert_eq!(left, [s3db::bootstrap::ENCRYPTION_META_KEY]);
 }
+
+#[tokio::test]
+async fn destroy_database_goes_by_the_log_without_format() {
+    use s3db::db::Database;
+    let dir = tempfile::tempdir().unwrap();
+    let cipher = s3db::bootstrap::get_or_create_cipher(redb(dir.path()).as_ref(), PASSPHRASE)
+        .await
+        .unwrap();
+    flushed_database(dir.path(), cipher.clone()).await;
+    let id = Database::id_at(redb(dir.path()).as_ref(), &cipher, "app/main")
+        .await
+        .unwrap()
+        .to_string();
+    assert_eq!(delete_all(dir.path(), "app/main/FORMAT").await, 1);
+    let before = keys(dir.path(), "").await;
+
+    let shown = run(dir.path(), Some(PASSPHRASE), &["destroy-database", "app/main"]);
+    assert!(shown.success, "{}", shown.stderr);
+    assert!(shown.stdout.contains(&id), "{}", shown.stdout);
+    let other = "00112233445566778899aabbccddeeff";
+    let args = ["destroy-database", "app/main", "--id", other, "--leave-nothing"];
+    let wrong = run(dir.path(), Some(PASSPHRASE), &args);
+    assert!(!wrong.success);
+    assert!(wrong.stderr.contains("isn't the one with the id"), "{}", wrong.stderr);
+    assert_eq!(keys(dir.path(), "").await, before);
+
+    let args = ["destroy-database", "app/main", "--id", &id, "--leave-nothing"];
+    let out = run(dir.path(), Some(PASSPHRASE), &args);
+    assert!(out.success, "{}", out.stderr);
+    assert_eq!(keys(dir.path(), "app/").await, [""; 0]);
+}

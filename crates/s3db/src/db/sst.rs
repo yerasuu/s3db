@@ -543,7 +543,12 @@ fn check_digest(key: &str, stored: &[u8], digest: Digest) -> Result<()> {
 }
 
 pub(super) fn open(log: &Log, key: &str, aad: &str, sealed: &[u8]) -> Result<Vec<u8>> {
-    log.cipher
+    open_as(&log.cipher, key, aad, sealed)
+}
+
+/// [`open`] without a log.
+pub(super) fn open_as(cipher: &Cipher, key: &str, aad: &str, sealed: &[u8]) -> Result<Vec<u8>> {
+    cipher
         .open(aad, sealed)
         .with_context(|| format!("couldn't open {key}: it is damaged, or sealed under another key"))
         .map_err(|e| ErrorKind::Corrupt.tag(e))

@@ -56,6 +56,7 @@ mod flush;
 mod format;
 mod forms;
 mod keys;
+mod leftovers;
 mod log;
 mod lookup;
 mod merge;
@@ -307,10 +308,13 @@ impl Database {
     /// The [`Self::id`] of the database at `root` without opening it, so also of one that is too damaged
     /// for that, or that is being [destroyed](Self::destroy).
     ///
+    /// Where `FORMAT` is missing, its log tells, if all that is left of it can be read and is of the same
+    /// database. That reads the whole log.
+    ///
     /// # Errors
     ///
     /// As in [`Self::open`]. `Corrupt` only if `FORMAT` can't be read, or is missing where there is
-    /// data.
+    /// data that doesn't tell.
     pub async fn id_at(backend: &dyn Backend, cipher: &Cipher, root: &str) -> Result<DatabaseId> {
         let root = Root::new(root)?;
         let place = Place {
@@ -320,7 +324,7 @@ impl Database {
         };
         match place.stored().await? {
             Some((stored, _)) => Ok(DatabaseId(stored.database())),
-            None => Err(place.absence().await?),
+            None => place.database_by_log().await.map(DatabaseId),
         }
     }
 
@@ -365,7 +369,8 @@ impl Database {
     /// - `NotFound`: there is no database at `root`, or nothing of it is left.
     /// - `Refused`: the store turned a request down, or leaves some of the objects out of its listings
     ///   because there is another one above them. The text says which one to delete.
-    /// - `Corrupt`: `FORMAT` is missing, damaged or sealed under another key, and nothing was changed. Or
+    /// - `Corrupt`: `FORMAT` is damaged or sealed under another key, or it is missing and the log doesn't
+    ///   tell which database it was, as for [`Self::id_at`]. Nothing was changed. Or
     ///   a record is damaged, and only [`Remains::Nothing`] can go on.
     /// - `Config`: a newer version of this crate made the database, or `backend` is the `files` engine.
     /// - `Unconfirmed`: the store kept failing.

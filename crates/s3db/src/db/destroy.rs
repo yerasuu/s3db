@@ -31,6 +31,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::ops::Range;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// How many times a directory is listed before the store is taken for one that hides what is there.
@@ -138,6 +139,9 @@ pub(super) struct Demolition {
     log: Log,
     /// The positions that this call has asked to put a fence at, whatever came of it.
     fences: Mutex<BTreeSet<u64>>,
+    /// `FORMAT` was missing from the start, and this call hasn't put any yet. So that it isn't there doesn't
+    /// say that the database is [`Gone`].
+    lacks_format: AtomicBool,
 }
 
 impl Demolition {
@@ -160,6 +164,7 @@ impl Demolition {
         Demolition {
             log,
             fences: Mutex::default(),
+            lacks_format: AtomicBool::new(false),
         }
     }
 
@@ -179,28 +184,29 @@ impl Demolition {
 
     /// Whether `FORMAT` is known not to be of the database any more.
     async fn is_gone(&self) -> bool {
-        let found = self.log.place().stored().await;
-        found.is_ok_and(|found| found.is_none_or(|(stored, _)| stored.database() != self.log.database))
+        self.stored().await.is_err_and(|error| find::<Gone>(&error).is_some())
     }
 
     async fn destroy(&self, remains: Remains) -> Result<()> {
-        let end = match self.log.place().stored().await? {
-            None => return Err(self.log.place().absence().await?),
-            Some((stored, _)) => {
-                check!(
-                    InvalidInput,
-                    stored.database() == self.log.database,
-                    "the database at {:?} isn't the one with the id given: nothing was changed",
-                    self.log.root.as_str()
-                );
-                match stored {
-                    Stored::Destroyed(Destroyed { end, .. }) => end,
-                    Stored::Live(_) => {
-                        self.refuse_hidden().await?;
-                        let end = self.fence().await?;
-                        self.mark(end).await?
-                    }
-                }
+        let place = self.log.place();
+        let found = place.stored().await?.map(|(stored, _)| stored);
+        let database = match &found {
+            Some(stored) => stored.database(),
+            None => place.database_by_log().await?,
+        };
+        check!(
+            InvalidInput,
+            database == self.log.database,
+            "the database at {:?} isn't the one with the id given: nothing was changed",
+            self.log.root.as_str()
+        );
+        let end = match found {
+            Some(Stored::Destroyed(Destroyed { end, .. })) => end,
+            Some(Stored::Live(_)) | None => {
+                self.lacks_format.store(found.is_none(), Ordering::Relaxed);
+                self.refuse_hidden().await?;
+                let end = self.fence().await?;
+                self.mark(end).await?
             }
         };
         let [log, others @ ..] = self.log.root.directories();
@@ -427,20 +433,28 @@ impl Demolition {
         self.fences.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Has `FORMAT` say that the database is destroyed, with a fence at `end`. Returns the position that
-    /// it says, which is that of whoever got there first.
+    /// Has `FORMAT` say that the database is destroyed, with a fence at `end`, also where there was none: from
+    /// here on nobody can take what is left for something else. Returns the position that it says, which is
+    /// that of whoever got there first.
     async fn mark(&self, end: u64) -> Result<u64> {
         let key = self.log.root.format();
         let sealed = Destroyed::new(self.log.database, end).seal(&key, &self.log.cipher)?;
         let mut turn = 0;
         loop {
             let etag = match self.stored().await? {
-                (Stored::Destroyed(Destroyed { end, .. }), _) => return Ok(end),
-                (Stored::Live(_), etag) => etag,
+                Some((Stored::Destroyed(Destroyed { end, .. }), _)) => {
+                    self.lacks_format.store(false, Ordering::Relaxed);
+                    return Ok(end);
+                }
+                Some((Stored::Live(_), etag)) => Some(etag),
+                None => None,
             };
-            let replace = self.log.backend.put_cas(&key, sealed.clone(), Some(&etag));
+            let replace = self.log.backend.put_cas(&key, sealed.clone(), etag.as_deref());
             let error = match answered(replace, sealed.len()).await {
-                Ok(Cas::Ok) => return Ok(end),
+                Ok(Cas::Ok) => {
+                    self.lacks_format.store(false, Ordering::Relaxed);
+                    return Ok(end);
+                }
                 Ok(Cas::Conflict) => anyhow::anyhow!("the store says that {key} changed, and it is the same"),
                 Err(error) if is_definitive(&error) => return Err(error),
                 Err(error) => error,
@@ -478,8 +492,7 @@ impl Demolition {
         Ok(())
     }
 
-    /// Deletes what [`list_whole`] leaves under `directory` if it dies, or if its delete fails: in `log/` or
-    /// `ckpt/` no new database could be created next to it.
+    /// Deletes what [`list_whole`] leaves under `directory` if it dies, or if its delete fails.
     async fn delete_witnesses(&self, directory: &str) -> Result<()> {
         let listed = insist(directory, || self.log.backend.list_prefix(directory)).await?;
         let witnesses: Vec<String> = listed
@@ -503,16 +516,17 @@ impl Demolition {
         .await
     }
 
-    /// `FORMAT` and its version, unless the database is [`Gone`].
-    async fn stored(&self) -> Result<(Stored, String)> {
+    /// `FORMAT` and its version, unless the database is [`Gone`]. `None` only if [`Self::lacks_format`].
+    async fn stored(&self) -> Result<Option<(Stored, String)>> {
         insist(self.log.root.as_str(), || self.look()).await
     }
 
-    async fn look(&self) -> Result<(Stored, String)> {
-        let found = self.log.place().look().await?;
-        found
-            .filter(|(stored, _)| stored.database() == self.log.database)
-            .ok_or_else(gone)
+    async fn look(&self) -> Result<Option<(Stored, String)>> {
+        match self.log.place().look().await? {
+            Some((stored, etag)) if stored.database() == self.log.database => Ok(Some((stored, etag))),
+            None if self.lacks_format.load(Ordering::Relaxed) => Ok(None),
+            _ => Err(gone()),
+        }
     }
 
     /// The version of `FORMAT`, which still says that this database is destroyed unless it is [`Gone`].
@@ -523,8 +537,8 @@ impl Demolition {
     /// [`Self::marked`], once.
     async fn look_marked(&self) -> Result<String> {
         match self.look().await? {
-            (Stored::Destroyed(_), etag) => Ok(etag),
-            (Stored::Live(_), _) => Err(gone()),
+            Some((Stored::Destroyed(_), etag)) => Ok(etag),
+            _ => Err(gone()),
         }
     }
 

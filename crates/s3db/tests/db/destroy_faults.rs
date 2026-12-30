@@ -3,7 +3,7 @@
 
 use crate::checkpoint::{has_all, key as checkpoint_key, put_row, with_checkpoint_in_memory};
 use crate::commit::{WAIT, one, read, with_table};
-use crate::destroy::{BOTH, assert_destroyed, destroy, fenced, is_fence};
+use crate::destroy::{BOTH, assert_destroyed, destroy, fenced, id_there, is_fence};
 use crate::log::{HEADER, key};
 use crate::open::{create, open};
 use crate::outcomes::unknown;
@@ -590,4 +590,65 @@ async fn assert_destroyed_or_none(backend: &Arc<dyn Backend>) {
         Some(_) => assert_destroyed(open(Arc::clone(backend)).await),
         None => assert_eq!(backend.list_prefix("").await.unwrap(), []),
     }
+}
+
+/// At no point can a new database be created over the rest, nor is it left without anything that tells whose
+/// it is.
+#[tokio::test(start_paused = true)]
+async fn whoever_dies_without_format_is_followed_by_another_call() {
+    for remains in BOTH {
+        for dying in [Dying::Before, Dying::After, Dying::Refused] {
+            let mut first = 1;
+            loop {
+                let what = format!("{remains:?}, {dying:?} {first}");
+                let (backend, database) = with_checkpoint_in_memory().await;
+                let id = database.id();
+                backend.delete(FORMAT).await.unwrap().ensure_complete().unwrap();
+                let store = Store::over(&backend);
+                store.die_at(first, dying);
+                let through: Arc<dyn Backend> = store.clone();
+                let ended = destroy(&through, id, remains).await;
+                if store.requests() < first {
+                    ended.unwrap();
+                    break;
+                }
+                if !backend.list_prefix("").await.unwrap().is_empty() {
+                    let kind = ErrorKind::of(&create(Arc::clone(&backend)).await.unwrap_err());
+                    assert!(
+                        matches!(kind, ErrorKind::Corrupt | ErrorKind::Refused),
+                        "{what}: {kind:?}"
+                    );
+                    assert_eq!(id_there(&backend).await.unwrap(), id, "{what}");
+                    destroy(&backend, id, remains).await.unwrap();
+                }
+                match remains {
+                    Remains::Fence => assert_eq!(fenced(backend.as_ref()).await.0, 7, "{what}"),
+                    Remains::Nothing => assert_eq!(backend.list_prefix("").await.unwrap(), [], "{what}"),
+                }
+                first += 1;
+            }
+            assert!(first > 30, "{first}");
+        }
+    }
+}
+
+/// What a listing was checked with isn't of any database, and says nothing of one.
+#[tokio::test(start_paused = true)]
+async fn what_a_listing_is_checked_with_is_nothing_of_a_database() {
+    let (backend, database) = with_checkpoint_in_memory().await;
+    let store = Store::over(&backend);
+    store.die_at(3, Dying::Before);
+    let through: Arc<dyn Backend> = store.clone();
+    destroy(&through, database.id(), Remains::Nothing).await.unwrap_err();
+    for (key, _) in backend.list_prefix("").await.unwrap() {
+        if !key.contains("s3db-listing-witness-") {
+            backend.delete(&key).await.unwrap().ensure_complete().unwrap();
+        }
+    }
+    assert_eq!(backend.list_prefix("").await.unwrap().len(), 1);
+    let error = destroy(&backend, database.id(), Remains::Nothing).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::NotFound, "{error:#}");
+    let database = create(Arc::clone(&backend)).await.unwrap();
+    database.create_table("t", WAIT).await.unwrap();
+    assert_eq!(open(backend).await.unwrap().snapshot().lsn(), 1);
 }

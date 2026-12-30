@@ -10,9 +10,9 @@ use super::forms::{REMNANT, root_of_data};
 use super::log::Log;
 use super::patience::{MAX_TURNS, answered, gave_up, insist, is_definitive, pause};
 use super::record::{Opened, is_remnant};
-use super::sst::open;
+use super::sst::{open, open_as};
 use crate::backend::Cas;
-use crate::cipher::CompressionStrategy;
+use crate::cipher::{Cipher, CompressionStrategy};
 use crate::error::check;
 use anyhow::{Context, Result};
 use futures::future::try_join_all;
@@ -26,8 +26,8 @@ const MAX_TRIMS: u64 = 16;
 /// What is sealed of a remnant, behind [`REMNANT`].
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Remnant {
-    database: Id,
+pub(super) struct Remnant {
+    pub(super) database: Id,
     lsn: u64,
     /// Of the record that was there. Whoever sent it and got no answer goes by this.
     id: Id,
@@ -39,6 +39,16 @@ pub(crate) fn sealed_in_remnant<'a>(key: &str, object: &'a [u8]) -> Option<(Stri
     let sealed = object.strip_prefix(REMNANT)?;
     root_of_data(key).map(|_| (format!("{key}#remnant"), sealed))
 }
+
+/// The remnant `stored` at `key`, the position `lsn`, of whatever database it is.
+pub(super) fn open_remnant(cipher: &Cipher, key: &str, stored: &[u8], lsn: u64) -> Result<Remnant> {
+    let (aad, sealed) = sealed_in_remnant(key, stored).context("no remnant")?;
+    let remnant: Remnant = decode(key, &open_as(cipher, key, &aad, sealed)?)?;
+    check!(Corrupt, remnant.lsn == lsn, "{key} {OF_ANOTHER_PLACE}");
+    Ok(remnant)
+}
+
+const OF_ANOTHER_PLACE: &str = "has what is left of the record of another place: it was copied there";
 
 /// A checkpoint that this handle stored, or that it read.
 #[derive(Clone, Copy)]
@@ -86,13 +96,8 @@ pub(super) fn missing(key: &str) -> anyhow::Error {
 impl Log {
     /// The identifier of the record that left the remnant `stored` at the position `lsn`.
     pub(super) fn id_in_remnant(&self, key: &str, stored: &[u8], lsn: u64) -> Result<Id> {
-        let (aad, sealed) = sealed_in_remnant(key, stored).context("no remnant")?;
-        let remnant: Remnant = decode(key, &open(self, key, &aad, sealed)?)?;
-        check!(
-            Corrupt,
-            remnant.database == self.database && remnant.lsn == lsn,
-            "{key} has what is left of the record of another place: it was copied there"
-        );
+        let remnant = open_remnant(&self.cipher, key, stored, lsn)?;
+        check!(Corrupt, remnant.database == self.database, "{key} {OF_ANOTHER_PLACE}");
         Ok(remnant.id)
     }
 

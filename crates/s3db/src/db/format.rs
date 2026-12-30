@@ -12,6 +12,7 @@ use crate::backend::{Backend, Cas, for_database, is_permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::error::{ErrorKind, check};
 use crate::msgpack;
+use crate::nesting::is_witness;
 use crate::resilience::in_doubt;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -248,17 +249,20 @@ impl Place<'_> {
     /// an age-based lifecycle rule or a partial restore can take the first record along with `FORMAT`
     /// and leave later ones, which a new database would run into. The first record is still asked for
     /// by name, since some stores leave keys out of listings.
+    ///
+    /// What a listing was checked with, and nobody deleted, is nothing of a database. It is listed after
+    /// everything else.
     async fn has_data(&self) -> Result<bool> {
         let (_, first) = self.backend.get_uncached(&self.root.log(FIRST_LSN)).await?;
         if first.is_some() {
             return Ok(true);
         }
         let checkpoints = self.backend.list_page(&self.root.checkpoints(), None, 1).await?;
-        if !checkpoints.entries.is_empty() {
+        if checkpoints.entries.iter().any(|(key, _)| !is_witness(key)) {
             return Ok(true);
         }
         let records = self.backend.list_page(&self.root.records(), None, 1).await?;
-        if !records.entries.is_empty() {
+        if records.entries.iter().any(|(key, _)| !is_witness(key)) {
             return Ok(true);
         }
         has_ssts(self.backend, self.root).await

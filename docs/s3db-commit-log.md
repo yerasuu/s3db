@@ -990,12 +990,17 @@ se toman por la que se quería borrar. Si no coincide, `InvalidInput`, sin tocar
 
 **El orden es lo que da las garantías.** Nada se borra hasta el paso 4.
 
-1. **Leer `FORMAT`.** Si no está, `NotFound`, o `Corrupt` si hay datos. Si ya dice que la base se borra, seguir en el 4.
+1. **Leer `FORMAT`.** Si ya dice que la base se borra, seguir en el 4. Si no está, lo que confirma el `id` es el
+   registro: se leen todos los objetos de `log/` con nombre de registro (registros, restos y cierres) y los puntos de
+   control. Todos tienen que abrir en su sitio y decir ese mismo `database`; con uno que no, o con `log/` vacío, `Corrupt`
+   sin tocar nada (`NotFound` si no hay nada en absoluto). Una SST no dice de qué base es, y un punto de control solo no
+   basta. `id_at` responde igual.
 2. **Cerrar el registro.** Poner un cierre en la primera posición libre, con creación condicional, como cualquier commit.
    A partir de ahí nadie que conozca el registro hasta esa posición puede confirmar nada: pierde la posición, lee el
    cierre y recibe `Refused`. Lo confirmado antes va delante del cierre, y se borra con lo demás.
 3. **Marcar `FORMAT`**, con `If-Match`: `format` 2, `database` y `end`, la posición del cierre. Nadie abre ya la base ni
-   crea otra ahí (`Refused`).
+   crea otra ahí (`Refused`). Si no estaba, se crea así, con `If-None-Match`: lo que queda no deja de tener dueño en
+   ningún momento.
 4. **Borrar** lo que haya en `ckpt/`, `sst/` y `blob/`, solo los nombres con la forma exacta de la sección 2.
 5. Según `Remains`:
    - `Fence`: poner un cierre en cada posición que esté libre hasta `end`, sustituir cada registro por su resto, como en la

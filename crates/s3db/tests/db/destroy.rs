@@ -1,10 +1,10 @@
 //! Destroying a database: what it takes to do it, what is left, and what the handles that are open
 //! are told.
 
-use crate::checkpoint::{PREFIX, has_all, key as checkpoint_key, put_row, with_checkpoint};
+use crate::checkpoint::{PREFIX, has_all, key as checkpoint_key, put_row, stored, with_checkpoint};
 use crate::commit::{WAIT, one, read, with_table};
 use crate::large::large;
-use crate::log::{HEADER, key, sealed};
+use crate::log::{Edit, HEADER, Record, key, next, sealed};
 use crate::open::{create, id, open};
 use crate::outcomes::assert_not_stored;
 use crate::store::{Store, cipher, objects, put, redb};
@@ -290,6 +290,151 @@ async fn an_empty_database_is_destroyed_too() {
             Remains::Nothing => assert_eq!(objects(backend.as_ref()).await, []),
         }
     }
+}
+
+pub async fn id_there(backend: &Arc<dyn Backend>) -> anyhow::Result<DatabaseId> {
+    Database::id_at(backend.as_ref(), &cipher(), "app/main").await
+}
+
+async fn lose(backend: &Arc<dyn Backend>, keys: &[String]) {
+    for key in keys {
+        backend.delete(key).await.unwrap().ensure_complete().unwrap();
+    }
+}
+
+/// Each object of the log says which database it is of.
+#[tokio::test]
+async fn a_database_without_format_goes_by_its_log() {
+    let all: Vec<String> = (1..=7).map(key).collect();
+    for (is_trimmed, lost) in [
+        (false, &all[..0]),
+        (false, &all[..3]),
+        (false, &all[1..]),
+        (true, &all[4..]),
+    ] {
+        for remains in BOTH {
+            let (_dir, backend, database) = with_checkpoint().await;
+            let id = database.id();
+            if is_trimmed {
+                assert_eq!(database.trim().await.unwrap(), 4);
+            }
+            lose(&backend, lost).await;
+            lose(&backend, &[FORMAT.to_string()]).await;
+            assert_eq!(id_there(&backend).await.unwrap(), id);
+            let before = objects(backend.as_ref()).await;
+            let other = DatabaseId::from_text("00112233445566778899aabbccddeeff");
+            let wrong = destroy(&backend, other, remains).await.unwrap_err();
+            assert_eq!(ErrorKind::of(&wrong), ErrorKind::InvalidInput, "{wrong:#}");
+            assert!(!format!("{wrong:#}").contains(&id.to_string()), "{wrong:#}");
+            assert_eq!(objects(backend.as_ref()).await, before);
+
+            destroy(&backend, id, remains).await.unwrap();
+            if remains == Remains::Nothing {
+                assert_eq!(objects(backend.as_ref()).await, []);
+                create(backend).await.unwrap();
+                continue;
+            }
+            assert_destroyed(open(Arc::clone(&backend)).await);
+            assert_destroyed(create(Arc::clone(&backend)).await);
+            assert_eq!(id_there(&backend).await.unwrap(), id);
+            for lsn in 1..=8 {
+                assert!(backend.get(&key(lsn)).await.unwrap().1.is_some(), "{lsn} is free");
+            }
+            assert_destroyed(database.commit(one("t", "k", "late"), WAIT).await);
+            let left = backend.list_prefix("").await.unwrap();
+            assert!(
+                left.iter()
+                    .all(|(key, _)| !key.contains("/sst/") && !key.contains("/ckpt/")),
+                "{left:?}"
+            );
+        }
+    }
+}
+
+/// Also what a call that came late left behind, wherever it is.
+#[tokio::test]
+async fn a_fence_alone_says_which_database_it_was() {
+    let (_dir, backend, database) = with_checkpoint().await;
+    let id = database.id();
+    destroy(&backend, id, Remains::Fence).await.unwrap();
+    let fence = backend.get(&key(8)).await.unwrap().0;
+    destroy(&backend, id, Remains::Nothing).await.unwrap();
+    put(backend.as_ref(), &key(8), &fence).await;
+    assert_eq!(
+        ErrorKind::of(&create(Arc::clone(&backend)).await.unwrap_err()),
+        ErrorKind::Corrupt
+    );
+    assert_eq!(id_there(&backend).await.unwrap(), id);
+    destroy(&backend, id, Remains::Nothing).await.unwrap();
+    assert_eq!(objects(backend.as_ref()).await, []);
+}
+
+/// One object that doesn't say so, or that says something else, is enough.
+#[tokio::test]
+async fn what_is_left_without_format_has_to_agree() {
+    let (_dir, backend, database) = with_checkpoint().await;
+    let id = database.id();
+    let mut record = next(backend.as_ref(), vec![], vec![Edit::Noop]).await;
+    let mut checkpoint = stored(backend.as_ref(), 7).await;
+    let (kept, format) = (objects(backend.as_ref()).await, backend.get(FORMAT).await.unwrap().0);
+    lose(&backend, &[FORMAT.to_string()]).await;
+
+    let copied = backend.get(&key(3)).await.unwrap().0;
+    let of_newer = sealed(
+        &key(8),
+        &Record {
+            requires: 3,
+            ..record.clone()
+        },
+    );
+    record.database = ByteBuf::from([3; 16]);
+    let of_another = sealed(&key(8), &record);
+    checkpoint.applied = 9;
+    checkpoint.database = ByteBuf::from([3; 16]);
+    let checkpoint = sealed(&checkpoint_key(9), &checkpoint);
+    let far = key(9_000_000_000_000_000);
+    for (what, at, body, kind) in [
+        ("another", key(8), of_another, ErrorKind::Corrupt),
+        ("damaged", key(8), b"a record".to_vec(), ErrorKind::Corrupt),
+        ("copied", key(8), copied, ErrorKind::Corrupt),
+        ("newer", key(8), of_newer, ErrorKind::Config),
+        ("stray", far, b"x".to_vec(), ErrorKind::Corrupt),
+        ("checkpoint", checkpoint_key(9), checkpoint, ErrorKind::Corrupt),
+        (
+            "damaged checkpoint",
+            checkpoint_key(9),
+            b"x".to_vec(),
+            ErrorKind::Corrupt,
+        ),
+    ] {
+        put(backend.as_ref(), &at, &body).await;
+        let before = objects(backend.as_ref()).await;
+        let error = id_there(&backend).await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), kind, "{what}: {error:#}");
+        assert!(format!("{error:#}").contains(&at), "{what}: {error:#}");
+        for remains in BOTH {
+            let error = destroy(&backend, id, remains).await.unwrap_err();
+            assert_eq!(ErrorKind::of(&error), kind, "{what}: {error:#}");
+        }
+        assert_eq!(objects(backend.as_ref()).await, before, "{what}");
+        lose(&backend, &[at]).await;
+    }
+    // Nothing else says so well enough.
+    lose(&backend, &(1..=7).map(key).collect::<Vec<_>>()).await;
+    let before = objects(backend.as_ref()).await;
+    assert_eq!(before.len(), kept.len() - 8);
+    assert_eq!(
+        ErrorKind::of(&id_there(&backend).await.unwrap_err()),
+        ErrorKind::Corrupt
+    );
+    for remains in BOTH {
+        let error = destroy(&backend, id, remains).await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+    }
+    assert_eq!(objects(backend.as_ref()).await, before);
+    put(backend.as_ref(), FORMAT, &format).await;
+    destroy(&backend, id, Remains::Nothing).await.unwrap();
+    assert_eq!(objects(backend.as_ref()).await, []);
 }
 
 /// It can't be opened, and the remnant of a record would need what can't be read.
