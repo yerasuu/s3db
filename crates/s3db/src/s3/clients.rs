@@ -4,6 +4,7 @@
 //! whoever asks next. If nobody drives that runtime any more they look open and send nothing, so a request of
 //! another one would wait for as long as its timeout, once for each of them.
 
+use super::resolver;
 use aws_sdk_s3::{Client, Config};
 use lru::LruCache;
 use std::num::NonZeroUsize;
@@ -52,7 +53,9 @@ impl Clients {
             used.last = last;
             used.client.clone()
         } else {
-            let client = Client::from_conf(self.config.clone());
+            // The connections are of the HTTP client, which a copy of the configuration would share.
+            let config = self.config.to_builder().http_client(resolver::http_client()).build();
+            let client = Client::from_conf(config);
             let used = Used {
                 client: client.clone(),
                 last,

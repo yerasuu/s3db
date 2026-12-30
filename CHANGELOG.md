@@ -345,6 +345,9 @@
   downloads of files had nowhere to do their work, and nobody returned. What the pool doesn't begin within some 20 ms now
   runs on a thread of s3db's own, 16 at most and none while nothing waits. What still needs the pool is in the wiki, under
   "Calling from tokio's blocking threads".
+- **Nor does a new connection to an S3 or R2 endpoint fail then.** Its host was looked up on that pool alone, so with
+  every thread taken the connection timed out after 10 seconds. The connections that a backend opens at once now share
+  one lookup.
 - **A cache on disk that is dropped with a file still to be written no longer leaves its directory behind.** The late
   write created it again, and it stayed until another cache was started on the same directory.
 - **A `redb` bucket works again after a disk that was full or failed.** One read or write of `s3db.redb` that failed left

@@ -129,6 +129,7 @@ mod conditional_delete;
 mod conditional_put;
 mod expected_etag;
 mod marker;
+mod resolver;
 #[cfg(feature = "streaming")]
 mod upload;
 

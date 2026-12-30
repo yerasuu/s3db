@@ -65,6 +65,9 @@ aws-sdk-s3 = { version = "1.166.0", default-features = false, features = [
     "default-https-client",
     "rt-tokio",
 ] }
+# The client that `default-https-client` turns on, named only to give it a resolver of
+# our own (`s3::resolver`): same version and features as the SDK has it with.
+aws-smithy-http-client = { version = "1.6.1", default-features = false, features = ["rustls-aws-lc"] }
 aws-smithy-runtime-api = { version = "1.23.0", features = ["client"] }
 
 getrandom = "0.4.4"

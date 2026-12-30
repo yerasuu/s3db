@@ -5,11 +5,13 @@
 
 use s3db::key_rotation::{get_or_create_keyring, rotate, scan_key_usage};
 use s3db::{
-    Acknowledge, AtomicBackend, Backend, BatchOp, BatchOutcome, CacheBacking, CacheConfig, CachedBackend, Cas, Cipher,
-    CipherAlgorithm, CompressionStrategy, FilesBackend, LocalBackend, LocalEngine, LocalParams, RangeBackend,
-    RedbBackend, SpooledBackend, Table, TableConfig, WriterAccess,
+    Acknowledge, AtomicBackend, Backend, BackendConfig, BatchOp, BatchOutcome, CacheBacking, CacheConfig,
+    CachedBackend, Cas, Cipher, CipherAlgorithm, CompressionStrategy, FilesBackend, LocalBackend, LocalEngine,
+    LocalParams, RangeBackend, RedbBackend, S3Params, SpooledBackend, Table, TableConfig, WriterAccess, build_backend,
 };
 use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::Path;
 use std::sync::{Arc, Barrier, mpsc};
 use std::time::{Duration, Instant, SystemTime};
@@ -304,13 +306,47 @@ fn a_dropped_call_is_done_without_the_pool() {
     assert_eq!(other.block_on(db.get("k")).unwrap().1, etag);
 }
 
+/// Every connection that is opened takes a lookup of the host, unlike with an endpoint given by its address.
+#[test]
+fn the_host_of_the_endpoint_is_looked_up() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut s3 = S3Params::new("b", "AKIDEXAMPLE", "secret".to_string().into());
+    s3.endpoint_url = Some(format!("http://localhost:{}", listener.local_addr().unwrap().port()));
+    s3.path_style = true;
+    s3.allow_insecure_http = true;
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let mut socket = socket.unwrap();
+            // One request for each connection, some of which are closed without any. It has no body, so it ends with
+            // its head.
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") && socket.read_exact(&mut byte).is_ok() {
+                head.push(byte[0]);
+            }
+            let reply = "HTTP/1.1 200 OK\r\nETag: \"1\"\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody";
+            let _ = socket.write_all(reply.as_bytes());
+        }
+    });
+    let db = build_backend(&BackendConfig::S3(s3)).unwrap();
+    let started = Instant::now();
+    let read = from_all_threads(4, async move |_| {
+        futures::future::join_all((0..8).map(|_| db.get("k"))).await
+    });
+    for read in read.into_iter().flatten() {
+        assert_eq!(read.unwrap().0, b"body");
+    }
+    // What a connection has is 10 seconds.
+    assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+}
+
 #[cfg(feature = "streaming")]
 mod streaming {
     use super::*;
-    use s3db::{BackendConfig, ResilienceConfig, S3Params, ThrottledBackend, build_backend};
+    use s3db::{ResilienceConfig, ThrottledBackend};
     use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::TcpStream;
 
     /// Of more than one part, with something else in each.
     fn body() -> Vec<u8> {
@@ -395,7 +431,7 @@ mod streaming {
     #[test]
     fn files_go_in_and_out_of_s3() {
         let server = runtime(1);
-        let listener = server.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        let listener = server.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
         let mut s3 = S3Params::new("b", "AKIDEXAMPLE", "secret".to_string().into());
         s3.endpoint_url = Some(format!("http://{}", listener.local_addr().unwrap()));
         s3.path_style = true;
