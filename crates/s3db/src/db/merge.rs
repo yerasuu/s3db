@@ -20,6 +20,9 @@ use tokio::sync::Mutex;
 const READ_AHEAD_BYTES: usize = 64 * 1024 * 1024;
 /// How much is copied without letting others write to the state.
 const COPIED_AT_ONCE: usize = 1024 * 1024;
+/// How many rows are gone over without letting others at the thread, older versions too. Those that were read
+/// ahead take no request, and there may be a million of them.
+const MERGED_AT_ONCE: usize = 16 * 1024;
 
 /// Goes over the last version of each row, deletions too.
 pub(super) struct Merge<'a> {
@@ -33,6 +36,8 @@ pub(super) struct Merge<'a> {
     last: Option<Place>,
     /// To open blocks.
     turns: Mutex<()>,
+    /// How many rows were gone over since others were let at the thread.
+    passed: usize,
 }
 
 struct Source<'a> {
@@ -75,6 +80,7 @@ impl<'a> Merge<'a> {
             heads: BinaryHeap::new(),
             last: None,
             turns: Mutex::new(()),
+            passed: 0,
         };
         // One after another they would take long: each has a request or two to make.
         for some in merge.sources.chunks_mut(MAX_READS) {
@@ -96,6 +102,11 @@ impl<'a> Merge<'a> {
         while taken < COPIED_AT_ONCE
             && let Some(Reverse((place, _, number))) = self.heads.pop()
         {
+            self.passed += 1;
+            if self.passed == MERGED_AT_ONCE {
+                self.passed = 0;
+                tokio::task::yield_now().await;
+            }
             let source = &mut self.sources[number];
             let row = source.next.take();
             source.advance(self.log, self.view, &self.turns).await?;

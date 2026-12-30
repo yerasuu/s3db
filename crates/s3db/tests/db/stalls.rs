@@ -404,8 +404,9 @@ fn large_batch(txn: usize, rows: usize, len: usize) -> Batch {
 /// The rows of large transactions are read ahead, and opened, many blocks at a time.
 #[tokio::test]
 async fn the_thread_is_not_kept_while_large_transactions_are_flushed() {
-    // One with many blocks, and many with a few that are far larger.
-    for (count, rows, len) in [(1, 9000, 1600), (16, 1, 500_000)] {
+    // One with many blocks, many with a few that are far larger, and many with rows so small that all of
+    // them are read ahead at once.
+    for (count, rows, len) in [(1, 9000, 1600), (16, 1, 500_000), (60, 10_000, 1)] {
         let mut least = f64::INFINITY;
         for _ in 0..3 {
             let (_dir, backend, database) = with_table().await;
