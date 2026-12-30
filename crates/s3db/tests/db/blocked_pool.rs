@@ -4,6 +4,7 @@ use crate::checkpoint::{has_all, put_row, with_checkpoint};
 use crate::commit::{WAIT, read, with_table};
 use crate::log::{append, create_table};
 use crate::open::open;
+use crate::sst::{blocks, named};
 use anyhow::Result;
 use s3db::db::{Batch, Database};
 use s3db::{Backend, Cas, DeleteOutcome, ListPage};
@@ -231,6 +232,35 @@ fn large_batches_are_stored_with_no_thread_left_for_what_blocks() {
         let database = open(inner).await.unwrap();
         for caller in 0..4 {
             has_large(&database, caller).await;
+        }
+    });
+}
+
+/// Those of a batch and those of a flush, with a footer that takes too long to seal for the thread of the caller.
+#[test]
+fn large_footers_are_sealed_with_no_thread_left_for_what_blocks() {
+    const ROWS: usize = 400;
+    // Two of them don't fit in a block, and the footer has the first key and the last one of each.
+    let value = "x".repeat(33_000);
+    let key = |row: usize| format!("{row:01024}");
+    let own = runtime();
+    let (_dir, inner, _) = own.block_on(with_table());
+    let mut batch = Batch::new();
+    for row in 0..ROWS {
+        batch.put("t", key(row), value.as_str());
+    }
+    let flushed = with_all_threads_taken(&own, Arc::clone(&inner), 1, async move |database, _| {
+        database.commit(batch.clone(), WAIT).await.unwrap();
+        database.flush(WAIT).await.unwrap()
+    });
+    assert_eq!(flushed, [true]);
+    own.block_on(async {
+        let [sst] = named(inner.as_ref()).await.try_into().unwrap();
+        // It also checks the footer.
+        assert_eq!(blocks(inner.as_ref(), &sst).await.len(), ROWS);
+        let snapshot = open(inner).await.unwrap().snapshot();
+        for row in (0..ROWS).step_by(7) {
+            assert!(read(&snapshot, "t", &key(row)).await.as_ref() == Some(&value), "{row}");
         }
     });
 }

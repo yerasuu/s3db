@@ -12,6 +12,7 @@ use super::blocks::BlockId;
 use super::format::decode;
 use super::log::Log;
 use super::record::{At, Data, Place, Sst, SstName, at};
+use super::thread::computed;
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::error::{ErrorKind, check, fail};
 use crate::lsm::bloom::Bloom;
@@ -39,6 +40,9 @@ const TAIL_BYTES: u64 = 8;
 /// lengths may be anybody's.
 const MAX_FOOTER_BYTES: u32 = 256 * 1024 * 1024;
 const MAX_SEALED_BLOCK_BYTES: u32 = 64 * 1024 * 1024;
+/// A footer that is larger than this, more or less, takes too long to seal for the thread of the caller: some
+/// 10 ms for 4 MiB. It can't be done in parts, as it is sealed as a whole.
+const SEALED_HERE: usize = 256 * 1024;
 
 /// Stored as `[table, key, lsn, index, value]`, without a value for a deletion.
 pub(super) struct Row {
@@ -112,6 +116,31 @@ struct Block {
     digest: Digest,
 }
 
+impl Index {
+    /// About how much it takes up once it is encoded.
+    fn size(&self) -> usize {
+        // The names of the fields, the numbers and the digest.
+        const BLOCK_OVERHEAD: usize = 96;
+        let blocks = self.blocks.iter();
+        blocks
+            .map(|block| block.first.1.0.len() + block.last.1.0.len() + BLOCK_OVERHEAD)
+            .sum()
+    }
+
+    /// The footer with this and the filter `bloom`, sealed.
+    fn seal(&self, bloom: &[u8], key: &str, cipher: &Cipher) -> Result<(Vec<u8>, Digest)> {
+        let bloom_len = u32::try_from(bloom.len()).with_context(|| format!("the filter of {key} is too large"))?;
+        let mut plain = bloom_len.to_le_bytes().to_vec();
+        plain.extend_from_slice(bloom);
+        plain.extend(rmp_serde::to_vec_named(self).with_context(|| format!("encoding {key}"))?);
+        let sealed = cipher
+            .seal(&footer_aad(key), &plain, COMPRESSION)
+            .with_context(|| format!("sealing {key}"))?;
+        let digest = Digest::of(&sealed);
+        Ok((sealed, digest))
+    }
+}
+
 /// The associated data of a block, and that of the footer. One can't pass for another.
 fn block_aad(key: &str, block: usize) -> String {
     format!("{key}#block{block}")
@@ -131,13 +160,14 @@ fn filtered((table, key): At<'_>) -> Vec<u8> {
 ///
 /// It takes long, so it lets others at the thread after each block. Not in a thread for what blocks: there
 /// may be none left until this ends, if those who wait for it have them all. Nor in one of its own: a clock
-/// that is paused would go on to the timeout of the caller, as nobody knows of that work.
+/// that is paused would go on to the timeout of the caller, as nobody knows of that work. Only a large footer
+/// goes there, as nothing else keeps the thread for long.
 pub(super) async fn build(
     rows: &[Row],
     name: SstName,
     key: &str,
     database: Id,
-    cipher: &Cipher,
+    cipher: &Arc<Cipher>,
 ) -> Result<(Vec<u8>, Sst)> {
     let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
         anyhow::bail!("{key} would have no rows");
@@ -184,13 +214,13 @@ pub(super) async fn build(
         blocks,
     };
     let bloom = bloom.to_bytes();
-    let bloom_len = u32::try_from(bloom.len()).with_context(|| format!("the filter of {key} is too large"))?;
-    let mut plain = bloom_len.to_le_bytes().to_vec();
-    plain.extend_from_slice(&bloom);
-    plain.extend(rmp_serde::to_vec_named(&index).with_context(|| format!("encoding {key}"))?);
-    let sealed = cipher
-        .seal(&footer_aad(key), &plain, COMPRESSION)
-        .with_context(|| format!("sealing {key}"))?;
+    let (sealed, digest) = if bloom.len() + index.size() > SEALED_HERE {
+        let (key, cipher) = (key.to_string(), Arc::clone(cipher));
+        let sealing = computed(move || index.seal(&bloom, &key, &cipher));
+        sealing.await.context("sealing the footer")??
+    } else {
+        index.seal(&bloom, key, cipher)?
+    };
     let footer = u32::try_from(sealed.len()).with_context(|| format!("the footer of {key} is too large"))?;
     object.extend_from_slice(&sealed);
     object.extend_from_slice(&u64::from(footer).to_le_bytes());
@@ -199,7 +229,7 @@ pub(super) async fn build(
         level: 0,
         bytes: object.len() as u64,
         footer,
-        digest: Digest::of(&sealed),
+        digest,
         rows: rows.len() as u64,
         min: first.place(),
         max: last.place(),

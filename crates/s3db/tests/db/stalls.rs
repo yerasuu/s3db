@@ -5,9 +5,12 @@ use crate::flush::has;
 use crate::log::{Edit, append, txn};
 use crate::many_rows::{all_but, fill, name};
 use crate::open::open;
+use crate::sst::named;
 use crate::trim::trimmed;
+use futures::future::join_all;
 use s3db::db::{Batch, Database, Snapshot};
 use s3db::{Backend, ErrorKind};
+use sha2::{Digest, Sha256};
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -329,6 +332,50 @@ async fn a_flush_that_is_dropped_halfway_does_not_free_its_rows_there() {
 #[ignore = "a measurement, not a test"]
 async fn how_long_dropping_a_flush_takes_with_many_rows() {
     drop_of_a_flush(1_500_000).await;
+}
+
+/// The longest that the thread is kept by a flush of so many rows with the longest keys, which has them all
+/// in memory. Nearly every one is the first of its block or the last one, so the footer has it.
+async fn flush_with_long_keys(rows: usize) -> Stall {
+    let (_dir, backend, database) = with_table().await;
+    let key = |row: usize| {
+        // Without anything that repeats, or it would be sealed much faster.
+        let digests = (0..32).map(|part| Sha256::digest(format!("{row} {part}")).to_vec());
+        digests.collect::<Vec<_>>().concat()
+    };
+    let batch = |row| {
+        let mut batch = Batch::new();
+        batch.put("t", key(row), "x".repeat(34_000));
+        batch
+    };
+    let batches: Vec<_> = (0..rows).map(batch).collect();
+    for some in batches.chunks(100) {
+        for done in join_all(some.iter().map(|batch| database.commit(batch.clone(), WAIT))).await {
+            done.unwrap();
+        }
+    }
+    let (flushed, stall) = stall_of(database.flush(WAIT)).await;
+    assert!(flushed.unwrap());
+    let [sst] = named(backend.as_ref()).await.try_into().unwrap();
+    println!("footer of {} bytes: {stall:?}", sst.footer);
+    // More than what is sealed in the thread itself.
+    assert!(sst.footer > 512 * 1024);
+    let opened = open(backend).await.unwrap().snapshot();
+    for row in (0..rows).step_by(rows / 50) {
+        let found = opened.get("t", key(row)).await.unwrap().unwrap();
+        assert_eq!(found.value.len(), 34_000);
+    }
+    stall
+}
+
+#[tokio::test]
+async fn the_thread_is_not_kept_while_a_large_footer_is_sealed() {
+    let mut least = f64::INFINITY;
+    for _ in 0..3 {
+        let stall = flush_with_long_keys(600).await;
+        least = least.min(stall.longest.as_secs_f64() / stall.took.as_secs_f64());
+    }
+    assert!(least < 0.05, "the thread was kept for {least} of the flush");
 }
 
 /// Run it alone, with `--release --ignored --nocapture`.

@@ -323,6 +323,9 @@ impl Database {
     /// The writing is done by a task of the runtime that polls the call. If that one is shut down,
     /// the calls that wait from another one end with an error, and the handle still works.
     ///
+    /// With a clock of tokio that is paused, as in tests, `timeout` may be over early for a batch of
+    /// several MiB, as in [`Self::flush`].
+    ///
     /// # Errors
     ///
     /// With `Unconfirmed` the batch may be stored, or be stored a moment later: the error has an
@@ -356,6 +359,9 @@ impl Database {
     ///
     /// It needs memory for 192 MiB more than the rows, or more after thousands of batches over 64 KiB,
     /// as it reads some of each at once. `timeout` is also for storing them all.
+    ///
+    /// Of many rows some work is done in a thread that the runtime knows nothing of. A clock of tokio that
+    /// is paused, as in tests, doesn't wait for it and may go on to `timeout` at once.
     ///
     /// # Errors
     ///
