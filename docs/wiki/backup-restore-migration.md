@@ -47,6 +47,10 @@ of what it had. To copy it:
    object only opens under its own, and needs the same `.conf/encryption.json`. With the `redb` engine the objects are
    inside its file: copy that whole, once no process has it open.
 
+A copy opens at the root it was made of, in the same bucket or in another one. **At another root it doesn't**, also
+without encryption: it fails with `ErrorKind::Corrupt`, and without encryption the error says which root it is of. Two of
+them would be taken for one database. To delete such a copy, use the tools of the store.
+
 **The copy has the same database id as the original**
 ([section 11 of the specification](../s3db-commit-log.md#11-lo-que-detecta-y-lo-que-no)), and nothing gives it a new one
 yet. Before putting a copy back, stop every process that has the database open: one left running would write after a

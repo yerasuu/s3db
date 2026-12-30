@@ -153,10 +153,18 @@ registro no puede aplicarlo. La codificación exacta está en la [sección 4.6](
 |---|---|---|
 | `format` | u32 | 1 |
 | `database` | 16 bytes | aleatorio; lo repite todo lo demás |
+| `root` | texto | la raíz en que se creó |
 | `key_window` | u64 | valor inicial: durante cuántas transacciones se recuerda una clave de idempotencia (sección 6.3) |
 | `retention` | u64 | valor inicial de `K`: durante cuántas posiciones se guarda lo sustituido (sección 9) |
 
 Los dos últimos son 1 como mínimo.
+
+**`root` tiene que ser la raíz en que se lee**, también en una base borrada; si no, `Corrupt`, y el error dice de cuál es.
+Con cifrado una copia en otra raíz no abre, porque la clave del objeto va en el sello. Sin cifrado abría como si fuera
+la original: dos registros distintos con el mismo `database`, y un `Unknown` de uno aclarado contra el otro. Solo lo
+lleva `FORMAT`, que se lee siempre antes que lo demás. **Lo que impide es usar la copia ahí, no restaurar**: devuelta a
+su raíz, en el mismo bucket o en otro, abre como siempre. Para abrirla en otra raíz hace falta escribirle un `FORMAT` con
+otro `database`, y todavía no hay nada que lo haga (sección 11).
 
 Con `format` 2 dice otra cosa: que la base se está borrando o se borró (sección 9.1).
 
@@ -326,8 +334,8 @@ exacta. Un campo opcional ausente se omite. `[a, b]` es una lista de longitud fi
 
 | Objeto | Campos |
 |---|---|
-| `FORMAT` | `format` u32, `database` bin 16, `key_window` u64, `retention` u64 |
-| `FORMAT` de una base borrada | `format` u32 (2), `database` bin 16, `end` u64 |
+| `FORMAT` | `format` u32, `database` bin 16, `root` texto, `key_window` u64, `retention` u64 |
+| `FORMAT` de una base borrada | `format` u32 (2), `database` bin 16, `root` texto, `end` u64 |
 | Cierre del registro | `requires` u32 (2), `database` bin 16, `lsn` u64, `id` bin 16, `previous` bin 32, todo ceros |
 | Registro | `requires` u32, `database` bin 16, `lsn` u64, `id` bin 16, `previous` bin 32, `txns`, `edits` |
 | Transacción | `key` opcional, `writes`: lista de `[tabla u32, clave bin, valor bin o nil]`, `data` opcional |
@@ -1199,7 +1207,7 @@ se quería borrar. Si no coincide, `InvalidInput`, sin tocar nada y sin decir cu
 2. **Cerrar el registro.** Poner un cierre en la primera posición libre, con creación condicional, como cualquier
    commit. A partir de ahí nadie que conozca el registro hasta esa posición puede confirmar nada: pierde la posición,
    lee el cierre y recibe `Refused`. Lo confirmado antes va delante del cierre, y se borra con lo demás.
-3. **Marcar `FORMAT`**, con `If-Match`: `format` 2, `database` y `end`, la posición del cierre. Nadie abre ya la base ni
+3. **Marcar `FORMAT`**, con `If-Match`: `format` 2, `database`, `root` y `end`, la posición del cierre. Nadie abre ya la base ni
    crea otra ahí (`Refused`). Si no estaba, se crea así, con `If-None-Match`: lo que queda no deja de tener dueño en
    ningún momento.
 4. **Borrar** lo que haya en `ckpt/`, `sst/` y `blob/`, solo los nombres con la forma exacta de la sección 2.
@@ -1308,6 +1316,9 @@ escrito que aclarar.
   el siguiente commit ocupa su sitio. Tampoco se detecta devolver el bucket entero a una copia anterior. Quien restaure
   una copia tiene que crear una base nueva con otro `database`, o un proceso que siguiera abierto escribiría detrás de
   un estado que ya no existe.
+- **Una copia en otra raíz del mismo bucket o de otro** se detecta por `FORMAT` (sección 4.1), con cifrado y sin él: no
+  se puede abrir, ni borrar con `destroy`. `s3db-inspect verify` la cuenta como un fallo de su `FORMAT`. Una copia en la
+  misma raíz de otro bucket no se distingue de la original.
 - **Un punto de control dañado o borrado desde fuera** no impide abrir mientras quede el otro de los dos que se conservan
   (secciones 7.1 y 8.3), o el registro esté entero. `s3db-inspect verify` cuenta uno dañado
   y, si el registro está recortado, también que solo quede uno desde el que se pueda abrir, o ninguno, aunque el otro lo

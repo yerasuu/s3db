@@ -4,7 +4,7 @@
 use super::NewDatabase;
 use super::bin::{Id, digested};
 use super::checkpoint::PAGE_KEYS;
-use super::forms::{before_digest, format_number, root_of_data};
+use super::forms::{before_digest, format_number, root_in_format, root_of_data};
 use super::keys::Root;
 use super::patience::{MAX_TURNS, gave_up, insist, is_definitive, pause};
 use super::record::destroyed;
@@ -28,6 +28,7 @@ pub(super) const FIRST_LSN: u64 = 1;
 pub(super) struct Format {
     format: u32,
     pub(super) database: Id,
+    root: String,
     pub(super) key_window: u64,
     pub(super) retention: u64,
 }
@@ -39,16 +40,18 @@ pub(super) struct Format {
 pub(super) struct Destroyed {
     format: u32,
     pub(super) database: Id,
+    root: String,
     /// The position of the fence that ends its log. Whoever goes on destroying it can't tell it from the
     /// log once that is being deleted.
     pub(super) end: u64,
 }
 
 impl Destroyed {
-    pub(super) fn new(database: Id, end: u64) -> Self {
+    pub(super) fn new(database: Id, root: &Root, end: u64) -> Self {
         Destroyed {
             format: DESTROYED,
             database,
+            root: root.as_str().to_string(),
             end,
         }
     }
@@ -87,7 +90,8 @@ impl Stored {
         }
     }
 
-    fn open(key: &str, stored: &[u8], cipher: &Cipher) -> Result<Self> {
+    fn open(root: &Root, stored: &[u8], cipher: &Cipher) -> Result<Self> {
+        let key = &root.format();
         let plain = unseal(cipher, key, stored)?;
         // Before the strict decoding, which would take a field of a newer version for damage.
         let format = format_number(&plain).map_err(|e| damaged(key, e))?;
@@ -97,6 +101,16 @@ impl Stored {
             "{key}: this database has format {format}, and this version of s3db knows up to {VERSION}: open it \
              with a newer one"
         );
+        // With encryption a copy doesn't open at all, as it is sealed under its key. Without it, this is all that
+        // tells: two databases with the same id would each go their own way, and a commit of one could be settled
+        // on the other.
+        if let Some(of) = root_in_format(&plain).filter(|of| of != root.as_str()) {
+            fail!(
+                Corrupt,
+                "{key} is of the database at {of:?}: it was copied from there, and a copy only opens at the root that \
+                 it was made of"
+            );
+        }
         if format == DESTROYED {
             let gone: Destroyed = decode(key, &plain)?;
             check!(
@@ -191,6 +205,7 @@ impl Place<'_> {
         let format = Format {
             format: VERSION,
             database: Id::random()?,
+            root: self.root.as_str().to_string(),
             key_window: new.key_window,
             retention: new.retention,
         };
@@ -216,9 +231,8 @@ impl Place<'_> {
 
     /// What is there, whatever it says, with its etag.
     pub(super) async fn look(&self) -> Result<Option<(Stored, String)>> {
-        let key = self.root.format();
-        let (stored, etag) = for_database(self.backend.get_uncached(&key)).await?;
-        etag.map(|etag| Ok((Stored::open(&key, &stored, self.cipher)?, etag)))
+        let (stored, etag) = for_database(self.backend.get_uncached(&self.root.format())).await?;
+        etag.map(|etag| Ok((Stored::open(self.root, &stored, self.cipher)?, etag)))
             .transpose()
     }
 

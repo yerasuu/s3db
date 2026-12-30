@@ -283,7 +283,8 @@ impl Database {
     /// - `Refused`: there is an object at `root` or at a prefix of it (`a` for `a/b`), the
     ///   database there was [destroyed](Self::destroy), or the store turned the request down.
     /// - `Corrupt`: the database can't be read, by damage or with this `cipher`, or has data
-    ///   and lost its `FORMAT` object, or a record of its log. A damaged checkpoint isn't enough
+    ///   and lost its `FORMAT` object, or a record of its log. Also if it is a copy of the database at another
+    ///   root: it only opens at that one, in whatever bucket. A damaged checkpoint isn't enough
     ///   for that: it is passed over, with a warning, for the one before it.
     /// - `Unconfirmed`: the store kept failing. The database may have been created: call this
     ///   again.
@@ -420,8 +421,8 @@ impl Database {
     /// - `NotFound`: there is no database at `root`, or nothing of it is left.
     /// - `Refused`: the store turned a request down, or leaves some of the objects out of its listings
     ///   because there is another one above them. The text says which one to delete.
-    /// - `Corrupt`: `FORMAT` is damaged or sealed under another key, or it is missing and the log doesn't
-    ///   tell which database it was, as for [`Self::id_at`]. Nothing was changed. Or a commit is damaged:
+    /// - `Corrupt`: `FORMAT` is damaged, sealed under another key or copied from another root, or it is missing
+    ///   and the log doesn't tell which database it was, as for [`Self::id_at`]. Nothing was changed. Or a commit is damaged:
     ///   what keeps its position can't be made, and only [`Self::destroy_leaving_nothing`] can go on.
     /// - `Config`: a newer version of this crate made the database, or `backend` is the `files` engine.
     /// - `Unconfirmed`: the store kept failing.

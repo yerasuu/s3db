@@ -430,7 +430,7 @@ impl Demolition {
     /// that of whoever got there first.
     async fn mark(&self, end: u64) -> Result<u64> {
         let key = self.log.root.format();
-        let sealed = Destroyed::new(self.log.database, end).seal(&key, &self.log.cipher)?;
+        let sealed = Destroyed::new(self.log.database, &self.log.root, end).seal(&key, &self.log.cipher)?;
         let mut turn = 0;
         loop {
             let etag = match self.stored().await? {

@@ -111,6 +111,16 @@ pub(super) fn format_number(plain: &[u8]) -> Result<u32, Error> {
     msgpack::from_slice::<AnyFormat>(plain).map(|found| found.format)
 }
 
+#[derive(Deserialize)]
+struct Rooted {
+    root: String,
+}
+
+/// The root of the database that `plain`, an open `FORMAT`, says it is of. `None` if it doesn't say.
+pub(super) fn root_in_format(plain: &[u8]) -> Option<String> {
+    msgpack::from_slice::<Rooted>(plain).ok().map(|found| found.root)
+}
+
 /// Whether the `object` at a key that a `FORMAT` can have may be one: also if it is damaged, or if `open`, given what
 /// is sealed, can't open it.
 pub(super) fn may_be_stored_format<E>(object: &[u8], open: impl FnOnce(&[u8]) -> Result<Vec<u8>, E>) -> bool {

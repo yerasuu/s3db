@@ -26,7 +26,14 @@ const MAX_TURNS: u32 = 8;
 
 /// What is inside the seal of the object `stored` at `key`: a `FORMAT`, a record or a checkpoint.
 pub(crate) fn open_whole(cipher: &Cipher, key: &str, stored: &[u8]) -> Result<Vec<u8>> {
-    cipher.open(key, unaltered(stored)?)
+    let plain = cipher.open(key, unaltered(stored)?)?;
+    // Without encryption, nothing else tells one that was copied to another root.
+    if let Some(root) = forms::root_of_format(key)
+        && let Some(of) = forms::root_in_format(&plain).filter(|of| of != root)
+    {
+        bail!("it is of the database at {of:?}: it was copied from there");
+    }
+    Ok(plain)
 }
 
 /// `stored` without the digest that every object of a database ends with, which has to be right.

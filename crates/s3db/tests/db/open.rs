@@ -30,6 +30,7 @@ const FIRST_RECORD: &str = "app/main/log/0000000000000000/0001";
 struct Format {
     format: u32,
     database: ByteBuf,
+    root: String,
     key_window: u64,
     retention: u64,
 }
@@ -38,6 +39,7 @@ fn valid() -> Format {
     Format {
         format: 1,
         database: ByteBuf::from([3; 16]),
+        root: "app/main".to_string(),
         key_window: 1,
         retention: 1,
     }
@@ -95,7 +97,7 @@ async fn a_database_is_created_once_and_opened_after() {
     let plain = log::opened(FORMAT, &body);
     let format = stored(backend.as_ref()).await;
     assert_eq!((format.format, format.key_window, format.retention), (1, 1000, 100));
-    assert_eq!(format.database.len(), 16);
+    assert_eq!((format.database.len(), format.root.as_str()), (16, "app/main"));
     assert_eq!(
         plain,
         rmp_serde::to_vec_named(&format).unwrap(),
@@ -326,6 +328,7 @@ async fn a_newer_format_is_told_from_a_damaged_one() {
     struct IdAsList {
         format: u32,
         database: [u8; 16],
+        root: String,
         key_window: u64,
         retention: u64,
     }
@@ -349,11 +352,17 @@ async fn a_newer_format_is_told_from_a_damaged_one() {
     let listed = IdAsList {
         format: 1,
         database: [3; 16],
+        root: "app/main".to_string(),
         key_window: 1,
         retention: 1,
     };
     let short_id = Format {
         database: ByteBuf::from([3; 15]),
+        ..valid()
+    };
+    // Sealed here again, as whoever moves a database by hand would.
+    let of_another_root = Format {
+        root: "app/other".to_string(),
         ..valid()
     };
     let no_window = Format {
@@ -390,6 +399,7 @@ async fn a_newer_format_is_told_from_a_damaged_one() {
         ("not a map", sealed(&"FORMAT"), ErrorKind::Corrupt),
         ("bytes left over", trailing, ErrorKind::Corrupt),
         ("copied from another root", elsewhere, ErrorKind::Corrupt),
+        ("of another root", sealed(&of_another_root), ErrorKind::Corrupt),
         ("cut", cut, ErrorKind::Corrupt),
         ("without its digest", without_digest, ErrorKind::Corrupt),
         ("empty", Vec::new(), ErrorKind::Corrupt),

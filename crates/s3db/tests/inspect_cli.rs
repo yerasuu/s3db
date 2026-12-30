@@ -1744,6 +1744,22 @@ async fn verify_tells_that_an_unencrypted_object_of_a_database_was_altered() {
     }
 }
 
+/// Every object of the copy is whole, and none can be used there.
+#[tokio::test]
+async fn verify_tells_that_an_unencrypted_database_was_copied_to_another_root() {
+    let dir = tempfile::tempdir().unwrap();
+    flushed_database(dir.path(), s3db::Cipher::disabled()).await;
+    let format = stored(dir.path(), "app/main/FORMAT").await;
+    store(dir.path(), "app/copy/FORMAT", format).await;
+    let sound = run(dir.path(), None, &["--unencrypted", "verify", "app/main/"]);
+    assert!(sound.success, "{}{}", sound.stdout, sound.stderr);
+    let out = run(dir.path(), None, &["--unencrypted", "verify", ""]);
+    assert!(!out.success, "{}", out.stdout);
+    let expected = "FAIL app/copy/FORMAT: it is of the database at \"app/main\"";
+    assert!(out.stdout.contains(expected), "{}", out.stdout);
+    assert!(out.stdout.contains("1 failed"), "{}", out.stdout);
+}
+
 /// `object` as those of a database are stored: with its SHA-256 behind it.
 fn digested(mut object: Vec<u8>) -> Vec<u8> {
     use sha2::{Digest, Sha256};

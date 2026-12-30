@@ -7,7 +7,8 @@ use crate::commit::{WAIT, one};
 use crate::damaged_checkpoints::open_unencrypted;
 use crate::flush::insert;
 use crate::log::{HEADER, Record, key, undigested};
-use s3db::db::{Database, Options, Unknown};
+use crate::store::{objects, put};
+use s3db::db::{Database, NewDatabase, Options, Unknown};
 use s3db::{Backend, Cipher, ErrorKind};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -47,6 +48,55 @@ async fn no_byte_of_a_format_changes_unseen() {
         }
         overwrite(backend.as_ref(), FORMAT, sound).await;
         assert_eq!(open(&backend).await.is_err(), is_destroyed);
+    }
+}
+
+/// A handle on the copy and one on the original would each commit to a log of its own, of what both take for the
+/// same database. With encryption the copy doesn't open either, as each object is sealed under its key.
+#[tokio::test(start_paused = true)]
+async fn a_copy_at_another_root_is_told_from_the_original() {
+    let plain = || Arc::new(Cipher::disabled());
+    for is_destroyed in [false, true] {
+        let backend: Arc<dyn Backend> = Arc::new(Memory::default());
+        let database = open_unencrypted(&backend).await;
+        database.create_table("t", WAIT).await.unwrap();
+        write_checkpoint(&database).await;
+        if is_destroyed {
+            let destroyed = Database::destroy(Arc::clone(&backend), plain(), "app/main", database.id());
+            destroyed.await.unwrap();
+        }
+        let elsewhere: Arc<dyn Backend> = Arc::new(Memory::default());
+        for (key, body, _) in objects(backend.as_ref()).await {
+            put(elsewhere.as_ref(), &key, &body).await;
+            put(backend.as_ref(), &key.replacen("app/main/", "app/copy/", 1), &body).await;
+        }
+        let before = objects(backend.as_ref()).await;
+
+        let shared = || Arc::clone(&backend);
+        let (root, id, options) = ("app/copy", database.id(), Options::default);
+        let new = NewDatabase::new(1000, 100);
+        for result in [
+            Database::open(shared(), plain(), root, options()).await.map(drop),
+            Database::open_or_create(shared(), plain(), root, new, options())
+                .await
+                .map(drop),
+            Database::id_at(backend.as_ref(), &plain(), root).await.map(drop),
+            Database::destroy(shared(), plain(), root, id).await,
+            Database::destroy_leaving_nothing(shared(), plain(), root, id).await,
+        ] {
+            let error = result.unwrap_err();
+            assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+            assert!(format!("{error:#}").contains("\"app/main\""), "{error:#}");
+        }
+        assert_eq!(objects(backend.as_ref()).await, before);
+
+        // Put back at the same root, of whatever bucket, it is the database that it was.
+        for backend in [&backend, &elsewhere] {
+            match is_destroyed {
+                false => has_all(&open(backend).await.unwrap()).await,
+                true => assert_eq!(ErrorKind::of(&open(backend).await.unwrap_err()), ErrorKind::Refused),
+            }
+        }
     }
 }
 
