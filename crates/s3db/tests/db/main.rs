@@ -34,6 +34,7 @@ mod outcomes;
 mod outside_runtime;
 mod read;
 mod read_ahead;
+mod retention;
 mod rotation;
 mod spare;
 mod sst;

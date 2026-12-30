@@ -505,10 +505,8 @@ async fn a_snapshot_whose_object_was_deleted_in_time_is_too_old() {
     append(backend.as_ref(), Vec::new(), vec![options]).await;
     assert!(database.flush(WAIT).await.unwrap());
     let _ = backend.delete(&object).await.unwrap();
-    for (noops, kind) in [(1, ErrorKind::Corrupt), (1, ErrorKind::Conflict)] {
-        for _ in 0..noops {
-            append(backend.as_ref(), Vec::new(), vec![Edit::Noop]).await;
-        }
+    for kind in [ErrorKind::Corrupt, ErrorKind::Conflict] {
+        append(backend.as_ref(), vec![Txn::default()], Vec::new()).await;
         let error = snapshot.get("t", "k").await.unwrap_err();
         assert_eq!(ErrorKind::of(&error), kind, "{error:#}");
     }

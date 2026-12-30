@@ -139,8 +139,9 @@ impl NewDatabase {
     /// `key_window` is for how many commits the idempotency key of a transaction is
     /// remembered: repeating one later may apply it twice. Those of the last `key_window` commits are in the memory
     /// of every process with the database open and in each checkpoint, some 100 bytes each, and never more
-    /// than those. `retention` is for how many the
-    /// data that was replaced is kept, for the reads still using it.
+    /// than those. `retention` is for how many commits, at least, the
+    /// data that was replaced is kept, for the reads still using it. It is kept for that many records of the log
+    /// too, and commits that are asked for at once share one, so a busy database keeps it for more commits.
     ///
     /// Both have to be 1 at least, which is checked when they are used.
     #[must_use]

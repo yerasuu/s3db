@@ -36,6 +36,8 @@ assert_eq!(row.version, version);
   use `Database::open`, which fails with `NotFound`.
 - `NewDatabase` only counts when the database is created. Both numbers are commits, not time. The first is
   how many commits an idempotency key is remembered for, at most some 100 bytes of memory and of each checkpoint for each.
+  The second is for how many, at least, replaced data is kept for the reads still using it. Flushes and new tables don't
+  count. A busy database, whose commits share requests, keeps it for more.
 - `Database` is cheap to clone, and the clones are the same handle. Make commits from several tasks at once rather than
   one after another: they share requests.
 - Any number of processes can have it open and write. There is no lease and nobody to wait for if one dies.

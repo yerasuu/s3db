@@ -54,6 +54,7 @@ pub struct Table {
 pub struct Retired {
     name: String,
     at: u64,
+    committed: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -342,7 +343,14 @@ async fn a_checkpoint_is_stored_as_documented() {
             },
         ],
         sst: vec![sst.remove(2)],
-        retired: names.into_iter().map(|name| Retired { name, at: 10 }).collect(),
+        retired: names
+            .into_iter()
+            .map(|name| Retired {
+                name,
+                at: 10,
+                committed: 7,
+            })
+            .collect(),
         options: Kept {
             key_window: 3,
             retention: 50,
@@ -874,7 +882,7 @@ async fn a_checkpoint_that_says_something_else_is_not_taken_for_the_own_one() {
 #[tokio::test(start_paused = true)]
 async fn a_checkpoint_that_breaks_the_rules_is_damage() {
     type Forge = fn(&mut Checkpoint);
-    let forgeries: [(&str, Forge); 37] = [
+    let forgeries: [(&str, Forge); 38] = [
         ("version 0", |c| c.requires = 0),
         ("other database", |c| c.database = ByteBuf::from([3; 16])),
         ("short database", |c| c.database = ByteBuf::from([3; 15])),
@@ -900,7 +908,12 @@ async fn a_checkpoint_that_breaks_the_rules_is_damage() {
         ("an SST with later rows", |c| c.sst[0].newest = (6, 0)),
         ("a path for a name", |c| c.sst[0].name.insert_str(0, "../")),
         ("retired later", |c| c.retired[0].at = 8),
-        ("retired for too long", |c| c.options.retention = 1),
+        ("retired after more transactions than there were", |c| {
+            c.retired[0].committed = 5
+        }),
+        ("retired for too long", |c| {
+            (c.options.retention, c.retired[0].committed) = (1, 3);
+        }),
         ("retired twice", |c| c.retired.push(c.retired[0].clone())),
         ("no window", |c| c.options.key_window = 0),
         ("no retention", |c| c.options.retention = 0),

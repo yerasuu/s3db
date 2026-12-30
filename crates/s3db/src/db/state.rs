@@ -89,9 +89,9 @@ pub(super) struct State {
     data: Ssts,
     /// What [`Self::data`] takes up.
     data_bytes: usize,
-    /// The SSTs and the objects of transactions that aren't needed any more, and since which
-    /// position, in its order. Nobody deletes one while it is here.
-    retired: VecDeque<(u64, SstName)>,
+    /// The SSTs and the objects of transactions that aren't needed any more, in the order in which they
+    /// stopped being so. Nobody deletes one while it is here.
+    retired: VecDeque<Retired>,
     /// What this process has stored, or is about to, and no record names. One that is announced for
     /// deletion leaves this, and can't be named any more.
     uploads: HashSet<SstName>,
@@ -649,11 +649,7 @@ impl State {
             ssts: Arc::new(ssts),
             data: Arc::default(),
             data_bytes: 0,
-            retired: checkpoint
-                .retired
-                .into_iter()
-                .map(|gone| (gone.at, gone.name))
-                .collect(),
+            retired: checkpoint.retired.into(),
             uploads: HashSet::new(),
         }
     }
@@ -667,11 +663,7 @@ impl State {
         tables.sort_unstable_by_key(|table| table.id);
         let mut sst: Vec<_> = self.ssts.iter().map(|live| live.sst.clone()).collect();
         sst.sort_unstable_by(|a, b| (a.level, &a.name).cmp(&(b.level, &b.name)));
-        let retired = self.retired.iter().map(|(at, name)| Retired {
-            name: name.clone(),
-            at: *at,
-        });
-        let mut retired: Vec<_> = retired.collect();
+        let mut retired: Vec<_> = self.retired.iter().cloned().collect();
         // Those of one record are in the order of its changes.
         retired.sort_unstable_by(|a, b| (a.at, &a.name).cmp(&(b.at, &b.name)));
         Checkpoint {
@@ -746,7 +738,7 @@ impl State {
 
     /// Whether an object is live, or was until not long ago.
     fn is_known(&self, name: &SstName) -> bool {
-        self.is_live(name) || self.retired.iter().any(|(_, retired)| retired == name)
+        self.is_live(name) || self.retired.iter().any(|gone| gone.name == *name)
     }
 
     /// The object `named` by the transaction `version` of the record at `key`, when there are these
@@ -847,7 +839,7 @@ impl State {
                 Edit::Tables { from, to, remove, add } => {
                     let is_sst = |name: &SstName| ssts.iter().any(|live| live.sst.name == *name);
                     let was_retired = |name: &SstName| {
-                        let mut all = self.retired.iter().map(|(_, name)| name).chain(&retired);
+                        let mut all = self.retired.iter().map(|gone| &gone.name).chain(&retired);
                         all.any(|retired| retired == name)
                     };
                     let is_new = |sst: &Sst| !is_sst(&sst.name) && !self.is_live(&sst.name) && !was_retired(&sst.name);
@@ -937,10 +929,14 @@ impl State {
         }
         // In the order that a checkpoint has them in.
         retired.sort_unstable();
-        self.retired.extend(retired.into_iter().map(|name| (lsn, name)));
+        self.retired.extend(retired.into_iter().map(|name| Retired {
+            name,
+            at: lsn,
+            committed,
+        }));
         while self
             .retired
-            .pop_front_if(|(at, _)| at.saturating_add(retention) <= lsn)
+            .pop_front_if(|gone| !gone.is_kept(retention, lsn, committed))
             .is_some()
         {}
         self.uploads.retain(|name| !announced.iter().any(|gone| gone.is(name)));

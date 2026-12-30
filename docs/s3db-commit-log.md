@@ -155,7 +155,7 @@ registro no puede aplicarlo. La codificación exacta está en la [sección 4.6](
 | `database` | 16 bytes | aleatorio; lo repite todo lo demás |
 | `root` | texto | la raíz en que se creó |
 | `key_window` | u64 | valor inicial: durante cuántas transacciones se recuerda una clave de idempotencia (sección 6.3) |
-| `retention` | u64 | valor inicial de `K`: durante cuántas posiciones se guarda lo sustituido (sección 9) |
+| `retention` | u64 | valor inicial de `K`: durante cuántas transacciones, como mínimo, se guarda lo sustituido (sección 9) |
 
 Los dos últimos son 1 como mínimo.
 
@@ -308,7 +308,7 @@ guarda, sin las filas que aún están solo en el registro:
 | `digest` | SHA-256 de los bytes del registro `n`, para seguir la cadena `previous` |
 | `next_table`, `tables` | siguiente identificador de tabla; las que hay, con el suyo |
 | `sst` | SST vivas con su nivel, tamaño, pie, filas, rango de claves y rango de versiones |
-| `retired` | SST y objetos `data` que ya no hacen falta, con la posición en que dejaron de hacerla |
+| `retired` | SST y objetos `data` que ya no hacen falta, con la posición en que dejaron de hacerla y el `committed` de esa posición |
 | `options` | `key_window` y `retention` vigentes |
 | `committed` | cuántas transacciones hay en los registros 1 a `n`, con clave o sin ella |
 | `keys`, `keys_since` | claves de idempotencia recordadas, con la posición, el índice y el número (`number`) de su transacción y, si son ajenas, su huella; y la posición desde la que están todas (sección 6.3) |
@@ -343,7 +343,7 @@ exacta. Un campo opcional ausente se omite. `[a, b]` es una lista de longitud fi
 | `data` | `name` texto, `bytes` u64, `footer` u32, `digest` bin 32, `tables`: lista de `[tabla, menor, mayor, filas u64]` |
 | SST | `name` texto, `level` u8, `bytes` u64, `footer` u32, `digest` bin 32, `rows` u64, `min` y `max` `[tabla, clave]`, `oldest` y `newest` `[LSN, índice u32]` |
 | Cambio | `{tables: {from, to, remove: [nombre], add: [SST]}}`, `{candidates: {names}}`, `{create_table: {name}}`, `{options: {key_window, retention}}` o el texto `noop` |
-| Punto de control | `requires`, `database`, `applied`, `flushed`, `digest` bin 32, `next_table` u32, `tables`: lista de `{id, name}`, `sst`: lista de SST, `retired`: lista de `{name, at u64}`, `options: {key_window, retention}`, `committed` u64, `keys_since` u64, `keys`: lista de `{at: [LSN, índice], number u64, key}` |
+| Punto de control | `requires`, `database`, `applied`, `flushed`, `digest` bin 32, `next_table` u32, `tables`: lista de `{id, name}`, `sst`: lista de SST, `retired`: lista de `{name, at u64, committed u64}`, `options: {key_window, retention}`, `committed` u64, `keys_since` u64, `keys`: lista de `{at: [LSN, índice], number u64, key}` |
 | Resto, parte sellada | `database` bin 16, `lsn` u64, `id` bin 16, `digest` bin 32 |
 
 **Todo objeto que se sella entero acaba con el SHA-256 de lo que va delante, en claro**: `FORMAT`, también el de una base
@@ -372,7 +372,8 @@ escribieron versiones de desarrollo de la 0.9 anteriores a esto no lo llevan, y 
   uno mal puesto haría parecer que la fila no existe. En un punto de control, el `to` es su `flushed`.
 - **Un punto de control** cumple además lo que da siempre aplicar registros, y si no, `Corrupt`: `applied` es el LSN de su
   clave; `flushed < applied`; las tablas van de 1 a `next_table − 1`, sin huecos ni nombres repetidos; las opciones son 1 o
-  más; cada `retired` entró en `applied` o antes, y todavía no le toca salir; `keys_since` está entre 1 y `applied + 1`; las
+  más; cada `retired` entró en `applied` o antes, con un `committed` que no pasa del actual, no baja de uno a otro y es el
+  mismo en la misma posición, y todavía no le toca salir (sección 9); `keys_since` está entre 1 y `applied + 1`; las
   claves son de posiciones de `keys_since − 1` a `applied`, sin repetir, y sus números, mayores que `committed −
   key_window`, no pasan de `committed`, crecen y cuadran con el índice de cada una. Quien lo escribe lo comprueba antes de
   guardarlo: con él se recortan los registros de los que salió.
@@ -781,9 +782,10 @@ Para una transacción con instantánea `s` que iría en la posición `p`:
 Una transacción que solo lee no va al registro. Es serializable, en la posición de su instantánea; para que además vea
 lo último, tiene que empezar con una lectura al día (sección 7.3).
 
-**Para F3 y F4.** Comprobar qué se escribió en `(s, p)` exige que esas versiones sigan ahí. Una transacción con
-instantánea `s < n − K`, siendo `K` la retención vigente, recibe `SnapshotTooOld` al confirmar, y la compactación no
-puede quitar un borrado ni una versión sustituida en una posición mayor que `n − K`. En F2 no hay ni lo uno ni lo otro.
+**Para F3 y F4.** Comprobar qué se escribió en `(s, p)` exige que esas versiones sigan ahí. Una transacción cuya
+instantánea `s` queda fuera de la retención (sección 9) recibe `SnapshotTooOld` al confirmar, y la compactación no
+puede quitar un borrado ni una versión sustituida en una posición que siga dentro. Quien compacta y no sabe cuántas
+transacciones hubo hasta esa posición la cuenta como dentro. En F2 no hay ni lo uno ni lo otro.
 
 ### 6.2 Sesiones ordenadas
 
@@ -1170,8 +1172,14 @@ El estado no guarda los candidatos. Los apunta cada escritor mientras lee regist
 nombrar; quien salta a un punto de control no los ha visto, y por eso las olvida (sección 5.3). **F2 aplica `Candidates`
 y cumple la regla N, pero no escribe ninguno ni borra objetos**: eso es F4.
 
+**La retención `K` se cuenta en transacciones y en posiciones, y tienen que pasar las dos.** Tras aplicar la posición `n`,
+una posición `m` está fuera si `n − m ≥ K` y `committed(n) − committed(m) ≥ K`; si no, dentro. Quien pide mil commits los
+tiene siempre: vaciar, crear tablas y un `Noop` ocupan posición y no son commits, así que contar solo posiciones
+guardaba menos. Contar solo transacciones tampoco basta: un registro lleva hasta 1 000, y uno solo dejaría sin tiempo a
+quien está leyendo. A cambio, con registros llenos se conserva más de lo pedido, hasta `K` posiciones.
+
 - **Retirados.** Un objeto entra en `retired` en la posición `m` en que deja de hacer falta. Sale de la lista al
-  aplicar la posición `m + K`, siendo `K` la retención (D11, abierta), y quien aplica ese registro haciendo
+  aplicar la primera posición para la que `m` queda fuera de la retención, y quien aplica ese registro haciendo
   mantenimiento lo borra. Por la regla N, nadie puede volver a nombrarlo. Si el borrado se pierde, lo recoge el punto
   siguiente.
 - **Abandonados.** Listar `sst/` y `blob/` hasta los nombres con LSN menor que `n − K`. Los que ni están vivos ni en
@@ -1556,7 +1564,7 @@ S1 y S2 del [plan](s3db-f2-plan.md).
 
 ### Pregunta abierta
 
-**`key_window` y retención (D11).** ¿Qué valores iniciales? El primero cuenta transacciones; el segundo, posiciones. Cuanto mayor `key_window`, más tarde se puede repetir una
+**`key_window` y retención (D11).** ¿Qué valores iniciales? Los dos cuentan transacciones. Cuanto mayor `key_window`, más tarde se puede repetir una
 transacción y más grande es el punto de control. Es también toda la protección de una clave de idempotencia ajena. Se
 pueden cambiar después. No bloquea F2 (P11); hace falta antes de publicar.
 

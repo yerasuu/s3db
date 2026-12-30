@@ -2,7 +2,7 @@
 
 use crate::commit::{WAIT, one, read, with_table};
 use crate::commit_faults::through_store;
-use crate::log::{Edit, Sst, append, create_table, key, records, txn};
+use crate::log::{Edit, Sst, Txn, append, create_table, key, records, txn};
 use crate::open::{open, open_with};
 use crate::outcomes::assert_not_stored;
 use crate::sst::{TAIL, blocks, key as sst_key, named};
@@ -500,7 +500,7 @@ async fn a_missing_sst_is_damage_also_if_the_log_grows() {
 /// Removed from the state long enough ago, an SST may be deleted: whoever still needs it is late.
 #[tokio::test(start_paused = true)]
 async fn a_snapshot_whose_ssts_were_deleted_in_time_is_too_old() {
-    // The database is created with a retention of 100 positions.
+    // The database is created with a retention of 100 commits.
     let (_dir, backend, database) = with_table().await;
     database.commit(one("t", "k", "v"), WAIT).await.unwrap();
     assert!(database.flush(WAIT).await.unwrap());
@@ -525,7 +525,8 @@ async fn a_snapshot_whose_ssts_were_deleted_in_time_is_too_old() {
     let error = snapshot.get("t", "k").await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
     assert_eq!(read(&database.snapshot(), "t", "k").await.unwrap(), "v");
-    append(backend.as_ref(), Vec::new(), vec![Edit::Noop, Edit::Noop]).await;
+    // Two commits, in a single record.
+    append(backend.as_ref(), vec![Txn::default(); 2], Vec::new()).await;
     let error = snapshot.get("t", "k").await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
     append(backend.as_ref(), Vec::new(), vec![Edit::Noop]).await;
@@ -555,7 +556,7 @@ async fn a_condition_whose_sst_was_deleted_in_time_is_checked_on_the_new_ones() 
         add: Vec::new(),
     };
     append(backend.as_ref(), Vec::new(), vec![options, compaction]).await;
-    append(backend.as_ref(), Vec::new(), vec![Edit::Noop]).await;
+    append(backend.as_ref(), vec![Txn::default()], Vec::new()).await;
     let _ = backend.delete(&sst_key(&old.name)).await.unwrap();
     assert_not_stored(behind.commit(insert("k", "x"), WAIT).await, ErrorKind::Conflict);
     behind.commit(replace("k", "x", last), WAIT).await.unwrap();

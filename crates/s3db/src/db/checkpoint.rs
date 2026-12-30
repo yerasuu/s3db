@@ -61,11 +61,35 @@ pub(super) struct Table {
     pub(super) name: String,
 }
 
-#[derive(Serialize, Deserialize)]
+/// An SST or the object of a transaction that isn't needed any more.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Retired {
     pub(super) name: SstName,
+    /// The position since which it isn't.
     pub(super) at: u64,
+    /// How many transactions there were up to that position.
+    pub(super) committed: u64,
+}
+
+impl Retired {
+    /// Whether nobody may delete it yet, with the records up to `applied`, which have `committed` transactions.
+    ///
+    /// Both have to pass. Records alone aren't commits: maintenance adds some without any. And a single record can
+    /// have a thousand, which would leave those who still read it no time at all.
+    pub(super) fn is_kept(&self, retention: u64, applied: u64, committed: u64) -> bool {
+        let has_passed = |since: u64, now: u64| now.saturating_sub(since) >= retention;
+        !(has_passed(self.at, applied) && has_passed(self.committed, committed))
+    }
+
+    /// In the order of the log, and in that of their names within a record.
+    fn is_before(&self, other: &Self) -> bool {
+        (self.at, &self.name) < (other.at, &other.name)
+            && match self.at == other.at {
+                true => self.committed == other.committed,
+                false => self.committed <= other.committed,
+            }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -131,11 +155,12 @@ impl Checkpoint {
             && retention > 0
             && self.sst.is_sorted_by(|a, b| (a.level, &a.name) < (b.level, &b.name))
             && self.sst.iter().all(|sst| sst.is_well_formed(self.flushed))
-            && self.retired.is_sorted_by(|a, b| (a.at, &a.name) < (b.at, &b.name))
-            && self
-                .retired
-                .iter()
-                .all(|gone| gone.at <= self.applied && gone.at.saturating_add(retention) > self.applied)
+            && self.retired.is_sorted_by(Retired::is_before)
+            && self.retired.iter().all(|gone| {
+                gone.at <= self.applied
+                    && gone.committed <= self.committed
+                    && gone.is_kept(retention, self.applied, self.committed)
+            })
     }
 
     fn has_its_tables(&self) -> bool {
