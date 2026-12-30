@@ -2,7 +2,7 @@
 //! none is sent twice; and the file is nobody else's for as long as its owner lives, however long
 //! its disk fails.
 
-use crate::shim::{EIO, ENOSPC, FOREVER, fail, failing_root, mend, run_failing};
+use crate::shim::{EIO, ENOSPC, FOREVER, Scratch, fail, failing_root, mend, run_failing};
 use anyhow::Result;
 use s3db::{
     Backend, Cas, DeleteOutcome, ErrorKind, LocalBackend, LocalEngine, LocalParams, RecoveryReport, SpooledBackend,
@@ -433,4 +433,43 @@ async fn many_calls_child() {
             assert_eq!(store.times_sent(&key), usize::from(etag.is_some()), "{key}");
         }
     }
+}
+
+/// What it leaves holds nothing, and would otherwise be reported by every sweep from then on.
+#[tokio::test]
+async fn a_process_killed_as_it_creates_its_queue_leaves_no_debt() {
+    let scratch = Scratch::new();
+    for kind in ["resize", "write", "sync"] {
+        for at in 0.. {
+            let root = format!("{kind}{at}");
+            let is_killed = scratch.is_killed("spool::killed_child", &root, "/spool/", kind, at);
+            let root = scratch.path(&root);
+            let left: Vec<PathBuf> = std::fs::read_dir(root.join("spool"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.is_file())
+                .collect();
+            for path in &left {
+                let file = std::fs::File::options().write(true).open(path).unwrap();
+                file.set_modified(SystemTime::now() - Duration::from_secs(120)).unwrap();
+            }
+            let store = Store::new(&root);
+            let report = spooled(&root, &store).recover_pending().await.unwrap();
+            assert!(nothing_left(&report), "{kind} {at}: {report:?}");
+            assert!(left.iter().all(|path| !path.exists()), "{kind} {at}: {left:?}");
+            if !is_killed {
+                assert_eq!(store.get("k").await.unwrap().0, b"value");
+                assert!(at > 0, "{kind}: it wasn't killed even once");
+                break;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "run by a_process_killed_as_it_creates_its_queue_leaves_no_debt"]
+async fn killed_child() {
+    let Some(root) = failing_root() else { return };
+    let spool = spooled(&root, &Store::new(&root));
+    spool.enqueue("k", b"value".to_vec(), None).await.unwrap();
 }

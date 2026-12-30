@@ -185,6 +185,10 @@
 //! holder's to deliver. A sweep can't tell what either holds, so it counts them in
 //! [`RecoveryReport::skipped_files`]: run another one later.
 //!
+//! A process that is killed while it creates its file leaves a `.s3db-spool-*.tmp`, in which nothing was
+//! queued yet, and sweeps delete it. One that 0.8.x left half made has the name of any other. It is deleted
+//! too if it shows that nothing was ever written after its header.
+//!
 //! Damage stays contained: a file that can't be opened or an entry that can't
 //! be decoded is logged, left where it is and counted as still pending, and
 //! the sweep goes on. The writes in the other files are owed all the same.

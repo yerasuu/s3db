@@ -1,6 +1,7 @@
 //! The `rejected` directory of a spool: writes that no sweep will deliver, each in a JSON
 //! file of its own, waiting for a person. See the notes of [`super`].
 
+use super::file::remove_half_made;
 use super::{Claim, MIN_ORPHAN_AGE, OP_ID_LEN, SpooledBackend, WriteSpool};
 use crate::blocking;
 use anyhow::{Context, Result};
@@ -159,10 +160,10 @@ fn keep_access(file: &File, old: &Metadata) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Deletes from `dir` what a process that died inside [`store`] left there. That is
-/// never the only copy: until the file has its name, the intent is still queued or the
+/// Deletes from `dir` the files with a `prefix` and `suffix` that a process which died left there. Those of
+/// [`store`] are never the only copy: until the file has its name, the intent is still queued or the
 /// file it was to replace is still there.
-fn remove_unfinished(dir: &Path) -> std::io::Result<()> {
+pub(super) fn remove_unfinished(dir: &Path, (prefix, suffix): (&str, &str)) -> std::io::Result<()> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
@@ -171,7 +172,8 @@ fn remove_unfinished(dir: &Path) -> std::io::Result<()> {
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
-        if !is_unfinished(&path) {
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        if !name.starts_with(prefix) || !name.ends_with(suffix) {
             continue;
         }
         if let Err(e) = remove_if_abandoned(&entry)
@@ -247,13 +249,15 @@ impl WriteSpool {
 }
 
 impl SpooledBackend {
-    /// Deletes the files that processes which died while setting a write aside, or while
-    /// sealing one again, left half written: nothing reads them, and they may hold a
+    /// Deletes the files that processes which died while creating the file of their queue, setting a write
+    /// aside, or sealing one again, left half written: nothing reads them, and they may hold a
     /// value under a key that is due to go. A failure is only logged, since no write
     /// depends on this.
     pub(crate) async fn remove_unfinished_files(&self) {
-        let dir = self.spool.root.join(REJECTED_DIR);
-        let removed = blocking::run(move || remove_unfinished(&dir)).await;
+        let root = self.spool.root.clone();
+        let removed =
+            blocking::run(move || remove_unfinished(&root.join(REJECTED_DIR), UNFINISHED).and(remove_half_made(&root)))
+                .await;
         if let Err(e) = removed.flatten() {
             tracing::warn!(target: "s3db::spool", error = %e, "couldn't look for unfinished files");
         }

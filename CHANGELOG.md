@@ -483,6 +483,11 @@
   dropped while it set a write aside let another one do the same meanwhile, and the file in `rejected` came back after
   somebody had dealt with it. Likewise a sweep could deliver a write whose `enqueue`, or a delete of its key, had been
   dropped, before its order was on disk. The next sweep now leaves such a write for later, and a delete waits for it.
+- **A process killed while it creates the file of its queue leaves nothing to report.** It left a file that can't be
+  opened, and every `recover_pending` from then on counted it in `still_pending`, and every `forget_key` refused, until
+  somebody deleted it. The file now gets its name once it is whole, and sweeps delete what is left of one that never was.
+  Those that earlier versions left are deleted as well, but only if nothing was ever written after their header: any
+  other file that can't be opened may hold a write, and is still kept and reported.
 - **A write that its caller gives up on goes on to its end.** Dropping the future of a `put_cas` through a
   `SpooledBackend`, as a timeout does, left whatever had been sent on its way with nothing waiting for it. So
   `key_rotation::forget_key` could drop a key while a value sealed under it was about to land, and nothing could open that

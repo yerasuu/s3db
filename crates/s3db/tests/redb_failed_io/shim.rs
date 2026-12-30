@@ -1,19 +1,21 @@
 //! No disk can be made to fail from a test, so each one runs itself again under a library that has
 //! the calls on a database fail on command.
 
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const ROOT_VAR: &str = "S3DB_TEST_FAILED_IO_ROOT";
 const FAULT_VAR: &str = "S3DB_TEST_FAILED_IO_FAULT";
 /// Fails the calls numbered `from` to `to` of one kind on the `redb` files with a given text in their
-/// path, counted since the fault was set. `full` is a write that needs a new block, which is what a full disk refuses.
+/// path, counted since the fault was set. With zero for an error, it kills the process instead. `full` is a write that needs a new block, which is what a full disk refuses.
 const SHIM: &str = r#"
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,7 +29,7 @@ static int fails(const char *call, int fd) {
     char link[64], name[4096], text[512], kind[16], part[256];
     snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
     ssize_t len = readlink(link, name, sizeof name - 1);
-    if (len < 5 || strncmp(name + len - 5, ".redb", 5) != 0) return 0;
+    if (len < 5 || (strncmp(name + len - 5, ".redb", 5) != 0 && strncmp(name + len - 4, ".tmp", 4) != 0)) return 0;
     name[len] = 0;
     const char *path = getenv("S3DB_TEST_FAILED_IO_FAULT");
     int file = path ? open(path, O_RDONLY | O_CLOEXEC) : -1;
@@ -45,6 +47,7 @@ static int fails(const char *call, int fd) {
     failed = count >= from && count < to;
     count++;
     pthread_mutex_unlock(&lock);
+    if (failed && code == 0) kill(getpid(), SIGKILL);
     if (failed) errno = code;
     return failed;
 }
@@ -72,29 +75,61 @@ pub const EIO: i32 = 5;
 pub const ENOSPC: i32 = 28;
 pub const FOREVER: u64 = 1 << 40;
 
-/// Runs the ignored test `name` of this binary over an empty directory, with the library.
-pub fn run_failing(name: &str) {
-    let scratch = tempfile::tempdir().unwrap();
-    let path = |name: &str| scratch.path().join(name);
-    std::fs::write(path("shim.c"), SHIM).unwrap();
-    std::fs::create_dir(path("bucket")).unwrap();
-    // The one that Rust links with, so it is there.
-    let built = Command::new("cc")
-        .args(["-shared", "-fPIC", "-o"])
-        .args([path("shim.so"), path("shim.c")])
-        .status()
-        .unwrap();
-    assert!(built.success());
-    let ran = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--ignored", "--nocapture"])
-        .env("LD_PRELOAD", path("shim.so"))
-        .env(ROOT_VAR, path("bucket"))
-        .env(FAULT_VAR, path("fault"))
-        .output()
-        .unwrap();
+/// The library, and what the tests run under it leave.
+pub struct Scratch(tempfile::TempDir);
+
+impl Scratch {
+    pub fn new() -> Self {
+        let scratch = Scratch(tempfile::tempdir().unwrap());
+        std::fs::write(scratch.path("shim.c"), SHIM).unwrap();
+        // The one that Rust links with, so it is there.
+        let built = Command::new("cc")
+            .args(["-shared", "-fPIC", "-o"])
+            .args([scratch.path("shim.so"), scratch.path("shim.c")])
+            .status()
+            .unwrap();
+        assert!(built.success());
+        scratch
+    }
+
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.0.path().join(name)
+    }
+
+    /// Runs the ignored test `name` of this binary over the directory `root`, with the library.
+    fn run(&self, name: &str, root: &str) -> Output {
+        std::fs::create_dir(self.path(root)).unwrap();
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--ignored", "--nocapture"])
+            .env("LD_PRELOAD", self.path("shim.so"))
+            .env(ROOT_VAR, self.path(root))
+            .env(FAULT_VAR, self.path("fault"))
+            .output()
+            .unwrap()
+    }
+
+    /// Whether the test `name` was killed as it made the call `at` of a `kind` on the files with `part`
+    /// in their path. It has to succeed otherwise.
+    pub fn is_killed(&self, name: &str, root: &str, part: &str, kind: &str, at: u64) -> bool {
+        std::fs::write(self.path("fault"), format!("0 {kind} 0 {at} {FOREVER} {part}")).unwrap();
+        let ran = self.run(name, root);
+        if ran.status.signal() == Some(9) {
+            return true;
+        }
+        assert_passed(&ran);
+        false
+    }
+}
+
+fn assert_passed(ran: &Output) {
     let out = String::from_utf8_lossy(&ran.stdout);
     let err = String::from_utf8_lossy(&ran.stderr);
     assert!(ran.status.success() && out.contains("1 passed"), "{out}\n{err}");
+}
+
+/// Runs the ignored test `name` of this binary over an empty directory, with the library.
+pub fn run_failing(name: &str) {
+    assert_passed(&Scratch::new().run(name, "bucket"));
 }
 
 /// The directory given by [`run_failing`], `None` if somebody runs the ignored tests by hand.
