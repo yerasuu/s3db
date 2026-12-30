@@ -4,9 +4,10 @@ use crate::commit::{WAIT, one, read, with_table};
 use crate::flush::has;
 use crate::log::{Edit, Sst, append, create_table, txn};
 use crate::open::open;
+use crate::sst::{blocks, named};
 use futures::future::join_all;
-use s3db::ErrorKind;
 use s3db::db::{Batch, Database};
+use s3db::{Backend, ErrorKind};
 use serde_bytes::ByteBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -170,6 +171,153 @@ async fn snapshots_keep_their_rows_while_many_are_flushed() {
     .await;
 }
 
+/// The rows of the only SST that isn't in `known`, which it is added to.
+async fn rows_of_new_sst(backend: &dyn Backend, known: &mut Vec<String>) -> Vec<(u32, String, Option<String>)> {
+    let ssts = named(backend).await;
+    let mut new = ssts.iter().filter(|sst| !known.contains(&sst.name));
+    let (sst, None) = (new.next().unwrap(), new.next()) else {
+        panic!("more than one SST is new");
+    };
+    known.push(sst.name.clone());
+    let text = |bytes: &ByteBuf| String::from_utf8(bytes.to_vec()).unwrap();
+    let rows = blocks(backend, sst).await.into_iter().flatten();
+    rows.map(|row| (row.0, text(&row.1), row.4.as_ref().map(text)))
+        .collect()
+}
+
+/// Whatever is lost here is lost for good, as nobody reads the log up to there any more. The rows in
+/// memory are gone over in steps, and most of these have nothing to flush.
+#[tokio::test]
+async fn a_flush_stores_each_new_row_once_among_many_that_are_only_in_memory_for_a_snapshot() {
+    let (_dir, backend, database) = with_table().await;
+    for table in ["u", "v"] {
+        database.create_table(table, WAIT).await.unwrap();
+    }
+    // The first table ends where a step does, and there is nothing behind the last one.
+    let sizes = [("t", 4096), ("u", 1), ("v", 2500)];
+    let mut rows = Vec::new();
+    for (table, size) in sizes {
+        rows.extend((0..size).map(|row| (table, name(row))));
+    }
+    for some in rows.chunks(1000) {
+        let mut batch = Batch::new();
+        for (table, key) in some {
+            batch.put(*table, key.as_str(), "old");
+        }
+        database.commit(batch, WAIT).await.unwrap();
+    }
+    let old = database.snapshot();
+    assert!(database.flush(WAIT).await.unwrap());
+    let mut known = Vec::new();
+    assert_eq!(rows_of_new_sst(backend.as_ref(), &mut known).await.len(), rows.len());
+
+    let t = |numbers: &[usize]| numbers.iter().map(|row| (1, name(*row))).collect::<Vec<_>>();
+    let rounds = [
+        t(&[0]),
+        t(&[1022]),
+        t(&[1023]),
+        t(&[1024]),
+        t(&[1025]),
+        t(&[4095]),
+        // Behind all the others of its table, which weren't there before.
+        t(&[4096]),
+        vec![(2, name(0))],
+        vec![(3, name(0))],
+        vec![(3, name(2499))],
+        vec![(3, name(2500))],
+        // Each side of where the steps end, and in all the tables.
+        [
+            t(&[0, 1023, 1024, 2047, 2048, 4095]),
+            vec![(2, name(0)), (3, name(0)), (3, name(2499))],
+        ]
+        .concat(),
+        // More than a step to pass over, and then more than a step of them in a row.
+        t(&(1500..4000).collect::<Vec<_>>()),
+        t(&(0..4096).collect::<Vec<_>>()),
+    ];
+    for (round, changed) in rounds.into_iter().enumerate() {
+        let mut expected = Vec::new();
+        for (number, (table, key)) in changed.into_iter().enumerate() {
+            // Deletions have to get there too, or the older row would be back.
+            let value = (number % 3 != 1).then(|| format!("{round}"));
+            expected.push((table, key, value));
+        }
+        for some in expected.chunks(1000) {
+            let mut batch = Batch::new();
+            for (table, key, value) in some {
+                let table = sizes[*table as usize - 1].0;
+                match value {
+                    Some(value) => batch.put(table, key.as_str(), value.as_str()),
+                    None => batch.delete(table, key.as_str()),
+                };
+            }
+            database.commit(batch, WAIT).await.unwrap();
+        }
+        assert!(database.flush(WAIT).await.unwrap(), "{round}");
+        let stored = rows_of_new_sst(backend.as_ref(), &mut known).await;
+        assert!(
+            stored == expected,
+            "{round}: {} rows, not {}",
+            stored.len(),
+            expected.len()
+        );
+        assert!(!database.flush(WAIT).await.unwrap(), "{round}");
+    }
+    for (table, key) in rows.iter().step_by(311) {
+        assert_eq!(read(&old, table, key).await.unwrap(), "old", "{table} {key}");
+    }
+}
+
+/// Takes snapshots one after another until the result is called, which returns how many there were
+/// and the longest waits for one.
+fn watch(database: &Arc<Database>) -> impl FnOnce() -> (usize, Vec<Duration>) {
+    let is_over = Arc::new(AtomicBool::new(false));
+    let watcher = std::thread::spawn({
+        let (database, is_over) = (Arc::clone(database), Arc::clone(&is_over));
+        move || {
+            let mut waits = Vec::new();
+            while !is_over.load(Ordering::Relaxed) {
+                let start = Instant::now();
+                let snapshot = database.snapshot();
+                waits.push(start.elapsed());
+                drop(snapshot);
+                std::thread::sleep(Duration::from_micros(50));
+            }
+            waits.sort_unstable();
+            (waits.len(), waits.iter().rev().take(3).copied().collect())
+        }
+    });
+    move || {
+        is_over.store(true, Ordering::Relaxed);
+        watcher.join().unwrap()
+    }
+}
+
+/// Going over the rows of others that a flush has nothing to do with takes long too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn others_do_not_wait_until_a_flush_has_passed_over_many_rows() {
+    let (_dir, _backend, database) = with_table().await;
+    let database = Arc::new(database);
+    fill(&database, 0..200_000, "x").await;
+    let old = database.snapshot();
+    assert!(database.flush(WAIT).await.unwrap());
+    let mut least = f64::INFINITY;
+    for round in 0..5 {
+        database.commit(one("t", "later", "x"), WAIT).await.unwrap();
+        let stop = watch(&database);
+        let start = Instant::now();
+        assert!(database.flush(WAIT).await.unwrap());
+        let took = start.elapsed();
+        let (_, waits) = stop();
+        println!("{round}: {took:?}, longest waits {waits:?}");
+        least = least.min(waits[0].as_secs_f64() / took.as_secs_f64());
+    }
+    drop(old);
+    // It was almost half of each flush when they were gone over at once, in debug or not. The least of
+    // all rounds, as in some of them the machine may be busy with something else.
+    assert!(least < 0.2, "somebody waited for {least} of each flush");
+}
+
 /// The longest that others wait for the state while many rows leave the memory. Run it alone, with
 /// `--release --ignored --nocapture`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -187,35 +335,19 @@ async fn how_long_others_wait_while_many_rows_are_flushed() {
         line.unwrap_or_default().to_string()
     };
     println!("{MANY} rows, {}", resident());
-    let watch = || {
-        let is_over = Arc::new(AtomicBool::new(false));
-        let watcher = std::thread::spawn({
-            let (database, is_over) = (Arc::clone(&database), Arc::clone(&is_over));
-            move || {
-                let mut waits = Vec::new();
-                while !is_over.load(Ordering::Relaxed) {
-                    let start = Instant::now();
-                    let snapshot = database.snapshot();
-                    waits.push(start.elapsed());
-                    drop(snapshot);
-                    std::thread::sleep(Duration::from_micros(50));
-                }
-                waits.sort_unstable();
-                (waits.len(), waits.iter().rev().take(3).copied().collect::<Vec<_>>())
-            }
-        });
-        move || {
-            is_over.store(true, Ordering::Relaxed);
-            watcher.join().unwrap()
-        }
-    };
-    let stop = watch();
+    let stop = watch(&database);
     let start = Instant::now();
     assert!(database.flush(WAIT).await.unwrap());
     println!("flush: {:?}, longest waits {:?}", start.elapsed(), stop());
-    // A row that isn't in memory yet, to have some that stay.
+    // The only one to flush, among all those that stay.
     database.commit(one("t", "later", "x"), WAIT).await.unwrap();
-    let stop = watch();
+    let stop = watch(&database);
+    let start = Instant::now();
+    assert!(database.flush(WAIT).await.unwrap());
+    println!("flush of one: {:?}, longest waits {:?}", start.elapsed(), stop());
+    // A row that isn't in memory yet, to have some that stay.
+    database.commit(one("t", "last", "x"), WAIT).await.unwrap();
+    let stop = watch(&database);
     let start = Instant::now();
     drop(old);
     println!(

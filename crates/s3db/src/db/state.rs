@@ -361,9 +361,11 @@ impl Shared {
         Some((last.version, last.value.clone()))
     }
 
-    /// [`Rows::behind`], of a `view` that is held.
-    pub(super) fn rows_behind(&self, view: &View, after: Option<&Place>, bytes: usize) -> Vec<Row> {
-        self.read().rows.behind(after, view.flushed, view.lsn, bytes)
+    /// [`Rows::behind`], of a `view` that is held, letting others at the state afterwards.
+    pub(super) fn rows_behind(&self, view: &View, after: Option<&Place>, bytes: usize) -> Option<(Vec<Row>, Place)> {
+        let some = self.read().rows.behind(after, view.flushed, view.lsn, bytes);
+        self.give_way();
+        some
     }
 
     /// An object with this name is about to be stored. To be called before that, so that no record

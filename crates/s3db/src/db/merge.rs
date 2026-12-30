@@ -39,7 +39,7 @@ struct Source<'a> {
 }
 
 enum Origin<'a> {
-    /// The rows behind this one.
+    /// The rows behind this place, whether or not the view has one there.
     Memory(Option<Place>),
     Object {
         live: &'a Live,
@@ -138,12 +138,15 @@ impl Origin<'_> {
     async fn read(&mut self, log: &Log, view: &View) -> Result<Vec<Row>> {
         match self {
             Origin::Memory(after) => {
-                let rows = log.state.rows_behind(view, after.as_ref(), COPIED_AT_ONCE);
-                if let Some(last) = rows.last() {
-                    *after = Some(last.place());
+                // Without rows this would be the end of the source, and those further on would be lost.
+                while let Some((rows, last)) = log.state.rows_behind(view, after.as_ref(), COPIED_AT_ONCE) {
+                    *after = Some(last);
+                    tokio::task::yield_now().await;
+                    if !rows.is_empty() {
+                        return Ok(rows);
+                    }
                 }
-                tokio::task::yield_now().await;
-                Ok(rows)
+                Ok(Vec::new())
             }
             Origin::Object { live, block, run, rows } => {
                 let name = live.sst.name.as_str();

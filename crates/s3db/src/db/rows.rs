@@ -204,13 +204,24 @@ impl Rows {
         })
     }
 
-    /// The rows behind `after`, in order, as the snapshot `lsn` has them, but only those that it
-    /// doesn't have in SSTs. Deletions too. It stops once they take `bytes`, and there are none
-    /// only at the end.
-    pub(super) fn behind(&self, after: Option<&Place>, flushed: u64, lsn: u64, bytes: usize) -> Vec<Row> {
+    /// Some of the rows behind `after`, in order, as the snapshot `lsn` has them, but only those that
+    /// it doesn't have in SSTs. Deletions too. It stops once they take `bytes`.
+    ///
+    /// Also returns the last place it looked at, which is where to go on. There may be no rows up to
+    /// there and some behind it: only `None` is the end.
+    pub(super) fn behind(
+        &self,
+        after: Option<&Place>,
+        flushed: u64,
+        lsn: u64,
+        bytes: usize,
+    ) -> Option<(Vec<Row>, Place)> {
         let mut found = Vec::new();
         let mut taken = 0;
-        for ((table, key), _) in self.all_behind(after) {
+        let mut last_seen = None;
+        // Those that are passed over count too: there may be millions of them.
+        for ((table, key), _) in self.all_behind(after).take(AT_ONCE) {
+            last_seen = Some((table, key));
             let Some(stored) = self.find((table, key), flushed, lsn) else {
                 continue;
             };
@@ -226,7 +237,8 @@ impl Rows {
                 break;
             }
         }
-        found
+        let (table, key) = last_seen?;
+        Some((found, (table, Bin(key.to_vec()))))
     }
 }
 
