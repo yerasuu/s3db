@@ -87,6 +87,18 @@ local file system that does both, such as ext4, XFS or Btrfs. This also goes for
 - **One that takes the sync and does nothing**, as some FUSE file systems and disks do, can't be told apart. There is no
   warning.
 
+#### When the disk is full or fails
+
+With `engine = "redb"`, a call whose read or write of `s3db.redb` fails returns the error, and so do those under way at
+that moment. The next call opens the database again, so the backend works as soon as the disk does, with nothing to
+restart. On a full disk what is stored can usually be read meanwhile.
+
+- **`ErrorKind::Unconfirmed` from a write or a conditional delete** means that it failed while it was being committed: it
+  is stored whole, or not at all. Read the key to know. After any other error, nothing was written. `delete` and
+  `delete_many` count what failed as not confirmed.
+- **If `s3db.redb` is gone when it is to be opened again, or is another file**, as when its disk was unmounted, every
+  call fails with `ErrorKind::Config` and nothing is created. Put it back, or make a new backend to use what is there.
+
 ### Version counters of the `files` engine
 
 With `engine = "files"` the version of each object is a number in a file next to it, `<key>.s3dbrev`. An object whose

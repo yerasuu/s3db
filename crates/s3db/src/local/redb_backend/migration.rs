@@ -3,7 +3,6 @@
 
 use super::{FilesData, RedbBackend, load};
 use crate::backend::Backend;
-use crate::blocking;
 use crate::config::{LocalEngine, LocalParams};
 use crate::local::FilesBackend;
 use anyhow::{Context, Result, bail};
@@ -35,13 +34,13 @@ impl RedbBackend {
     pub async fn migrate_files(&self, keys: Vec<String>) -> Result<usize> {
         #[allow(deprecated)] // reading the deprecated format to move off it
         let files = FilesBackend::new(&LocalParams {
-            bucket: self.root.to_string_lossy().into_owned(),
+            bucket: self.db.root().to_string_lossy().into_owned(),
             engine: LocalEngine::Files,
         });
         let etag_floor = files.etag_floor().await.context("reading the etag floor")?;
-        let db = self.open_to_write(FilesData::Migrating).await?.clone();
+        let db = self.open_to_write(FilesData::Migrating).await?;
         let runtime = Handle::current();
-        let (loaded, read) = blocking::run(move || -> Result<(usize, Vec<Read>)> {
+        let migrated = db.run(move |db| -> Result<(usize, Vec<Read>)> {
             let mut read = Vec::with_capacity(keys.len());
             // Lazy: each object is read as the transaction asks for it.
             let entries = keys.into_iter().map(|key| {
@@ -63,11 +62,10 @@ impl RedbBackend {
                 });
                 Ok((key, body, etag))
             });
-            let loaded = load(&db, etag_floor, entries).context("bulk-loading into redb")?;
+            let loaded = load(db, etag_floor, entries).context("bulk-loading into redb")?;
             Ok((loaded, read))
-        })
-        .await
-        .context("redb migration task panicked")??;
+        });
+        let (loaded, read) = migrated.await?;
 
         for Read {
             key,
@@ -81,7 +79,7 @@ impl RedbBackend {
                 .with_context(|| format!("reading back {key} from the migrated redb file"))?;
             let etag_kept = etag.is_some() && (original.is_none() || etag == original);
             if !etag_kept || <[u8; 32]>::from(Sha256::digest(&body)) != digest {
-                let root = self.root.display();
+                let root = self.db.root().display();
                 bail!(
                     "verification failed: {key} doesn't read back identical from {root}/s3db.redb -- \
                      old per-key files under {root} were left untouched, nothing was deleted, do not \

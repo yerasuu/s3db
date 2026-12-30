@@ -38,12 +38,15 @@
 //! arbitrary `[start, end)` bound — the primitive
 //! [`crate::index::SecondaryIndex::resolve_range`] uses.
 
+mod handle;
 mod migration;
 
+use self::handle::{Handle, Lease, Opened};
 use super::shared_database::SharedDatabase;
 use super::{DB_FILENAME, MAX_VERSION, clock_version, files, next_version};
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome};
 use crate::backend::{Backend, Cas, DeleteOutcome, at_second_key, permanent, second_key_of};
+#[cfg(feature = "streaming")]
 use crate::blocking;
 use crate::config::LocalParams;
 #[cfg(feature = "streaming")]
@@ -52,12 +55,14 @@ use crate::durable_dir;
 use crate::error::ErrorKind;
 use crate::range::RangeBackend;
 use anyhow::{Context, Result};
-use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, Table, TableDefinition};
+use redb::{
+    CommitError, Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Table, TableDefinition,
+    WriteTransaction,
+};
 #[cfg(feature = "streaming")]
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
-use tokio::sync::OnceCell;
+use std::sync::atomic::AtomicBool;
 
 const TABLE: TableDefinition<&str, (u64, &[u8])> = TableDefinition::new("s3db");
 const FLOOR_TABLE: TableDefinition<(), u64> = TableDefinition::new("s3db_etag_floor");
@@ -173,104 +178,106 @@ pub(super) fn has_table(db: &impl ReadableDatabase) -> Result<bool> {
     }
 }
 
+/// One database, opened by the first call that needs it.
+///
+/// If a read or write of its file fails, as on a full disk, that call fails and the next one
+/// opens the database again. A write that failed while it was being committed is
+/// [`ErrorKind::Unconfirmed`]: read the key to know, which then shows what is on disk. After
+/// any other error, nothing was written.
 #[derive(Debug)]
 pub struct RedbBackend {
-    /// Directory holding `s3db.redb` — kept rather than the open `Database`
-    /// itself so construction stays synchronous and infallible, deferring
-    /// the real filesystem work to first use: opening a redb file is a
-    /// blocking call, not an async one, but the "don't fail at
-    /// construction" principle is the same as every other driver's `new()`.
-    root: PathBuf,
-    db: OnceCell<Opened>,
+    /// Opened by the first use, so that construction stays synchronous and infallible, as every
+    /// other driver's `new()`.
+    db: Handle,
 }
 
-#[derive(Debug)]
-struct Opened {
-    db: Arc<SharedDatabase>,
-    /// Whether the file system syncs directories. Where it doesn't, the name of the database
-    /// may never have got to disk, and no commit can be confirmed. Reading it is fine.
-    takes_writes: bool,
+/// Opens the database in `root`, creating it if it is missing or empty.
+fn open_database(root: &std::path::Path, files_data: FilesData) -> Result<Opened> {
+    let path = root.join(DB_FILENAME);
+    let is_missing = || std::fs::metadata(&path).map_or(true, |found| found.len() == 0);
+    let syncs = durable_dir::require_sync(root);
+    let takes_writes = syncs.is_ok();
+    // Before creating anything: the next attempt would take it for one that
+    // was there.
+    if is_missing() {
+        syncs?;
+    }
+    create_dir_private(root).with_context(|| format!("creating {}", root.display()))?;
+    let refuses = files_data == FilesData::Refuse;
+    // Before creating anything: the new file would make the
+    // `files` engine's side look migrated.
+    let missing = is_missing();
+    if refuses && missing && files::holds_data(root)? {
+        return Err(refusal(root));
+    }
+    // `SharedDatabase::create` opens the file if it's already a
+    // valid redb database, and initializes a fresh one if
+    // it's missing or empty -- there's no separate
+    // "does this already exist" branch to write here.
+    let cache = (files_data == FilesData::Migrating).then_some(MIGRATION_CACHE_BYTES);
+    let db = SharedDatabase::create(&path, cache).with_context(|| format!("opening {}", path.display()))?;
+    restrict_to_owner(&path).with_context(|| format!("restricting permissions on {}", path.display()))?;
+    // Its commits only sync the file, not its name. One that was there may be
+    // of a process that died before it got here.
+    let synced = if missing {
+        durable_dir::sync_dir(root)
+    } else {
+        durable_dir::sync_found(root)
+    };
+    synced.with_context(|| format!("syncing {}", root.display()))?;
+    // A file left by a migration that never committed, or by
+    // a version that did create it over `files` data.
+    if refuses && !missing && !has_table(&*db)? && files::holds_data(root)? {
+        return Err(refusal(root));
+    }
+    Ok(Opened {
+        db,
+        takes_writes,
+        failed: AtomicBool::new(false),
+    })
+}
+
+fn begin_write(db: &Database) -> Result<WriteTransaction> {
+    let mut write_txn = db.begin_write().context("beginning redb write transaction")?;
+    // What it does anyway where processes share the file. With a single sync for the pages and
+    // the header that names them, one that fails can leave the header on disk and not the pages,
+    // which the system then shows until it forgets them.
+    write_txn.set_two_phase_commit(true);
+    Ok(write_txn)
+}
+
+fn commit(write_txn: WriteTransaction, doing: &'static str) -> Result<()> {
+    write_txn.commit().map_err(|error| match error {
+        // Rolled back.
+        CommitError::TransactionPoisoned => anyhow::Error::new(error).context(doing),
+        // It may have failed after the commit was on disk.
+        _ => ErrorKind::Unconfirmed.context(error, format!("{doing}, which may have been stored or not")),
+    })
 }
 
 impl RedbBackend {
     pub fn new(cfg: &LocalParams) -> Self {
         RedbBackend {
-            root: PathBuf::from(&cfg.bucket),
-            db: OnceCell::new(),
+            db: Handle::new(PathBuf::from(&cfg.bucket)),
         }
     }
 
-    async fn database(&self) -> Result<&Arc<SharedDatabase>> {
-        Ok(&self.open(FilesData::Refuse).await?.db)
+    async fn database(&self) -> Result<Lease> {
+        self.db.lease(FilesData::Refuse).await
     }
 
     /// [`Self::database`], to write to it.
-    async fn writable_database(&self) -> Result<&Arc<SharedDatabase>> {
+    async fn writable_database(&self) -> Result<Lease> {
         self.open_to_write(FilesData::Refuse).await
     }
 
-    async fn open_to_write(&self, files_data: FilesData) -> Result<&Arc<SharedDatabase>> {
-        let opened = self.open(files_data).await?;
-        if opened.takes_writes {
-            Ok(&opened.db)
+    async fn open_to_write(&self, files_data: FilesData) -> Result<Lease> {
+        let db = self.db.lease(files_data).await?;
+        if db.takes_writes() {
+            Ok(db)
         } else {
-            Err(durable_dir::refusal(&self.root))
+            Err(durable_dir::refusal(self.db.root()))
         }
-    }
-
-    async fn open(&self, files_data: FilesData) -> Result<&Opened> {
-        self.db
-            .get_or_try_init(|| async {
-                let root = self.root.clone();
-                blocking::run(move || {
-                    let path = root.join(DB_FILENAME);
-                    let is_missing = || std::fs::metadata(&path).map_or(true, |found| found.len() == 0);
-                    let syncs = durable_dir::require_sync(&root);
-                    let takes_writes = syncs.is_ok();
-                    // Before creating anything: the next attempt would take it for one that
-                    // was there.
-                    if is_missing() {
-                        syncs?;
-                    }
-                    create_dir_private(&root).with_context(|| format!("creating {}", root.display()))?;
-                    let refuses = files_data == FilesData::Refuse;
-                    // Before creating anything: the new file would make the
-                    // `files` engine's side look migrated.
-                    let missing = is_missing();
-                    if refuses && missing && files::holds_data(&root)? {
-                        return Err(refusal(&root));
-                    }
-                    // `SharedDatabase::create` opens the file if it's already a
-                    // valid redb database, and initializes a fresh one if
-                    // it's missing or empty -- there's no separate
-                    // "does this already exist" branch to write here.
-                    let cache = (files_data == FilesData::Migrating).then_some(MIGRATION_CACHE_BYTES);
-                    let db =
-                        SharedDatabase::create(&path, cache).with_context(|| format!("opening {}", path.display()))?;
-                    restrict_to_owner(&path)
-                        .with_context(|| format!("restricting permissions on {}", path.display()))?;
-                    // Its commits only sync the file, not its name. One that was there may be
-                    // of a process that died before it got here.
-                    let synced = if missing {
-                        durable_dir::sync_dir(&root)
-                    } else {
-                        durable_dir::sync_found(&root)
-                    };
-                    synced.with_context(|| format!("syncing {}", root.display()))?;
-                    // A file left by a migration that never committed, or by
-                    // a version that did create it over `files` data.
-                    if refuses && !missing && !has_table(&*db)? && files::holds_data(&root)? {
-                        return Err(refusal(&root));
-                    }
-                    Ok(Opened {
-                        db: Arc::new(db),
-                        takes_writes,
-                    })
-                })
-                .await
-                .context("redb open task panicked")?
-            })
-            .await
     }
 
     /// [`Self::bulk_load_with_etags`] for entries with no etag worth keeping:
@@ -307,21 +314,20 @@ impl RedbBackend {
         entries: Vec<(String, Vec<u8>, Option<String>)>,
         etag_floor: u64,
     ) -> Result<usize> {
-        let db = self.open_to_write(FilesData::Migrating).await?.clone();
-        blocking::run(move || load(&db, etag_floor, entries.into_iter().map(Ok)))
+        let db = self.open_to_write(FilesData::Migrating).await?;
+        db.run(move |db| load(db, etag_floor, entries.into_iter().map(Ok)))
             .await
-            .context("redb bulk-load task panicked")?
     }
 }
 
 /// Fills an empty table in one write transaction, taking one entry at a time. An entry
 /// that is an error ends it with nothing committed.
 fn load(
-    db: &SharedDatabase,
+    db: &Database,
     etag_floor: u64,
     entries: impl Iterator<Item = Result<(String, Vec<u8>, Option<String>)>>,
 ) -> Result<usize> {
-    let write_txn = db.begin_write().context("beginning redb write transaction")?;
+    let write_txn = begin_write(db)?;
     let mut inserted = 0;
     {
         let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
@@ -350,7 +356,7 @@ fn load(
             inserted += 1;
         }
     }
-    write_txn.commit().context("committing bulk load")?;
+    commit(write_txn, "committing bulk load")?;
     Ok(inserted)
 }
 
@@ -390,10 +396,10 @@ impl Backend for RedbBackend {
     }
 
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
-        let db = self.database().await?.clone();
+        let db = self.database().await?;
         let key = key.to_string();
         let second = second_key_of(&key);
-        blocking::run(move || {
+        db.run(move |db| {
             let read_txn = db.begin_read().context("beginning redb read transaction")?;
             let table = match read_txn.open_table(TABLE) {
                 Ok(table) => table,
@@ -415,13 +421,12 @@ impl Backend for RedbBackend {
             }
         })
         .await
-        .context("redb read task panicked")?
     }
 
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
-        let db = self.database().await?.clone();
+        let db = self.database().await?;
         let key = key.to_string();
-        blocking::run(move || {
+        db.run(move |db| {
             let read_txn = db.begin_read().context("beginning redb read transaction")?;
             let table = match read_txn.open_table(TABLE) {
                 Ok(table) => table,
@@ -445,16 +450,15 @@ impl Backend for RedbBackend {
             Ok(body[offset as usize..end as usize].to_vec())
         })
         .await
-        .context("redb range task panicked")?
     }
 
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
-        let db = self.writable_database().await?.clone();
+        let db = self.writable_database().await?;
         let key = key.to_string();
         let expected_etag = expected_etag.map(str::to_string);
         let second = second_key_of(&key).filter(|_| expected_etag.is_none());
-        blocking::run(move || {
-            let write_txn = db.begin_write().context("beginning redb write transaction")?;
+        db.run(move |db| {
+            let write_txn = begin_write(db)?;
             let outcome = {
                 let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
                 let floor = write_txn.open_table(FLOOR_TABLE).context("opening redb floor table")?;
@@ -478,31 +482,30 @@ impl Backend for RedbBackend {
             // transaction staged," same principle as the files backend
             // never renaming its temp file into place on a losing CAS.
             match outcome {
-                Cas::Ok => write_txn.commit().context("committing redb write")?,
+                Cas::Ok => commit(write_txn, "committing redb write")?,
                 Cas::Conflict => write_txn.abort().context("aborting redb write")?,
             }
             Ok(outcome)
         })
         .await
-        .context("redb write task panicked")?
     }
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
-        let db = self.writable_database().await?.clone();
+        let db = self.writable_database().await?;
         let key = key.to_string();
         let key_for_log = key.clone();
-        let result = blocking::run(move || -> Result<()> {
-            let write_txn = db.begin_write().context("beginning redb write transaction")?;
-            {
-                let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
-                let mut floor = write_txn.open_table(FLOOR_TABLE).context("opening redb floor table")?;
-                remove_row(&mut table, &mut floor, &key)?;
-            }
-            write_txn.commit().context("committing redb delete")?;
-            Ok(())
-        })
-        .await
-        .context("redb delete task panicked")?;
+        let result = db
+            .run(move |db| -> Result<()> {
+                let write_txn = begin_write(db)?;
+                {
+                    let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
+                    let mut floor = write_txn.open_table(FLOOR_TABLE).context("opening redb floor table")?;
+                    remove_row(&mut table, &mut floor, &key)?;
+                }
+                commit(write_txn, "committing redb delete")?;
+                Ok(())
+            })
+            .await;
         match result {
             Ok(()) => Ok(DeleteOutcome {
                 attempted: 1,
@@ -519,11 +522,11 @@ impl Backend for RedbBackend {
     }
 
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
-        let db = self.writable_database().await?.clone();
+        let db = self.writable_database().await?;
         let key = key.to_string();
         let expected_etag = expected_etag.to_string();
-        blocking::run(move || {
-            let write_txn = db.begin_write().context("beginning redb write transaction")?;
+        db.run(move |db| {
+            let write_txn = begin_write(db)?;
             let outcome = {
                 let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
                 let current_version = table
@@ -539,20 +542,19 @@ impl Backend for RedbBackend {
                 }
             };
             match outcome {
-                Cas::Ok => write_txn.commit().context("committing redb delete")?,
+                Cas::Ok => commit(write_txn, "committing redb delete")?,
                 Cas::Conflict => write_txn.abort().context("aborting redb delete")?,
             }
             Ok(outcome)
         })
         .await
-        .context("redb delete task panicked")?
     }
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         if keys.is_empty() {
             return Ok(DeleteOutcome::default());
         }
-        let db = self.writable_database().await?.clone();
+        let db = self.writable_database().await?;
         let attempted = keys.len();
         let keys = keys.to_vec();
         // Unlike every other driver, this doesn't need to chunk at a
@@ -560,22 +562,22 @@ impl Backend for RedbBackend {
         // any number of keys, so the whole batch commits (or, on an error,
         // fails) as a single real transaction -- strictly stronger than the
         // "best-effort, per-key" contract this method documents elsewhere.
-        let result = blocking::run(move || -> Result<usize> {
-            let write_txn = db.begin_write().context("beginning redb write transaction")?;
-            let mut confirmed = 0;
-            {
-                let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
-                let mut floor = write_txn.open_table(FLOOR_TABLE).context("opening redb floor table")?;
-                for key in &keys {
-                    remove_row(&mut table, &mut floor, key)?;
-                    confirmed += 1;
+        let result = db
+            .run(move |db| -> Result<usize> {
+                let write_txn = begin_write(db)?;
+                let mut confirmed = 0;
+                {
+                    let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
+                    let mut floor = write_txn.open_table(FLOOR_TABLE).context("opening redb floor table")?;
+                    for key in &keys {
+                        remove_row(&mut table, &mut floor, key)?;
+                        confirmed += 1;
+                    }
                 }
-            }
-            write_txn.commit().context("committing redb delete")?;
-            Ok(confirmed)
-        })
-        .await
-        .context("redb delete task panicked")?;
+                commit(write_txn, "committing redb delete")?;
+                Ok(confirmed)
+            })
+            .await;
         match result {
             Ok(confirmed) => Ok(DeleteOutcome { attempted, confirmed }),
             Err(e) => {
@@ -592,10 +594,10 @@ impl Backend for RedbBackend {
     /// `range(after..)` starts the scan at the page boundary instead of
     /// walking to it, and the scan stops as soon as the page is full.
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<crate::backend::ListPage> {
-        let db = self.database().await?.clone();
+        let db = self.database().await?;
         let prefix = prefix.to_string();
         let after = after.map(str::to_string);
-        blocking::run(move || {
+        db.run(move |db| {
             let read_txn = db.begin_read().context("beginning redb read transaction")?;
             let table = match read_txn.open_table(TABLE) {
                 Ok(table) => table,
@@ -633,13 +635,12 @@ impl Backend for RedbBackend {
             Ok(crate::backend::ListPage { entries, next_after })
         })
         .await
-        .context("redb page task panicked")?
     }
 
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
-        let db = self.database().await?.clone();
+        let db = self.database().await?;
         let prefix = prefix.to_string();
-        blocking::run(move || {
+        db.run(move |db| {
             let read_txn = db.begin_read().context("beginning redb read transaction")?;
             let table = match read_txn.open_table(TABLE) {
                 Ok(table) => table,
@@ -665,7 +666,6 @@ impl Backend for RedbBackend {
             Ok(out)
         })
         .await
-        .context("redb range task panicked")?
     }
 
     #[cfg(feature = "streaming")]
@@ -679,10 +679,10 @@ impl Backend for RedbBackend {
         let body = blocking::read(source)
             .await
             .with_context(|| format!("reading {}", source.display()))?;
-        let db = self.writable_database().await?.clone();
+        let db = self.writable_database().await?;
         let key = key.to_string();
-        blocking::run(move || -> Result<()> {
-            let write_txn = db.begin_write().context("beginning redb write transaction")?;
+        db.run(move |db| -> Result<()> {
+            let write_txn = begin_write(db)?;
             {
                 let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
                 // `put_stream` has no CAS variant (see the trait doc) --
@@ -694,11 +694,10 @@ impl Backend for RedbBackend {
                     .insert(key.as_str(), (next, body.as_slice()))
                     .context("writing to redb")?;
             }
-            write_txn.commit().context("committing redb write")?;
+            commit(write_txn, "committing redb write")?;
             Ok(())
         })
         .await
-        .context("redb write task panicked")?
     }
 
     #[cfg(feature = "streaming")]
@@ -744,9 +743,9 @@ impl AtomicBackend for RedbBackend {
     /// own condition did hold and every `Delete`, exactly the "all or
     /// nothing" [`AtomicBackend`] promises.
     async fn commit_batch(&self, ops: Vec<BatchOp>) -> Result<BatchOutcome> {
-        let db = self.writable_database().await?.clone();
-        blocking::run(move || -> Result<BatchOutcome> {
-            let write_txn = db.begin_write().context("beginning redb write transaction")?;
+        let db = self.writable_database().await?;
+        db.run(move |db| -> Result<BatchOutcome> {
+            let write_txn = begin_write(db)?;
             let outcome = {
                 let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
                 let mut conflict = false;
@@ -790,13 +789,12 @@ impl AtomicBackend for RedbBackend {
                 }
             };
             match outcome {
-                BatchOutcome::Applied => write_txn.commit().context("committing redb batch")?,
+                BatchOutcome::Applied => commit(write_txn, "committing redb batch")?,
                 BatchOutcome::Conflict => write_txn.abort().context("aborting redb batch")?,
             }
             Ok(outcome)
         })
         .await
-        .context("redb batch task panicked")?
     }
 }
 
@@ -809,9 +807,9 @@ impl RangeBackend for RedbBackend {
     /// own sortable string (a zero-padded id, an ISO-8601 timestamp) just
     /// works.
     async fn range(&self, start_key: &str, end_key: &str) -> Result<Vec<(String, Vec<u8>)>> {
-        let db = self.database().await?.clone();
+        let db = self.database().await?;
         let (start, end) = (start_key.to_string(), end_key.to_string());
-        blocking::run(move || {
+        db.run(move |db| {
             let read_txn = db.begin_read().context("beginning redb read transaction")?;
             let table = match read_txn.open_table(TABLE) {
                 Ok(table) => table,
@@ -827,6 +825,5 @@ impl RangeBackend for RedbBackend {
             Ok(out)
         })
         .await
-        .context("redb range task panicked")?
     }
 }

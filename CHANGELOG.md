@@ -339,6 +339,16 @@
   "Calling from tokio's blocking threads".
 - **A cache on disk that is dropped with a file still to be written no longer leaves its directory behind.** The late
   write created it again, and it stayed until another cache was started on the same directory.
+- **A `redb` bucket works again after a disk that was full or failed.** One read or write of `s3db.redb` that failed left
+  the backend answering "Previous I/O error occurred. Please close and re-open the database" to every call until the
+  process ended. The call that finds the failure still fails, and the next one opens the database again, once whatever
+  was under way has ended. If the file is gone by then, or is another one, every call fails with `ErrorKind::Config`
+  instead of starting an empty bucket.
+- **A write to a `redb` bucket that fails while it is being committed is now `ErrorKind::Unconfirmed`**, as it may be
+  stored; it was `Other`. Read the key to know: once the database is open again, what it shows is on disk. After any
+  other error nothing was written.
+- **A `redb` bucket in a directory that takes no new files syncs twice for each write**, as it does anywhere else. With
+  a single sync, one that failed could leave the database damaged after a power loss.
 
 ### Retries
 
