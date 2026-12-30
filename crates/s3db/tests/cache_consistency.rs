@@ -571,3 +571,31 @@ async fn an_oversize_object_leaves_no_older_value_behind() {
         }
     }
 }
+
+/// The new engine reads its SSTables by range only, which the cache passes through, so reading
+/// one back after its upload would cost a download of up to 64 MiB that nothing is served from.
+/// Every other key, the SSTables of the old engine included, is still read back.
+#[tokio::test]
+async fn an_uploaded_sstable_of_the_new_engine_is_not_read_back() {
+    const SST: &str = "app/main/sst/00000000000000000007-0123456789abcdef0123456789abcdef.sst";
+    let others = [
+        "table/sst/1760000000000-0123456789abcdef.sst",
+        "app/main/sst/00000000000000000007-0123456789abcdef0123456789abcdef.json",
+        "app/main/log/0000000000000000/0007",
+    ];
+    let root = tempfile::tempdir().unwrap();
+    for (n, backing) in backings(root.path()).into_iter().enumerate() {
+        let driver = Driver::new(&root.path().join(n.to_string()));
+        let cached = cache(&driver, backing.clone());
+
+        assert_eq!(cached.put_cas(SST, b"rows".to_vec(), None).await.unwrap(), Cas::Ok);
+        assert_eq!(driver.gets(), 0, "{backing:?}");
+
+        for key in others {
+            let before = driver.gets();
+            assert_eq!(cached.put_cas(key, b"body".to_vec(), None).await.unwrap(), Cas::Ok);
+            assert_eq!(body(cached.as_ref(), key).await, b"body", "{key} {backing:?}");
+            assert_eq!(driver.gets(), before + 1, "{key} {backing:?}");
+        }
+    }
+}

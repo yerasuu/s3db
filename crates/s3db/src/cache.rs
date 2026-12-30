@@ -872,12 +872,15 @@ impl Backend for CachedBackend {
     /// the driver again. `Conflict`/`Err` invalidate instead, same
     /// reasoning `RequestCache` uses: there's no confirmed body to cache,
     /// so a forced re-fetch on the next `get` is the only correct fallback.
+    ///
+    /// An SSTable of [`crate::db`] is not read back: it is up to 64 MiB and its
+    /// engine reads it by range, which this cache passes through.
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         let write = self.pending_write([key]);
         let result = self.inner.put_cas(key, body, expected_etag).await;
         // Before the refresh, whose own read this would otherwise refuse.
         write.finish(result.is_ok());
-        if matches!(result, Ok(Cas::Ok)) {
+        if matches!(result, Ok(Cas::Ok)) && !crate::db::is_sst_key(key) {
             // The write itself succeeded; failing to refresh only leaves the
             // key uncached.
             let _ = self.fetch(key, self.inner.get(key)).await;

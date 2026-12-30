@@ -91,6 +91,12 @@ use std::time::Duration;
 use trim::Past;
 pub(crate) use trim::sealed_in_remnant;
 
+/// Whether `key` is that of an SSTable of this engine, which is only ever read by range.
+pub(crate) fn is_sst_key(key: &str) -> bool {
+    // Of the keys of a database, only those of its SSTables end like this.
+    key.ends_with(".sst") && forms::root_of_data(key).is_some()
+}
+
 /// What is decided when a database is created, and stored in it: every process that opens
 /// it has to go by the same values, so they are not [`Options`].
 ///

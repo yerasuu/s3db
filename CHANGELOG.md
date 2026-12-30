@@ -35,6 +35,8 @@
   part of them the prefix takes, and checks that a checkpoint is a whole value, as it does with the rest.
 - **`s3db-inspect get` says what an SST or a part of a large value is**, and to check it with `verify`, instead of
   failing to decrypt it as if it were damaged.
+- **`CachedBackend` no longer downloads each SST of a database after storing it.** It read back up to 64 MiB and kept
+  it for reads that never came, since those objects are read by range. Other keys are cached as before.
 - **New module `s3db::db`**, the engine that will take the place of the current one: a log of commits shared by every
   process that writes. `Database::open_or_create` and `Database::open` create and open a database. What decides the
   contents of a database, `NewDatabase`, is given when it is created and stored in it; `Options` is what each process
