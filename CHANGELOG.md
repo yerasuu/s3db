@@ -473,6 +473,8 @@
   downloads of files had nowhere to do their work, and nobody returned. What the pool doesn't begin within some 20 ms now
   runs on a thread of s3db's own, 16 at most and none while nothing waits. What still needs the pool is in the wiki, under
   "Calling from tokio's blocking threads".
+- **`Cipher::seal_stream` and `Cipher::open_stream` no longer hang then either.** They read and wrote their files on that
+  pool alone.
 - **Nor does a new connection to an S3 or R2 endpoint fail then.** Its host was looked up on that pool alone, so with
   every thread taken the connection timed out after 10 seconds. The connections that a backend opens at once now share
   one lookup.

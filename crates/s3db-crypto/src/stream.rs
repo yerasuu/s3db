@@ -7,9 +7,11 @@
 
 use crate::Cipher;
 use crate::algorithm::{Scheme, Sealer};
+use crate::blocking::{self, FileReader, FileWriter};
 use crate::cipher::NONCE_LEN;
 use anyhow::{Context, Result, bail};
 use std::fmt::Display;
+use std::fs::File;
 use std::io::SeekFrom;
 use std::path::Path;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
@@ -159,18 +161,19 @@ pub(crate) fn format_of(prefix: &[u8]) -> Option<crate::SealedFormat> {
 /// compression here -- what goes through this path is always an
 /// already-compressed git pack, a second pass would buy nothing but CPU.
 pub(crate) async fn seal_stream(cipher: &Cipher, aad: &str, plaintext_path: &Path, sealed_path: &Path) -> Result<()> {
-    let total_len = tokio::fs::metadata(plaintext_path)
+    let total_len = blocking::on_path(plaintext_path, std::fs::metadata)
         .await
         .with_context(|| format!("checking size of {}", plaintext_path.display()))?
         .len();
     let num_chunks = stream_chunk_count(total_len);
 
-    let mut input = tokio::fs::File::open(plaintext_path)
+    let input = blocking::on_path(plaintext_path, File::open)
         .await
         .with_context(|| format!("opening {}", plaintext_path.display()))?;
-    let mut output = tokio::fs::File::create(sealed_path)
+    let output = blocking::on_path(sealed_path, File::create)
         .await
         .with_context(|| format!("creating {}", sealed_path.display()))?;
+    let (mut input, mut output) = (FileReader::new(input), FileWriter::new(output));
 
     let (header, id) = write_header(cipher, total_len, &mut output).await?;
     let sealer = header.sealer;
@@ -187,8 +190,8 @@ pub(crate) async fn seal_stream(cipher: &Cipher, aad: &str, plaintext_path: &Pat
 
         write_chunk(cipher, aad, &header, id, idx, &plain, &mut output).await?;
     }
-    // `tokio::fs::File::poll_write` returns as soon as it has *spawned* the
-    // blocking write, not once it's actually landed — the write only gets
+    // `FileWriter::poll_write` returns as soon as it has *taken* the bytes,
+    // not once they've actually landed — the write only gets
     // awaited to completion on the next operation on this handle. Without
     // this, the very last `write_all` above can still be in flight when
     // this function returns, racing the `metadata` check below (and any
@@ -207,7 +210,7 @@ pub(crate) async fn seal_stream(cipher: &Cipher, aad: &str, plaintext_path: &Pat
     // read it (exactly the failure this caught in practice: a repo's
     // `.idx` landing as a bare 16-byte header with no chunk data at all —
     // before the missing `flush()` above was found and fixed).
-    let actual_len = tokio::fs::metadata(sealed_path)
+    let actual_len = blocking::on_path(sealed_path, std::fs::metadata)
         .await
         .with_context(|| format!("verifying size of {}", sealed_path.display()))?
         .len();
@@ -541,10 +544,10 @@ pub(crate) async fn open_stream_verified(
 /// with some plaintext already there. It is deleted then, and also when the
 /// returned future is dropped before finishing.
 pub(crate) async fn open_stream(cipher: &Cipher, aad: &str, sealed_path: &Path, plaintext_path: &Path) -> Result<()> {
-    let mut input = tokio::fs::File::open(sealed_path)
+    let input = blocking::on_path(sealed_path, File::open)
         .await
         .with_context(|| format!("opening {}", sealed_path.display()))?;
-    let output = tokio::fs::File::create(plaintext_path)
+    let output = blocking::on_path(plaintext_path, File::create)
         .await
         .with_context(|| format!("creating {}", plaintext_path.display()))?;
     let mut guard = DiscardUnlessComplete {
@@ -553,14 +556,14 @@ pub(crate) async fn open_stream(cipher: &Cipher, aad: &str, sealed_path: &Path, 
     };
     // Rebound so that it is dropped, and the file closed, before the guard
     // runs: NFS keeps a file deleted while open, under another name.
-    let mut output = output;
+    let (mut input, mut output) = (FileReader::new(input), FileWriter::new(output));
 
     let total_len = copy_opened(cipher, aad, &mut input, &mut output, plaintext_path.display()).await?;
     // Same reasoning as `seal_stream`'s matching `flush()`: the last
-    // `write_all` above can still be spawned-but-not-landed on
-    // `tokio::fs::File`'s blocking pool at this point, racing the
-    // `metadata` check below (and any caller reading `plaintext_path`
-    // right after this returns) against a write that hasn't finished.
+    // `write_all` above can still be taken-but-not-landed at this point,
+    // racing the `metadata` check below (and any caller reading
+    // `plaintext_path` right after this returns) against a write that
+    // hasn't finished.
     output.flush().await?;
     drop(output);
 
@@ -569,7 +572,7 @@ pub(crate) async fn open_stream(cipher: &Cipher, aad: &str, sealed_path: &Path, 
     // accounting before being handed to `write_all`, but that only proves
     // the bytes handed to the writer were correct — not that they actually
     // landed on `plaintext_path`.
-    let actual_len = tokio::fs::metadata(plaintext_path)
+    let actual_len = blocking::on_path(plaintext_path, std::fs::metadata)
         .await
         .with_context(|| format!("verifying size of {}", plaintext_path.display()))?
         .len();

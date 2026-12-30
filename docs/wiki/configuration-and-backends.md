@@ -563,14 +563,11 @@ most. Each piece of work waits that long, so such calls are slow. The pool holds
 (`max_blocking_threads`), and it is best to leave some free: call s3db from async code, or from threads of your own that
 use `block_on`.
 
-That goes for looking up the host of an S3 or R2 endpoint too. The connections that a backend opens at once share one
-lookup.
+That goes for looking up the host of an S3 or R2 endpoint, and for the files of `Cipher::seal_stream` and
+`Cipher::open_stream`, too. The connections that a backend opens at once share one lookup.
 
-Two things still need a free thread of the pool:
-
-- `Cipher::seal_stream` and `Cipher::open_stream`, which go from file to file. `Cipher::open_stream_to` takes a reader and
-  a writer of yours;
-- 16 pieces of work or more that can't go on by themselves, such as downloads into pipes that nobody reads.
+What still needs a free thread of the pool are 16 pieces of work or more that can't go on by themselves, such as downloads
+into pipes that nobody reads.
 
 ## Writing your own backend
 
