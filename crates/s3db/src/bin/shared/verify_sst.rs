@@ -21,6 +21,8 @@ pub(crate) enum Checked {
     Whole,
     /// Only its footer was opened: what a newer version put in it can't be told from damage.
     NewerFormat(u32),
+    /// The `FORMAT` of a database that only a newer version reads.
+    NewerDatabase(u32),
 }
 
 /// An SSTable of `s3db::lsm`.

@@ -23,6 +23,8 @@ const VERSION: u32 = 1;
 const DESTROYED: u32 = 2;
 /// The format of `FORMAT` in a database that is being made out of a copy.
 const ADOPTING: u32 = 3;
+/// The newest format of `FORMAT` that this reads.
+const NEWEST_FORMAT: u32 = ADOPTING;
 /// How many records are read at once. Each has little more than 1 MiB.
 const MAX_READS: usize = 16;
 /// How many times it starts again because others were doing the maintenance.
@@ -50,6 +52,13 @@ pub(crate) fn is_made(key: &str, plain: &[u8]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The number of the format of `plain`, an open `FORMAT`, if it is one that only a newer version reads.
+pub(crate) fn newer_format(plain: &[u8]) -> Option<u32> {
+    forms::format_number(plain)
+        .ok()
+        .filter(|format| *format > NEWEST_FORMAT)
 }
 
 /// `stored` without the digest that every object of a database ends with, which has to be right.
@@ -99,10 +108,20 @@ impl States {
 }
 
 async fn look_into(backend: &dyn Backend, cipher: &Cipher, root: &str, read: &mut Range<u64>) -> Result<Vec<Finding>> {
+    let format = format_of(backend, cipher, root).await?;
+    // What it needs, and how that is told, may be other than here: nothing can be said to be lost.
+    if let Some(format) = format.filter(|format| *format > NEWEST_FORMAT) {
+        return Ok(vec![Finding::Unchecked(format!(
+            "{root}: the database has format {format}, so it isn't known which objects it needs: use a newer \
+             s3db-inspect"
+        ))]);
+    }
     for _ in 0..MAX_TURNS {
         let checkpoints = checkpoints(backend, root).await?;
         let found = State { backend, cipher, root }.look(&checkpoints, read).await?;
-        if found.as_ref().is_some_and(Vec::is_empty) || is_destroyed(backend, cipher, root).await? {
+        // Asked again, as it may have been destroyed meanwhile: such a log is all remnants and has no checkpoint,
+        // as it should.
+        if found.as_ref().is_some_and(Vec::is_empty) || format_of(backend, cipher, root).await? == Some(DESTROYED) {
             return Ok(Vec::new());
         }
         // What was missing may have been trimmed or replaced meanwhile, and then there are other checkpoints.
@@ -134,14 +153,13 @@ async fn checkpoints(backend: &dyn Backend, root: &str) -> Result<Vec<u64>> {
     Ok(found)
 }
 
-/// Whether `FORMAT` says so. Such a log is all remnants and has no checkpoint, as it should.
-async fn is_destroyed(backend: &dyn Backend, cipher: &Cipher, root: &str) -> Result<bool> {
+/// The number of the format that the `FORMAT` of `root` says. `None` if it is missing or can't be read, which is
+/// reported on its own.
+async fn format_of(backend: &dyn Backend, cipher: &Cipher, root: &str) -> Result<Option<u32>> {
     let key = format!("{root}/FORMAT");
     let (stored, etag) = backend.get_uncached(&key).await?;
-    // One that is missing or damaged is reported on its own.
-    Ok(etag.is_some()
-        && open_whole(cipher, &key, &stored)
-            .is_ok_and(|plain| forms::format_number(&plain).is_ok_and(|format| format == DESTROYED)))
+    let plain = etag.and_then(|_| open_whole(cipher, &key, &stored).ok());
+    Ok(plain.and_then(|plain| forms::format_number(&plain).ok()))
 }
 
 #[derive(Clone, Copy)]
@@ -158,6 +176,15 @@ struct Named {
     ssts: HashSet<String>,
     /// Those of large transactions, with the position of each.
     data: Vec<(u64, String)>,
+}
+
+/// How far the log could be read.
+enum Followed {
+    ToItsEnd,
+    /// There is more, which may have removed objects that are named up to here.
+    CutShort,
+    /// Somebody trimmed it meanwhile.
+    Trimmed,
 }
 
 /// What is at a position of the log.
@@ -200,10 +227,33 @@ impl State<'_> {
             None if is_trimmed => return Ok(Some(found)),
             None => {}
         }
-        if !self.follow(&mut named, read, &mut found).await? {
-            return Ok(None);
+        *read = named.flushed + 1..named.flushed + 1;
+        let mut followed = self.follow(&mut named, read, &mut found).await?;
+        let mut missing = Vec::new();
+        if !matches!(followed, Followed::Trimmed) {
+            missing = self.look_for(&named, &mut found).await?;
         }
-        self.look_for(named, &mut found).await?;
+        // What isn't there may have been dropped by a commit and deleted since the log was read, so the rest of
+        // it is read before anything is called lost.
+        if !missing.is_empty() && matches!(followed, Followed::ToItsEnd) {
+            followed = self.follow(&mut named, read, &mut found).await?;
+            let still: HashSet<&str> = named.names().collect();
+            missing.retain(|(_, name)| still.contains(name.as_str()));
+        }
+        match followed {
+            Followed::Trimmed => return Ok(None),
+            Followed::ToItsEnd => found.extend(missing.into_iter().map(|(key, _)| {
+                Finding::LostRows(format!(
+                    "{key}: missing, and the database has rows there: restore it from a backup"
+                ))
+            })),
+            Followed::CutShort => found.extend(missing.into_iter().map(|(key, _)| {
+                Finding::Unchecked(format!(
+                    "{key}: not there, and the log couldn't be read to its end, so it isn't known whether the \
+                     database still has rows there"
+                ))
+            })),
+        }
         Ok(Some(found))
     }
 
@@ -286,15 +336,22 @@ impl State<'_> {
         Ok(is_covered.then_some(checkpoint))
     }
 
-    /// Takes `named` to the end of the log, or as far as it can be read. `false` if somebody trims it.
-    async fn follow(self, named: &mut Named, read: &mut Range<u64>, found: &mut Vec<Finding>) -> Result<bool> {
-        *read = named.flushed + 1..named.flushed + 1;
-        let reads = futures::stream::iter(named.flushed + 1..).map(|lsn| async move { (lsn, self.at(lsn).await) });
+    /// Takes `named` from the position where `read` ends to the end of the log, or as far as it can be read.
+    async fn follow(self, named: &mut Named, read: &mut Range<u64>, found: &mut Vec<Finding>) -> Result<Followed> {
+        let reads = futures::stream::iter(read.end..).map(|lsn| async move { (lsn, self.at(lsn).await) });
         let mut reads = pin!(reads.buffered(MAX_READS));
         while let Some((lsn, at)) = reads.next().await {
             let stored = match at? {
-                At::Nothing => break,
-                At::Remnant => return Ok(false),
+                At::Nothing => {
+                    // With a record behind it it isn't the end.
+                    if let Some((_, after)) = reads.next().await
+                        && !matches!(after?, At::Nothing)
+                    {
+                        return Ok(Followed::CutShort);
+                    }
+                    break;
+                }
+                At::Remnant => return Ok(Followed::Trimmed),
                 At::Record(stored) => stored,
             };
             let key = forms::log_key(self.root, lsn);
@@ -306,17 +363,17 @@ impl State<'_> {
                 Ok(Read::Fence) => break,
                 Ok(Read::Newer) => {
                     found.push(self.newer(&key));
-                    break;
+                    return Ok(Followed::CutShort);
                 }
                 Err(_) => {
                     found.push(Finding::Unchecked(format!(
                         "{key}: it can't be read, so the objects that it and the commits after it name weren't looked for"
                     )));
-                    break;
+                    return Ok(Followed::CutShort);
                 }
             }
         }
-        Ok(true)
+        Ok(Followed::ToItsEnd)
     }
 
     fn record(self, key: &str, stored: &[u8]) -> Result<Read> {
@@ -329,13 +386,10 @@ impl State<'_> {
         })
     }
 
-    async fn look_for(self, named: Named, found: &mut Vec<Finding>) -> Result<()> {
+    /// The objects of `named` that aren't there, each by its key and its name.
+    async fn look_for(self, named: &Named, found: &mut Vec<Finding>) -> Result<Vec<(String, String)>> {
         let prefix = format!("{}/sst/", self.root);
-        let names = named
-            .ssts
-            .into_iter()
-            .chain(named.data.into_iter().map(|(_, name)| name));
-        let mut unseen: HashSet<String> = names.map(|name| format!("{prefix}{name}")).collect();
+        let mut unseen: HashSet<String> = named.names().map(|name| format!("{prefix}{name}")).collect();
         let mut from = Some(prefix.clone());
         while let Some(after) = from.filter(|_| !unseen.is_empty()) {
             let page = self.backend.list_page(&prefix, Some(&after), PAGE).await?;
@@ -346,6 +400,7 @@ impl State<'_> {
         }
         let mut unseen: Vec<String> = unseen.into_iter().collect();
         unseen.sort_unstable();
+        let mut missing = Vec::new();
         for key in unseen {
             // Without encryption a name can be anything, and what isn't an SST of this database isn't asked for.
             if forms::root_of_data(&key) != Some(self.root) {
@@ -358,19 +413,25 @@ impl State<'_> {
             // By its name too, as some stores leave keys out of listings. Not whole: it may have 64 MiB.
             let asked = self.backend.get_range(&key, 0, 1).await;
             match asked {
-                Err(error) if ErrorKind::of(&error) == ErrorKind::NotFound => found.push(Finding::LostRows(format!(
-                    "{key}: missing, and the database has rows there: restore it from a backup"
-                ))),
+                Err(error) if ErrorKind::of(&error) == ErrorKind::NotFound => {
+                    let name = key[prefix.len()..].to_string();
+                    missing.push((key, name));
+                }
                 // Shorter than that: it is there, and damaged.
                 Err(error) if ErrorKind::of(&error) == ErrorKind::InvalidInput => {}
                 asked => drop(asked.with_context(|| format!("looking for {key}"))?),
             }
         }
-        Ok(())
+        Ok(missing)
     }
 }
 
 impl Named {
+    fn names(&self) -> impl Iterator<Item = &str> {
+        let data = self.data.iter().map(|(_, name)| name.as_str());
+        self.ssts.iter().map(String::as_str).chain(data)
+    }
+
     /// As section 4.4 of `docs/s3db-commit-log.md` says: the changes, and then the transactions.
     fn apply(&mut self, lsn: u64, record: Record) {
         for edit in record.edits {

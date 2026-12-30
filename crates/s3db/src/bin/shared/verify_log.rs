@@ -207,6 +207,11 @@ pub(crate) fn position(key: &str) -> Option<(&str, u64)> {
     Some((root, first.checked_add(record.parse().ok()?)?))
 }
 
+/// Whether `key` is that of a position of a log.
+pub(crate) fn is_record(key: &str) -> bool {
+    position(key).is_some()
+}
+
 /// Whether `key` is that of an object which opens to one MessagePack value.
 pub(crate) fn is_value(key: &str) -> bool {
     forms::root_of_format(key).is_some() || position(key).is_some() || checkpoint_root(key).is_some()

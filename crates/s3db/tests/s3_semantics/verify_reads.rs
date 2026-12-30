@@ -4,7 +4,7 @@ use super::*;
 use s3db::db::{Database, NewDatabase, Options};
 use std::time::Duration;
 
-const PASSPHRASE: &str = "verify reads passphrase";
+pub(super) const PASSPHRASE: &str = "verify reads passphrase";
 
 /// A database that nobody checkpointed has all of its log after what is flushed, which tells what objects it needs
 /// and is verified too.
@@ -24,22 +24,8 @@ async fn verify_reads_each_record_of_a_log_once() {
     drop(database);
     let before: Vec<usize> = (1..=4).map(|lsn| reads(&fake, lsn)).collect();
 
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("s3.json");
-    let settings = serde_json::json!({
-        "driver": "s3", "bucket": "b", "access_key_id": "AKIDEXAMPLE", "secret_access_key": "secret",
-        "endpoint_url": format!("http://{}", fake.addr), "path_style": true, "allow_insecure_http": true,
-    });
-    std::fs::write(&config, settings.to_string()).unwrap();
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_s3db-inspect"));
-    command.env("S3DB_PASSPHRASE", PASSPHRASE);
-    command.env_remove("S3DB_RETIRED_PASSPHRASES");
-    command.arg("--config").arg(&config).args(["verify", ""]);
-    // Elsewhere, as the fake answers from this thread.
-    let output = tokio::task::spawn_blocking(move || command.output().unwrap());
-    let output = output.await.unwrap();
-    let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
-    assert!(output.status.success(), "{text}");
+    let (text, is_ok) = verify(&fake, "").await;
+    assert!(is_ok, "{text}");
     // `FORMAT` and the records.
     assert!(
         text.contains("checked 5 object(s), 0 failed to decrypt, 0 skipped"),
@@ -59,4 +45,24 @@ fn reads(fake: &Fake, lsn: usize) -> usize {
         .iter()
         .filter(|seen| **seen == request)
         .count()
+}
+
+/// Runs `s3db-inspect verify` on the bucket of `fake`: its output, and whether it succeeded.
+pub(super) async fn verify(fake: &Fake, prefix: &str) -> (String, bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("s3.json");
+    let settings = serde_json::json!({
+        "driver": "s3", "bucket": "b", "access_key_id": "AKIDEXAMPLE", "secret_access_key": "secret",
+        "endpoint_url": format!("http://{}", fake.addr), "path_style": true, "allow_insecure_http": true,
+    });
+    std::fs::write(&config, settings.to_string()).unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_s3db-inspect"));
+    command.env("S3DB_PASSPHRASE", PASSPHRASE);
+    command.env_remove("S3DB_RETIRED_PASSPHRASES");
+    command.arg("--config").arg(&config).args(["verify", prefix]);
+    // Elsewhere, as the fake answers from this thread.
+    let output = tokio::task::spawn_blocking(move || command.output().unwrap());
+    let output = output.await.unwrap();
+    let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+    (text, output.status.success())
 }

@@ -691,7 +691,14 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
                 checked += 1;
                 continue;
             }
-            let (sealed, _etag) = backend.get(key).await?;
+            let (sealed, etag) = backend.get(key).await?;
+            // A trim or a sweep may be deleting as this goes. A record of a log is never deleted, and one that
+            // is gone stays a failure.
+            if etag.is_none() && !verify_log::is_record(key) {
+                println!("SKIP {}: deleted since it was listed", printable(key));
+                skipped += 1;
+                continue;
+            }
             if is_check_leftover(key, &sealed) {
                 println!(
                     "SKIP {}: what a check of how the store behaves left behind, safe to delete",
@@ -719,9 +726,12 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
                     .and_then(|object| cipher.open(&format!("{key}#remnant"), object))
                     .and_then(|plain| verify_log::whole(&plain))
                     .map(|()| Checked::Whole),
-                _ if verify_log::is_value(key) => open_value(&cipher, key, &sealed)
-                    .and_then(|plain| verify_log::whole(&plain).and_then(|()| verify_state::is_made(key, &plain)))
-                    .map(|()| Checked::Whole),
+                _ if verify_log::is_value(key) => open_value(&cipher, key, &sealed).and_then(|plain| {
+                    verify_log::whole(&plain)?;
+                    verify_state::is_made(key, &plain)?;
+                    let newer = forms::root_of_format(key).and_then(|_| verify_state::newer_format(&plain));
+                    Ok(newer.map_or(Checked::Whole, Checked::NewerDatabase))
+                }),
                 _ => match cipher.open(key, &sealed) {
                     Ok(_) => Ok(Checked::Whole),
                     // An SSTable seals its parts one by one, never the object as a whole.
@@ -732,6 +742,14 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
             if let Ok(Checked::NewerFormat(format)) = opened {
                 println!(
                     "SKIP {}: an SST of format {format}, not verified: use a newer s3db-inspect",
+                    printable(key)
+                );
+                skipped += 1;
+                continue;
+            }
+            if let Ok(Checked::NewerDatabase(format)) = opened {
+                println!(
+                    "SKIP {}: a database of format {format}, not verified: use a newer s3db-inspect",
                     printable(key)
                 );
                 skipped += 1;
