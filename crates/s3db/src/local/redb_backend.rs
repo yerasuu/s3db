@@ -48,9 +48,9 @@ use crate::backend::{Backend, Cas, DeleteOutcome, at_second_key, get_limit, over
 use crate::backend::{open_upload, upload_changed};
 #[cfg(feature = "streaming")]
 use crate::blocking;
-use crate::config::{LocalParams, MIN_MAX_GET_BYTES, MIN_MAX_LIST_BYTES};
 #[cfg(feature = "streaming")]
-use crate::download::Download;
+use crate::blocking::Replacement;
+use crate::config::{LocalParams, MIN_MAX_GET_BYTES, MIN_MAX_LIST_BYTES};
 use crate::durable_dir;
 use crate::error::ErrorKind;
 use crate::gathered::Gathered;
@@ -764,7 +764,7 @@ impl Backend for RedbBackend {
             crate::error::fail!(NotFound, "{key} doesn't exist in local storage");
         }
         let writing = || format!("writing {}", dest.display());
-        let download = Download::begin(dest, None).await.with_context(writing)?;
+        let download = Replacement::begin(dest, None).await.with_context(writing)?;
         let mut file = download.file().with_context(writing)?;
         if download.is_staged() {
             blocking::run(move || std::io::Write::write_all(&mut file, &body))

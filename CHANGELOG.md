@@ -9,6 +9,13 @@
   stream and returned `Ok`: **check what you sealed from a pipe, a device or a file of `/proc`.** It also fails now for a
   file that isn't as long as it says, or that grows or shrinks while it is read, which could give a stream that opens as
   whole and was cut short. To open a stream that comes through a pipe, use `open_stream_to`.
+- **`Cipher::seal_stream` and `open_stream` replace their destination only once the whole result is there**, through a
+  `.s3db-download-*` file next to it. They emptied it first, and a failed `open_stream` then deleted it, also a file
+  that had been there before. A call that fails or is dropped now leaves the destination as it was: **don't rely on a
+  failed `open_stream` to remove what a previous one wrote.** A destination that is a pipe, a device, an open descriptor
+  by name or a mount point is refused with nothing written; both calls always ended in an error for a pipe, after
+  writing into it. The destination's directory has to take new files and have room for both. A replaced file loses its
+  hard links, ACLs and extended attributes.
 - **`Backend::put_stream` only uploads regular files**, with every driver and wrapper. A pipe, a device or anything else
   is `ErrorKind::InvalidInput`, with nothing written. The `s3` and `r2` drivers took the length from the file's metadata,
   `0` for a pipe, so they **stored an empty object over what was there and returned `Ok`: check what you uploaded from a

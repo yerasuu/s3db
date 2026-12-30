@@ -1,15 +1,19 @@
-//! A download into a file that leaves it alone until the whole object is there.
+//! A file written elsewhere and put at its destination once it is whole, which leaves what
+//! was there alone until then: a download of `s3db`, and what `Cipher::seal_stream` and
+//! `Cipher::open_stream` write.
 //!
-//! A job in [`crate::blocking`] goes on after its future is dropped. Were the destination the one
-//! opened or written, a call that timed out could still truncate or overwrite what a retry
+//! A job of this module's parent goes on after its future is dropped. Were the destination the
+//! one opened or written, a call that timed out could still truncate or overwrite what a retry
 //! had put there. So the body goes to a new file next to it, and the only thing that ever
 //! touches the destination is a rename made from the future itself, which a dropped call
 //! can't reach.
 //!
-//! What a rename can't replace is written to directly, without any of that: a pipe, a
-//! device, an open descriptor under its `/proc` name, a file that is a mount point.
+//! What a rename can't replace is written to directly by [`Replacement::begin`], without any of
+//! that: a pipe, a device, an open descriptor under its `/proc` name, a file that is a mount
+//! point. [`Replacement::begin_whole`] refuses those.
 
-use crate::blocking;
+use super::files::create;
+use super::on_path;
 use std::fs::{File, Metadata, Permissions};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -19,7 +23,7 @@ const PREFIX: &str = ".s3db-download-";
 /// As many links as Linux follows in one path.
 const MAX_LINKS: usize = 40;
 
-pub(crate) struct Download {
+pub struct Replacement {
     file: File,
     /// The new file and what it replaces. `None` when writing straight to a destination
     /// that a rename can't replace.
@@ -30,14 +34,34 @@ pub(crate) struct Download {
     permissions: Option<Permissions>,
 }
 
-impl Download {
+impl Replacement {
     /// `permissions` are those the finished file gets instead of the ones it would
     /// otherwise have. They are asked for here because the new file must never be open to
     /// more than the finished one: the body is in it long before it is finished, and stays
     /// there if the process is killed.
-    pub(crate) async fn begin(dest: &Path, permissions: Option<Permissions>) -> io::Result<Self> {
+    pub async fn begin(dest: &Path, permissions: Option<Permissions>) -> io::Result<Self> {
+        let wanted = permissions.clone();
+        match on_path(dest, move |dest| Self::staged(&dest, wanted)).await? {
+            Some(staged) => Ok(staged),
+            None => Self::straight_to(dest, permissions).await,
+        }
+    }
+
+    /// [`Self::begin`] for what must not be found in part at `dest`: where only writing to
+    /// `dest` itself would do, it is an [`ErrorKind::InvalidInput`] and nothing is written.
+    pub async fn begin_whole(dest: &Path) -> io::Result<Self> {
+        on_path(dest, |dest| Self::staged(&dest, None)).await?.ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::InvalidInput,
+                "can't be replaced as a whole: not a regular file, an open descriptor by name or a mount point",
+            )
+        })
+    }
+
+    /// `None` if `dest` can only be written to itself. Blocks.
+    fn staged(dest: &Path, permissions: Option<Permissions>) -> io::Result<Option<Self>> {
         let Some(target) = follow_links(dest) else {
-            return Self::straight_to(dest, permissions).await;
+            return Ok(None);
         };
         // Before looking at `target`: a file that another download puts there in between is
         // then taken for what it is, and not for one that only `dest` leads to.
@@ -49,15 +73,14 @@ impl Download {
         };
         match &found {
             // The text of a link wasn't where it leads, as in a procfs mounted elsewhere.
-            None if reachable => return Self::straight_to(dest, permissions).await,
+            None if reachable => return Ok(None),
             None => {}
-            Some(found) if !found.is_file() => return Self::straight_to(dest, permissions).await,
+            Some(found) if !found.is_file() => return Ok(None),
             Some(_) => {
                 // A rename would replace a file that its owner made read-only.
                 let old = std::fs::OpenOptions::new().write(true).open(&target)?;
                 if is_mount_point(&old, &target) {
-                    drop(old);
-                    return Self::straight_to(dest, permissions).await;
+                    return Ok(None);
                 }
             }
         }
@@ -78,25 +101,25 @@ impl Download {
                 file.set_permissions(found.permissions())?;
             }
         }
-        Ok(Download {
+        Ok(Some(Replacement {
             file,
             staged: Some((temp, target)),
             replaced: found,
             permissions,
-        })
+        }))
     }
 
     /// Opens `dest` itself, so that it is the kernel that finds where it leads. A dropped
     /// call may still truncate it or go on writing, and a failed one leaves part of a body.
     async fn straight_to(dest: &Path, permissions: Option<Permissions>) -> io::Result<Self> {
-        let file = blocking::create(dest).await?;
+        let file = create(dest).await?;
         // Before the body is in it. Those of a pipe or a device aren't the object's to set.
         if let Some(permissions) = permissions
             && file.metadata()?.is_file()
         {
             file.set_permissions(permissions)?;
         }
-        Ok(Download {
+        Ok(Replacement {
             file,
             staged: None,
             replaced: None,
@@ -104,20 +127,30 @@ impl Download {
         })
     }
 
-    /// A handle to write the body with. Unless [`Self::is_staged`], only by [`blocking::FileWriter`],
+    /// A handle to write the body with. Unless [`Self::is_staged`], only by [`super::FileWriter`],
     /// since it may be a pipe that is full for as long as its reader likes. What it writes after this is dropped goes to a
     /// file that no longer has a name.
-    pub(crate) fn file(&self) -> io::Result<File> {
+    pub fn file(&self) -> io::Result<File> {
         self.file.try_clone()
     }
 
     /// Whether the destination hasn't been touched yet, so that dropping this leaves it as it was.
-    pub(crate) fn is_staged(&self) -> bool {
+    pub fn is_staged(&self) -> bool {
         self.staged.is_some()
     }
 
+    /// How long the body is by now.
+    pub fn len(&self) -> io::Result<u64> {
+        Ok(self.file.metadata()?.len())
+    }
+
+    /// Whether nothing has been written yet.
+    pub fn is_empty(&self) -> io::Result<bool> {
+        Ok(self.len()? == 0)
+    }
+
     /// Puts the body at the destination. Only once every write has landed.
-    pub(crate) fn finish(self) -> io::Result<()> {
+    pub fn finish(self) -> io::Result<()> {
         let Some((temp, target)) = self.staged else {
             return Ok(());
         };

@@ -76,10 +76,10 @@ use crate::backend::{
 #[cfg(feature = "streaming")]
 use crate::backend::{open_upload, upload_changed};
 use crate::blocking;
+#[cfg(feature = "streaming")]
+use crate::blocking::Replacement;
 use crate::bootstrap::ENCRYPTION_META_KEY;
 use crate::config::{LocalParams, MIN_MAX_GET_BYTES, MIN_MAX_LIST_BYTES};
-#[cfg(feature = "streaming")]
-use crate::download::Download;
 use crate::durable_dir::{self, SyncingFileSystems};
 use crate::error::ErrorKind;
 use crate::error::is_corrupt;
@@ -1376,7 +1376,7 @@ impl Backend for FilesBackend {
             .metadata()
             .with_context(|| format!("reading the permissions of {}", data_path.display()))?
             .permissions();
-        let download = Download::begin(dest, Some(permissions)).await.map_err(failed)?;
+        let download = Replacement::begin(dest, Some(permissions)).await.map_err(failed)?;
         let mut file = download.file().map_err(failed)?;
         if download.is_staged() {
             in_one_step(move || std::io::copy(&mut source, &mut file).context("copying the body"))

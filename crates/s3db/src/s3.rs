@@ -167,11 +167,11 @@ use crate::backend::{Backend, Cas, DeleteOutcome, is_permanent};
 use crate::backend::{open_upload, upload_changed};
 #[cfg(feature = "streaming")]
 use crate::blocking;
+#[cfg(feature = "streaming")]
+use crate::blocking::Replacement;
 use crate::config::{
     MIN_MAX_GET_BYTES, MIN_MAX_LIST_BYTES, R2Params, S3Params, ensure_max_get_bytes, ensure_max_list_bytes,
 };
-#[cfg(feature = "streaming")]
-use crate::download::Download;
 use crate::error::ErrorKind;
 use anyhow::{Context, Result};
 use aws_sdk_s3::Client;
@@ -1143,7 +1143,7 @@ impl Backend for S3Backend {
             let object = self.start_download(key).await?;
             let md5 = self.expected_md5(&object);
             let creating = || format!("creating {}", dest.display());
-            let download = Download::begin(dest, None).await.with_context(creating)?;
+            let download = Replacement::begin(dest, None).await.with_context(creating)?;
             let mut file = blocking::FileWriter::new(download.file().with_context(creating)?);
             if copy_body(key, object, md5, &mut file, dest.display()).await? == Copied::AsStored {
                 return download.finish().with_context(|| format!("writing {}", dest.display()));

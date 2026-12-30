@@ -19,9 +19,11 @@
 
 mod files;
 mod nap;
+mod replacement;
 
-pub use files::{FileReader, FileWriter, PART, create, ends_at, open_source, read_part};
+pub use files::{FileReader, FileWriter, PART, ends_at, open_source, read_part};
 pub use nap::nap;
+pub use replacement::Replacement;
 
 use std::cell::Cell;
 use std::collections::VecDeque;

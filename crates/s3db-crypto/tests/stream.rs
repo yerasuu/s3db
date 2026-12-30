@@ -76,17 +76,27 @@ async fn a_cancelled_open_leaves_no_plaintext_behind() {
         biased;
         _ = cipher.open_stream("k", &sealed_path, &opened_path) => panic!("finished before it was cancelled"),
         _ = async {
-            while std::fs::metadata(&opened_path).map_or(0, |m| m.len()) == 0 {
+            while !is_writing(dir.path()) {
                 tokio::task::yield_now().await;
             }
         } => {}
     }
     assert!(!opened_path.exists());
+    assert!(!is_writing(dir.path()), "the plaintext was left behind");
+}
+
+/// Whether there is a file in `dir` with part of a result in it.
+fn is_writing(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir).unwrap().any(|entry| {
+        let entry = entry.unwrap();
+        entry.file_name().to_string_lossy().starts_with(".s3db-download-")
+            && entry.metadata().is_ok_and(|found| found.len() > 0)
+    })
 }
 
 /// The caller may have handed over a link to the file it wants written.
 #[tokio::test]
-async fn a_failed_open_through_a_symlink_removes_the_file_it_wrote() {
+async fn a_failed_open_through_a_symlink_leaves_the_file_as_it_was() {
     let dir = tempfile::tempdir().unwrap();
     let (sealed_path, target, link) = (
         dir.path().join("sealed"),
@@ -96,11 +106,11 @@ async fn a_failed_open_through_a_symlink_removes_the_file_it_wrote() {
     let mut sealed = sealed_stream(dir.path(), &vec![7; TWO_CHUNKS]).await;
     *sealed.last_mut().unwrap() ^= 1;
     tokio::fs::write(&sealed_path, sealed).await.unwrap();
-    tokio::fs::write(&target, b"").await.unwrap();
+    tokio::fs::write(&target, b"kept").await.unwrap();
     std::os::unix::fs::symlink(&target, &link).unwrap();
 
     assert!(cipher(1).open_stream("k", &sealed_path, &link).await.is_err());
-    assert!(!target.exists());
+    assert_eq!(tokio::fs::read(&target).await.unwrap(), b"kept");
 }
 
 /// Differs everywhere, so that a chunk out of place can't go unnoticed.
