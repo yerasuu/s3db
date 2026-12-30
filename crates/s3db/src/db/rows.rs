@@ -7,15 +7,23 @@ use super::record::{At, Place, Sst, at};
 use super::sst::Row;
 use std::collections::BTreeMap;
 use std::ops::Bound;
+use tokio::runtime::Handle;
 
 /// How many rows are gone over without letting others at them.
-const AT_ONCE: usize = 1024;
+pub(super) const AT_ONCE: usize = 1024;
 
-/// The versions of each row that somebody can still read here, oldest first. Also those that nobody
-/// can, until [`Self::sweep`] gets to them: nothing that reads the rows may count on their being gone.
+/// By table and key, the versions of each row that somebody can still read here, oldest first. Also those
+/// that nobody can, until [`Rows::sweep`] gets to them: nothing that reads the rows may count on their
+/// being gone.
+type Tables = BTreeMap<u32, BTreeMap<Vec<u8>, Vec<Stored>>>;
+
 #[derive(Default)]
 pub(super) struct Rows {
-    tables: BTreeMap<u32, BTreeMap<Vec<u8>, Vec<Stored>>>,
+    tables: Tables,
+    /// Those from before each [jump](Self::go_on_to), by the last position they are of. Only the snapshots
+    /// up to it need them, and those need no others: putting them together would keep everybody waiting
+    /// for millions of rows.
+    past: BTreeMap<u64, Tables>,
     /// By their position. One of an earlier position never has a later `flushed`.
     snapshots: BTreeMap<u64, Held>,
     flushed: u64,
@@ -29,6 +37,46 @@ pub(super) struct Stored {
 
 /// Rows that were taken out. Dropping them takes a while, so not where others wait for it.
 pub(super) type Swept = Vec<(Vec<u8>, Vec<Stored>)>;
+
+/// Where a [sweep](Rows::sweep) goes on.
+pub(super) struct Sweep {
+    /// The key in [`Rows::past`], or the last number for [`Rows::tables`], which come after all of those.
+    until: u64,
+    from: Place,
+}
+
+impl Sweep {
+    pub(super) fn new() -> Self {
+        Sweep::of(0)
+    }
+
+    fn of(until: u64) -> Self {
+        Sweep {
+            until,
+            from: (0, Bin(Vec::new())),
+        }
+    }
+}
+
+/// Drops something that has up to millions of rows without keeping the thread of a runtime for it.
+pub(super) fn drop_apart<T: Send + 'static>(rows: T) {
+    if let Ok(runtime) = Handle::try_current() {
+        runtime.spawn_blocking(move || drop(rows));
+    }
+}
+
+impl Drop for Rows {
+    /// Also those of a state that nobody got to see: whoever was reading it left halfway, or others were
+    /// faster.
+    fn drop(&mut self) {
+        let tables = std::mem::take(&mut self.tables);
+        let past = std::mem::take(&mut self.past);
+        let all = past.values().chain([&tables]).flat_map(BTreeMap::values);
+        if all.map(BTreeMap::len).sum::<usize>() > AT_ONCE {
+            drop_apart((tables, past));
+        }
+    }
+}
 
 /// The snapshots of a position.
 struct Held {
@@ -45,22 +93,25 @@ impl Rows {
 
     /// None, for a state that starts when those up to `flushed` are in SSTs.
     pub(super) fn after(flushed: u64) -> Self {
-        Rows {
-            flushed,
-            ..Rows::default()
+        let mut rows = Rows::default();
+        rows.flush(flushed);
+        rows
+    }
+
+    /// Goes on to the rows of a later state, which are all of records after `applied`, the last one here,
+    /// and which has those up to there in SSTs. What the snapshots that are held need stays, and the rest
+    /// is to be [swept](Self::sweep).
+    pub(super) fn go_on_to(&mut self, applied: u64, mut later: Rows) {
+        self.flush(later.flushed);
+        let before = std::mem::replace(&mut self.tables, std::mem::take(&mut later.tables));
+        if !before.is_empty() {
+            self.past.insert(applied, before);
         }
     }
 
-    /// Takes in the rows of a later state, which are all of later records than those here. What the
-    /// snapshots that are held need stays, and the rest is to be [swept](Self::sweep).
-    pub(super) fn go_on_to(&mut self, later: Rows) {
-        self.flush(later.flushed);
-        for (table, rows) in later.tables {
-            let here = self.tables.entry(table).or_default();
-            for (key, versions) in rows {
-                here.entry(key).or_default().extend(versions);
-            }
-        }
+    /// Where the rows are that a snapshot of the position `lsn` needs.
+    fn as_of(&self, lsn: u64) -> &Tables {
+        self.past.range(lsn..).next().map_or(&self.tables, |(_, tables)| tables)
     }
 
     pub(super) fn write(&mut self, table: u32, key: Vec<u8>, new: Stored) {
@@ -77,7 +128,7 @@ impl Rows {
     /// of a snapshot that is held and its `flushed`, or the last ones. `None` if the SSTs of then
     /// have to tell.
     pub(super) fn find(&self, (table, key): At<'_>, flushed: u64, lsn: u64) -> Option<&Stored> {
-        let versions = self.tables.get(&table)?.get(key)?;
+        let versions = self.as_of(lsn).get(&table)?.get(key)?;
         let last = versions.iter().rev().find(|stored| stored.version.lsn <= lsn)?;
         // An older one may be here for an older snapshot, and one after it only in an SST or an object of its own.
         (last.version.lsn > flushed).then_some(last)
@@ -123,7 +174,7 @@ impl Rows {
         is_replaced: impl Fn(At<'_>, Version) -> bool,
     ) -> Option<bool> {
         let mut last_seen = None;
-        for (row, versions) in self.all_behind(after.as_ref()).take(AT_ONCE) {
+        for (row, versions) in all_behind(&self.tables, after.as_ref()).take(AT_ONCE) {
             // Not one that was replaced later: only some processes still have it, and all of them
             // have to say the same.
             let is_lost = versions.last().is_some_and(|last| {
@@ -155,13 +206,28 @@ impl Rows {
 
     /// Takes out what everybody who can read it has in an SST, of some of the rows from `start` on.
     /// Also returns where to go on, or `None` if there are no rows there.
-    pub(super) fn sweep(&mut self, (first, start): Place) -> Option<(Swept, Place)> {
+    pub(super) fn sweep(&mut self, start: Sweep) -> Option<(Swept, Sweep)> {
         let Rows {
             tables,
+            past,
             snapshots,
             flushed,
         } = self;
-        let (&table, rows) = tables.range_mut(first..).next()?;
+        let (until, tables) = match past.range_mut(start.until..).next() {
+            Some((until, tables)) => (*until, tables),
+            None => (u64::MAX, tables),
+        };
+        let Sweep {
+            from: (first, start), ..
+        } = if until == start.until { start } else { Sweep::of(until) };
+        let Some((&table, rows)) = tables.range_mut(first..).next() else {
+            // No position is the last number, so this ends with the rows that aren't of the past.
+            let next = until.checked_add(1)?;
+            if tables.is_empty() {
+                past.remove(&until);
+            }
+            return Some((Vec::new(), Sweep::of(next)));
+        };
         let start = if table == first { start.0 } else { Vec::new() };
         let end = rows.range(start.clone()..).nth(AT_ONCE).map(|(key, _)| key.clone());
         let some = (
@@ -187,21 +253,7 @@ impl Rows {
             // There can't be so many tables that the last one has the last number.
             None => (table.checked_add(1)?, Bin(Vec::new())),
         };
-        Some((swept, next))
-    }
-
-    /// All the rows behind `after`, in order, with their versions.
-    fn all_behind(&self, after: Option<&Place>) -> impl Iterator<Item = (At<'_>, &[Stored])> {
-        let after = after.map(at);
-        let first = after.map_or(0, |(table, _)| table);
-        self.tables.range(first..).flat_map(move |(table, rows)| {
-            let start = match after {
-                Some((last, key)) if last == *table => Bound::Excluded(key),
-                _ => Bound::Unbounded,
-            };
-            let rows = rows.range::<[u8], _>((start, Bound::Unbounded));
-            rows.map(|(key, versions)| ((*table, key.as_slice()), versions.as_slice()))
-        })
+        Some((swept, Sweep { until, from: next }))
     }
 
     /// Some of the rows behind `after`, in order, as the snapshot `lsn` has them, but only those that
@@ -220,7 +272,7 @@ impl Rows {
         let mut taken = 0;
         let mut last_seen = None;
         // Those that are passed over count too: there may be millions of them.
-        for ((table, key), _) in self.all_behind(after).take(AT_ONCE) {
+        for ((table, key), _) in all_behind(self.as_of(lsn), after).take(AT_ONCE) {
             last_seen = Some((table, key));
             let Some(stored) = self.find((table, key), flushed, lsn) else {
                 continue;
@@ -240,6 +292,20 @@ impl Rows {
         let (table, key) = last_seen?;
         Some((found, (table, Bin(key.to_vec()))))
     }
+}
+
+/// All the rows of `tables` behind `after`, in order, with their versions.
+fn all_behind<'a>(tables: &'a Tables, after: Option<&'a Place>) -> impl Iterator<Item = (At<'a>, &'a [Stored])> {
+    let after = after.map(at);
+    let first = after.map_or(0, |(table, _)| table);
+    tables.range(first..).flat_map(move |(table, rows)| {
+        let start = match after {
+            Some((last, key)) if last == *table => Bound::Excluded(key),
+            _ => Bound::Unbounded,
+        };
+        let rows = rows.range::<[u8], _>((start, Bound::Unbounded));
+        rows.map(|(key, versions)| ((*table, key.as_slice()), versions.as_slice()))
+    })
 }
 
 /// Drops the `versions` of a row that aren't needed, by the position of each and that of the one

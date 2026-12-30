@@ -303,7 +303,7 @@ impl Committer {
                 return Fate::Left;
             }
             match answered(backend.get_uncached(key), 0).await {
-                Ok((stored, Some(_))) => return self.recognize(proposal, &stored),
+                Ok((stored, Some(_))) => return self.recognize(proposal, &stored).await,
                 Ok((_, None)) => {
                     if let Some(error) = refusal {
                         return Fate::InDoubt(error);
@@ -322,7 +322,7 @@ impl Committer {
     }
 
     /// What it means for `proposal` that its position has what is `stored`.
-    fn recognize(&self, proposal: &Proposal, stored: &[u8]) -> Fate {
+    async fn recognize(&self, proposal: &Proposal, stored: &[u8]) -> Fate {
         let Proposal { key, name, sealed, .. } = proposal;
         if stored == sealed.as_slice() {
             return Fate::Won;
@@ -341,7 +341,7 @@ impl Committer {
             Err(error) => return Fate::InDoubt(error),
         };
         // Also its own record, since the next one has the digest of what is stored.
-        let applied = self.log.apply(key, &opened, name.lsn(), stored);
+        let applied = self.log.apply(key, &opened, name.lsn(), stored).await;
         match (opened.id() == name.id(), applied) {
             (true, Ok(())) => Fate::Altered,
             (true, Err(error)) => Fate::InDoubt(error),
@@ -723,13 +723,16 @@ impl Turn {
         let Group { mut sent, beaten } = group;
 
         if let Fate::Won = fate {
+            // With the record still in doubt: if the runtime is shut down meanwhile, the next one finds it stored.
+            let losing = log.state.losing(&proposal.key, &proposal.record).await;
             let Some(Proposal {
                 key, sealed, record, ..
             }) = self.in_doubt.take()
             else {
                 return;
             };
-            if let Err(error) = log.state.apply(&key, record, Digest::of(&sealed)) {
+            let applied = losing.and_then(|losing| log.state.apply(&key, record, Digest::of(&sealed), &losing));
+            if let Err(error) = applied {
                 // It is stored, so no error may say that it isn't.
                 queue.give_back(beaten);
                 return leave_unknown(sent, name, error);

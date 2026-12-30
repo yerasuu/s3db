@@ -20,7 +20,7 @@ pub(super) struct Log {
     pub(super) cipher: Arc<Cipher>,
     pub(super) root: Root,
     pub(super) database: Id,
-    pub(super) state: Shared,
+    pub(super) state: Arc<Shared>,
     pub(super) past: Past,
     pub(super) blocks: Blocks,
 }
@@ -142,12 +142,13 @@ impl Log {
             return Ok(Next::Remnant);
         }
         let opened = Opened::new(&key, &stored, &self.cipher)?;
-        self.apply(&key, &opened, lsn, &stored)?;
+        self.apply(&key, &opened, lsn, &stored).await?;
         Ok(Next::Record)
     }
 
-    pub(super) fn apply(&self, key: &str, opened: &Opened<'_>, lsn: u64, stored: &[u8]) -> Result<()> {
+    pub(super) async fn apply(&self, key: &str, opened: &Opened<'_>, lsn: u64, stored: &[u8]) -> Result<()> {
         let record = opened.record(self.database, lsn)?;
-        self.state.apply(key, record, Digest::of(stored))
+        let losing = self.state.losing(key, &record).await?;
+        self.state.apply(key, record, Digest::of(stored), &losing)
     }
 }

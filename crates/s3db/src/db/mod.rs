@@ -277,7 +277,7 @@ impl Database {
             cipher,
             root,
             database: format.database,
-            state: Shared::new(format.key_window, format.retention),
+            state: Arc::new(Shared::new(format.key_window, format.retention)),
             past: Past::default(),
             blocks: Blocks::default(),
         });

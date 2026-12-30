@@ -8,6 +8,7 @@ use super::lookup::Failure;
 use super::merge::Merge;
 use super::queue::Size;
 use super::record::Sst;
+use super::rows::drop_apart;
 use super::snapshot::Snapshot;
 use super::sst::Row;
 use super::state::View;
@@ -92,7 +93,10 @@ impl Log {
                 taken <= MAX_SST_BYTES
             });
             rest = rows.split_off(fit.count().max(1));
-            add.push(self.store(&Arc::new(rows), uploads).await.map_err(Failure::Other)?);
+            let rows = Arc::new(rows);
+            let stored = self.store(&rows, uploads).await;
+            drop_apart(rows);
+            add.push(stored.map_err(Failure::Other)?);
         }
         add.sort_by(|a, b| (a.level, &a.name).cmp(&(b.level, &b.name)));
         Ok(add)

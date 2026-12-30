@@ -3,11 +3,11 @@
 //! have different databases.
 
 use super::Version;
-use super::bin::{Bin, Digest, Id};
+use super::bin::{Digest, Id};
 use super::checkpoint::{Checkpoint, Kept, Retired, Table};
 use super::lookup::{Objects, Ssts};
 use super::record::{At, Data, Edit, IdempotencyKey, Place, Record, Sst, SstName, VERSION, at};
-use super::rows::{Rows, Stored};
+use super::rows::{AT_ONCE, Rows, Stored, Sweep};
 use super::sst::{Live, Row};
 use crate::error::{ErrorKind, check, fail};
 use anyhow::Result;
@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
+use tokio::runtime::Handle;
 
 /// How long whoever goes over all the rows lets others go first each time, at most. Waking up takes
 /// far less, unless the machine is so busy that there is no point in waiting for them.
@@ -85,6 +86,9 @@ pub(super) enum Current {
     /// The objects that may have it have to be read, for a version after this one.
     Unread(Option<Version>),
 }
+
+/// The edits of a record that move rows out of the log and to no SST, by their number.
+pub(super) struct Losing(Vec<usize>);
 
 /// The tables by name. Their identifiers go from 1 up without gaps, since none can be
 /// deleted.
@@ -231,30 +235,38 @@ impl Shared {
         }
     }
 
-    /// Applies the record at `key`, whose stored bytes have this `digest`. One that is applied
-    /// already is fine: several calls follow the log at once, and all of them read the same.
-    ///
-    /// # Errors
-    ///
-    /// Nothing is applied.
-    pub(super) fn apply(&self, key: &str, record: Record, digest: Digest) -> Result<()> {
-        // Before the state is locked for the others, as it may go over millions of rows. It still
-        // holds then: only the next record changes the answer, and that is this one.
+    /// What [`Self::apply`] has to know of the `record` at `key`. It may go over millions of rows, so it
+    /// lets others at the state, and at the thread, every so often. It changes nothing, so it can be
+    /// dropped halfway.
+    pub(super) async fn losing(&self, key: &str, record: &Record) -> Result<Losing> {
         let mut losing = Vec::new();
         for (number, edit) in record.edits.iter().enumerate() {
             if let Edit::Tables { from, to, add, .. } = edit
-                && self.would_lose(key, &record, (*from, *to), add)?
+                && self.would_lose(key, record, (*from, *to), add).await?
             {
                 losing.push(number);
             }
         }
+        Ok(Losing(losing))
+    }
+
+    /// Applies the record at `key`, whose stored bytes have this `digest`. One that is applied
+    /// already is fine: several calls follow the log at once, and all of them read the same.
+    ///
+    /// `losing` is what [`Self::losing`] said of it. It still holds: only the next record changes the
+    /// answer, and that is this one.
+    ///
+    /// # Errors
+    ///
+    /// Nothing is applied.
+    pub(super) fn apply(self: &Arc<Self>, key: &str, record: Record, digest: Digest, losing: &Losing) -> Result<()> {
         let is_flushed = {
             let mut state = self.write();
             if record.lsn <= state.applied {
                 return Ok(());
             }
             let flushed = state.rows.flushed();
-            state.apply(key, record, digest, &losing)?;
+            state.apply(key, record, digest, &losing.0)?;
             state.rows.flushed() > flushed
         };
         if is_flushed {
@@ -263,37 +275,59 @@ impl Shared {
         Ok(())
     }
 
-    /// [`Rows::would_lose`], if `record` is the next one, letting others at the state every so often.
-    fn would_lose(&self, key: &str, record: &Record, moved: (u64, u64), add: &[Sst]) -> Result<bool> {
+    /// [`Rows::would_lose`], if `record` is the next one.
+    async fn would_lose(&self, key: &str, record: &Record, moved: (u64, u64), add: &[Sst]) -> Result<bool> {
         let mut after = None;
-        loop {
+        let mut look = || {
             let state = self.read();
             if record.lsn <= state.applied {
                 // Another call has applied it meanwhile.
-                return Ok(false);
+                return Ok(Some(false));
             }
             state.check_next(key, record)?;
             let is_replaced = |row: At<'_>, version| replaces(&state.data, row, version);
-            if let Some(answer) = state.rows.would_lose(&mut after, moved, add, is_replaced) {
+            anyhow::Ok(state.rows.would_lose(&mut after, moved, add, is_replaced))
+        };
+        loop {
+            if let Some(answer) = look()? {
                 return Ok(answer);
             }
-            drop(state);
             self.give_way();
+            tokio::task::yield_now().await;
         }
     }
 
     /// Frees the rows that nobody needs in memory any more, letting others at the state every so
     /// often. What is written meanwhile needs no sweeping, and neither does what a snapshot that is
     /// released meanwhile had: that is up to whoever releases it.
-    fn sweep(&self) {
-        let mut start = (0, Bin(Vec::new()));
-        loop {
-            let swept = self.write().rows.sweep(start);
-            // Not dropped until the state is unlocked.
-            let Some((_rows, next)) = swept else { return };
-            start = next;
-            self.give_way();
+    ///
+    /// Nobody waits for the end of it. Whoever dropped a snapshot can't, and one who left halfway would
+    /// leave the rows there. If the runtime is shut down before it starts, the next flush frees them.
+    fn sweep(self: &Arc<Self>) {
+        // Most of the time there are few, which isn't worth another thread.
+        let Some(mut next) = self.sweep_some(Sweep::new()) else {
+            return;
+        };
+        let state = Arc::clone(self);
+        let rest = move || {
+            while let Some(start) = state.sweep_some(next) {
+                next = start;
+            }
+        };
+        match Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(rest)),
+            // A snapshot may be dropped anywhere.
+            Err(_) => rest(),
         }
+    }
+
+    /// Where to go on, or `None` at the end.
+    fn sweep_some(&self, start: Sweep) -> Option<Sweep> {
+        let swept = self.write().rows.sweep(start);
+        // The rows aren't dropped until the state is unlocked.
+        let (_rows, next) = swept?;
+        self.give_way();
+        Some(next)
     }
 
     /// The version of the row after the last position known. `flushed` is what the objects said of
@@ -346,7 +380,7 @@ impl Shared {
         }
     }
 
-    pub(super) fn release(&self, view: &View) {
+    pub(super) fn release(self: &Arc<Self>, view: &View) {
         let is_to_sweep = self.write().rows.release(view.lsn);
         if is_to_sweep {
             self.sweep();
@@ -388,18 +422,20 @@ impl Shared {
 
     /// Goes on to a later state. One that isn't is fine: others may have followed the log since it
     /// was asked for, and a handle never goes back.
-    pub(super) fn jump(&self, later: State) {
+    pub(super) fn jump(self: &Arc<Self>, mut later: State) {
         let mut state = self.write();
         // Nor to one with rows that are here already.
         if later.rows.flushed() < state.applied || later.applied <= state.applied {
             return;
         }
         let mut rows = std::mem::take(&mut state.rows);
-        rows.go_on_to(later.rows);
+        rows.go_on_to(state.applied, std::mem::take(&mut later.rows));
         // What was stored and not named is forgotten with the rest: it may have been announced for
         // deletion in a record that nobody can read any more.
-        *state = State { rows, ..later };
+        later.rows = rows;
+        let before = std::mem::replace(&mut *state, later);
         drop(state);
+        drop(before);
         self.sweep();
     }
 
@@ -487,8 +523,10 @@ impl State {
     }
 
     /// Adds the rows of a record that the state counts already, but for them. Those that it has in an
-    /// object of its own aren't read.
-    pub(super) fn restore_rows(&mut self, key: &str, record: Record) -> Result<()> {
+    /// object of its own aren't read. It lets others at the thread every so often, so the state isn't to be
+    /// seen by anybody until all of it is done.
+    pub(super) async fn restore_rows(&mut self, key: &str, record: Record) -> Result<()> {
+        let mut written = 0_usize;
         for (index, txn) in (0..).zip(record.txns) {
             let version = Version { lsn: record.lsn, index };
             if let Some(named) = txn.data {
@@ -503,6 +541,10 @@ impl State {
                 );
                 let value = write.value.map(|value| value.0);
                 self.rows.write(write.table, write.key.0, Stored { version, value });
+                written += 1;
+                if written.is_multiple_of(AT_ONCE) {
+                    tokio::task::yield_now().await;
+                }
             }
         }
         Ok(())

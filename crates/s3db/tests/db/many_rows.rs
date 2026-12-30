@@ -16,12 +16,12 @@ use std::time::{Duration, Instant};
 /// Several times what is gone over at once.
 const ROWS: usize = 5000;
 
-fn name(row: usize) -> String {
+pub fn name(row: usize) -> String {
     format!("{row:08}")
 }
 
 /// Commits `rows` of the table `t`, in batches that go in the log.
-async fn fill(database: &Database, rows: std::ops::Range<usize>, value: &str) {
+pub async fn fill(database: &Database, rows: std::ops::Range<usize>, value: &str) {
     let batches = rows.clone().step_by(1000).map(|first| {
         let mut batch = Batch::new();
         for row in first..rows.end.min(first + 1000) {

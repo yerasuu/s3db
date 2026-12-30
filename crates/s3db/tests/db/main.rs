@@ -27,6 +27,7 @@ mod outcomes;
 mod read;
 mod rotation;
 mod sst;
+mod stalls;
 mod store;
 mod trim;
 mod trim_faults;

@@ -1,0 +1,231 @@
+//! For how long a handle keeps the thread of its runtime from everything else, with many rows in memory.
+
+use crate::commit::{WAIT, one, read, with_table};
+use crate::flush::has;
+use crate::many_rows::{fill, name};
+use crate::open::open;
+use crate::trim::trimmed;
+use s3db::Backend;
+use s3db::db::{Batch, Database, Snapshot};
+use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
+use std::time::{Duration, Instant};
+
+/// How long some work took, and the longest that another task of the same thread waited for its turn.
+#[derive(Debug)]
+struct Stall {
+    took: Duration,
+    longest: Duration,
+}
+
+async fn stall_of<T>(work: impl Future<Output = T>) -> (T, Stall) {
+    let is_over = Arc::new(AtomicBool::new(false));
+    let ticker = tokio::spawn({
+        let is_over = Arc::clone(&is_over);
+        async move {
+            let (mut last, mut longest) = (Instant::now(), Duration::ZERO);
+            while !is_over.load(Ordering::Relaxed) {
+                tokio::task::yield_now().await;
+                longest = longest.max(last.elapsed());
+                last = Instant::now();
+            }
+            longest
+        }
+    });
+    tokio::task::yield_now().await;
+    let start = Instant::now();
+    let done = work.await;
+    let took = start.elapsed();
+    is_over.store(true, Ordering::Relaxed);
+    let longest = ticker.await.unwrap();
+    (done, Stall { took, longest })
+}
+
+/// Makes `behind` go on from a checkpoint: the next record that it would read is trimmed.
+async fn leave_behind(backend: &Arc<dyn Backend>, database: &Database, behind: &Database) {
+    database.checkpoint().await.unwrap();
+    database.trim().await.unwrap();
+    assert!(trimmed(backend.as_ref()).await > behind.snapshot().lsn());
+}
+
+/// The stalls of everything that goes over all the rows, with `rows` of them in memory, each with the
+/// longest time that is fine.
+async fn stalls(rows: usize) -> [(&'static str, Stall, Duration); 4] {
+    let (_dir, backend, database) = with_table().await;
+    fill(&database, 0..rows, "old").await;
+    let follower = open(Arc::clone(&backend)).await.unwrap();
+    let behind = open(Arc::clone(&backend)).await.unwrap();
+    let held = behind.snapshot();
+    database.commit(one("t", "later", "x"), WAIT).await.unwrap();
+
+    let (flushed, flush) = stall_of(database.flush(WAIT)).await;
+    assert!(flushed.unwrap());
+    let (latest, follow) = stall_of(follower.latest()).await;
+    drop(latest.unwrap());
+
+    fill(&database, 0..rows, "new").await;
+    leave_behind(&backend, &database, &behind).await;
+    let (latest, jump) = stall_of(behind.latest()).await;
+    let latest = latest.unwrap();
+    for row in (0..rows).step_by(rows / 100) {
+        assert_eq!(read(&held, "t", &name(row)).await.unwrap(), "old");
+        assert_eq!(read(&latest, "t", &name(row)).await.unwrap(), "new");
+    }
+    let ((), release) = stall_of(async { drop(held) }).await;
+
+    let limits = [flush.took / 8, follow.took / 4, jump.took / 8, jump.took / 40];
+    [
+        ("flush", flush, limits[0]),
+        ("follow a flush", follow, limits[1]),
+        ("jump to a checkpoint", jump, limits[2]),
+        // It returns at once, so its own time says nothing.
+        ("drop a snapshot", release, limits[3]),
+    ]
+}
+
+/// Other tasks may have no other thread to run in.
+#[tokio::test]
+async fn the_thread_is_not_kept_while_many_rows_are_gone_over() {
+    let mut least = [f64::INFINITY; 4];
+    for round in 0..3 {
+        for (least, (what, stall, limit)) in least.iter_mut().zip(stalls(100_000).await) {
+            println!("{round}, {what}: {stall:?}, up to {limit:?}");
+            *least = least.min(stall.longest.as_secs_f64() / limit.as_secs_f64());
+        }
+    }
+    // The least of all rounds, as in some of them the machine may be busy with something else.
+    assert!(
+        least.iter().all(|share| *share < 1.0),
+        "the thread was kept for {least:?} of the limits"
+    );
+}
+
+/// What a snapshot has of the rows that [`write_round`] writes, after that `round`.
+async fn is_of_round(snapshot: &Snapshot, round: usize) {
+    for row in (0..ROWS).step_by(61).chain([1023, 1024, ROWS - 1]) {
+        let last = (0..=round).rev().find(|round| row % (round + 1) == 0).unwrap_or(0);
+        let value = (row % 7 != last % 7 || last == 0).then(|| last.to_string());
+        assert_eq!(read(snapshot, "t", &name(row)).await, value, "row {row}, round {round}");
+    }
+}
+
+/// All the rows in round 0, and fewer in each one after it. Some are deleted.
+async fn write_round(database: &Database, round: usize) {
+    let rows: Vec<_> = (0..ROWS).step_by(round + 1).collect();
+    for some in rows.chunks(1000) {
+        let mut batch = Batch::new();
+        for row in some {
+            if row % 7 != round % 7 || round == 0 {
+                batch.put("t", name(*row), round.to_string());
+            } else {
+                batch.delete("t", name(*row));
+            }
+        }
+        database.commit(batch, WAIT).await.unwrap();
+    }
+}
+
+/// Several times what is gone over at once.
+const ROWS: usize = 5000;
+
+/// A handle that goes from one checkpoint to the next has rows of several stretches of the log.
+#[tokio::test]
+async fn snapshots_from_before_several_jumps_keep_their_rows() {
+    for oldest_first in [true, false] {
+        let (_dir, backend, database) = with_table().await;
+        write_round(&database, 0).await;
+        let behind = open(Arc::clone(&backend)).await.unwrap();
+        let mut held = vec![(behind.snapshot(), 0)];
+        for round in 1..=5 {
+            // Some of its rows are flushed, and the others are only in the log.
+            write_round(&database, round).await;
+            database.flush(WAIT).await.unwrap();
+            write_round(&database, round).await;
+            leave_behind(&backend, &database, &behind).await;
+            held.push((behind.latest().await.unwrap(), round));
+            for (snapshot, round) in &held {
+                is_of_round(snapshot, *round).await;
+            }
+        }
+        while !held.is_empty() {
+            held.remove(if oldest_first { 0 } else { held.len() - 1 });
+            for (snapshot, round) in &held {
+                is_of_round(snapshot, *round).await;
+            }
+        }
+        is_of_round(&behind.snapshot(), 5).await;
+        // From the one that jumped, which would lose what it doesn't have.
+        assert!(behind.flush(WAIT).await.unwrap());
+        is_of_round(&behind.snapshot(), 5).await;
+        is_of_round(&open(backend).await.unwrap().snapshot(), 5).await;
+    }
+}
+
+/// Polls `work` so many times at most, and drops it.
+async fn leave_after<T>(polls: usize, work: impl Future<Output = T>) -> Option<T> {
+    let mut work = pin!(work);
+    let mut left = polls;
+    std::future::poll_fn(|context| {
+        if left == 0 {
+            return Poll::Ready(None);
+        }
+        left -= 1;
+        work.as_mut().poll(context).map(Some)
+    })
+    .await
+}
+
+/// Nothing is seen half done, and what is left is done by the next call.
+#[tokio::test]
+async fn following_can_be_dropped_at_any_step() {
+    let (_dir, backend, database) = with_table().await;
+    write_round(&database, 0).await;
+    let handles = [
+        open(Arc::clone(&backend)).await.unwrap(),
+        open(Arc::clone(&backend)).await.unwrap(),
+    ];
+    let [follower, behind] = &handles;
+    let held = [follower.snapshot(), behind.snapshot()];
+
+    database.commit(one("t", "later", "x"), WAIT).await.unwrap();
+    for (handle, round) in [(follower, 0), (behind, 1)] {
+        if round == 0 {
+            assert!(database.flush(WAIT).await.unwrap());
+        } else {
+            write_round(&database, round).await;
+            leave_behind(&backend, &database, handle).await;
+        }
+        let before = handle.snapshot().lsn();
+        let mut dropped = 0;
+        for polls in 1.. {
+            let left = leave_after(polls, handle.latest()).await.is_none();
+            let now = handle.snapshot();
+            let is_changed = now.lsn() > before;
+            is_of_round(&now, if is_changed { round } else { 0 }).await;
+            if !left {
+                assert!(is_changed);
+                break;
+            }
+            dropped += 1;
+        }
+        // One for each step at least.
+        assert!(dropped > ROWS / 1024, "dropped {dropped} times");
+    }
+    for snapshot in &held {
+        is_of_round(snapshot, 0).await;
+    }
+    drop(held);
+    is_of_round(&behind.latest().await.unwrap(), 1).await;
+    has(&database, &backend, &[(&name(1), Some("0")), (&name(2), Some("1"))]).await;
+}
+
+/// Run it alone, with `--release --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "a measurement, not a test"]
+async fn how_long_the_thread_is_kept_with_many_rows() {
+    for (what, stall, _) in stalls(1_000_000).await {
+        println!("{what}: {stall:?}");
+    }
+}
