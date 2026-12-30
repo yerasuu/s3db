@@ -36,7 +36,7 @@ fn has_etag(etag: Option<&str>) -> bool {
 impl S3Backend {
     /// The etag of the marker at `key`, if that is what is there.
     pub(super) async fn marker_at(&self, key: &str) -> Result<Option<String>> {
-        let req = self.client.head_object().bucket(&self.bucket).key(key).customize();
+        let req = self.client().head_object().bucket(&self.bucket).key(key).customize();
         let head = match Self::leave_retries_above(req).send().await {
             Ok(head) => head,
             Err(err) if is_not_found(&err) => return Ok(None),

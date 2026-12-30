@@ -8,8 +8,8 @@
 //! probe also has several writers meet at one key, for each of the two headers.
 
 use super::{
-    CONNECT_TIMEOUT, DELETE_PROBE_PREFIX, S3Backend, WRONG_ETAG, is_not_found, is_precondition_failed, raw_status,
-    status_is_permanent, tag_if,
+    CONNECT_TIMEOUT, DELETE_PROBE_PREFIX, PROBE_WAIT, S3Backend, WRONG_ETAG, is_not_found, is_precondition_failed,
+    raw_status, status_is_permanent, tag_if,
 };
 use crate::backend::{is_permanent, permanent};
 use anyhow::{Context, Result};
@@ -120,13 +120,14 @@ impl S3Backend {
     pub(super) async fn ensure_conditional_put(&self) -> Result<()> {
         let state = &self.conditional_put;
         if state.verdict.get().is_none() {
-            // Whoever comes during a probe waits for that one only. If it fails they ask
+            // Whoever comes during a probe waits for that one only, and not for long. If it fails they ask
             // side by side: one after another, their timeouts would add up while the
             // endpoint is down.
             let _first = match state.probing.try_lock() {
                 Ok(first) => Some(first),
                 Err(_) => {
-                    drop(state.probing.lock().await);
+                    // Not for longer: nobody may be driving the runtime of that one.
+                    drop(tokio::time::timeout(PROBE_WAIT, state.probing.lock()).await);
                     None
                 }
             };
@@ -226,7 +227,7 @@ impl S3Backend {
     /// and delete access to these keys is asked for.
     pub(super) async fn connect_writers(&self, key: &str) -> Option<String> {
         let looks = (0..WRITERS).map(|_| {
-            let head = self.client.head_object().bucket(&self.bucket).key(key).customize();
+            let head = self.client().head_object().bucket(&self.bucket).key(key).customize();
             head.config_override(Self::conditional_call(0)).send()
         });
         let found = join_all(looks).await;
@@ -337,7 +338,7 @@ impl S3Backend {
     /// One attempt to write `key` if its etag is `expected`, or if it is absent.
     async fn send(&self, key: &str, body: Vec<u8>, expected: Option<&str>) -> Result<Reply> {
         let len = body.len() as u64;
-        let put = self.client.put_object().bucket(&self.bucket).key(key);
+        let put = self.client().put_object().bucket(&self.bucket).key(key);
         let put = match expected {
             None => put.if_none_match("*"),
             Some(etag) => put.if_match(etag),
@@ -375,7 +376,7 @@ impl S3Backend {
             .operation_attempt_timeout(REMOVAL_TIMEOUT)
             .operation_timeout(REMOVAL_TIMEOUT)
             .build();
-        let delete = self.client.delete_object().bucket(&self.bucket).key(key).customize();
+        let delete = self.client().delete_object().bucket(&self.bucket).key(key).customize();
         let limited = delete.config_override(aws_sdk_s3::Config::builder().timeout_config(limits));
         if let Err(err) = limited.send().await
             && !is_not_found(&err)

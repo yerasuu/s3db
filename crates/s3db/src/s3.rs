@@ -124,6 +124,7 @@
 //! refuses too. [`Backend::put_cas`] doesn't look: don't write such keys with it.
 
 mod attempts;
+mod clients;
 mod conditional_delete;
 mod conditional_put;
 mod expected_etag;
@@ -175,6 +176,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// that stays up but never answers would otherwise hold its caller, and the
 /// throttle permit it runs under, forever.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a request waits for another one that is finding out what the endpoint does, before finding out
+/// for itself.
+const PROBE_WAIT: Duration = Duration::from_secs(5);
 /// Slowest upload that isn't taken for a hung one: the request body is sent
 /// within the same attempt, so its time has to be allowed for on top of
 /// [`RESPONSE_TIMEOUT`]. Low on purpose, since several uploads may be sharing
@@ -207,7 +211,7 @@ const DELETE_PROBE_PREFIX: &str = ".conf/s3-delete-probe";
 const WRONG_ETAG: &str = "\"00000000000000000000000000000000\"";
 
 pub struct S3Backend {
-    client: Client,
+    clients: clients::Clients,
     bucket: String,
     /// See [`S3Backend::spool_owner`].
     spool_owner: String,
@@ -222,7 +226,7 @@ pub struct S3Backend {
 /// backend's requests apart.
 impl std::fmt::Debug for S3Backend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let config = self.client.config();
+        let config = self.clients.config();
         f.debug_struct("S3Backend")
             .field("bucket", &self.bucket)
             .field("request_checksum_calculation", &config.request_checksum_calculation())
@@ -235,6 +239,10 @@ impl std::fmt::Debug for S3Backend {
 }
 
 impl S3Backend {
+    fn client(&self) -> Client {
+        self.clients.here()
+    }
+
     pub fn new(cfg: &S3Params) -> Result<Self> {
         let region = cfg.region.clone().unwrap_or_else(|| DEFAULT_REGION.to_string());
         Self::from_parts(
@@ -296,7 +304,7 @@ impl S3Backend {
     /// in, the body still to be read.
     #[cfg(feature = "streaming")]
     async fn start_download(&self, key: &str) -> Result<GetObjectOutput> {
-        match self.client.get_object().bucket(&self.bucket).key(key).send().await {
+        match self.client().get_object().bucket(&self.bucket).key(key).send().await {
             Ok(object) if marker::has_size(object.content_length()) && self.marker_at(key).await?.is_some() => {
                 crate::error::fail!(NotFound, "{key} doesn't exist in S3")
             }
@@ -311,7 +319,7 @@ impl S3Backend {
     /// on a missing key or an offset past the end. A `GET` and not a `HEAD`,
     /// whose 404 can't tell a missing key from a missing bucket.
     async fn empty_range(&self, key: &str, offset: u64) -> Result<Vec<u8>> {
-        let req = self.client.get_object().bucket(&self.bucket).key(key).customize();
+        let req = self.client().get_object().bucket(&self.bucket).key(key).customize();
         let object = match Self::leave_retries_above(req).send().await {
             Ok(object) => object,
             Err(err) if is_not_found(&err) => return Err(no_such_object(key)),
@@ -411,7 +419,7 @@ impl S3Backend {
         }
 
         Ok(S3Backend {
-            client: Client::from_conf(builder.build()),
+            clients: clients::Clients::new(builder.build()),
             bucket: bucket.to_string(),
             spool_owner: spool_owner(endpoint_url, bucket),
             conditional_put: conditional_put::ConditionalPut::default(),
@@ -422,7 +430,7 @@ impl S3Backend {
 
     /// What is stored at `key`, a [`marker`] included.
     async fn read(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
-        let req = self.client.get_object().bucket(&self.bucket).key(key).customize();
+        let req = self.client().get_object().bucket(&self.bucket).key(key).customize();
         match Self::leave_retries_above(req).send().await {
             Ok(out) => {
                 // Returned as `None` it would read as "no such key", and a
@@ -462,7 +470,7 @@ impl S3Backend {
     async fn put_if(&self, key: &str, body: Bytes, expected_etag: Option<&str>) -> Result<Cas> {
         let body_len = body.len() as u64;
         let req = self
-            .client
+            .client()
             .put_object()
             .bucket(&self.bucket)
             .key(key)
@@ -515,7 +523,7 @@ impl S3Backend {
             .context("building the delete request")?;
         let attempts = attempts::Attempts::default();
         let req = self
-            .client
+            .client()
             .delete_objects()
             .bucket(&self.bucket)
             .delete(delete)
@@ -631,7 +639,7 @@ impl Backend for S3Backend {
             })?;
         let range = format!("bytes={offset}-{end}");
         let req = self
-            .client
+            .client()
             .get_object()
             .bucket(&self.bucket)
             .key(key)
@@ -721,7 +729,7 @@ impl Backend for S3Backend {
     }
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
-        let req = self.client.delete_object().bucket(&self.bucket).key(key).customize();
+        let req = self.client().delete_object().bucket(&self.bucket).key(key).customize();
         match Self::leave_retries_above(req).send().await {
             Ok(_) => Ok(DeleteOutcome {
                 attempted: 1,
@@ -775,7 +783,7 @@ impl Backend for S3Backend {
             )));
         }
         let req = self
-            .client
+            .client()
             .delete_object()
             .bucket(&self.bucket)
             .key(key)
@@ -867,7 +875,7 @@ impl Backend for S3Backend {
         let mut continuation = None;
         loop {
             let req = self
-                .client
+                .client()
                 .list_objects_v2()
                 .bucket(&self.bucket)
                 .prefix(prefix)
@@ -921,7 +929,7 @@ impl Backend for S3Backend {
         let mut continuation = None;
         loop {
             let req = self
-                .client
+                .client()
                 .list_objects_v2()
                 .bucket(&self.bucket)
                 .prefix(prefix)
@@ -958,7 +966,7 @@ impl Backend for S3Backend {
                 .with_context(|| format!("opening {} for upload", source.display()))?;
             let watch = upload::Watch::new(expected_len);
             let request = self
-                .client
+                .client()
                 .put_object()
                 .bucket(&self.bucket)
                 .key(key)
@@ -1002,7 +1010,7 @@ impl Backend for S3Backend {
         // catches that before the caller treats the push as done, instead
         // of a future read silently decrypting a truncated object.
         let head = self
-            .client
+            .client()
             .head_object()
             .bucket(&self.bucket)
             .key(key)

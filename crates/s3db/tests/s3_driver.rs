@@ -500,3 +500,63 @@ async fn advance(by: Duration) {
     tokio::time::advance(by).await;
     tokio::time::resume();
 }
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// A runtime that nobody drives any more keeps its connections open and sends nothing over them: whoever took
+/// one of those would wait for as long as a request may take.
+#[test]
+fn a_runtime_that_nobody_drives_does_not_hold_up_the_requests_of_others() {
+    let (server, idle, other) = (
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap(),
+        runtime(),
+        runtime(),
+    );
+    let (stub, s3) = server.block_on(Stub::start(Behaviour::NoEtag, None));
+    for round in 0..3 {
+        for turn in [&idle, &other] {
+            let call = async { tokio::time::timeout(Duration::from_secs(10), s3.list_page("", None, 1)).await };
+            turn.block_on(call)
+                .unwrap_or_else(|_| panic!("no answer in round {round}"))
+                .unwrap_err();
+        }
+    }
+    assert!(stub.count("GET") >= 6);
+}
+
+/// Nor does one that was finding out what the endpoint does when it stopped.
+#[test]
+fn a_probe_that_stopped_halfway_does_not_hold_up_the_writes_of_others() {
+    let (server, idle, other) = (
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap(),
+        runtime(),
+        runtime(),
+    );
+    let (_stub, s3) = server.block_on(Stub::start(Behaviour::NoEtag, None));
+    let mut write = s3.put_cas("k", b"idle".to_vec(), None);
+    let mut delete = s3.delete_cas("k", ETAG);
+    idle.block_on(async {
+        assert!(futures::poll!(write.as_mut()).is_pending());
+        assert!(futures::poll!(delete.as_mut()).is_pending());
+    });
+    other.block_on(async {
+        let limit = Duration::from_secs(30);
+        let written = tokio::time::timeout(limit, s3.put_cas("k", b"other".to_vec(), None)).await;
+        assert_eq!(written.expect("the write never ended").unwrap(), Cas::Ok);
+        let deleted = tokio::time::timeout(limit, s3.delete_cas("k", ETAG)).await;
+        assert_eq!(deleted.expect("the delete never ended").unwrap(), Cas::Ok);
+    });
+}

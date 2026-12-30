@@ -13,6 +13,13 @@
   `400 XMinioParentIsObject` for `par/kid` while `par` is stored. `put_stream` now fails with `ErrorKind::Refused`, and
   `Blob::put` no longer leaves the parts of a blob whose manifest was turned down this way.
 
+### Several runtimes
+
+- **An S3 or R2 backend used from several tokio runtimes no longer waits on the connections of one that nobody drives.**
+  They looked open, so a request from another runtime was sent over one of them and ended a minute later without an
+  answer, once for each. Each runtime now has connections of its own, for the last 16 that used the backend. Nor does a
+  write or a conditional delete wait more than 5 seconds for another one that is finding out what the endpoint does.
+
 ### Key rotation
 
 - **What the checks of a store leave behind no longer keeps a rotation from ending.** The small unencrypted objects under

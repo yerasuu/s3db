@@ -9,7 +9,9 @@
 //! wrong whatever the order. It is then used as one without conditional deletes.
 
 use super::conditional_put::{PAUSE, WRITERS};
-use super::{DELETE_PROBE_PREFIX, S3Backend, WRONG_ETAG, is_not_found, raw_status, status_is_permanent, tag_if};
+use super::{
+    DELETE_PROBE_PREFIX, PROBE_WAIT, S3Backend, WRONG_ETAG, is_not_found, raw_status, status_is_permanent, tag_if,
+};
 use crate::backend::is_permanent;
 use anyhow::{Context, Result};
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
@@ -97,12 +99,13 @@ impl S3Backend {
         if let Some(&known) = state.verdict.get() {
             return Ok(known);
         }
-        // Whoever comes during a probe waits for that one only. If it fails they ask side by
+        // Whoever comes during a probe waits for that one only, and not for long. If it fails they ask side by
         // side: one after another, their timeouts would add up while the endpoint is down.
         let _first = match state.probing.try_lock() {
             Ok(first) => Some(first),
             Err(_) => {
-                drop(state.probing.lock().await);
+                // Not for longer: nobody may be driving the runtime of that one.
+                drop(tokio::time::timeout(PROBE_WAIT, state.probing.lock()).await);
                 None
             }
         };
@@ -190,7 +193,7 @@ impl S3Backend {
         let mut id = [0u8; 16];
         getrandom::fill(&mut id).context("generating a probe id")?;
         let key = format!("{DELETE_PROBE_PREFIX}/{:032x}", u128::from_be_bytes(id));
-        let put = self.client.put_object().bucket(&self.bucket).key(&key);
+        let put = self.client().put_object().bucket(&self.bucket).key(&key);
         let created = put.body(ByteStream::from_static(BODY)).send().await;
         let created = created.or_else(|err| {
             let permanent = status_is_permanent(&err);
@@ -209,7 +212,7 @@ impl S3Backend {
     /// calls proper, the SDK may retry this: only a lost race against itself makes that unsafe,
     /// and here no attempt is meant to delete anything.
     async fn refuses_wrong_etag(&self, key: &str) -> Result<bool> {
-        let delete = self.client.delete_object().bucket(&self.bucket).key(key);
+        let delete = self.client().delete_object().bucket(&self.bucket).key(key);
         match delete.if_match(WRONG_ETAG).send().await {
             Ok(_) => Ok(false),
             // Only the status that means the etag was compared counts as a yes.
@@ -229,14 +232,14 @@ impl S3Backend {
         let is_delete = |racer: usize| (racer + round).is_multiple_of(2);
         let requests = (0..WRITERS).map(|racer| async move {
             if is_delete(racer) {
-                let delete = self.client.delete_object().bucket(&self.bucket).key(key);
+                let delete = self.client().delete_object().bucket(&self.bucket).key(key);
                 let delete = delete.if_match(etag).customize();
                 let sent = delete.config_override(Self::conditional_call(0)).send().await;
                 return reply(key, sent);
             }
             let body = race_body(racer, round).into_bytes();
             let limits = Self::conditional_call(body.len() as u64);
-            let put = self.client.put_object().bucket(&self.bucket).key(key);
+            let put = self.client().put_object().bucket(&self.bucket).key(key);
             let put = put.if_match(etag).body(ByteStream::from(body)).customize();
             reply(key, put.config_override(limits).send().await)
         });
