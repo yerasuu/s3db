@@ -134,3 +134,21 @@ async fn a_file_that_may_hold_a_write_is_kept() {
         }
     }
 }
+
+/// It is made where it can block, which goes on whether or not anybody still waits for it.
+#[tokio::test]
+async fn a_caller_that_leaves_while_the_file_is_created_leaves_no_other_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool");
+    let backend = SpooledBackend::new(store(dir.path()), &spool);
+    {
+        let mut first = std::pin::pin!(backend.enqueue("k", b"first".to_vec(), None));
+        assert!(futures::poll!(&mut first).is_pending());
+    }
+    backend.enqueue("k", b"value".to_vec(), None).await.unwrap();
+    // The file that was asked for first would be there by now.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let queues = |path: &PathBuf| path.extension().is_some_and(|extension| extension == "redb");
+    let files = spool_files(&spool).into_iter().filter(queues).count();
+    assert_eq!(files, 1);
+}

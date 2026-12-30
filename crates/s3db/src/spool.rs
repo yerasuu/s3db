@@ -218,9 +218,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
-use tokio::sync::{Notify, OnceCell};
+use tokio::sync::Notify;
 
 mod body;
 mod file;
@@ -307,7 +307,11 @@ struct WriteSpool {
     /// this instance's file name, and recovery leaves other owners' files be.
     owner: Option<String>,
     order: Order,
-    own: OnceCell<SpoolFile>,
+    /// Set by the job that creates it, so that the file isn't lost for this instance if whoever asked
+    /// for it goes away meanwhile: the next one would make another, and leave that one to be swept.
+    own: Arc<OnceLock<SpoolFile>>,
+    /// Held by the job that creates it.
+    creating: Arc<Mutex<()>>,
     max_queued_bytes: NonZeroU64,
     /// Op ids a task of this process is acting on, the writes on their way, and the files it has adopted (see
     /// [`file_claim`]) — see [`Claim`].
@@ -363,7 +367,8 @@ impl WriteSpool {
             order: Order::new(root.clone(), owner.clone()),
             root,
             owner,
-            own: OnceCell::new(),
+            own: Arc::default(),
+            creating: Arc::default(),
             max_queued_bytes: DEFAULT_MAX_QUEUED_BYTES,
             claims: Arc::default(),
         }
@@ -420,15 +425,22 @@ impl WriteSpool {
 
     /// The file of this instance, with a name of its own if it has to be created.
     async fn own_file(&self) -> Result<&SpoolFile> {
-        self.own
-            .get_or_try_init(|| async {
-                let stem = self.owned_name(&random_op_id()?);
-                let path = self.root.join(format!("{stem}.{DB_EXTENSION}"));
-                blocking::run(move || SpoolFile::create(path))
-                    .await
-                    .context("spool open task panicked")?
+        if self.own.get().is_none() {
+            let stem = self.owned_name(&random_op_id()?);
+            let path = self.root.join(format!("{stem}.{DB_EXTENSION}"));
+            let (own, creating) = (Arc::clone(&self.own), Arc::clone(&self.creating));
+            blocking::run(move || {
+                let _turn = creating.lock().unwrap_or_else(PoisonError::into_inner);
+                if own.get().is_none() {
+                    // Nobody else sets it while the lock is held.
+                    let _ = own.set(SpoolFile::create(path)?);
+                }
+                anyhow::Ok(())
             })
             .await
+            .context("spool open task panicked")??;
+        }
+        self.own.get().context("the spool file of this instance is missing")
     }
 
     /// Queues a write, and records its order for the processes that can't look in here. All in
@@ -584,7 +596,8 @@ impl Drop for WriteSpool {
     /// short-lived process doesn't leave one empty file per run behind for
     /// the next recovery sweep to clean up.
     fn drop(&mut self) {
-        if let Some(file) = self.own.take() {
+        // With a job still creating it, nothing was queued in it, and a sweep gets it.
+        if let Some(file) = Arc::get_mut(&mut self.own).and_then(OnceLock::take) {
             file.close_and_tidy();
         }
     }
