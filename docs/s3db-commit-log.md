@@ -984,10 +984,11 @@ escrito que aclarar.
   `sst/` (paso 7 al abrir) o algún punto de control, que necesita registros suyos (paso 4). Sin unos ni otros, la base se
   abre vacía. `s3db-inspect verify` lo cuenta como un hueco, y como `FORMAT` perdido si falta también. `blob/` no se
   mira: aún no se escribe nada ahí.
-- **El último registro borrado desde fuera no se detecta.** La base parece terminar antes, y el siguiente commit ocupa
-  su sitio. Tampoco se detecta devolver el bucket entero a una copia anterior. Quien restaure una copia tiene que
-  crear una base nueva con otro `database`, o un proceso que siguiera abierto escribiría detrás de un estado que ya no
-  existe.
+- **El último registro borrado desde fuera no se detecta**, salvo que un punto de control llegue hasta él: entonces
+  abrir da `Corrupt` (paso 4) y `s3db-inspect verify` lo cuenta como un hueco. Sin él, la base parece terminar antes, y
+  el siguiente commit ocupa su sitio. Tampoco se detecta devolver el bucket entero a una copia anterior. Quien restaure
+  una copia tiene que crear una base nueva con otro `database`, o un proceso que siguiera abierto escribiría detrás de
+  un estado que ya no existe.
 - **Un objeto cambiado** no abre, con cifrado. Sin cifrado, `previous` detecta un registro cambiado si hay otro detrás.
   Una SST o un `data` cambiados se detectan también sin cifrado, por los `digest`, mientras el registro o el punto de
   control que los nombra sea de fiar.

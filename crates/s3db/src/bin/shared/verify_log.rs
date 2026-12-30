@@ -18,6 +18,8 @@ pub(crate) struct Holes<'a> {
     asked: HashSet<String>,
     /// The roots with a checkpoint or an SST whose log was looked for.
     looked: HashSet<String>,
+    /// The records reported for a checkpoint, which the listing of the log may show to be missing too.
+    told: HashSet<String>,
 }
 
 impl<'a> Holes<'a> {
@@ -27,6 +29,7 @@ impl<'a> Holes<'a> {
             log: None,
             asked: HashSet::new(),
             looked: HashSet::new(),
+            told: HashSet::new(),
         }
     }
 
@@ -76,6 +79,36 @@ impl<'a> Holes<'a> {
         )))
     }
 
+    /// The record at the position of the checkpoint `key`, if it is gone, to be reported. Opening reads
+    /// up to it (section 7.1 of `docs/s3db-commit-log.md`), and at the end of a log nothing listed
+    /// shows that it was lost.
+    pub(crate) async fn lost_tail(&mut self, backend: &dyn Backend, key: &str) -> Result<Option<String>> {
+        let Some((root, name)) = checkpoint_root(key).and_then(|root| Some((root, key.rsplit_once('/')?.1))) else {
+            return Ok(None);
+        };
+        // There is no record 0, nor a checkpoint of it.
+        let Some(lsn) = name.parse::<u64>().ok().filter(|lsn| *lsn > 0) else {
+            return Ok(None);
+        };
+        let record = forms::log_key(root, lsn);
+        let (_, etag) = backend.get_uncached(&record).await?;
+        if etag.is_some() {
+            return Ok(None);
+        }
+        // With the whole log gone, `lost_log` has said so.
+        if backend
+            .list_page(&format!("{root}/log/"), None, 1)
+            .await?
+            .entries
+            .is_empty()
+        {
+            return Ok(None);
+        }
+        let lost = format!("{record}: missing, and a checkpoint was made from it ({key}): restore it from a backup");
+        self.told.insert(record);
+        Ok(Some(lost))
+    }
+
     /// What is missing before `key`, to be reported. Nothing is ever deleted from a log, and a
     /// trimmed record leaves an object in its place, so a position without one is a lost record.
     pub(crate) async fn before(&mut self, backend: &dyn Backend, key: &str) -> Result<Option<String>> {
@@ -96,6 +129,9 @@ impl<'a> Holes<'a> {
             // has nothing now is a hole.
             let (_, etag) = backend.get_uncached(&missing_key).await?;
             if etag.is_none() {
+                if self.told.contains(&missing_key) {
+                    break;
+                }
                 return Ok(Some(format!(
                     "{missing_key}: missing, and there are records after it ({key} is the next one listed): restore it \
                      from a backup"

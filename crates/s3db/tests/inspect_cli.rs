@@ -2034,6 +2034,53 @@ async fn verify_reports_a_checkpoint_without_its_log() {
     }
 }
 
+/// Section 7.1 of the commit log spec: opening reads the records up to the position of the newest checkpoint, so the
+/// last ones of a log can be missed where there is one, with nothing listed after them.
+#[tokio::test]
+async fn verify_reports_a_log_that_ends_before_its_checkpoint() {
+    use s3db::db::{Database, NewDatabase, Options};
+    let dir = tempfile::tempdir().unwrap();
+    let wait = std::time::Duration::from_secs(60);
+    {
+        let cipher = s3db::Cipher::disabled().into();
+        let new = NewDatabase::new(100, 100);
+        let database = Database::open_or_create(redb(dir.path()), cipher, "app/main", new, Options::default())
+            .await
+            .unwrap();
+        for table in ["a", "b", "c"] {
+            database.create_table(table, wait).await.unwrap();
+        }
+        assert_eq!(database.checkpoint().await.unwrap(), 3);
+        database.create_table("d", wait).await.unwrap();
+    }
+    let prefixes = ["", "app/main/", "app/main/ckpt/"];
+    let report = |lost: &str| {
+        for prefix in prefixes {
+            let out = run(dir.path(), None, &["--unencrypted", "verify", prefix]);
+            assert!(!out.success, "{prefix}: {}", out.stdout);
+            assert_eq!(out.stdout.matches(lost).count(), 1, "{prefix}: {}", out.stdout);
+            assert!(out.stdout.contains("0 failed"), "{prefix}: {}", out.stdout);
+            assert!(out.stdout.contains("1 hole(s)"), "{prefix}: {}", out.stdout);
+        }
+    };
+    for prefix in prefixes {
+        let clean = run(dir.path(), None, &["--unencrypted", "verify", prefix]);
+        assert!(clean.success, "{prefix}: {}{}", clean.stdout, clean.stderr);
+    }
+
+    // With a record after it, the listing of the log shows the same hole: it has to be told once.
+    let lost = "FAIL app/main/log/0000000000000000/0003: missing";
+    assert_eq!(delete_all(dir.path(), "app/main/log/0000000000000000/0003").await, 1);
+    report(lost);
+
+    assert_eq!(delete_all(dir.path(), "app/main/log/0000000000000000/0004").await, 1);
+    let cipher = s3db::Cipher::disabled().into();
+    let refused = Database::open(redb(dir.path()), cipher, "app/main", Options::default()).await;
+    let refused = refused.err().map(|error| s3db::ErrorKind::of(&error));
+    assert_eq!(refused, Some(s3db::ErrorKind::Corrupt));
+    report(lost);
+}
+
 /// How many objects there were under `prefix`, none of which is left.
 async fn delete_all(root: &std::path::Path, prefix: &str) -> usize {
     let backend = redb(root);
