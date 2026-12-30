@@ -54,11 +54,11 @@ impl Abandoned {
 }
 
 /// Leaves the library no thread of its own to run what the pool doesn't get to, until this
-/// process ends: each has a download into a pipe that nobody reads.
+/// process ends: each has an upload from a pipe that nobody writes to.
 #[cfg(feature = "streaming")]
 fn take_all_rescue_threads() {
     /// More than there can be.
-    const DOWNLOADS: usize = 64;
+    const UPLOADS: usize = 64;
     static TAKEN: OnceLock<Runtime> = OnceLock::new();
     TAKEN.get_or_init(|| {
         let dir = tempfile::tempdir().unwrap();
@@ -79,9 +79,9 @@ fn take_all_rescue_threads() {
                 std::thread::park();
             }
         });
-        for _ in 0..DOWNLOADS {
+        for _ in 0..UPLOADS {
             let (db, pipe) = (Arc::clone(&db), pipe.clone());
-            full.spawn(async move { db.get_stream(KEY, &pipe).await });
+            full.spawn(async move { db.put_stream(KEY, &pipe).await });
         }
         let deadline = Instant::now() + Duration::from_secs(60);
         // Until a call gets none any more.

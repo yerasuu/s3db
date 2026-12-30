@@ -170,7 +170,7 @@ pub(crate) async fn seal_stream(cipher: &Cipher, aad: &str, plaintext_path: &Pat
     let input = blocking::on_path(plaintext_path, File::open)
         .await
         .with_context(|| format!("opening {}", plaintext_path.display()))?;
-    let output = blocking::on_path(sealed_path, File::create)
+    let output = blocking::create(sealed_path)
         .await
         .with_context(|| format!("creating {}", sealed_path.display()))?;
     let (mut input, mut output) = (FileReader::new(input), FileWriter::new(output));
@@ -547,7 +547,7 @@ pub(crate) async fn open_stream(cipher: &Cipher, aad: &str, sealed_path: &Path, 
     let input = blocking::on_path(sealed_path, File::open)
         .await
         .with_context(|| format!("opening {}", sealed_path.display()))?;
-    let output = blocking::on_path(plaintext_path, File::create)
+    let output = blocking::create(plaintext_path)
         .await
         .with_context(|| format!("creating {}", plaintext_path.display()))?;
     let mut guard = DiscardUnlessComplete {

@@ -1352,9 +1352,15 @@ impl Backend for FilesBackend {
             .permissions();
         let download = Download::begin(dest, Some(permissions)).await.map_err(failed)?;
         let mut file = download.file().map_err(failed)?;
-        in_one_step(move || std::io::copy(&mut source, &mut file).context("copying the body"))
-            .await
-            .with_context(writing)?;
+        if download.is_staged() {
+            in_one_step(move || std::io::copy(&mut source, &mut file).context("copying the body"))
+                .await
+                .with_context(writing)?;
+        } else {
+            blocking::copy_to(source, &mut blocking::FileWriter::new(file))
+                .await
+                .with_context(writing)?;
+        }
         download.finish().map_err(failed)
     }
 

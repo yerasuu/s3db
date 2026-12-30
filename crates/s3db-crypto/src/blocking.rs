@@ -18,9 +18,12 @@
 //! with any version.
 
 mod files;
+mod nap;
 
-pub use files::{FileReader, FileWriter, PART, read_part};
+pub use files::{FileReader, FileWriter, PART, create, read_part};
+pub use nap::nap;
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read};
@@ -34,7 +37,8 @@ use tokio::sync::oneshot;
 /// spare, and little enough for calls that take many jobs, each of which waits this long.
 const PATIENCE: Duration = Duration::from_millis(20);
 /// How many jobs are rescued at once. More would seldom be faster, as they share the disk. A
-/// job must not wait for another one to begin, or this many of them could wait for good.
+/// job must not wait for another one to begin, nor for somebody else to do something, or this many
+/// of them could wait for good: [`run`] sees to the first, [`nap`] is for the second.
 const RESCUERS: usize = 16;
 
 static WATCH: Mutex<Watch> = Mutex::new(Watch {
@@ -43,11 +47,36 @@ static WATCH: Mutex<Watch> = Mutex::new(Watch {
     rescuers: 0,
 });
 
+thread_local! {
+    /// Whether this thread is running a job.
+    static IS_IN_JOB: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `work`, a job, on this thread.
+fn run_here<T>(work: impl FnOnce() -> T) -> T {
+    /// Also if it panics: the threads of the pool live on.
+    struct Ends;
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            IS_IN_JOB.set(false);
+        }
+    }
+    IS_IN_JOB.set(true);
+    let _ends = Ends;
+    work()
+}
+
 /// Runs `work` where it may block. An error means that it panicked, or that the runtime shut
 /// down before it began.
 ///
 /// Once polled, it goes on to its end if this future is dropped.
+///
+/// A job that waits for a future with another one in it runs that itself. Its thread may block, and
+/// were it to wait for a second one, jobs that have all the threads would wait for each other.
 pub async fn run<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
+    if IS_IN_JOB.get() {
+        return Ok(work());
+    }
     let (answer, mut rescued) = oneshot::channel();
     let job = Arc::new(Job {
         step: Mutex::new(Step::Queued(work, answer)),
@@ -152,7 +181,7 @@ impl<F: FnOnce() -> T, T> Turn<F, T> {
     fn take(self) -> Option<T> {
         // Not let go of before the end, or it would wake up the caller for nothing.
         let (work, _answer) = self.0.begin(Step::Settled)?;
-        Some(work())
+        Some(run_here(work))
     }
 }
 
@@ -188,7 +217,7 @@ impl<F: FnOnce() -> T + Send, T: Send> Rescue for Job<F, T> {
             job: self,
             answer: Some(answer),
         };
-        let done = work();
+        let done = run_here(work);
         if let Some(answer) = ending.answer.take() {
             // Fails if nobody waits for it any more.
             let _ = answer.send(Ok(done));

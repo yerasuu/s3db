@@ -566,8 +566,9 @@ use `block_on`.
 That goes for looking up the host of an S3 or R2 endpoint, and for the files of `Cipher::seal_stream` and
 `Cipher::open_stream`, too. The connections that a backend opens at once share one lookup.
 
-What still needs a free thread of the pool are 16 pieces of work or more that can't go on by themselves, such as downloads
-into pipes that nobody reads.
+A download into a pipe that nobody opens or reads takes no thread while it waits. What still needs a free thread of the
+pool are 16 pieces of work or more that can't go on by themselves, such as a `put_stream` from pipes that nobody writes to,
+or files on a network share that doesn't answer.
 
 ## Writing your own backend
 

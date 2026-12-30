@@ -9,7 +9,6 @@ use s3db::{
     ErrorKind, LocalBackend, LocalEngine, LocalParams, SpooledBackend, Table, TableConfig, WriterAccess,
 };
 use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
@@ -42,7 +41,7 @@ fn local(root: &Path) -> Arc<LocalBackend> {
 /// A runtime whose jobs for the disk stay queued: its thread for them is taken, and so are those that would step in.
 struct Stuck {
     _gate: mpsc::Sender<()>,
-    /// Nobody empties them, so each has a job that can't go on writing to it.
+    /// Nobody writes to them, so each has a job that can't go on reading it.
     _pipes: Vec<File>,
     // Declared last: dropping it waits for the jobs that the others hold up.
     runtime: Runtime,
@@ -51,9 +50,8 @@ struct Stuck {
 impl Stuck {
     fn new(runtime: Runtime, dir: &Path) -> Self {
         let db = local(&dir.join("pipes.bucket"));
-        // More than a pipe holds.
-        let stored = runtime.block_on(db.put_cas("large", vec![1; 1024 * 1024], None));
-        assert_eq!(stored.unwrap(), Cas::Ok);
+        // So that what follows has nothing left to do first.
+        runtime.block_on(db.get("k")).unwrap();
         let (_gate, opened) = mpsc::channel::<()>();
         let (sender, taken) = mpsc::channel();
         runtime.spawn_blocking(move || {
@@ -65,14 +63,12 @@ impl Stuck {
         assert!(Command::new("mkfifo").args(&paths).status().unwrap().success());
         for path in paths.clone() {
             let db = db.clone();
-            // Ends with an error, once nobody has the pipe open to read it.
-            runtime.spawn(async move { db.get_stream("large", &path).await });
+            // Has all there is to read once nobody has the pipe open to write to it.
+            runtime.spawn(async move { db.put_stream("k", &path).await });
         }
         let pipes = paths.iter().map(|path| {
-            let mut pipe = File::open(path).unwrap();
-            // By then the job is there, and not still to come.
-            pipe.read_exact(&mut [0]).unwrap();
-            pipe
+            // Waits for a job to open the other end, so by then it is there, and not still to come.
+            File::options().write(true).open(path).unwrap()
         });
         Stuck {
             _gate,

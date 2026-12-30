@@ -1,16 +1,42 @@
 //! Files that are too large to be read or written in one job, a part in each.
 
-use super::run_io;
-use std::fs::File;
+use super::{nap, on_path, run_io};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
+use std::thread;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// How much of a file a job reads or writes. A part that has to be rescued takes some time to
 /// begin, so there mustn't be too many.
 pub const PART: usize = 256 * 1024;
+
+/// Has the kernel answer at once when a pipe or a device isn't ready, which means nothing for a file. Linux gives it
+/// another value on a few architectures.
+const O_NONBLOCK: i32 = if cfg!(any(
+    target_arch = "mips",
+    target_arch = "mips32r6",
+    target_arch = "mips64",
+    target_arch = "mips64r6"
+)) {
+    0o200
+} else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+    0x4000
+} else {
+    0o4000
+};
+/// The error of opening a pipe that nobody has open to read, with [`O_NONBLOCK`].
+const ENXIO: i32 = 6;
+/// How long a job stays with a pipe that was being read a moment ago: it is ready again much sooner than after a nap.
+const LINGER: Duration = Duration::from_millis(5);
+const BLINK: Duration = Duration::from_micros(100);
+/// The most naps in a row between two tries.
+const MAX_NAPS: u32 = 16;
 
 /// `Sync` because the body of a request has to be.
 type Job<T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + Sync>>;
@@ -24,6 +50,83 @@ pub async fn read_part(file: Arc<File>, limit: u64) -> io::Result<Vec<u8>> {
         Ok(part)
     })
     .await
+}
+
+/// `tokio::fs::File::create`, but for pipes: it waits without a thread until somebody opens the other end, and what it
+/// returns is for [`FileWriter`] alone, as a write to it doesn't wait.
+pub async fn create(path: &Path) -> io::Result<File> {
+    let mut naps = 1;
+    loop {
+        let opened = on_path(path, |path| {
+            let mut options = OpenOptions::new();
+            options.write(true).create(true).truncate(true).custom_flags(O_NONBLOCK);
+            match options.open(&path) {
+                // Also what a socket says, and always will.
+                Err(e)
+                    if e.raw_os_error() == Some(ENXIO)
+                        && std::fs::metadata(&path).is_ok_and(|found| found.file_type().is_fifo()) =>
+                {
+                    Ok(None)
+                }
+                opened => opened.map(Some),
+            }
+        });
+        if let Some(file) = opened.await? {
+            return Ok(file);
+        }
+        take_naps(&mut naps).await?;
+    }
+}
+
+/// Each time for longer.
+async fn take_naps(naps: &mut u32) -> io::Result<()> {
+    for _ in 0..*naps {
+        nap().await?;
+    }
+    *naps = (*naps * 2).min(MAX_NAPS);
+    Ok(())
+}
+
+/// Writes all of `part`. While a pipe from [`create`] is full no job waits for whoever reads it, who may be waiting for
+/// one of ours: with every thread taken that way nothing would go on.
+async fn write_part(file: Arc<File>, mut part: Vec<u8>) -> io::Result<()> {
+    let (mut written, mut naps) = (0, 1);
+    loop {
+        let (file, before) = (Arc::clone(&file), written);
+        (part, written) =
+            run_io(move || write_while_ready(&file, &part, before).map(|written| (part, written))).await?;
+        if written == part.len() {
+            return Ok(());
+        }
+        if written > before {
+            naps = 1;
+        }
+        take_naps(&mut naps).await?;
+    }
+}
+
+/// Writes what is left of `part` after `written`, until `file` takes no more. Returns how much is written then.
+fn write_while_ready(mut file: &File, part: &[u8], mut written: usize) -> io::Result<usize> {
+    // Not before it took something: those that nobody reads would share out the threads.
+    let mut last_taken = None;
+    while written < part.len() {
+        match file.write(&part[written..]) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(taken) => {
+                written += taken;
+                last_taken = Some(Instant::now());
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if last_taken.is_none_or(|at| at.elapsed() >= LINGER) {
+                    break;
+                }
+                thread::sleep(BLINK);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(written)
 }
 
 /// Reads a file from where it is.
@@ -101,7 +204,7 @@ impl FileWriter {
     /// Begins to write what has been taken. Only with no other write under way.
     fn begin_write(&mut self) {
         let (file, part) = (Arc::clone(&self.file), std::mem::take(&mut self.taken));
-        self.writing = Some(Box::pin(run_io(move || file.as_ref().write_all(&part))));
+        self.writing = Some(Box::pin(write_part(file, part)));
     }
 }
 

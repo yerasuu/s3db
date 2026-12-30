@@ -475,6 +475,9 @@
   "Calling from tokio's blocking threads".
 - **`Cipher::seal_stream` and `Cipher::open_stream` no longer hang then either.** They read and wrote their files on that
   pool alone.
+- **Nor do many `RedbBackend::migrate_files` at once, or downloads into pipes that nobody reads.** 16 of either took up all
+  of s3db's own threads, and nothing else went on. A download into a pipe that isn't open for reading, or is full, now
+  waits without a thread, and ends when its call is dropped.
 - **Nor does a new connection to an S3 or R2 endpoint fail then.** Its host was looked up on that pool alone, so with
   every thread taken the connection timed out after 10 seconds. The connections that a backend opens at once now share
   one lookup.
