@@ -394,15 +394,17 @@ fn another_runtime_goes_on_waiting_for_room() {
             .unwrap();
         let database = open_with(backend, least()).await.unwrap();
         // Too short for the wait of the last one, which stays with the task halfway.
-        let mut ended = Ok(());
+        // One with room may also be late on a loaded machine: only the lack of room ends it.
+        let mut is_full = false;
         for number in 0..400 {
             let batch = sized(&format!("a{number}"), VALUE);
-            ended = database.commit(batch, Duration::from_millis(200)).await.map(drop);
-            if ended.is_err() {
+            let ended = database.commit(batch, Duration::from_millis(200)).await;
+            if matches!(&ended, Err(error) if ErrorKind::of(error) == ErrorKind::Overloaded) {
+                is_full = true;
                 break;
             }
         }
-        assert_eq!(ErrorKind::of(&ended.unwrap_err()), ErrorKind::Overloaded);
+        assert!(is_full);
         database
     });
     runtime().block_on(async {

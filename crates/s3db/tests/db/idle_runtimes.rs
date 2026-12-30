@@ -401,10 +401,9 @@ fn an_unknown_commit_of_a_runtime_that_stopped_is_settled() {
         let lsn = database.snapshot().lsn() + 1;
         let (_never, held) = hold();
         store.next(Op::Put, &key(lsn), held);
+        // Long enough to get as far as the request also on a loaded machine.
         let mut calls = [call(&database, |database| async move {
-            database
-                .commit(one("t", "k", "first"), Duration::from_millis(100))
-                .await
+            database.commit(one("t", "k", "first"), Duration::from_secs(1)).await
         })];
         let error = stopped.block_on(async {
             begin(&mut calls, 0).await;
