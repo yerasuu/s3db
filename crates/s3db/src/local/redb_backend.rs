@@ -51,7 +51,7 @@ use crate::config::{LocalParams, MIN_MAX_GET_BYTES};
 use crate::download::Download;
 use crate::durable_dir;
 use crate::error::ErrorKind;
-use crate::range::RangeBackend;
+use crate::range::{RangeBackend, taken_by};
 use crate::redb_file::{Handle, Lease, SameFile, begin_write, commit};
 use anyhow::{Context, Result};
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Table, TableDefinition};
@@ -862,7 +862,7 @@ impl RangeBackend for RedbBackend {
                 let (key, value) = entry.context("reading redb range entry")?;
                 let (_, body) = value.value();
                 ensure_within(limit, key.value(), body)?;
-                taken += (size_of::<(String, Vec<u8>)>() + key.value().len() + body.len()) as u64;
+                taken += taken_by(key.value(), body);
                 // One object that `get` returns is returned here as well, whatever its key adds.
                 if taken > limit && !out.is_empty() {
                     return Err(permanent(anyhow::anyhow!(
@@ -875,5 +875,9 @@ impl RangeBackend for RedbBackend {
             Ok(out)
         })
         .await
+    }
+
+    fn max_range_bytes(&self) -> u64 {
+        self.max_get_bytes
     }
 }

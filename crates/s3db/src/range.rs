@@ -30,6 +30,18 @@ pub trait RangeBackend: Backend {
     /// than its [`max_get_bytes`](crate::LocalParams::max_get_bytes) in all, their keys
     /// and some 50 bytes for each included: ask for shorter ranges, one after another.
     async fn range(&self, start_key: &str, end_key: &str) -> Result<Vec<(String, Vec<u8>)>>;
+
+    /// How many bytes one [`Self::range`] may return in all, counted as there. For whoever adds
+    /// other objects to those of a range, as [`crate::SecondaryIndex::resolve_range`] does, which
+    /// fails over it. The provided body gives 256 MiB.
+    fn max_range_bytes(&self) -> u64 {
+        crate::config::DEFAULT_MAX_GET_BYTES
+    }
+}
+
+/// What an object takes of [`RangeBackend::max_range_bytes`].
+pub(crate) fn taken_by(key: &str, body: &[u8]) -> u64 {
+    (size_of::<(String, Vec<u8>)>() + key.len() + body.len()) as u64
 }
 
 /// This backend chain's [`RangeBackend`], if any — a thin wrapper over

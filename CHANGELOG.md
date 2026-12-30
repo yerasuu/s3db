@@ -18,7 +18,9 @@
   the object in memory there: raise it if you stream larger ones. With `files` the streams have no limit.
   `s3db-local-migrate` still moves objects of any size.
 - **`RangeBackend::range` and `SecondaryIndex::resolve_range` fail if what they find has more than `max_get_bytes` in all**, with
-  `ErrorKind::Refused`, instead of taking any amount into memory. Ask for shorter ranges or raise the limit.
+  `ErrorKind::Refused`, instead of taking any amount into memory. Ask for shorter ranges or raise the limit. That
+  includes the entries that `resolve_range` reads one by one, those whose value the end of the range begins with. The new
+  `RangeBackend::max_range_bytes` tells the limit, 256 MiB for a backend of your own unless it says otherwise.
 
 - **`Backend::list_prefix` of the `s3` and `r2` drivers fails once its keys take more than 1 GiB of memory**, with
   `ErrorKind::Refused`: some 8 million keys of 100 bytes. It gathered as many as the server listed, which could be without

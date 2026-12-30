@@ -12,7 +12,7 @@
 //! ([`crate::range::RangeBackend`]) underneath, which today only
 //! [`crate::local::RedbBackend`] gives.
 
-use crate::backend::{Backend, Cas};
+use crate::backend::{Backend, Cas, permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, cas_backoff};
 use crate::error::ErrorKind;
@@ -20,7 +20,7 @@ use crate::index_hash::{HashedEntry, IndexHasher};
 use crate::naming::validate_segment;
 use crate::nesting::{index_may_nest, may_create};
 use crate::payload::{decode, delete_confirmed, delete_unchanged, encode, get_json, get_json_uncached};
-use crate::range::as_range;
+use crate::range::{as_range, taken_by};
 use crate::reindex::{Entities, ReindexReport};
 use crate::txn::TxnOp;
 use crate::txn_update::UpdateOp;
@@ -810,6 +810,13 @@ impl SecondaryIndex {
     /// way they want (zero-padded decimal, ISO-8601 timestamp, ...) — this
     /// index has no notion of "this field is really a number," it only ever
     /// compares the bytes it's given, same as [`Self::key`] always has.
+    ///
+    /// # Errors
+    ///
+    /// Besides those of the store and of an entry that doesn't open, [`ErrorKind::InvalidInput`]
+    /// for another segment or backend, and [`ErrorKind::Refused`] if the entries have more than
+    /// [`max_range_bytes`](crate::RangeBackend::max_range_bytes) in all, those read one by one
+    /// included.
     pub async fn resolve_range<T: DeserializeOwned>(
         &self,
         backend: &dyn Backend,
@@ -836,6 +843,8 @@ impl SecondaryIndex {
             return Ok(Vec::new());
         }
         let mut entries = range.range(&lower, &upper).await?;
+        let limit = range.max_range_bytes();
+        let mut taken: u64 = entries.iter().map(|(key, sealed)| taken_by(key, sealed)).sum();
 
         // A proper prefix of `end_raw` is below it, but its key, `{prefix}.json`,
         // sorts at or past the upper bound when `end_raw` goes on with a byte
@@ -850,9 +859,20 @@ impl SecondaryIndex {
                 continue;
             }
             let (sealed, etag) = backend.get(&key).await?;
-            if etag.is_some() {
-                entries.push((key, sealed));
+            if etag.is_none() {
+                continue;
             }
+            taken += taken_by(&key, &sealed);
+            // As in the scan, one that `get` returns is returned here as well, whatever its key adds.
+            if taken > limit && !entries.is_empty() {
+                return Err(permanent(anyhow::anyhow!(
+                    "the entries of {}/{} in this range have more than {limit} bytes with their keys, the most that \
+                     is read into memory: raise max_get_bytes, or ask for a shorter range",
+                    self.root,
+                    self.kind
+                )));
+            }
+            entries.push((key, sealed));
         }
 
         let mut out = Vec::with_capacity(entries.len());

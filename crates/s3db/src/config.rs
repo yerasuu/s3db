@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 pub type Secret = Zeroizing<String>;
 
 /// `max_get_bytes` of any driver when a config leaves it out.
-const DEFAULT_MAX_GET_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_GET_BYTES: u64 = 256 * 1024 * 1024;
 /// The least that `max_get_bytes` can be: with room to spare for the largest objects that this
 /// crate reads whole without saying how long they are, the records of [`crate::db`] among them.
 pub(crate) const MIN_MAX_GET_BYTES: u64 = 32 * 1024 * 1024;

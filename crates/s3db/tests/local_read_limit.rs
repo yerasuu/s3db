@@ -3,7 +3,8 @@
 
 use s3db::backend::is_permanent;
 use s3db::{
-    Backend, BackendConfig, Cas, ErrorKind, FilesBackend, LocalEngine, LocalParams, RedbBackend, build_backend,
+    Backend, BackendConfig, Cas, Cipher, ErrorKind, FilesBackend, LocalEngine, LocalParams, RedbBackend,
+    SecondaryIndex, Segment, build_backend,
 };
 use std::fs::File;
 use std::path::Path;
@@ -69,6 +70,32 @@ async fn a_range_over_the_limit_in_all_is_an_error() {
     let all = raised.as_range().unwrap().range("a", "e").await.unwrap();
     assert!(all.iter().all(|(_, body)| body.len() == OBJECT));
     assert_eq!(all.len(), 4);
+}
+
+/// `resolve_range` reads one by one the entries whose values the end of the range begins with, where the scan doesn't
+/// get to them.
+#[tokio::test]
+async fn an_index_range_counts_the_entries_that_the_scan_misses() {
+    const INDEX: SecondaryIndex = SecondaryIndex::new("idx", "name", Segment::Raw);
+    let dir = tempfile::tempdir().unwrap();
+    let cipher = Cipher::derive("a passphrase", &[5; 16]).unwrap();
+    let redb = open(dir.path(), LocalEngine::Redb, LIMIT);
+    let value = "v".repeat(250 * 1024);
+    // `!` sorts before the `.` of `.json`, so `a!.json` comes after `a!!`.
+    let end = format!("a{}", "!".repeat(140));
+    for len in 1..end.len() {
+        let claimed = INDEX.claim_once(redb.as_ref(), &cipher, &end[..len], &value).await;
+        assert!(claimed.unwrap());
+    }
+    let some = &end[..20];
+    let found: Vec<(String, String)> = INDEX.resolve_range(redb.as_ref(), &cipher, "a", some).await.unwrap();
+    assert_eq!(found.len(), 19);
+    assert_over_the_limit(INDEX.resolve_range::<String>(redb.as_ref(), &cipher, "a", &end).await);
+    drop(redb);
+    let raised = open(dir.path(), LocalEngine::Redb, 2 * LIMIT);
+    let found: Vec<(String, String)> = INDEX.resolve_range(raised.as_ref(), &cipher, "a", &end).await.unwrap();
+    assert_eq!(found.len(), 140);
+    assert!(found.iter().all(|(_, stored)| *stored == value));
 }
 
 /// As `get` returns it.
