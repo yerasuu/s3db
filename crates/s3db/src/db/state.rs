@@ -13,7 +13,7 @@ use crate::error::{ErrorKind, check, fail};
 use anyhow::Result;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 
@@ -27,6 +27,20 @@ pub(super) struct Shared {
     /// How many times somebody found it locked and had to wait, and how many of them got it since.
     waited: AtomicU64,
     got_it: AtomicU64,
+    /// How far [`Self::losing`] got with the record of this digest, the last one that it went over. That
+    /// holds for as long as anybody asks: the record has the digest of the one before it, so the state it is
+    /// checked against is always the same one, and what is swept meanwhile was flushed before.
+    checked: Mutex<Option<(Digest, Checked)>>,
+}
+
+/// In the order of the check, so the greatest one is the furthest.
+#[derive(Clone, Default, PartialEq, PartialOrd)]
+struct Checked {
+    /// How many edits of the record it is done with.
+    edits: usize,
+    /// The last row that it looked at for the next one.
+    after: Option<Place>,
+    losing: Vec<usize>,
 }
 
 pub(super) struct State {
@@ -183,6 +197,7 @@ impl Shared {
             state: RwLock::new(state),
             waited: AtomicU64::new(0),
             got_it: AtomicU64::new(0),
+            checked: Mutex::new(None),
         }
     }
 
@@ -235,19 +250,61 @@ impl Shared {
         }
     }
 
-    /// What [`Self::apply`] has to know of the `record` at `key`. It may go over millions of rows, so it
-    /// lets others at the state, and at the thread, every so often. It changes nothing, so it can be
-    /// dropped halfway.
-    pub(super) async fn losing(&self, key: &str, record: &Record) -> Result<Losing> {
-        let mut losing = Vec::new();
-        for (number, edit) in record.edits.iter().enumerate() {
-            if let Edit::Tables { from, to, add, .. } = edit
-                && self.would_lose(key, record, (*from, *to), add).await?
-            {
-                losing.push(number);
+    /// What [`Self::apply`] has to know of the `record` at `key`, whose stored bytes have this `digest`. It
+    /// may go over millions of rows, so it lets others at the state, and at the thread, every so often.
+    ///
+    /// It can be dropped halfway: the next call goes on from there. Otherwise a caller who never waits for
+    /// long enough would never get past the record.
+    pub(super) async fn losing(&self, key: &str, record: &Record, digest: Digest) -> Result<Losing> {
+        let mut checked = self.checked(digest);
+        while let Some(edit) = record.edits.get(checked.edits) {
+            let Edit::Tables { from, to, add, .. } = edit else {
+                checked.edits += 1;
+                continue;
+            };
+            let answer = {
+                let state = self.read();
+                if record.lsn <= state.applied {
+                    // Another call has applied it meanwhile, so nobody needs the answer.
+                    return Ok(Losing(Vec::new()));
+                }
+                state.check_next(key, record)?;
+                let is_replaced = |row: At<'_>, version| replaces(&state.data, row, version);
+                state
+                    .rows
+                    .would_lose(&mut checked.after, (*from, *to), add, is_replaced)
+            };
+            let Some(is_lost) = answer else {
+                self.keep_checked(digest, &checked);
+                self.give_way();
+                tokio::task::yield_now().await;
+                continue;
+            };
+            if is_lost {
+                checked.losing.push(checked.edits);
             }
+            checked.edits += 1;
+            checked.after = None;
         }
-        Ok(Losing(losing))
+        Ok(Losing(checked.losing))
+    }
+
+    /// How far any call got with the record of this `digest`.
+    fn checked(&self, digest: Digest) -> Checked {
+        let last = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
+        let its = last.as_ref().filter(|(of, _)| *of == digest);
+        its.map(|(_, checked)| checked.clone()).unwrap_or_default()
+    }
+
+    fn keep_checked(&self, digest: Digest, checked: &Checked) {
+        let mut last = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
+        // Several calls may be at it, and one that is behind the others doesn't take them back.
+        if last
+            .as_ref()
+            .is_none_or(|(of, before)| *of != digest || before < checked)
+        {
+            *last = Some((digest, checked.clone()));
+        }
     }
 
     /// Applies the record at `key`, whose stored bytes have this `digest`. One that is applied
@@ -273,28 +330,6 @@ impl Shared {
             self.sweep();
         }
         Ok(())
-    }
-
-    /// [`Rows::would_lose`], if `record` is the next one.
-    async fn would_lose(&self, key: &str, record: &Record, moved: (u64, u64), add: &[Sst]) -> Result<bool> {
-        let mut after = None;
-        let mut look = || {
-            let state = self.read();
-            if record.lsn <= state.applied {
-                // Another call has applied it meanwhile.
-                return Ok(Some(false));
-            }
-            state.check_next(key, record)?;
-            let is_replaced = |row: At<'_>, version| replaces(&state.data, row, version);
-            anyhow::Ok(state.rows.would_lose(&mut after, moved, add, is_replaced))
-        };
-        loop {
-            if let Some(answer) = look()? {
-                return Ok(answer);
-            }
-            self.give_way();
-            tokio::task::yield_now().await;
-        }
     }
 
     /// Frees the rows that nobody needs in memory any more, letting others at the state every so

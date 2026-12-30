@@ -37,10 +37,9 @@ pub async fn fill(database: &Database, rows: std::ops::Range<usize>, value: &str
     }
 }
 
-/// Only one row is in no SST, in every place where going over them could have skipped it.
-#[tokio::test]
-async fn a_change_that_loses_one_row_of_many_is_not_applied() {
-    let sst = |number: usize, min: usize, max: usize| Sst {
+/// What a record says of an SST with rows of the record 2, from `min` to `max`. It isn't stored.
+fn sst(number: usize, min: usize, max: usize) -> Sst {
+    Sst {
         name: format!("00000000000000000002-{number:032x}.sst"),
         level: 0,
         bytes: 100,
@@ -51,7 +50,23 @@ async fn a_change_that_loses_one_row_of_many_is_not_applied() {
         max: (1, ByteBuf::from(name(max))),
         oldest: (2, 0),
         newest: (2, 0),
-    };
+    }
+}
+
+/// SSTs that have all the `rows` of the record 2 but the one that is `lost`.
+pub fn all_but(lost: Option<usize>, rows: usize) -> Vec<Sst> {
+    let last = rows - 1;
+    match lost {
+        None => vec![sst(1, 0, last)],
+        Some(0) => vec![sst(1, 1, last)],
+        Some(lost) if lost == last => vec![sst(1, 0, last - 1)],
+        Some(lost) => vec![sst(1, 0, lost - 1), sst(2, lost + 1, last)],
+    }
+}
+
+/// Only one row is in no SST, in every place where going over them could have skipped it.
+#[tokio::test]
+async fn a_change_that_loses_one_row_of_many_is_not_applied() {
     let last = ROWS - 1;
     for lost in [
         None,
@@ -66,12 +81,7 @@ async fn a_change_that_loses_one_row_of_many_is_not_applied() {
         let names: Vec<_> = (0..ROWS).map(name).collect();
         let rows: Vec<_> = names.iter().map(|name| (1, name.as_str(), Some("x"))).collect();
         append(backend.as_ref(), vec![txn(&rows)], Vec::new()).await;
-        let add = match lost {
-            None => vec![sst(1, 0, last)],
-            Some(0) => vec![sst(1, 1, last)],
-            Some(lost) if lost == last => vec![sst(1, 0, last - 1)],
-            Some(lost) => vec![sst(1, 0, lost - 1), sst(2, lost + 1, last)],
-        };
+        let add = all_but(lost, ROWS);
         let change = Edit::Tables {
             from: 0,
             to: 2,

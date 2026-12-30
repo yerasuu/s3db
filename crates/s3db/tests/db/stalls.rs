@@ -2,11 +2,12 @@
 
 use crate::commit::{WAIT, one, read, with_table};
 use crate::flush::has;
-use crate::many_rows::{fill, name};
+use crate::log::{Edit, append, txn};
+use crate::many_rows::{all_but, fill, name};
 use crate::open::open;
 use crate::trim::trimmed;
-use s3db::Backend;
 use s3db::db::{Batch, Database, Snapshot};
+use s3db::{Backend, ErrorKind};
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -210,8 +211,8 @@ async fn following_can_be_dropped_at_any_step() {
             }
             dropped += 1;
         }
-        // One for each step at least.
-        assert!(dropped > ROWS / 1024, "dropped {dropped} times");
+        // Each one goes on from where the one before was dropped, so there are few.
+        assert!(dropped > 1, "dropped {dropped} times");
     }
     for snapshot in &held {
         is_of_round(snapshot, 0).await;
@@ -219,6 +220,68 @@ async fn following_can_be_dropped_at_any_step() {
     drop(held);
     is_of_round(&behind.latest().await.unwrap(), 1).await;
     has(&database, &backend, &[(&name(1), Some("0")), (&name(2), Some("1"))]).await;
+}
+
+/// How many times `work` is polled until it ends.
+async fn polls_of(work: impl Future) -> usize {
+    let mut work = pin!(work);
+    let mut polls = 0;
+    std::future::poll_fn(|context| {
+        polls += 1;
+        work.as_mut().poll(context).map(drop)
+    })
+    .await;
+    polls
+}
+
+/// Nobody who calls it waits for as long as going over all the rows takes. A row that would be lost is
+/// still found, wherever the calls end.
+#[tokio::test]
+async fn following_gets_past_a_flush_also_if_every_call_is_dropped_early() {
+    const MANY: usize = 50_000;
+    for lost in [None, Some(0), Some(20_000), Some(MANY - 1)] {
+        let (_dir, backend, database) = with_table().await;
+        let names: Vec<_> = (0..MANY).map(name).collect();
+        let rows: Vec<_> = names.iter().map(|name| (1, name.as_str(), Some("x"))).collect();
+        append(backend.as_ref(), vec![txn(&rows)], Vec::new()).await;
+        drop(database.latest().await.unwrap());
+        let other = open(Arc::clone(&backend)).await.unwrap();
+        let change = |from, to, add| Edit::Tables {
+            from,
+            to,
+            remove: Vec::new(),
+            add,
+        };
+        // The second change is also gone over, and has nothing to lose.
+        let changes = vec![change(0, 2, all_but(lost, MANY)), change(2, 2, Vec::new())];
+        append(backend.as_ref(), Vec::new(), changes).await;
+
+        let whole = polls_of(other.latest()).await;
+        let mut dropped = 0;
+        let ended = loop {
+            // Several at once, as each of them may be at another place.
+            let (first, second) = tokio::join!(
+                leave_after(whole / 3, database.latest()),
+                leave_after(whole / 4, database.latest())
+            );
+            if let Some(ended) = first.or(second) {
+                break ended;
+            }
+            dropped += 1;
+            assert!(dropped < 50, "{lost:?}: still at {:?}", database.snapshot());
+        };
+        match lost {
+            None => assert_eq!(ended.unwrap().lsn(), 3),
+            Some(_) => {
+                for error in [ended.unwrap_err(), database.latest().await.unwrap_err()] {
+                    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{lost:?}: {error:#}");
+                }
+                assert_eq!(database.snapshot().lsn(), 2, "{lost:?}");
+            }
+        }
+        // One that is lost at the start ends the first change at once, and there is still the second one.
+        assert!(dropped > 0, "{lost:?}: {whole} polls");
+    }
 }
 
 /// Run it alone, with `--release --ignored --nocapture`.

@@ -148,7 +148,8 @@ impl Log {
 
     pub(super) async fn apply(&self, key: &str, opened: &Opened<'_>, lsn: u64, stored: &[u8]) -> Result<()> {
         let record = opened.record(self.database, lsn)?;
-        let losing = self.state.losing(key, &record).await?;
-        self.state.apply(key, record, Digest::of(stored), &losing)
+        let digest = Digest::of(stored);
+        let losing = self.state.losing(key, &record, digest).await?;
+        self.state.apply(key, record, digest, &losing)
     }
 }

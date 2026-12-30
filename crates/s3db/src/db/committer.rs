@@ -724,14 +724,12 @@ impl Turn {
 
         if let Fate::Won = fate {
             // With the record still in doubt: if the runtime is shut down meanwhile, the next one finds it stored.
-            let losing = log.state.losing(&proposal.key, &proposal.record).await;
-            let Some(Proposal {
-                key, sealed, record, ..
-            }) = self.in_doubt.take()
-            else {
+            let digest = Digest::of(&proposal.sealed);
+            let losing = log.state.losing(&proposal.key, &proposal.record, digest).await;
+            let Some(Proposal { key, record, .. }) = self.in_doubt.take() else {
                 return;
             };
-            let applied = losing.and_then(|losing| log.state.apply(&key, record, Digest::of(&sealed), &losing));
+            let applied = losing.and_then(|losing| log.state.apply(&key, record, digest, &losing));
             if let Err(error) = applied {
                 // It is stored, so no error may say that it isn't.
                 queue.give_back(beaten);
