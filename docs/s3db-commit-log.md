@@ -800,8 +800,9 @@ Cómo se valida el texto del cliente y se reduce a 16 bytes se fija en F3.
    volver a 2. Un hueco: `Corrupt`. Comprobar la cadena `previous` hasta `digest`. Hasta 16 lecturas a la vez.
    Los `data` que nombran entran en el estado sin leerlos, con las mismas comprobaciones que al aplicar (sección 4.2).
 5. Desde `C+1`, leer y aplicar hasta la primera posición que no está. Un resto: volver a 2.
-6. Listar una clave de `log/` detrás de esa posición. Si hay alguna y la posición sigue vacía, falta un registro:
-   `Corrupt`. «Esa posición» es la que se vio vacía: mientras se lista, el confirmador del mismo manejador puede ocuparla
+6. Listar `log/` detrás de esa posición, hasta la primera clave con la forma exacta de la sección 2. Si hay alguna y la
+   posición sigue vacía, falta un registro: `Corrupt`. Lo que no tenga esa forma no cuenta: quien va a borrar la base
+   deja ahí un momento un objeto para comprobar el listado (sección 9.1), y puede morirse antes de quitarlo. «Esa posición» es la que se vio vacía: mientras se lista, el confirmador del mismo manejador puede ocuparla
    y seguir, y entonces no falta nada.
 
 7. Si se acaba en 0, sin punto de control ni registros, listar `sst/`. Si hay algún objeto con la forma exacta de la

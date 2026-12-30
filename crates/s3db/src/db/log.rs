@@ -2,6 +2,7 @@
 
 use super::bin::{Digest, Id};
 use super::blocks::Blocks;
+use super::checkpoint::PAGE_KEYS;
 use super::format::{FIRST_LSN, Place, has_ssts};
 use super::keys::Root;
 use super::patience::insist;
@@ -97,9 +98,7 @@ impl Log {
             // The log ends at the first empty position, unless its record was lost: then there
             // are others behind it.
             let next = self.root.log(empty);
-            let records = self.root.records();
-            let behind = insist(&records, || self.backend.list_page(&records, Some(&next), 1)).await?;
-            if behind.entries.is_empty() {
+            if !self.has_record_after(&next).await? {
                 return Ok(());
             }
             // They may also have been written since, and that one before them: by others, or by this
@@ -110,6 +109,21 @@ impl Log {
                 "{next} is missing, and there are records after it: restore it from a backup"
             );
         }
+    }
+
+    /// Whether the listing shows any record after `key`. Something else can be there: whoever is about to
+    /// destroy the database puts an object in `log/` to check its listing with, and may die right then.
+    async fn has_record_after(&self, key: &str) -> Result<bool> {
+        let records = self.root.records();
+        let mut from = Some(key.to_string());
+        while let Some(after) = from {
+            let page = insist(&records, || self.backend.list_page(&records, Some(&after), PAGE_KEYS)).await?;
+            if page.entries.iter().any(|(key, _)| self.root.record_of(key).is_some()) {
+                return Ok(true);
+            }
+            from = page.next_after;
+        }
+        Ok(false)
     }
 
     /// Applies what others have written, up to the first empty position. On return the state

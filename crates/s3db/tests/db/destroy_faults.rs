@@ -7,7 +7,7 @@ use crate::destroy::{BOTH, assert_destroyed, destroy, fenced};
 use crate::log::key;
 use crate::open::{create, open};
 use crate::outcomes::unknown;
-use crate::store::{Dying, Fault, Op, Store, objects};
+use crate::store::{Dying, Fault, Op, Store, objects, put};
 use s3db::db::{Database, Remains};
 use s3db::{Backend, Cas, ErrorKind};
 use std::sync::Arc;
@@ -16,11 +16,14 @@ use std::time::Duration;
 
 const FORMAT: &str = "app/main/FORMAT";
 
-/// Whoever opens it finds all that it had, or that it can't be opened. Never less, nor an empty one.
-async fn is_whole_or_closed(backend: &Arc<dyn Backend>, what: &str) {
+/// Whoever opens it finds all that it had, or that it can't be opened. Never less, nor an empty one. It can
+/// be as long as nothing was changed: `FORMAT` is as in `before`, and nothing ends the log.
+async fn is_whole_or_closed(backend: &Arc<dyn Backend>, before: &(Vec<u8>, Option<String>), what: &str) {
+    let is_unchanged = backend.get(FORMAT).await.unwrap() == *before && backend.get(&key(8)).await.unwrap().1.is_none();
     match open(Arc::clone(backend)).await {
         Ok(database) => has_all(&database).await,
         Err(error) => {
+            assert!(!is_unchanged, "{what}: {error:#}");
             let kind = ErrorKind::of(&error);
             assert!(
                 matches!(kind, ErrorKind::Refused | ErrorKind::Corrupt),
@@ -41,6 +44,7 @@ async fn whoever_dies_at_any_request_is_followed_by_another_call() {
                 let what = format!("{remains:?}, {dying:?} {first}");
                 let (backend, database) = with_checkpoint_in_memory().await;
                 let id = database.id();
+                let before = backend.get(FORMAT).await.unwrap();
                 let store = Store::over(&backend);
                 store.die_at(first, dying);
                 let through: Arc<dyn Backend> = store.clone();
@@ -54,7 +58,7 @@ async fn whoever_dies_at_any_request_is_followed_by_another_call() {
                     "{what}"
                 );
                 if backend.get(FORMAT).await.unwrap().1.is_some() {
-                    is_whole_or_closed(&backend, &what).await;
+                    is_whole_or_closed(&backend, &before, &what).await;
                     destroy(&backend, id, remains).await.unwrap();
                 }
                 match remains {
@@ -74,6 +78,36 @@ async fn whoever_dies_at_any_request_is_followed_by_another_call() {
             assert!(first > 30, "{first}");
         }
     }
+}
+
+/// Whoever dies right after it puts one there leaves it, in a database that nothing else happened to.
+#[tokio::test(start_paused = true)]
+async fn what_a_listing_is_checked_with_is_no_record() {
+    let (backend, database) = with_checkpoint_in_memory().await;
+    let store = Store::over(&backend);
+    // The first two requests read `FORMAT` and put it in `log/`.
+    store.die_at(3, Dying::Before);
+    let through: Arc<dyn Backend> = store.clone();
+    destroy(&through, database.id(), Remains::Fence).await.unwrap_err();
+    let listed = backend.list_prefix("app/main/log/").await.unwrap();
+    assert_eq!(listed.len(), 8);
+    assert!(listed[7].0.contains("s3db-listing-witness-"), "{listed:?}");
+    has_all(&open(Arc::clone(&backend)).await.unwrap()).await;
+    database.commit(one("t", "late", "4"), WAIT).await.unwrap();
+    has_all(&open(backend).await.unwrap()).await;
+}
+
+/// There can be more of what isn't a record than one page of a listing has, and a record behind it.
+#[tokio::test(start_paused = true)]
+async fn only_a_record_shows_that_another_one_is_lost() {
+    let (backend, _) = with_checkpoint_in_memory().await;
+    for nth in 0..1001 {
+        put(backend.as_ref(), &format!("{}-{nth:04}", key(8)), b"of the application").await;
+    }
+    has_all(&open(Arc::clone(&backend)).await.unwrap()).await;
+    put(backend.as_ref(), &key(9), b"a record").await;
+    let error = open(backend).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
 }
 
 /// Then some positions are free already, and saying that all stay taken would be wrong.
