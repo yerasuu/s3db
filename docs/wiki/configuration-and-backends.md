@@ -479,9 +479,9 @@ spool underneath. See the trait's rustdoc for the contract of each method.
 ## Testing against your server
 
 `crates/s3db/tests/real_s3.rs` runs the `s3` driver against a real S3-compatible server: conditional writes and
-deletes, ranges, listings, streaming (with the `streaming` feature), a transaction and a GC sweep. Its tests are
-ignored unless asked for, and then they fail if a variable is missing. They read these and nothing else: no `AWS_*`
-variable or profile.
+deletes, ranges, listings, streaming (with the `streaming` feature), a transaction, a GC sweep, and a
+[database](databases.md) that several writers and its maintenance use at once. Its tests are ignored unless asked for,
+and then they fail if a variable is missing. They read these and nothing else: no `AWS_*` variable or profile.
 
 | Variable | Meaning |
 |---|---|

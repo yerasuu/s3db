@@ -1,6 +1,6 @@
 //! The S3 driver against a real S3-compatible server, for what the loopback fake
 //! of `s3_semantics.rs` can only assume: how a server answers conditions, ranges
-//! and listings.
+//! and listings. And the new engine over it, which has its log on the first ones.
 //!
 //! Every test is ignored, so an ordinary run touches no network. They take their
 //! server from `S3DB_REAL_S3_*` variables only: no default endpoint, and nothing
@@ -14,8 +14,10 @@
 mod real_s3_server;
 
 use anyhow::Result;
+use futures::future::join_all;
 use real_s3_server::params;
 use s3db::bootstrap::get_or_create_cipher;
+use s3db::db::{Batch, Database, NewDatabase, Options, Unknown};
 use s3db::gc::sweep;
 use s3db::txn::{self, TxnOp};
 use s3db::{
@@ -513,6 +515,137 @@ async fn a_rebalance_ends_only_with_every_claim_moved() {
             let found = index.resolve::<u32>(&*backend, &cipher, value).await.unwrap().0;
             assert_eq!(found, Some(1), "{value}");
         }
+    })
+    .await;
+}
+
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+async fn open_database(backend: &Arc<Scratch>, cipher: &Arc<Cipher>) -> Database {
+    let (backend, new) = (Arc::clone(backend), NewDatabase::new(1000, 100));
+    Database::open_or_create(backend, Arc::clone(cipher), "app/main", new, Options::default())
+        .await
+        .unwrap()
+}
+
+/// The position of `batch`, also if the server took it and the answer was lost.
+async fn commit(database: &Database, batch: Batch) -> Result<u64> {
+    let error = match database.commit(batch, TIMEOUT).await {
+        Ok(version) => return Ok(version.lsn()),
+        Err(error) => error,
+    };
+    match error.downcast_ref::<Unknown>() {
+        Some(unknown) if database.settle(unknown, TIMEOUT).await? => Ok(unknown.lsn()),
+        _ => Err(error),
+    }
+}
+
+/// Adds one to the counter that all of them share, and leaves a row that says which one it was. Where
+/// that is.
+async fn count(database: &Database, name: &str, is_large: bool) -> u64 {
+    loop {
+        let found = database.latest().await.unwrap().get("t", "counter").await.unwrap();
+        let mut batch = Batch::new();
+        let before = match found {
+            Some(row) => {
+                batch.require_version("t", "counter", row.version);
+                String::from_utf8(row.value).unwrap().parse::<u64>().unwrap()
+            }
+            None => {
+                batch.require_absent("t", "counter");
+                0
+            }
+        };
+        batch
+            .put("t", "counter", (before + 1).to_string())
+            .put("t", name, (before + 1).to_string());
+        if is_large {
+            batch.put("t", "padding", vec![b'x'; 64 * 1024]);
+        }
+        match commit(database, batch).await {
+            Ok(lsn) => return lsn,
+            Err(error) => assert_eq!(ErrorKind::of(&error), ErrorKind::Conflict, "{error:#}"),
+        }
+    }
+}
+
+/// What a log needs of a server: that of several requests at once for one position only one is taken,
+/// which it told of, and that a position that was trimmed stays taken.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a real S3 server, see S3DB_REAL_S3_ENDPOINT"]
+async fn a_database_loses_no_commit_of_several_writers() {
+    const WRITERS: usize = 4;
+    const COUNTS: usize = 8;
+    on_server(|backend| async move {
+        let cipher = Arc::new(cipher(&*backend).await);
+        let founder = open_database(&backend, &cipher).await;
+        founder.create_table("t", TIMEOUT).await.unwrap();
+        let before = founder.snapshot();
+
+        // All of them know the same end of the log, so they go for the same position.
+        let rivals = join_all((0..8).map(|_| open_database(&backend, &cipher))).await;
+        let commits = rivals.iter().enumerate().map(|(number, rival)| {
+            let mut batch = Batch::new();
+            batch.put("t", format!("rival {number}"), "v");
+            commit(rival, batch)
+        });
+        let taken = join_all(commits).await.into_iter().map(Result::unwrap);
+        assert_eq!(taken.collect::<BTreeSet<u64>>(), (2..10).collect());
+
+        let is_over = AtomicBool::new(false);
+        let writers = join_all((0..WRITERS).map(|writer| {
+            let (backend, cipher) = (&backend, &cipher);
+            async move {
+                let database = open_database(backend, cipher).await;
+                let mut told = Vec::new();
+                for number in 0..COUNTS {
+                    let name = format!("{writer}-{number}");
+                    let lsn = count(&database, &name, number.is_multiple_of(3)).await;
+                    told.push((name, lsn));
+                }
+                told
+            }
+        }));
+        let maintain = async {
+            let mut trimmed = 0;
+            loop {
+                // Once more after the last commit.
+                let is_last = is_over.load(Ordering::Relaxed);
+                founder.flush(TIMEOUT).await.unwrap();
+                founder.checkpoint().await.unwrap();
+                trimmed += founder.trim().await.unwrap();
+                if is_last {
+                    return trimmed;
+                }
+            }
+        };
+        let writers = async {
+            let told = writers.await;
+            is_over.store(true, Ordering::Relaxed);
+            told
+        };
+        let (told, trimmed) = tokio::join!(writers, maintain);
+        assert!(trimmed >= 9 + (WRITERS * COUNTS) as u64, "{trimmed}");
+
+        let late = backend.put_cas("app/main/log/0000000000000000/0002", b"late".to_vec(), None);
+        assert_eq!(late.await.unwrap(), Cas::Conflict);
+        for database in [&open_database(&backend, &cipher).await, &rivals[0], &founder] {
+            let snapshot = database.latest().await.unwrap();
+            let counter = snapshot.get("t", "counter").await.unwrap().unwrap();
+            assert_eq!(counter.value, (WRITERS * COUNTS).to_string().into_bytes());
+            let mut values = BTreeSet::new();
+            for told in &told {
+                assert!(told.is_sorted_by(|(_, a), (_, b)| a < b), "{told:?}");
+                for (name, lsn) in told {
+                    let row = snapshot.get("t", name).await.unwrap().unwrap();
+                    assert_eq!(row.version.lsn(), *lsn, "{name}");
+                    values.insert(row.value);
+                }
+            }
+            // Each one counted from what the one before it had left.
+            assert_eq!(values.len(), WRITERS * COUNTS);
+        }
+        assert_eq!(before.get("t", "counter").await.unwrap(), None);
     })
     .await;
 }
