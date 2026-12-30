@@ -223,7 +223,7 @@
 - **`s3db-inspect verify` reports an object with rows that a database needs and is missing**, both those that `flush`
   stored and those of large batches, and **a trimmed database that can only be opened from one checkpoint**, or from none,
   whatever part of the database the prefix takes. Both make it exit with 1. It reads the newest checkpoint and the commits
-  after it for that.
+  after it for that, and reads each of those once, not once more to check them.
 - **`s3db-inspect get` says what an SST or a part of a large value is**, and to check it with `verify`, instead of
   failing to decrypt it as if it were damaged.
 - **`CachedBackend` no longer downloads each SST of a database after storing it.** It read back up to 64 MiB and kept

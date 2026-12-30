@@ -687,6 +687,10 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
                 println!("{what} {}", printable(&text));
                 *count += 1;
             }
+            if states.has_read(key) {
+                checked += 1;
+                continue;
+            }
             let (sealed, _etag) = backend.get(key).await?;
             if is_check_leftover(key, &sealed) {
                 println!(

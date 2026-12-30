@@ -7,13 +7,14 @@
 use crate::PAGE;
 use crate::forms;
 use crate::msgpack;
-use crate::verify_log::Roots;
+use crate::verify_log::{self, Roots};
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use s3db::{Backend, Cipher, ErrorKind};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::ops::Range;
 use std::pin::pin;
 
 /// The newest format of a record and of a checkpoint that this reads.
@@ -68,23 +69,39 @@ pub(crate) enum Finding {
 
 /// The databases that were looked into.
 #[derive(Default)]
-pub(crate) struct States(Roots);
+pub(crate) struct States {
+    looked: Roots,
+    /// The positions of each log whose records were read whole and decoded on the way, so that they aren't read
+    /// again: without a checkpoint it is all of the log. Only of the databases that the listing hasn't left behind.
+    read: BTreeMap<String, Range<u64>>,
+}
 
 impl States {
     /// What is wrong with the database that `key` is an object of, once for each. Also what the prefix that is being
     /// verified leaves out counts, as with the log.
     pub(crate) async fn of(&mut self, backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<Vec<Finding>> {
+        self.read.retain(|root, _| !verify_log::is_behind(root, key));
         match forms::root_of_data(key) {
-            Some(root) if self.0.first_time(root, key) => look_into(backend, cipher, root).await,
+            Some(root) if self.looked.first_time(root, key) => {
+                let mut read = 0..0;
+                let found = look_into(backend, cipher, root, &mut read).await?;
+                self.read.insert(root.to_string(), read);
+                Ok(found)
+            }
             _ => Ok(Vec::new()),
         }
     }
+
+    /// Whether `key` is a record that was found to be whole while its database was looked into.
+    pub(crate) fn has_read(&self, key: &str) -> bool {
+        verify_log::position(key).is_some_and(|(root, lsn)| self.read.get(root).is_some_and(|read| read.contains(&lsn)))
+    }
 }
 
-async fn look_into(backend: &dyn Backend, cipher: &Cipher, root: &str) -> Result<Vec<Finding>> {
+async fn look_into(backend: &dyn Backend, cipher: &Cipher, root: &str, read: &mut Range<u64>) -> Result<Vec<Finding>> {
     for _ in 0..MAX_TURNS {
         let checkpoints = checkpoints(backend, root).await?;
-        let found = State { backend, cipher, root }.look(&checkpoints).await?;
+        let found = State { backend, cipher, root }.look(&checkpoints, read).await?;
         if found.as_ref().is_some_and(Vec::is_empty) || is_destroyed(backend, cipher, root).await? {
             return Ok(Vec::new());
         }
@@ -152,8 +169,8 @@ enum At {
 
 impl State<'_> {
     /// `None` if others trimmed the log meanwhile.
-    async fn look(self, checkpoints: &[u64]) -> Result<Option<Vec<Finding>>> {
-        let is_trimmed = matches!(self.at(1).await?, At::Remnant);
+    async fn look(self, checkpoints: &[u64], read: &mut Range<u64>) -> Result<Option<Vec<Finding>>> {
+        let is_trimmed = self.is_remnant(1).await?;
         let mut found = Vec::new();
         let mut usable = Vec::new();
         for &lsn in checkpoints {
@@ -183,7 +200,7 @@ impl State<'_> {
             None if is_trimmed => return Ok(Some(found)),
             None => {}
         }
-        if !self.follow(&mut named, &mut found).await? {
+        if !self.follow(&mut named, read, &mut found).await? {
             return Ok(None);
         }
         self.look_for(named, &mut found).await?;
@@ -212,6 +229,18 @@ impl State<'_> {
                 "{root}: the log is trimmed, and there is no checkpoint that the database can be opened from: restore \
                  one from a backup"
             ),
+        }
+    }
+
+    /// By its first bytes alone, as the record there may be large.
+    async fn is_remnant(self, lsn: u64) -> Result<bool> {
+        let key = forms::log_key(self.root, lsn);
+        let len = forms::REMNANT.len() as u64;
+        match self.backend.get_range(&key, 0, len).await {
+            Ok(start) => Ok(start == forms::REMNANT),
+            // Nothing there, or less than that.
+            Err(error) if matches!(ErrorKind::of(&error), ErrorKind::NotFound | ErrorKind::InvalidInput) => Ok(false),
+            Err(error) => Err(error).with_context(|| format!("reading the start of {key}")),
         }
     }
 
@@ -253,12 +282,13 @@ impl State<'_> {
             return Ok(None);
         }
         // The rows of the records after what it has flushed are nowhere else.
-        let is_covered = !matches!(self.at(checkpoint.flushed + 1).await?, At::Remnant);
+        let is_covered = !self.is_remnant(checkpoint.flushed + 1).await?;
         Ok(is_covered.then_some(checkpoint))
     }
 
     /// Takes `named` to the end of the log, or as far as it can be read. `false` if somebody trims it.
-    async fn follow(self, named: &mut Named, found: &mut Vec<Finding>) -> Result<bool> {
+    async fn follow(self, named: &mut Named, read: &mut Range<u64>, found: &mut Vec<Finding>) -> Result<bool> {
+        *read = named.flushed + 1..named.flushed + 1;
         let reads = futures::stream::iter(named.flushed + 1..).map(|lsn| async move { (lsn, self.at(lsn).await) });
         let mut reads = pin!(reads.buffered(MAX_READS));
         while let Some((lsn, at)) = reads.next().await {
@@ -269,7 +299,10 @@ impl State<'_> {
             };
             let key = forms::log_key(self.root, lsn);
             match self.record(&key, &stored) {
-                Ok(Read::Record(record)) => named.apply(lsn, record),
+                Ok(Read::Record(record)) => {
+                    named.apply(lsn, record);
+                    read.end = lsn + 1;
+                }
                 Ok(Read::Fence) => break,
                 Ok(Read::Newer) => {
                     found.push(self.newer(&key));

@@ -53,6 +53,8 @@ mod log_capture;
 mod markers;
 #[path = "s3_semantics/object_cas.rs"]
 mod object_cas;
+#[path = "s3_semantics/verify_reads.rs"]
+mod verify_reads;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Endpoint {
