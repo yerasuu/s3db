@@ -3,13 +3,17 @@
 //! that lost its position goes back to where it was.
 
 use super::Options;
-use super::committer::Proposal;
+use super::committer::InDoubt;
+use super::drive::{PATIENCE, Reachable};
 use super::error::same_failure;
 use super::ticket::{Ticket, Waiter, Work};
 use crate::error::ErrorKind;
 use std::collections::BTreeMap;
 use std::ops::{AddAssign, SubAssign};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+use tokio::runtime::{self, Handle};
 use tokio::sync::Notify;
 
 /// What a record is closed at. The first transaction goes in whatever its size.
@@ -34,10 +38,24 @@ struct Inner {
     waiting: Load,
     /// Of those the task has taken out.
     in_flight: Load,
-    /// While no task runs. No other record is proposed until its position is decided.
-    in_doubt: Option<Proposal>,
-    is_served: bool,
+    /// While no task has it. No other record is proposed until its position is decided.
+    in_doubt: Option<InDoubt>,
+    /// The task that serves the queue. Whoever sets this starts it.
+    post: Option<Post>,
+    posts: u64,
 }
+
+/// The place of the task that serves the queue. There is one at most: the work of the one before is over, or
+/// was taken from it, by the time that another one gets it.
+#[derive(Clone)]
+pub(super) struct Post {
+    pub(super) number: u64,
+    pub(super) work: Arc<Reachable<()>>,
+    runtime: runtime::Id,
+}
+
+/// What the task before was left at.
+pub(super) type Left = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 #[derive(Default, Clone, Copy)]
 struct Load {
@@ -51,6 +69,15 @@ impl Load {
             commits: 1,
             bytes: ticket.size.held,
         }
+    }
+}
+
+impl<'a> FromIterator<&'a Ticket> for Load {
+    fn from_iter<I: IntoIterator<Item = &'a Ticket>>(tickets: I) -> Self {
+        tickets.into_iter().fold(Load::default(), |mut sum, ticket| {
+            sum += Load::of(ticket);
+            sum
+        })
     }
 }
 
@@ -79,7 +106,7 @@ pub(super) struct Size {
 
 /// What the task does next.
 pub(super) enum Step {
-    /// Find out about the record in doubt.
+    /// Find out about the record in doubt, which may have callers from a task before.
     Decide,
     /// The first one is a commit.
     Commits,
@@ -134,6 +161,34 @@ impl Inner {
         (count, self.tickets.len() > count)
     }
 
+    /// A place for a task of this runtime, instead of the one there was.
+    fn new_post(&mut self) -> Post {
+        self.posts += 1;
+        let post = Post {
+            number: self.posts,
+            work: Arc::new(Reachable::new()),
+            runtime: Handle::current().id(),
+        };
+        self.post = Some(post.clone());
+        post
+    }
+
+    /// Those of `tickets` whose callers left.
+    fn give_back(&mut self, tickets: impl IntoIterator<Item = Ticket>) -> Vec<Ticket> {
+        let mut gone = Vec::new();
+        for ticket in tickets {
+            // Under the lock, so that one who leaves now finds it here.
+            if ticket.caller.waits_again() {
+                self.waiting += Load::of(&ticket);
+                self.in_flight -= Load::of(&ticket);
+                self.tickets.insert(ticket.number, ticket);
+            } else {
+                gone.push(ticket);
+            }
+        }
+        gone
+    }
+
     fn clear(&mut self) -> BTreeMap<u64, Ticket> {
         self.waiting = Load::default();
         std::mem::take(&mut self.tickets)
@@ -154,8 +209,9 @@ impl Queue {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Puts `work` behind all the others. Also returns whether a task has to be started for it.
-    pub(super) fn submit(self: &Arc<Self>, work: Work, size: Size) -> (Waiter, bool) {
+    /// Puts `work` behind all the others. Also returns the place of the task that has to be started for it,
+    /// if there is none.
+    pub(super) fn submit(self: &Arc<Self>, work: Work, size: Size) -> (Waiter, Option<Post>) {
         let mut inner = self.lock();
         let number = inner.next;
         inner.next += 1;
@@ -163,7 +219,25 @@ impl Queue {
         inner.tickets.insert(number, ticket);
         inner.admit(&self.options);
         self.arrived.notify_one();
-        (waiter, !std::mem::replace(&mut inner.is_served, true))
+        let post = inner.post.is_none().then(|| inner.new_post());
+        (waiter, post)
+    }
+
+    /// Relieves the task that serves the queue if its runtime doesn't run it any more, or returns when to look
+    /// again. Whoever gets its place drops what it was left at, which puts here all that it had, and then
+    /// starts a task.
+    ///
+    /// Not if it is of this runtime, which is running: another one would fare no better.
+    pub(super) fn relieve(&self) -> Result<(Post, Left), Duration> {
+        let mut inner = self.lock();
+        let post = inner
+            .post
+            .as_ref()
+            .filter(|post| post.runtime != Handle::current().id());
+        // With the queue locked, so that it can't be over, and somebody else at it, by the time that it is
+        // taken. The task locks them the other way round, but this doesn't wait for it.
+        let left = post.ok_or(PATIENCE)?.work.take_if_stopped()?;
+        Ok((inner.new_post(), left))
     }
 
     /// Forgets the ticket of a caller who left. `true` if it was still waiting for room.
@@ -179,6 +253,9 @@ impl Queue {
         inner.admit(&self.options);
         // Somebody may have got in.
         self.arrived.notify_one();
+        drop(inner);
+        // Only now, as its upload may be dropped with it.
+        drop(ticket);
         !had_room
     }
 
@@ -191,21 +268,22 @@ impl Queue {
         self.lock().next
     }
 
-    /// For the task, which has none of the tickets by now. `in_doubt` is left here if nobody
-    /// waits, and fetched otherwise. `applied` is up to where the log is known.
-    pub(super) fn next(&self, in_doubt: &mut Option<Proposal>, applied: u64) -> Step {
+    /// For the task, which has none of the tickets by now but those of `in_doubt`. That one is left here if
+    /// nobody waits, and fetched otherwise. `applied` is up to where the log is known.
+    pub(super) fn next(&self, in_doubt: &mut Option<InDoubt>, applied: u64) -> Step {
         let mut inner = self.lock();
-        inner.in_flight = Load::default();
-        inner.admit(&self.options);
         *in_doubt = in_doubt.take().or(inner.in_doubt.take());
-        if inner.tickets.is_empty() {
+        // If somebody has read it in its position, or another one. Its callers have to be told which.
+        in_doubt.take_if(|in_doubt| in_doubt.group.is_empty() && in_doubt.proposal.name.lsn() <= applied);
+        let group = in_doubt.iter().flat_map(|in_doubt| in_doubt.group.tickets());
+        inner.in_flight = group.collect();
+        inner.admit(&self.options);
+        if inner.tickets.is_empty() && in_doubt.as_ref().is_none_or(|in_doubt| in_doubt.group.is_empty()) {
             // Under the same lock, or a ticket could come in between and nobody would serve it.
-            inner.is_served = false;
+            inner.post = None;
             inner.in_doubt = in_doubt.take();
             return Step::Over;
         }
-        // Unless somebody has read it in its position, or another one.
-        in_doubt.take_if(|proposal| proposal.name.lsn() <= applied);
         if in_doubt.is_some() {
             return Step::Decide;
         }
@@ -242,15 +320,8 @@ impl Queue {
     /// Puts tickets that were taken back where they were, except for the callers who left: they
     /// may have been told that it can be in the position it was sent to and nowhere else.
     pub(super) fn give_back(&self, tickets: impl IntoIterator<Item = Ticket>) {
-        let mut inner = self.lock();
-        for ticket in tickets {
-            // Under the lock, so that one who leaves now finds it here.
-            if ticket.caller.waits_again() {
-                inner.waiting += Load::of(&ticket);
-                inner.in_flight -= Load::of(&ticket);
-                inner.tickets.insert(ticket.number, ticket);
-            }
-        }
+        // Dropped once it is unlocked.
+        let _gone = self.lock().give_back(tickets);
     }
 
     /// Gives `error` to everybody who is here, none of which was sent.
@@ -266,15 +337,32 @@ impl Queue {
         }
     }
 
-    /// The task is gone halfway. Those who are here can't wait for it, and the next one to come
-    /// starts another.
-    pub(super) fn abandon(&self, in_doubt: Option<Proposal>) {
+    /// The task with the place `number` is gone halfway, with `in_doubt` and `tickets`.
+    ///
+    /// If its work was taken from it, whoever did starts another one, which finds all of it here. Otherwise its
+    /// runtime was shut down: those who are here can't wait for it, and the next one to come starts another.
+    pub(super) fn abandon(&self, number: u64, in_doubt: Option<InDoubt>, tickets: impl Iterator<Item = Ticket>) {
         let mut inner = self.lock();
-        inner.is_served = false;
-        inner.in_flight = Load::default();
         inner.in_doubt = in_doubt.or(inner.in_doubt.take());
+        if inner.post.as_ref().is_some_and(|post| post.number != number) {
+            let gone = inner.give_back(tickets);
+            // They are tasks of the runtime that stopped, and wouldn't end either.
+            let Inner { tickets, in_doubt, .. } = &mut *inner;
+            let beaten = in_doubt.iter_mut().flat_map(|in_doubt| &mut in_doubt.group.beaten);
+            let stopped = tickets.values_mut().chain(beaten);
+            let uploads: Vec<_> = stopped.filter_map(|ticket| ticket.work.stop_upload()).collect();
+            drop(inner);
+            drop((gone, uploads));
+            return;
+        }
+        inner.post = None;
+        inner.in_flight = Load::default();
+        let group = inner
+            .in_doubt
+            .as_mut()
+            .map(|in_doubt| std::mem::take(&mut in_doubt.group));
         let waiting = inner.clear();
         drop(inner);
-        drop(waiting);
+        drop((waiting, group));
     }
 }

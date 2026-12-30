@@ -50,6 +50,7 @@ mod blocks;
 mod checkpoint;
 mod committer;
 mod destroy;
+mod drive;
 mod error;
 mod flush;
 mod format;
@@ -409,7 +410,9 @@ impl Database {
     /// later commit of this handle gets before it.
     ///
     /// The writing is done by a task of the runtime that polls the call. If that one is shut down,
-    /// the calls that wait from another one end with an error, and the handle still works.
+    /// the calls that wait from another one end with an error, and the handle still works. If it is only left
+    /// without anybody driving it, as one of a single thread is once its `block_on` returns, one of those calls
+    /// has its own runtime go on with all of it, after half a second or so.
     ///
     /// With a clock of tokio that is paused, as in tests, `timeout` may be over early for a batch of
     /// several MiB, as in [`Self::flush`].

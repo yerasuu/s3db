@@ -559,6 +559,27 @@ para. La tarea solo existe mientras alguien espera, en el ejecutor de quien la h
 `Unavailable` si no. El manejador sigue valiendo: la siguiente llamada arranca otra tarea, y la posición que quedó en
 duda sigue en duda.
 
+**Un ejecutor vivo también puede dejar de avanzar**: uno de un solo hilo, en cuanto vuelve su `block_on`. Su tarea ni
+termina ni falla, y retendría los commits de los demás. Por eso cada llamada que espera vigila la tarea si es de otro
+ejecutor: la despierta, y si en 250 ms no se ha ejecutado, la **releva**. Quien releva:
+
+1. Le quita el trabajo con la cola bloqueada, y solo si nadie lo está ejecutando en ese momento. Así nunca hay dos
+   tareas enviando. El trabajo se destruye, y con él sus esperas y sus peticiones, que son del otro ejecutor.
+2. Devuelve a la cola, en su orden, las transacciones que no iban en ningún registro. Las subidas de objetos sin acabar
+   se vuelven a empezar, con otro nombre.
+3. Arranca otra tarea en su propio ejecutor. Si había un registro en vuelo, queda en duda **con quienes esperan por
+   él**, y la tarea empieza por el paso 4 con los mismos bytes: a cada uno se le dice lo que pasó de verdad.
+
+La petición del otro ejecutor aún puede llegar. Es el mismo caso que una sin respuesta: lleva los mismos bytes a la misma
+posición. Relevar por error a un ejecutor que solo estaba ocupado cuesta repetir peticiones, y nada más. Que
+se haya despertado a la tarea vale para todas las llamadas, así que las de plazo corto también acaban relevándola.
+
+No se usa un hilo propio del manejador: con él, los plazos, las esperas y las peticiones de una llamada irían por otro
+reloj y otro ejecutor que los de quien llama.
+
+Por lo mismo, nadie espera sin límite a otra llamada: la lectura de un pie se comparte, pero quien la espera más de
+250 ms lo lee por su cuenta.
+
 ### 5.6 Cuándo deja de insistir el confirmador
 
 El ciclo no puede ser infinito, y tampoco puede dar por fallido lo que no sabe. Con `R` enviado y sin resolver, la

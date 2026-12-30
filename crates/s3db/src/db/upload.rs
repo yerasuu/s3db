@@ -1,6 +1,7 @@
 //! Storing rows as an object before a record names it: sections 4.2, 5.7 and 9 of
 //! `docs/s3db-commit-log.md`.
 
+use super::drive::{Drive, Reachable};
 use super::log::Log;
 use super::patience::{answered, is_definitive, pause};
 use super::record::{At, Data, Sst, SstName};
@@ -88,11 +89,18 @@ struct Stored {
 }
 
 /// Not detached, or it would go on for a commit that nobody waits for.
-struct Running(JoinHandle<Result<Stored>>);
+pub(super) struct Running {
+    task: JoinHandle<Option<Result<Stored>>>,
+    work: Arc<Reachable<Result<Stored>>>,
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.0.abort();
+        // This is enough if it is being polled.
+        self.task.abort();
+        // Its runtime may never get to abort it, and it has one of the few permits there are for this, and maybe
+        // one of the store.
+        drop(self.work.take());
     }
 }
 
@@ -134,7 +142,8 @@ impl Apart {
             return;
         }
         let (rows, log, limit) = (Arc::clone(&self.rows), Arc::clone(log), Arc::clone(limit));
-        self.upload = Upload::Running(Running(tokio::spawn(async move {
+        let work = Arc::new(Reachable::new());
+        work.put(async move {
             let _permit = limit.acquire().await?;
             let mut uploads = Uploads::new(&log);
             let sst = log.store(&rows, &mut uploads).await?;
@@ -142,20 +151,34 @@ impl Apart {
                 data: as_data(sst, &rows),
                 _uploads: uploads,
             })
-        })));
+        });
+        let task = tokio::spawn(Drive(Arc::clone(&work)));
+        self.upload = Upload::Running(Running { task, work });
+    }
+
+    /// What [`Self::start`] began, if it was still to be waited for. Then it has to be started again.
+    pub(super) fn stop(&mut self) -> Option<Running> {
+        match std::mem::replace(&mut self.upload, Upload::Pending) {
+            Upload::Running(running) => Some(running),
+            before @ (Upload::Pending | Upload::Done(_)) => {
+                self.upload = before;
+                None
+            }
+        }
     }
 
     pub(super) fn has_ended(&self) -> bool {
-        matches!(&self.upload, Upload::Running(running) if running.0.is_finished())
+        matches!(&self.upload, Upload::Running(running) if running.task.is_finished())
     }
 
     /// Waits for what [`Self::start`] began. It can be dropped halfway and called again.
     pub(super) async fn end(&mut self) -> Result<()> {
         if let Upload::Running(running) = &mut self.upload {
-            let ended = (&mut running.0).await;
+            let ended = (&mut running.task).await;
             // Before anything else: a task that ended can't be waited for again.
             self.upload = Upload::Pending;
-            self.upload = Upload::Done(Box::new(ended.context("storing the rows")??));
+            let stored = ended.context("storing the rows")?.context("the upload was stopped")?;
+            self.upload = Upload::Done(Box::new(stored?));
         }
         Ok(())
     }

@@ -39,7 +39,7 @@ impl Committer {
             }
         };
         let left = timeout.saturating_sub(start.elapsed());
-        let done = self.submit(Work::Flush(change), Size::default()).answer(left).await?;
+        let done = self.ask(Work::Flush(change), Size::default(), left).await?;
         Ok(done.is_written)
     }
 }

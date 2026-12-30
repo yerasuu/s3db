@@ -9,6 +9,7 @@
 use super::Version;
 use super::bin::{Bin, Digest, Id};
 use super::blocks::BlockId;
+use super::drive::PATIENCE;
 use super::format::decode;
 use super::log::Log;
 use super::record::{At, Data, Place, Sst, SstName, at};
@@ -21,8 +22,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::ops::Range;
-use std::sync::Arc;
-use tokio::sync::{Mutex, OnceCell};
+use std::sync::{Arc, OnceLock};
+use tokio::sync::Mutex;
 
 const VERSION: u32 = 1;
 /// The version of every row of a [`Data`].
@@ -263,7 +264,9 @@ pub(super) struct Live {
     ranges: Vec<(Place, Place)>,
     /// Of all the rows of a [`Data`], which don't say it.
     written: Option<Version>,
-    footer: OnceCell<Footer>,
+    footer: OnceLock<Footer>,
+    /// Whose turn it is to read it.
+    reading: Mutex<()>,
 }
 
 pub(super) struct Footer {
@@ -300,7 +303,8 @@ impl Live {
             ranges: vec![(sst.min.clone(), sst.max.clone())],
             sst,
             written: None,
-            footer: OnceCell::new(),
+            footer: OnceLock::new(),
+            reading: Mutex::new(()),
         }
     }
 
@@ -337,7 +341,8 @@ impl Live {
             sst,
             ranges,
             written: Some(written),
-            footer: OnceCell::new(),
+            footer: OnceLock::new(),
+            reading: Mutex::new(()),
         })
     }
 
@@ -358,7 +363,17 @@ impl Live {
 
     /// Asks once: whoever needs it insists.
     pub(super) async fn footer(&self, log: &Log) -> Result<&Footer> {
-        self.footer.get_or_try_init(|| self.read_footer(log)).await
+        if let Some(footer) = self.footer.get() {
+            return Ok(footer);
+        }
+        // Not for longer: a caller whose runtime isn't driven any more may have the turn, and then would keep
+        // it for good.
+        let _turn = tokio::time::timeout(PATIENCE, self.reading.lock()).await;
+        if let Some(footer) = self.footer.get() {
+            return Ok(footer);
+        }
+        let footer = self.read_footer(log).await?;
+        Ok(self.footer.get_or_init(|| footer))
     }
 
     async fn read_footer(&self, log: &Log) -> Result<Footer> {

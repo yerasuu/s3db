@@ -67,6 +67,9 @@
   reached in time, it is the new `ErrorKind::Unavailable`. With `Unconfirmed` the error has a `db::Unknown`, and
   `Database::settle` finds out whether it was stored, from any process: `Unknown::new` builds it again from its `lsn` and
   `record`. A handle works again as soon as the store does.
+- **A handle can be used from several runtimes, also if one of them is left without anybody driving it**, as one of a
+  single thread is once its `block_on` returns. If it was committing, a call that waits in another runtime goes on with
+  all that was asked for, after half a second or so.
 - **Reads are of a `Snapshot`**, which never changes: `Database::snapshot` is what the handle knows, without any
   request, and `Database::latest` has every commit confirmed before the call. `Snapshot::get` returns a `Row`, with its
   value and the version that wrote it.

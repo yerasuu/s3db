@@ -21,6 +21,7 @@ mod flush_faults;
 mod format_bytes;
 mod group_commit;
 mod history;
+mod idle_runtimes;
 mod large;
 mod log;
 mod many_rows;

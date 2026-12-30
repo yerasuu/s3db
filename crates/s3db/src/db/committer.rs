@@ -4,23 +4,31 @@
 //! It is done by a task, so that a caller who leaves doesn't take a request with them. The task
 //! starts with the first ticket and ends when nobody waits, even with a record in doubt: that
 //! one is left for the next.
+//!
+//! The task is of the runtime of whoever needed it first, which may stop being driven with others still
+//! waiting. So those of other runtimes watch it, and one of them goes on from where it was left. A thread of
+//! the handle would need no watching, but then the requests, waits and timeouts of a call would go by
+//! another clock and another runtime than the call.
 
 use super::batch::{Batch, Resolved, Writes, validate_table_name};
 use super::bin::{Digest, Id};
+use super::drive::{Drive, sleep};
 use super::error::{Unknown, not_stored, same_failure};
 use super::log::Log;
 use super::lookup::{Failure, Objects, Wanted};
 use super::patience::{answered, is_definitive, pause};
-use super::queue::{Queue, Size, Step};
+use super::queue::{Post, Queue, Size, Step};
 use super::record::{Edit, Opened, Record, Txn, VERSION, is_remnant};
+use super::rows::drop_apart;
 use super::state::{Current, Flushed, Tail};
-use super::ticket::{Done, Flush, Ticket, Waiter, Work};
+use super::ticket::{Done, Flush, Ticket, Work};
 use super::trim::missing;
 use super::{Options, Version};
 use crate::backend::{Cas, is_permanent, is_unsent, never_deleted};
 use crate::error::{ErrorKind, check, fail};
 use anyhow::Result;
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -74,13 +82,30 @@ enum Fate {
 
 /// Whom the end of a [`Proposal`] matters to.
 #[derive(Default)]
-struct Group {
+pub(super) struct Group {
     /// Those in the record: the ones with a transaction in the order of these, without their
     /// writes, or the one with the change.
     sent: Vec<Ticket>,
     /// Those with a condition that one of the others breaks. They can't be told until it is
     /// stored: it may end up nowhere, and they would look for it in vain.
-    beaten: Vec<Ticket>,
+    pub(super) beaten: Vec<Ticket>,
+}
+
+impl Group {
+    pub(super) fn tickets(&self) -> impl Iterator<Item = &Ticket> {
+        self.sent.iter().chain(&self.beaten)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.tickets().next().is_none()
+    }
+}
+
+/// A record whose position isn't decided.
+pub(super) struct InDoubt {
+    pub(super) proposal: Proposal,
+    /// Empty once they have their answer.
+    pub(super) group: Group,
 }
 
 /// What becomes of a transaction in the record that is being put together.
@@ -117,13 +142,13 @@ impl Committer {
     pub(super) async fn create_table(self: &Arc<Self>, name: &str, timeout: Duration) -> Result<()> {
         validate_table_name(name)?;
         let work = Work::CreateTable(name.to_string());
-        self.submit(work, Size::default()).answer(timeout).await.map(drop)
+        self.ask(work, Size::default(), timeout).await.map(drop)
     }
 
     pub(super) async fn commit(self: &Arc<Self>, batch: Batch, timeout: Duration) -> Result<Version> {
         batch.validate()?;
         let size = batch.size();
-        let done = self.submit(Work::Commit(batch), size).answer(timeout).await?;
+        let done = self.ask(Work::Commit(batch), size, timeout).await?;
         Ok(done.at)
     }
 
@@ -174,23 +199,57 @@ impl Committer {
                 return Ok(None);
             }
             // It may still arrive, unless something else takes the position.
-            self.submit(Work::Close(lsn), Size::default()).answer(timeout).await?;
+            self.ask(Work::Close(lsn), Size::default(), timeout).await?;
         }
     }
 
-    pub(super) fn submit(self: &Arc<Self>, work: Work, size: Size) -> Waiter {
-        let (waiter, needs_task) = self.queue.submit(work, size);
-        if needs_task {
-            let turn = Turn {
-                committer: Arc::clone(self),
-                in_doubt: None,
-                looked: 0,
-                done: Vec::new(),
-                is_over: false,
-            };
-            tokio::spawn(turn.run());
+    /// Has `work` done, and waits for the answer.
+    pub(super) async fn ask(self: &Arc<Self>, work: Work, size: Size, timeout: Duration) -> Result<Done> {
+        let (waiter, post) = self.queue.submit(work, size);
+        if let Some(post) = post {
+            self.start(&post);
         }
-        waiter
+        tokio::select! {
+            biased;
+            // First, so that it is polled also if there is no time at all: calls that are always too short
+            // would never find out otherwise.
+            never = self.watch() => match never {},
+            done = waiter.answer(timeout) => done,
+        }
+    }
+
+    /// Starts the task that has the place `post`.
+    fn start(self: &Arc<Self>, post: &Post) {
+        let turn = Turn {
+            committer: Arc::clone(self),
+            post: post.number,
+            in_doubt: None,
+            hand: Vec::new(),
+            unresolved: Vec::new().into_iter(),
+            looked: 0,
+            done: Vec::new(),
+            is_over: false,
+        };
+        post.work.put(turn.run());
+        tokio::spawn(Drive(Arc::clone(&post.work)));
+    }
+
+    /// Has a task of this runtime go on if that of another one stops, for as long as this is polled.
+    async fn watch(self: &Arc<Self>) -> Infallible {
+        loop {
+            let wait = match self.queue.relieve() {
+                Ok((post, left)) => {
+                    tracing::debug!(target: "s3db::db", "nobody drives the runtime that was committing: going on in another");
+                    // Its request may still arrive. It is of a record in doubt from here on, and is looked for
+                    // before anything else is sent.
+                    drop(left);
+                    self.start(&post);
+                    continue;
+                }
+                Err(wait) => wait,
+            };
+            sleep(wait).await;
+        }
     }
 
     /// Whether the next position was trimmed. The records from there on may not exist any more, so
@@ -200,8 +259,7 @@ impl Committer {
     }
 
     fn is_awaited(&self, group: &Group) -> bool {
-        let mut callers = group.sent.iter().chain(&group.beaten).map(|ticket| &ticket.caller);
-        callers.any(|caller| !caller.is_gone()) || self.queue.is_awaited()
+        group.tickets().any(|ticket| !ticket.caller.is_gone()) || self.queue.is_awaited()
     }
 
     /// The change that `work` still needs after `tail`, if it is one. Looked at again after each
@@ -397,11 +455,19 @@ impl Log {
 }
 
 /// The task that commits. There is one at most.
+///
+/// It may be dropped wherever it waits for something, because its runtime is shut down or another one goes on
+/// with it. So no ticket may be anywhere but in these fields then.
 struct Turn {
     committer: Arc<Committer>,
-    /// Kept here while its requests are on their way, so that it outlives a runtime that is shut
-    /// down halfway.
-    in_doubt: Option<Proposal>,
+    /// The number of its [`Post`].
+    post: u64,
+    /// Kept here while its requests are on their way, so that it outlives this task.
+    in_doubt: Option<InDoubt>,
+    /// Those taken from the queue that are in no record, in their order.
+    hand: Vec<Ticket>,
+    /// The ones after them, while the tables of those are looked for.
+    unresolved: std::vec::IntoIter<Ticket>,
     /// The state has every commit that was confirmed before the tickets under this number were
     /// asked for. Only to those can it be said that a table isn't there or a condition is broken:
     /// the handle doesn't follow the log on its own, and would say it forever.
@@ -441,8 +507,7 @@ impl Turn {
         loop {
             let applied = self.committer.log.state.applied();
             match self.committer.queue.next(&mut self.in_doubt, applied) {
-                // Those who asked for it have their answer.
-                Step::Decide => self.decide(true, Group::default()).await,
+                Step::Decide => self.decide(true).await,
                 Step::Commits => self.commit().await,
                 Step::Change(ticket) => self.change(ticket).await,
                 Step::Over => {
@@ -461,7 +526,7 @@ impl Turn {
 
     async fn change(&mut self, ticket: Ticket) {
         if self.committer.is_behind() {
-            return self.look(std::iter::once(ticket)).await;
+            return self.look(vec![ticket]).await;
         }
         let tail = self.committer.log.state.tail();
         let edit = match self.committer.change(&ticket.work, &tail) {
@@ -495,7 +560,7 @@ impl Turn {
         } = committer.as_ref();
         queue.fill().await;
         if committer.is_behind() {
-            return self.look(queue.take().into_iter()).await;
+            return self.look(queue.take()).await;
         }
 
         // Before looking at any row: a condition that holds in a later state than this one sends
@@ -548,7 +613,7 @@ impl Turn {
             Need::Rows => self.read(behind).await,
             Need::Upload => self.upload(behind).await,
             // Without a need, those behind have to find their tables.
-            Need::Log | Need::Nothing => self.look(behind.into_iter()).await,
+            Need::Log | Need::Nothing => self.look(behind).await,
         }
     }
 
@@ -557,21 +622,25 @@ impl Turn {
     ///
     /// It can be dropped halfway: no record is in doubt here, and none of `tickets` is in one. So whoever
     /// leaves meanwhile, or loses the runtime, is rightly told that nothing was written.
-    async fn resolve(&self, tickets: Vec<Ticket>, tail: &Tail) -> (Vec<Ticket>, Vec<Ticket>) {
-        let mut resolved = Vec::with_capacity(tickets.len());
-        let mut tickets = tickets.into_iter();
+    async fn resolve(&mut self, tickets: Vec<Ticket>, tail: &Tail) -> (Vec<Ticket>, Vec<Ticket>) {
+        self.hand = Vec::with_capacity(tickets.len());
+        self.unresolved = tickets.into_iter();
         let mut gone_over = 0;
-        while let Some(mut ticket) = tickets.next() {
+        while !self.unresolved.as_slice().is_empty() {
             // They are out of the queue, so those who come meanwhile can't get ahead of any.
             if gone_over >= RESOLVED_AT_ONCE {
                 gone_over = 0;
                 tokio::task::yield_now().await;
             }
+            let Some(mut ticket) = self.unresolved.next() else {
+                break;
+            };
             if let Work::Commit(batch) = ticket.work {
                 gone_over += batch.count();
                 if ticket.number >= self.looked && !batch.has_its_tables_in(&tail.tables) {
                     ticket.work = Work::Commit(batch);
-                    return (resolved, std::iter::once(ticket).chain(tickets).collect());
+                    let behind = std::iter::once(ticket).chain(std::mem::take(&mut self.unresolved));
+                    return (std::mem::take(&mut self.hand), behind.collect());
                 }
                 ticket.work = match batch.resolve(&tail.tables) {
                     Ok(batch) => Work::Write(batch),
@@ -581,65 +650,68 @@ impl Turn {
                     }
                 };
             }
-            resolved.push(ticket);
+            self.hand.push(ticket);
         }
-        (resolved, Vec::new())
+        (std::mem::take(&mut self.hand), Vec::new())
     }
 
     /// Reads what others have committed, for the first of `tickets`, and for all that are waiting
     /// by now.
-    async fn look(&mut self, tickets: impl Iterator<Item = Ticket>) {
-        let mut tickets = tickets;
-        let Some(mut first) = tickets.next() else { return };
+    async fn look(&mut self, tickets: Vec<Ticket>) {
+        self.hand = tickets;
+        let Some(first) = self.hand.first_mut() else { return };
         let Committer {
             log, queue, trimmed, ..
         } = self.committer.as_ref();
         let end = queue.end();
         let followed = tokio::select! {
             biased;
-            followed = log.follow() => followed,
+            followed = log.follow() => Some(followed),
             // Whoever is next may not have to look.
-            () = first.caller.gone() => return queue.give_back(tickets),
+            () = first.caller.gone() => None,
         };
+        let mut tickets = std::mem::take(&mut self.hand);
         match followed {
-            Ok(()) => {
+            None => {}
+            Some(Ok(())) => {
                 self.looked = end;
                 // Also if it found nothing there: then the position is free.
                 trimmed.store(0, Ordering::Relaxed);
-                queue.give_back(std::iter::once(first).chain(tickets));
             }
-            Err(error) => {
+            Some(Err(error)) => {
                 let error = not_stored(error);
+                let first = tickets.remove(0);
                 queue.give_back(tickets);
                 if self.committer.is_behind() && is_definitive(&error) {
                     // None of them can be sent without what couldn't be read.
                     queue.fail_all(&error);
                 }
-                first.caller.answer(Err(error));
+                return first.caller.answer(Err(error));
             }
         }
+        queue.give_back(tickets);
     }
 
     /// Waits until the object of the first of `tickets` is stored. Those of the others go on, also
     /// after this.
-    async fn upload(&mut self, mut tickets: Vec<Ticket>) {
-        let queue = &self.committer.queue;
-        if let Some(first) = tickets.first_mut()
+    async fn upload(&mut self, tickets: Vec<Ticket>) {
+        self.hand = tickets;
+        if let Some(first) = self.hand.first_mut()
             && let Work::Write(resolved) = &mut first.work
             && let Writes::Apart(apart) = &mut resolved.writes
         {
             let ended = tokio::select! {
                 biased;
                 ended = apart.end() => ended,
-                () = first.caller.gone() => return queue.give_back(tickets),
+                () = first.caller.gone() => Ok(()),
             };
             if let Err(error) = ended {
-                tickets.remove(0).caller.answer(Err(not_stored(error)));
+                self.hand.remove(0).caller.answer(Err(not_stored(error)));
             }
         }
         // Those that ended with it go in the same record.
-        let mut left = Vec::with_capacity(tickets.len());
-        for mut ticket in tickets {
+        let mut next = 0;
+        while let Some(ticket) = self.hand.get_mut(next) {
             let ended = match &mut ticket.work {
                 Work::Write(Resolved {
                     writes: Writes::Apart(apart),
@@ -648,22 +720,21 @@ impl Turn {
                 _ => Ok(()),
             };
             match ended {
-                Ok(()) => left.push(ticket),
-                Err(error) => ticket.caller.answer(Err(not_stored(error))),
+                Ok(()) => next += 1,
+                Err(error) => self.hand.remove(next).caller.answer(Err(not_stored(error))),
             }
         }
-        queue.give_back(left);
+        self.committer.queue.give_back(std::mem::take(&mut self.hand));
     }
 
     /// Reads what the objects have of the rows that `tickets` have conditions on: of those of the first
     /// one, and of all the others if it can be done at once.
-    async fn read(&mut self, mut tickets: Vec<Ticket>) {
+    async fn read(&mut self, tickets: Vec<Ticket>) {
         let Committer { log, queue, .. } = self.committer.as_ref();
         let (as_of, objects) = log.state.objects();
         let all = log.unread(&tickets);
-        let Some((first, others)) = tickets.split_first_mut() else {
-            return;
-        };
+        self.hand = tickets;
+        let Some(first) = self.hand.first_mut() else { return };
         let its = log.unread(std::slice::from_ref(first));
         let read = async {
             // Without insisting: what fails may be of no matter to the first one.
@@ -673,14 +744,15 @@ impl Turn {
             let found = log.look_up(&objects, &wanted(&its), |row| row.value.is_some()).await?;
             Ok(its.keys().cloned().zip(found).collect())
         };
-        let read: Result<Versions, Failure> = tokio::select! {
+        let read: Option<Result<Versions, Failure>> = tokio::select! {
             biased;
-            read = read => read,
-            () = first.caller.gone() => return queue.give_back(tickets),
+            read = read => Some(read),
+            () = first.caller.gone() => None,
         };
+        let mut tickets = std::mem::take(&mut self.hand);
         match read {
-            Ok(versions) => {
-                for ticket in std::iter::once(first).chain(others) {
+            Some(Ok(versions)) => {
+                for ticket in &mut tickets {
                     let Work::Write(resolved) = &mut ticket.work else {
                         continue;
                     };
@@ -691,18 +763,12 @@ impl Turn {
                         }
                     }
                 }
-                queue.give_back(tickets);
             }
             // The state has gone on, so the next time others are read.
-            Err(Failure::TooOld) => queue.give_back(tickets),
-            Err(Failure::Other(error)) => {
-                let mut tickets = tickets.into_iter();
-                if let Some(first) = tickets.next() {
-                    first.caller.answer(Err(not_stored(error)));
-                }
-                queue.give_back(tickets);
-            }
+            None | Some(Err(Failure::TooOld)) => {}
+            Some(Err(Failure::Other(error))) => tickets.remove(0).caller.answer(Err(not_stored(error))),
         }
+        queue.give_back(tickets);
     }
 
     /// Sends the record that goes by `name`, right after `tail`, and answers `group`.
@@ -721,13 +787,14 @@ impl Turn {
         let key = log.root.log(name.lsn());
         match record.seal(&key, &log.cipher) {
             Ok(sealed) => {
-                self.in_doubt = Some(Proposal {
+                let proposal = Proposal {
                     key,
                     name,
                     sealed,
                     record,
-                });
-                self.decide(false, group).await;
+                };
+                self.in_doubt = Some(InDoubt { proposal, group });
+                self.decide(false).await;
             }
             Err(error) => {
                 self.committer.queue.give_back(group.beaten);
@@ -748,22 +815,25 @@ impl Turn {
     }
 
     /// Decides the position of the record in doubt, which stays there if it can't, and answers
-    /// `group` or gives it back to the queue.
-    async fn decide(&mut self, is_sent: bool, group: Group) {
+    /// its group or gives it back to the queue.
+    async fn decide(&mut self, is_sent: bool) {
         let committer = Arc::clone(&self.committer);
         let Committer { log, queue, .. } = committer.as_ref();
-        let Some(proposal) = &self.in_doubt else { return };
+        let Some(InDoubt { proposal, group }) = &mut self.in_doubt else {
+            return;
+        };
         let name = proposal.name;
-        let fate = committer.decide(proposal, is_sent, &group).await;
-        let Group { mut sent, beaten } = group;
+        let fate = committer.decide(proposal, is_sent, group).await;
 
         if let Fate::Won = fate {
-            // With the record still in doubt: if the runtime is shut down meanwhile, the next one finds it stored.
+            // With the record still in doubt: if the task goes no further, the next one finds it stored.
             let digest = Digest::of(&proposal.sealed);
             let losing = log.state.losing(&proposal.key, &proposal.record, digest).await;
-            let Some(Proposal { key, record, .. }) = self.in_doubt.take() else {
+            let Some(InDoubt { proposal, group }) = self.in_doubt.take() else {
                 return;
             };
+            let Proposal { key, record, .. } = proposal;
+            let Group { sent, beaten } = group;
             let applied = losing.and_then(|losing| log.state.apply(&key, record, digest, &losing));
             if let Err(error) = applied {
                 // It is stored, so no error may say that it isn't.
@@ -792,6 +862,7 @@ impl Turn {
             return;
         }
 
+        let Group { mut sent, beaten } = std::mem::take(group);
         // Nothing of theirs was sent. First, so that what stops the queue reaches them too.
         queue.give_back(beaten);
         match fate {
@@ -819,7 +890,7 @@ impl Turn {
                 fail_each(sent, error);
             }
             Fate::Lost => {
-                let txns = self.in_doubt.take().map(|proposal| proposal.record.txns);
+                let txns = self.in_doubt.take().map(|in_doubt| in_doubt.proposal.record.txns);
                 for (ticket, txn) in sent.iter_mut().zip(txns.into_iter().flatten()) {
                     if let Work::Write(resolved) = &mut ticket.work {
                         resolved.writes.take_back(txn);
@@ -832,10 +903,17 @@ impl Turn {
 }
 
 impl Drop for Turn {
-    /// Its runtime was shut down, if it isn't over.
+    /// If it isn't over, its runtime was shut down, or another one goes on.
     fn drop(&mut self) {
-        if !self.is_over {
-            self.committer.queue.abandon(self.in_doubt.take());
+        if self.is_over {
+            return;
+        }
+        let tickets = std::mem::take(&mut self.hand).into_iter();
+        let tickets = tickets.chain(std::mem::take(&mut self.unresolved));
+        self.committer.queue.abandon(self.post, self.in_doubt.take(), tickets);
+        if !self.done.is_empty() {
+            // Whoever drops this has a runtime to go on with.
+            drop_apart(std::mem::take(&mut self.done));
         }
     }
 }

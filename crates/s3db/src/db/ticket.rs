@@ -3,10 +3,12 @@
 //! "nothing was written" is never written later.
 
 use super::Version;
-use super::batch::{Batch, Resolved};
+use super::batch::{Batch, Resolved, Writes};
+use super::drive::sleep;
 use super::error::Unknown;
 use super::queue::{Queue, Size};
 use super::record::Sst;
+use super::upload::Running;
 use crate::error::ErrorKind;
 use anyhow::Result;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -38,6 +40,17 @@ impl Work {
         match self {
             Work::Commit(_) | Work::Write(_) => false,
             Work::CreateTable(_) | Work::Close(_) | Work::Flush(_) => true,
+        }
+    }
+
+    /// The upload of its rows if there is one on its way, which is to be started again.
+    pub(super) fn stop_upload(&mut self) -> Option<Running> {
+        match self {
+            Work::Write(Resolved {
+                writes: Writes::Apart(apart),
+                ..
+            }) => apart.stop(),
+            _ => None,
         }
     }
 }
@@ -153,11 +166,15 @@ impl Caller {
 impl Waiter {
     /// The answer, or what can be said without one after `timeout`, or if the task died.
     pub(super) async fn answer(mut self, timeout: Duration) -> Result<Done> {
-        let answered = tokio::time::timeout(timeout, &mut self.answer).await;
+        let answered = tokio::select! {
+            biased;
+            answered = &mut self.answer => Some(answered),
+            () = sleep(timeout) => None,
+        };
         let cause = match answered {
-            Ok(Ok(answer)) => return answer,
-            Ok(Err(_)) => "the runtime that was committing was shut down".to_string(),
-            Err(_) => format!("no answer in {timeout:?}"),
+            Some(Ok(answer)) => return answer,
+            Some(Err(_)) => "the runtime that was committing was shut down".to_string(),
+            None => format!("no answer in {timeout:?}"),
         };
         let (stage, found_no_room) = self.leave();
         // It may have come between the deadline and leaving. None comes after that.
