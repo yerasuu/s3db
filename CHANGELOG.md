@@ -150,10 +150,18 @@
   answers keeps no other restore of the collection from beginning. On an endpoint without conditional deletes (R2, MinIO)
   that leaves the 20 bytes of a marker there. If another runner has written the record meanwhile, it is left and the call
   fails with `ErrorKind::Conflict`.
-- **`abandon_restore`, `SecondaryIndex::release_if_held_by` and `release_if_unused`, and `ShardedIndex::release` wait for
-  the writes of their key given up through the same `SpooledBackend`**, so that a creation still on its way can't bring
-  back the record or the claim they removed. They fail with `ErrorKind::Conflict` if that write isn't going on, and, for
-  31 minutes, if a runtime that was shut down took it along.
+- **Nothing that is removed through a `SpooledBackend` comes back with a write given up before that** (CWE-367). If a
+  caller gave up on creating an entry, as with a timeout, and created it with a second try, `Collection::delete` returned
+  `Ok` and the first write could still land after it: the entry was there again. The same went for `delete_cas`,
+  `delete_object_cas`, `delete_without_archive`, `Blob::delete`, `clear_expiry`, `expire_due`, `release_if_held_by`,
+  `release_if_unused`, `ShardedIndex::release`, `abandon_restore` and the sweeps, also when they found nothing to remove. Now
+  every delete through that backend waits for the writes of its own key that were given up, as `delete` did. This **changes
+  when `delete_cas` answers**: it used not to wait. They fail with `ErrorKind::Conflict` if nobody goes on with that write,
+  and, for up to 31 minutes, if it was a creation and a runtime that was shut down took it along. Nothing changes for keys
+  without such a write.
+  - Transactions don't wait to take back their own locks and writes, so they leave no key locked for longer.
+  - A `delete` is no longer refused for those 31 minutes over a `put_cas` that replaced a version or a `delete_cas`: neither
+    can bring the key back.
 - **Nor does a creation without an answer bring back what was deleted after it** (CWE-367). Nothing is refused for it: a
   delete of such a key leaves the 20 bytes of a marker, on AWS S3 too, which reads as no object. Only where the creation
   was over a marker and the endpoint has no conditional deletes, `delete_object_cas` and what uses it fail with

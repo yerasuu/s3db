@@ -42,16 +42,33 @@ pub(super) struct Change {
 /// What a change may do to others of its keys, if it lands after them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
-    /// It only replaces or deletes the versions it names, or creates what isn't there. So it undoes no other of these,
-    /// but a creation does undo a delete.
-    Conditional,
-    /// It only deletes the version it names, and what was sent before it mustn't bring the key back: see
-    /// [`crate::backend::freeing`]. So it goes after others as [`Self::Delete`] does, and undoes none that comes later.
-    Freeing,
+    /// It stores a value if there is nothing. So it undoes no other write, but it does undo a delete.
+    Create,
+    /// It only replaces the versions it names, so it undoes nothing.
+    Replace,
+    /// It only deletes the version it names, so it undoes nothing. What was sent before it mustn't bring the key back.
+    Remove,
+    /// The same, but nobody asked for the key to be without a value: see [`crate::backend::taking_back`].
+    TakeBack,
     /// It only deletes, whatever is there.
     Delete,
     /// It stores a value over whatever is there, or does different things to its keys.
     Unconditional,
+}
+
+impl Kind {
+    /// That of a write that expects `expected_etag`.
+    pub(super) fn of_put(expected_etag: Option<&str>) -> Self {
+        match expected_etag {
+            None => Kind::Create,
+            Some(_) => Kind::Replace,
+        }
+    }
+
+    /// Whether it does what it does to any version.
+    fn has_no_condition(self) -> bool {
+        matches!(self, Kind::Delete | Kind::Unconditional)
+    }
 }
 
 impl Change {
@@ -60,23 +77,31 @@ impl Change {
         Change {
             keys: Arc::new([pending.key.clone()]),
             len: pending.body.len(),
-            kind: Kind::Conditional,
+            kind: Kind::of_put(pending.expected_etag.as_deref()),
         }
     }
 
     /// Whether this one can't be sent before `late`, of the same key, has ended. Between two with a condition the
     /// store tells which came first, and whoever tries a write again must not depend on the answer to the one
     /// before.
+    ///
+    /// A delete waits for all of them, though only a creation brings the key back: they end soon, and where an etag is a
+    /// hash of the body, one that names a version could still take the same bytes written again after the delete.
     fn waits_for(&self, late: &Late) -> bool {
-        !(self.kind == Kind::Conditional && matches!(late.kind, Kind::Conditional | Kind::Freeing))
+        match self.kind {
+            Kind::TakeBack => false,
+            Kind::Create | Kind::Replace => late.kind.has_no_condition(),
+            Kind::Remove | Kind::Delete | Kind::Unconditional => true,
+        }
     }
 
     /// Whether this one comes to the same if one of `cut_off`, of the same key, lands after it. A repeated delete does:
     /// the key ends without a value in any order.
     fn stands_before(&self, cut_off: Kind) -> bool {
         match self.kind {
-            Kind::Conditional => matches!(cut_off, Kind::Conditional | Kind::Freeing),
-            Kind::Freeing | Kind::Delete => matches!(cut_off, Kind::Freeing | Kind::Delete),
+            Kind::TakeBack => true,
+            Kind::Create | Kind::Replace => !cut_off.has_no_condition(),
+            Kind::Remove | Kind::Delete => !matches!(cut_off, Kind::Create | Kind::Unconditional),
             Kind::Unconditional => false,
         }
     }

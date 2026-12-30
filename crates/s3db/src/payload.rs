@@ -5,8 +5,7 @@
 //! the same, so nothing above this module noticed the switch.
 
 use crate::backend::{
-    Backend, Cas, DeleteOutcome, ListPage, before_creating, delete_marking, delete_or_mark, freeing, is_permanent,
-    is_refused,
+    Backend, Cas, DeleteOutcome, ListPage, before_creating, delete_marking, delete_or_mark, is_permanent, is_refused,
 };
 use crate::capped::Capped;
 use crate::cipher::{Cipher, CompressionStrategy};
@@ -505,8 +504,8 @@ pub(crate) async fn delete_whatever_is_there(
     };
     if let Some(etag) = etag {
         let deleted = match unconditional {
-            Unconditional::Mark => freeing(delete_marking(backend, key, &etag)).await,
-            Unconditional::Delete => freeing(backend.delete_cas(key, &etag)).await,
+            Unconditional::Mark => delete_marking(backend, key, &etag).await,
+            Unconditional::Delete => backend.delete_cas(key, &etag).await,
         };
         match deleted {
             Ok(Cas::Ok) => return Ok(()),

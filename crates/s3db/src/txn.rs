@@ -92,7 +92,7 @@
 //! a retry has already reported as committed included.
 
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome, as_atomic};
-use crate::backend::{Backend, Cas, is_permanent, is_refused};
+use crate::backend::{Backend, Cas, is_permanent, is_refused, taking_back};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::nesting::{key_may_nest, may_create};
@@ -683,7 +683,8 @@ async fn rollback_own(backend: &dyn Backend, writes: impl IntoIterator<Item = Ow
         if sealed_hash(&sealed) == write.sealed_hash {
             // Refusing on a backend without conditional deletes would leave the
             // batch half applied, and its record, for good.
-            let _ = delete_unchanged(backend, &write.key, &etag).await?;
+            // `taking_back`: were an earlier attempt's write still on its way, its own record leads a sweep to it.
+            let _ = taking_back(delete_unchanged(backend, &write.key, &etag)).await?;
         }
     }
     Ok(())

@@ -1,0 +1,314 @@
+//! What is removed through a [`SpooledBackend`] stays removed, though a creation of it was given up before that and the
+//! store applies it later. Nobody waits for longer than that takes, and what a transaction takes back of its own not
+//! even for that.
+
+use anyhow::Result;
+use s3db::backup::abandon_restore;
+use s3db::ttl::{clear_expiry, expire_due, set_expiry};
+use s3db::txn::{TxnOp, run};
+use s3db::{
+    Backend, BatchOp, Blob, Cas, Cipher, Collection, ErrorKind, ExpiryConfig, MultiIndex, RestoreProgress,
+    SecondaryIndex, Segment, ShardedIndex, SpooledBackend, UpdateOp, UpdateState, delete_object_cas, put_json,
+    recover_stale_updates, run_update,
+};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, SystemTime};
+
+mod slow_store;
+
+use slow_store::{Slow, cut_off, give_up, is_waiting, shut_down_with, spooled, undriven};
+
+static DOCS: Collection = Collection::new("docs");
+static BLOBS: Blob = Blob::new("blobs");
+static BY_EMAIL: SecondaryIndex = SecondaryIndex::new("idx", "email", Segment::Raw);
+static BY_TAG: MultiIndex = MultiIndex::new("idx", "tag", Segment::Raw);
+static SHARDED: LazyLock<ShardedIndex> = LazyLock::new(|| ShardedIndex::new("sharded", "email", Segment::Raw));
+
+const ENTRY: &str = "docs/a.json";
+
+/// Something that can be created and removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Thing {
+    Object,
+    ObjectByCas,
+    InBatch,
+    Entry,
+    EntryForGood,
+    /// An entry that a sweep removes once it is due.
+    Expired,
+    Deadline,
+    Blob,
+    Claim,
+    ClaimOfHolder,
+    ShardedClaim,
+    Member,
+    Restore,
+}
+
+use Thing::*;
+
+const ALL: [Thing; 13] = [
+    Object,
+    ObjectByCas,
+    InBatch,
+    Entry,
+    EntryForGood,
+    Expired,
+    Deadline,
+    Blob,
+    Claim,
+    ClaimOfHolder,
+    ShardedClaim,
+    Member,
+    Restore,
+];
+
+impl Thing {
+    /// Part of its key, and of no other that is written to create it.
+    fn key(self) -> &'static str {
+        match self {
+            Object | ObjectByCas | InBatch | Entry | EntryForGood | Expired => ENTRY,
+            Deadline => "docs/.expiry-at/",
+            Blob => "blobs/a.json",
+            Claim | ClaimOfHolder => "idx/email/",
+            ShardedClaim => "/a.json",
+            Member => "idx/tag/",
+            Restore => "docs/.restore.json",
+        }
+    }
+
+    async fn create(self, backend: Arc<SpooledBackend>) -> Result<()> {
+        let (backend, cipher) = (backend.as_ref(), &Cipher::disabled());
+        let created = match self {
+            Object | ObjectByCas | InBatch | Entry | EntryForGood | Expired => {
+                DOCS.put(backend, cipher, "a", &1u32, None).await? == Cas::Ok
+            }
+            Deadline => {
+                set_expiry(backend, cipher, &DOCS, "a", SystemTime::now()).await?;
+                true
+            }
+            Blob => BLOBS.put(backend, cipher, "a", b"v", None).await? == Cas::Ok,
+            Claim | ClaimOfHolder => BY_EMAIL.claim_once(backend, cipher, "a", &1u32).await?,
+            ShardedClaim => SHARDED.claim_once(backend, cipher, "a", &1u32).await?,
+            Member => {
+                BY_TAG.add_member(backend, cipher, "t", "a").await?;
+                true
+            }
+            Restore => {
+                let record = RestoreProgress::default();
+                put_json(backend, self.key(), &record, None, cipher).await? == Cas::Ok
+            }
+        };
+        assert!(created, "{self:?}");
+        Ok(())
+    }
+
+    async fn remove(self, backend: &dyn Backend) -> Result<()> {
+        let cipher = &Cipher::disabled();
+        match self {
+            Object => backend.delete(ENTRY).await?.ensure_complete()?,
+            ObjectByCas => {
+                let etag = backend.get(ENTRY).await?.1.expect("it is there");
+                assert_eq!(delete_object_cas(backend, ENTRY, &etag).await?, Cas::Ok);
+            }
+            InBatch => {
+                let batch = vec![BatchOp::delete(ENTRY.to_string())];
+                let _ = backend.as_atomic().unwrap().commit_batch(batch).await?;
+            }
+            Entry => drop(DOCS.delete(backend, cipher, "a").await?),
+            EntryForGood => drop(DOCS.delete_without_archive(backend, cipher, "a").await?),
+            Expired => {
+                let later = SystemTime::now() + Duration::from_secs(60);
+                let report = expire_due(backend, cipher, &DOCS, later, &ExpiryConfig::default()).await?;
+                anyhow::ensure!(report.failures.is_empty(), "{report:?}");
+            }
+            Deadline => clear_expiry(backend, cipher, &DOCS, "a").await?,
+            Blob => drop(BLOBS.delete(backend, cipher, "a").await?),
+            Claim => BY_EMAIL.release(backend, "a").await?,
+            ClaimOfHolder => assert!(BY_EMAIL.release_if_held_by(backend, cipher, "a", &1u32).await?),
+            ShardedClaim => SHARDED.release(backend, cipher, "a").await?,
+            Member => BY_TAG.remove(backend, "t", "a").await?,
+            Restore => drop(abandon_restore(backend, cipher, &DOCS).await?),
+        }
+        Ok(())
+    }
+
+    async fn is_there(self, store: &Slow) -> bool {
+        let keys = store.inner.list_prefix("").await.unwrap();
+        keys.iter().any(|(key, _)| key.contains(self.key()))
+    }
+
+    /// What has to be there before it, whether it is or not.
+    async fn prepare(self, backend: &Arc<SpooledBackend>) {
+        let cipher = &Cipher::disabled();
+        match self {
+            Expired => set_expiry(backend.as_ref(), cipher, &DOCS, "a", SystemTime::now())
+                .await
+                .unwrap(),
+            // The first claim of an index also writes what is kept about it.
+            ShardedClaim => assert!(SHARDED.claim_once(backend.as_ref(), cipher, "b", &1u32).await.unwrap()),
+            _ => {}
+        }
+    }
+}
+
+/// The first creation is given up, a second one succeeds, and the store gets to the first one after the removal.
+#[tokio::test]
+async fn what_was_removed_does_not_come_back_with_a_creation_that_was_given_up() {
+    for thing in ALL {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Slow::new(dir.path());
+        let backend = spooled(&store, dir.path());
+        thing.prepare(&backend).await;
+        give_up(&store, thing.key(), thing.create(backend.clone())).await;
+        thing.create(backend.clone()).await.unwrap();
+
+        let mut removal = Box::pin(thing.remove(backend.as_ref()));
+        assert!(is_waiting(&mut removal).await, "{thing:?}");
+        store.release.notify_one();
+        removal.await.unwrap();
+        assert!(!thing.is_there(&store).await, "{thing:?}");
+    }
+}
+
+/// There is nothing to delete yet, so no delete tells the store anything.
+#[tokio::test]
+async fn nothing_is_said_to_be_gone_while_its_creation_is_on_its_way() {
+    for thing in ALL.into_iter().filter(|thing| *thing != ObjectByCas) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Slow::new(dir.path());
+        let backend = spooled(&store, dir.path());
+        thing.prepare(&backend).await;
+        give_up(&store, thing.key(), thing.create(backend.clone())).await;
+
+        let mut removal = Box::pin(thing.remove(backend.as_ref()));
+        assert!(is_waiting(&mut removal).await, "{thing:?}");
+        store.release.notify_one();
+        removal.await.unwrap();
+        assert!(!thing.is_there(&store).await, "{thing:?}");
+    }
+}
+
+/// The end of the runtime leaves nobody to tell how the creation ended, and it may be the one that is there.
+#[test]
+fn what_a_creation_cut_off_by_a_shutdown_could_bring_back_is_not_removed_yet() {
+    for thing in ALL {
+        for is_there in [false, true] {
+            if thing == ObjectByCas && !is_there {
+                continue;
+            }
+            let driven = undriven();
+            let dir = tempfile::tempdir().unwrap();
+            let store = Slow::new(dir.path());
+            let backend = spooled(&store, dir.path());
+            driven.block_on(thing.prepare(&backend));
+            shut_down_with(&store, thing.key(), true, thing.create(backend.clone()));
+            driven.block_on(async {
+                if is_there {
+                    thing.create(backend.clone()).await.unwrap();
+                }
+                if thing == Expired {
+                    // It goes in the report, and the next sweep has it again.
+                    let failed = format!("{:#}", thing.remove(backend.as_ref()).await.unwrap_err());
+                    assert!(failed.contains("shut down"), "{failed}");
+                } else {
+                    cut_off(thing.remove(backend.as_ref())).await;
+                }
+                assert_eq!(thing.is_there(&store).await, is_there, "{thing:?}");
+            });
+        }
+    }
+}
+
+/// A replacement names the version it replaces, and that is gone with the delete.
+#[test]
+fn a_replacement_cut_off_by_a_shutdown_keeps_nothing_from_being_removed() {
+    for thing in [Object, ObjectByCas, Entry, EntryForGood] {
+        let driven = undriven();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Slow::new(dir.path());
+        let backend = spooled(&store, dir.path());
+        driven.block_on(thing.create(backend.clone())).unwrap();
+        let etag = driven.block_on(backend.get(ENTRY)).unwrap().1.unwrap();
+        let writer = backend.clone();
+        shut_down_with(&store, ENTRY, true, async move {
+            writer.put_cas(ENTRY, b"2".to_vec(), Some(&etag)).await
+        });
+        driven.block_on(thing.remove(backend.as_ref())).unwrap();
+        assert!(!driven.block_on(thing.is_there(&store)), "{thing:?}");
+    }
+}
+
+/// Only what was given up keeps anybody waiting, and only at its key.
+#[tokio::test]
+async fn other_keys_are_removed_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Slow::new(dir.path());
+    let backend = spooled(&store, dir.path());
+    let cipher = &Cipher::disabled();
+    assert_eq!(
+        DOCS.put(backend.as_ref(), cipher, "b", &1u32, None).await.unwrap(),
+        Cas::Ok
+    );
+    give_up(&store, ENTRY, Entry.create(backend.clone())).await;
+    // Nor whoever finds the value with another holder: a creation can't take it from that one.
+    give_up(&store, Claim.key(), Claim.create(backend.clone())).await;
+    assert!(BY_EMAIL.claim_once(backend.as_ref(), cipher, "a", &2u32).await.unwrap());
+
+    let removals = async {
+        DOCS.delete(backend.as_ref(), cipher, "b").await.unwrap();
+        DOCS.delete(backend.as_ref(), cipher, "never").await.unwrap();
+        let released = BY_EMAIL.release_if_held_by(backend.as_ref(), cipher, "a", &1u32).await;
+        assert!(!released.unwrap());
+    };
+    tokio::time::timeout(Duration::from_secs(20), removals).await.unwrap();
+    assert_eq!(store.value("docs/b.json").await, None);
+}
+
+/// The lock that was cut off belongs to a transaction whose record leads to it, so it is no reason to keep the key locked.
+#[test]
+fn the_locks_of_a_transaction_go_though_another_one_was_cut_off_at_them() {
+    let driven = undriven();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Slow::without_transactions(dir.path());
+    let backend = spooled(&store, dir.path());
+    let update = |backend: Arc<SpooledBackend>| async move {
+        let ops = vec![UpdateOp::create(ENTRY.to_string(), &1u32)?];
+        run_update(backend.as_ref(), &Cipher::disabled(), ops).await
+    };
+    shut_down_with(&store, "/.locks/", true, update(backend.clone()));
+    let left = async || store.inner.list_prefix(".conf/").await.unwrap();
+    driven.block_on(async {
+        assert_eq!(update(backend.clone()).await.unwrap().state, UpdateState::Applied);
+        // Only the record of the one that was cut off.
+        assert_eq!(left().await.len(), 1);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let recovered = recover_stale_updates(backend.as_ref(), &Cipher::disabled(), Duration::ZERO).await;
+        assert_eq!(recovered.unwrap(), 1);
+        assert_eq!(left().await, []);
+    });
+}
+
+/// What a transaction undoes is what it wrote itself, and whoever was cut off there didn't ask for the key to be gone.
+#[test]
+fn a_transaction_is_rolled_back_though_a_write_was_cut_off_at_its_keys() {
+    let driven = undriven();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Slow::without_transactions(dir.path());
+    let backend = spooled(&store, dir.path());
+    shut_down_with(&store, ENTRY, true, Entry.create(backend.clone()));
+    driven.block_on(async {
+        let cipher = Cipher::disabled();
+        let taken = DOCS.put(store.inner.as_ref(), &cipher, "b", &1u32, None).await;
+        assert_eq!(taken.unwrap(), Cas::Ok);
+        let ops = [ENTRY, "docs/b.json"].map(|key| TxnOp::create(key.to_string(), &2u32).unwrap());
+        assert_eq!(
+            run(backend.as_ref(), &cipher, ops.to_vec()).await.unwrap(),
+            Cas::Conflict
+        );
+        assert_eq!(store.value(ENTRY).await, None);
+        // The one that somebody does ask for has to wait.
+        let refused = DOCS.delete(backend.as_ref(), &cipher, "a").await.unwrap_err();
+        assert_eq!(ErrorKind::of(&refused), ErrorKind::Conflict, "{refused:#}");
+    });
+}

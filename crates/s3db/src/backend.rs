@@ -267,8 +267,10 @@ tokio::task_local! {
     static NEVER_DELETED: ();
     /// Set while [`marking_deleted`] is calling into the driver, to `true` once it asked.
     static MAY_MARK_DELETED: Cell<bool>;
-    /// Set while [`freeing`] is calling into the store.
-    static FREEING: ();
+    /// Set while a key is read by [`before_removing`].
+    static BEFORE_REMOVING: ();
+    /// Set while [`taking_back`] is calling into the store.
+    static TAKING_BACK: ();
     /// The keys given to [`before_committing`] while it reads one of them, or
     /// writes the record that commits them.
     static COMMITTING: Arc<[String]>;
@@ -397,19 +399,44 @@ pub(crate) fn may_mark_deleted() -> bool {
     MAY_MARK_DELETED.try_with(|asked| asked.set(true)).is_ok()
 }
 
-/// Runs `delete`, a [`Backend::delete_cas`] in the place of a plain [`Backend::delete`]: whoever asked for it wants the
-/// key without a value, so [`crate::SpooledBackend`] first waits for the writes of it that were given up, as before a
-/// plain one. Each would otherwise store its value after this.
+/// Runs `read`, the read that a removal starts with, for a caller that takes the key for removed if there is nothing at
+/// it. A creation that is still on its way would bring it back after that, and no delete is sent that could see to it.
+/// So where there is nothing:
 ///
-/// Not a method of [`Backend`], as in [`before_creating`]. A decorator from outside this
-/// crate that runs the call in another task hides this from a spool under it.
-pub(crate) async fn freeing<F: Future>(delete: F) -> F::Output {
-    FREEING.scope((), delete).await
+/// - [`crate::SpooledBackend`] waits for the writes of the key that were given up, and reads again, or fails if one was
+///   cut off;
+/// - the `s3` and `r2` drivers do as before a delete, if a creation of the key got no answer: they leave a marker, or
+///   fail.
+///
+/// It costs nothing if there are no such writes, or if there is something: the delete that follows sees to them then.
+///
+/// Not a method of [`Backend`], as in [`before_creating`], and it takes [`Backend::get_uncached`], as a cache would
+/// answer by itself. A decorator from outside this crate that runs the call in another task hides this from what is
+/// under it.
+pub(crate) async fn before_removing<F: Future>(read: F) -> F::Output {
+    BEFORE_REMOVING.scope((), read).await
 }
 
-/// Whether the delete being run comes from [`freeing`].
-pub(crate) fn is_freeing() -> bool {
-    FREEING.try_with(|()| ()).is_ok()
+/// Whether the read being run comes from [`before_removing`].
+pub(crate) fn is_before_removing() -> bool {
+    BEFORE_REMOVING.try_with(|()| ()).is_ok()
+}
+
+/// Runs `delete`, a [`Backend::delete_cas`] by which a protocol of this crate takes back what it wrote itself, and
+/// nothing more: that others may still store something at the key is none of its business. So
+/// [`crate::SpooledBackend`] doesn't have it wait for the writes of the key that were given up, nor refuses it over one
+/// that was cut off.
+///
+/// Only for what copes with its own write landing after this. A delete that somebody asked for is never one of these.
+///
+/// Not a method of [`Backend`], as in [`before_creating`].
+pub(crate) async fn taking_back<F: Future>(delete: F) -> F::Output {
+    TAKING_BACK.scope((), delete).await
+}
+
+/// Whether the delete being run comes from [`taking_back`].
+pub(crate) fn is_taking_back() -> bool {
+    TAKING_BACK.try_with(|()| ()).is_ok()
 }
 
 /// Runs `read`, the read of a key about to be created by a batch that isn't
