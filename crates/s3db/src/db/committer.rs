@@ -131,9 +131,10 @@ enum Need {
 
 impl Committer {
     pub(super) fn new(log: Arc<Log>, options: Options) -> Self {
+        let queue = Arc::new(Queue::new(options, Arc::clone(&log.state)));
         Committer {
             log,
-            queue: Arc::new(Queue::new(options)),
+            queue,
             uploads: Arc::new(Semaphore::new(MAX_UPLOADS_AT_ONCE)),
             trimmed: AtomicU64::new(0),
         }
@@ -224,6 +225,7 @@ impl Committer {
             hand: Vec::new(),
             unresolved: Vec::new().into_iter(),
             looked: 0,
+            full: 0,
             done: Vec::new(),
             is_over: false,
         };
@@ -491,6 +493,8 @@ struct Turn {
     /// asked for. Only to those can it be said that a table isn't there or a condition is broken:
     /// the handle doesn't follow the log on its own, and would say it forever.
     looked: u64,
+    /// How many times it looked in vain for the flush of another process since it last had room.
+    full: u32,
     /// Large transactions whose callers have their answer. Freeing the rows of each takes up to a millisecond,
     /// and there may be many of them, so others are let at the thread in between. Not in a task or a thread
     /// apart: it would fight for the allocator with this one, and commits would take longer.
@@ -527,7 +531,11 @@ impl Turn {
             let applied = self.committer.log.state.applied();
             match self.committer.queue.next(&mut self.in_doubt, applied) {
                 Step::Decide => self.decide(true).await,
-                Step::Commits => self.commit().await,
+                Step::Commits => {
+                    self.full = 0;
+                    self.commit().await;
+                }
+                Step::Full => self.wait_for_room().await,
                 Step::Change(ticket) => self.change(ticket).await,
                 Step::Over => {
                     self.is_over = true;
@@ -733,6 +741,51 @@ impl Turn {
             }
         }
         queue.give_back(tickets);
+    }
+
+    /// Waits until the first commit has room for its rows, or there is something else to do.
+    ///
+    /// Nobody else may be following the log for this handle, and it learns of the flush of another process only
+    /// there. So it is followed now and then: otherwise a handle that only commits would never commit again.
+    async fn wait_for_room(&mut self) {
+        let Committer {
+            log, queue, trimmed, ..
+        } = self.committer.as_ref();
+        log.state.sweep_rest();
+        let (end, before) = (queue.end(), self.full);
+        self.full = self.full.saturating_add(1);
+        // The first time at once, and only then waiting longer each time.
+        let look = async {
+            if before > 0 {
+                pause(before - 1).await;
+            }
+            log.follow().await
+        };
+        tokio::pin!(look);
+        loop {
+            tokio::select! {
+                biased;
+                followed = &mut look => {
+                    match followed {
+                        Ok(()) => {
+                            self.looked = end;
+                            trimmed.store(0, Ordering::Relaxed);
+                        }
+                        // Nor could any of them be sent.
+                        Err(error) if is_definitive(&error) => queue.fail_all(&error),
+                        // As long as they wait there may be an answer yet.
+                        Err(error) => tracing::debug!(target: "s3db::db", %error, "looking for a flush"),
+                    }
+                    return;
+                }
+                () = log.state.freed() => {}
+                () = queue.changed() => {}
+            }
+            // Without starting to look again for each one who comes.
+            if !queue.is_stuck() {
+                return;
+            }
+        }
     }
 
     /// Waits until the object of the first of `tickets` is stored. Those of the others go on, also

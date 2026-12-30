@@ -101,8 +101,8 @@ or flushed while a snapshot exists stay in memory for it, so don't keep one for 
 
 ## Maintenance
 
-Nothing runs by itself. What isn't flushed stays in the memory of every process, and opening the database reads all of it
-again. Call this now and then, from any process with the database open, and more often the more is written:
+Nothing runs by itself. What isn't flushed stays in the memory of every process, opening the database reads all of it
+again, and [at some point commits wait for it](#when-nobody-flushes). Call this now and then, from any process with the database open, and more often the more is written:
 
 ```rust
 database.flush(Duration::from_secs(60)).await?; // rows go from the log to objects under sst/
@@ -117,6 +117,25 @@ database.trim().await?;                         // drops the commits that nobody
   arrives late can't get in. **Don't delete them** other than [with the whole database](#delete-a-database).
 - A process that was stopped for long finds its commits trimmed and goes on from the checkpoint. What it had sent ends at
   its own position or nowhere.
+
+### When nobody flushes
+
+**Commits stop once the rows that aren't flushed take up 256 MiB of memory.** They wait for a flush, of any process, and
+fail with `ErrorKind::Overloaded` if there is none within their timeout: nothing of them is stored, so they can be
+repeated. Otherwise whoever writes faster than somebody flushes would end up with the memory of every process that has the
+database open. Reads, `flush`, `create_table` and `settle` go on.
+
+```rust
+let options = Options::default().with_max_unflushed_bytes(1024 * 1024 * 1024); // 16 MiB at least
+```
+
+- Each row counts as its key, its value and some 300 bytes, so 256 MiB are some 800 000 small rows. A batch over 64 KiB
+  counts as little more than 1 MiB whatever its size, so they are some 250 of those.
+- Flush well before that, by time or by how much is written: a commit that waits for a flush of another process may take
+  some 3 seconds more to find out.
+- The rows that a `Snapshot` still needs count too. If commits go on failing after a flush, look for one that is kept.
+- **Give every process the same limit.** A handle always reads what the others wrote, also over its own limit, and then
+  can't commit until that is flushed. The memory of one that only reads is bounded by the limit of those who write.
 
 ## Delete a database
 
@@ -160,7 +179,6 @@ database at that root. It can be called after `destroy` too, and deletes the res
 
 - Read more than a row by its key: there are no scans, no indexes and no transactions that check what they read.
 - Merge or delete the objects of `flush`. They pile up, and reading a row takes longer the more there are.
-- Slow down whoever writes faster than somebody flushes.
 - Delete a table, [back a database up](backup-restore-migration.md#copying-a-database-of-s3dbdb), or
   [rotate its key](encryption-and-key-rotation.md#key-rotation).
 - Tell that the last commits were deleted from outside, or that the bucket was put back to an earlier copy.

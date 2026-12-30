@@ -3,10 +3,10 @@
 use crate::commit::{WAIT, one, read, with_table};
 use crate::flush::has;
 use crate::log::{Edit, Sst, append, create_table, txn};
-use crate::open::open;
+use crate::open::{open, open_with};
 use crate::sst::{blocks, named};
 use futures::future::join_all;
-use s3db::db::{Batch, Database};
+use s3db::db::{Batch, Database, Options};
 use s3db::{Backend, ErrorKind};
 use serde_bytes::ByteBuf;
 use std::sync::Arc;
@@ -18,6 +18,14 @@ const ROWS: usize = 5000;
 
 pub fn name(row: usize) -> String {
     format!("{row:08}")
+}
+
+/// [`with_table`], with room in memory for more rows than there is by default.
+pub async fn with_room() -> (tempfile::TempDir, Arc<dyn Backend>, Database) {
+    let (dir, backend, _) = with_table().await;
+    let options = Options::default().with_max_unflushed_bytes(1 << 30);
+    let database = open_with(Arc::clone(&backend), options).await.unwrap();
+    (dir, backend, database)
 }
 
 /// Commits `rows` of the table `t`, in batches that go in the log.
@@ -334,7 +342,7 @@ async fn others_do_not_wait_until_a_flush_has_passed_over_many_rows() {
 #[ignore = "a measurement, not a test"]
 async fn how_long_others_wait_while_many_rows_are_flushed() {
     const MANY: usize = 1_000_000;
-    let (_dir, _backend, database) = with_table().await;
+    let (_dir, _backend, database) = with_room().await;
     let database = Arc::new(database);
     fill(&database, 0..MANY, "a value").await;
     // The rows stay for it, and it is the last one that needs them.

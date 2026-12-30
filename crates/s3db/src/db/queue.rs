@@ -6,9 +6,10 @@ use super::Options;
 use super::committer::{Group, InDoubt};
 use super::drive::{PATIENCE, Reachable};
 use super::error::same_failure;
+use super::state::Shared;
 use super::ticket::{Ticket, Waiter, Work};
 use crate::error::ErrorKind;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{AddAssign, SubAssign};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -27,6 +28,7 @@ const MAX_DOUBLINGS: u32 = 3;
 
 pub(super) struct Queue {
     options: Options,
+    state: Arc<Shared>,
     inner: Mutex<Inner>,
     /// There may be more for the record that is being filled.
     arrived: Notify,
@@ -38,6 +40,8 @@ pub(super) struct Queue {
 struct Inner {
     /// By the order they were asked for in.
     tickets: BTreeMap<u64, Ticket>,
+    /// Which of them are changes.
+    changes: BTreeSet<u64>,
     next: u64,
     /// The tickets from this number on wait for room, and those before it have it.
     admitted: u64,
@@ -127,6 +131,17 @@ pub(super) struct Size {
     pub(super) held: usize,
     /// In a record, at most.
     pub(super) stored: usize,
+    /// In the memory of every handle once it is stored, until its rows are flushed. More or less.
+    pub(super) unflushed: usize,
+}
+
+/// Why a caller left without having been served.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Lack {
+    /// The queue was full.
+    Queue,
+    /// There are too many rows that aren't flushed.
+    Memory,
 }
 
 /// What the task does next.
@@ -136,6 +151,9 @@ pub(super) enum Step {
     /// The first one is a commit.
     Commits,
     Change(Ticket),
+    /// The rows of the first commit don't fit in memory with those that aren't flushed, and there is no change to
+    /// go on with.
+    Full,
     /// Nobody waits.
     Over,
     /// Nobody waits in the runtime of the task, so one of those who do in another starts the next one.
@@ -143,6 +161,22 @@ pub(super) enum Step {
 }
 
 impl Inner {
+    fn insert(&mut self, ticket: Ticket) {
+        if ticket.work.is_change() {
+            self.changes.insert(ticket.number);
+        }
+        self.tickets.insert(ticket.number, ticket);
+    }
+
+    fn remove(&mut self, number: u64) -> Option<Ticket> {
+        let ticket = self.tickets.remove(&number)?;
+        self.changes.remove(&number);
+        if number < self.admitted {
+            self.waiting -= Load::of(&ticket);
+        }
+        Some(ticket)
+    }
+
     /// Gives room to those who wait for it, in their order.
     fn admit(&mut self, options: &Options) {
         while let Some((&number, ticket)) = self.tickets.range(self.admitted..).next() {
@@ -160,22 +194,38 @@ impl Inner {
     }
 
     fn take(&mut self, count: usize) -> Vec<Ticket> {
-        let taken: Vec<_> = std::iter::from_fn(|| self.tickets.pop_first())
-            .map(|(_, ticket)| ticket)
-            .take(count)
-            .collect();
-        for ticket in &taken {
-            self.waiting -= Load::of(ticket);
-            self.in_flight += Load::of(ticket);
+        let mut taken = Vec::with_capacity(count);
+        while taken.len() < count
+            && let Some((&number, _)) = self.tickets.first_key_value()
+        {
+            taken.extend(self.take_one(number));
         }
         taken
     }
 
-    /// How many of the first ones go in the next record, and whether that is all there can be.
-    fn group(&self) -> (usize, bool) {
-        let (mut count, mut bytes) = (0, 0);
+    fn take_one(&mut self, number: u64) -> Option<Ticket> {
+        let ticket = self.remove(number)?;
+        self.in_flight += Load::of(&ticket);
+        Some(ticket)
+    }
+
+    /// Whether the first one is a commit whose rows take up more than `room`, so that nothing but a change can be
+    /// served.
+    fn is_held_up(&self, room: usize) -> bool {
+        let first = self.tickets.range(..self.admitted).next();
+        first.is_some_and(|(_, first)| !first.work.is_change() && first.size.unflushed > room)
+    }
+
+    /// How many of the first ones go in the next record, and whether that is all there can be. Their rows take up
+    /// `room` at most.
+    fn group(&self, room: usize) -> (usize, bool) {
+        let (mut count, mut bytes, mut unflushed) = (0, 0, 0);
         for ticket in self.tickets.range(..self.admitted).map(|(_, ticket)| ticket) {
             if ticket.work.is_change() || (count > 0 && bytes + ticket.size.stored > MAX_RECORD_BYTES) {
+                return (count, true);
+            }
+            unflushed += ticket.size.unflushed;
+            if unflushed > room {
                 return (count, true);
             }
             bytes += ticket.size.stored;
@@ -208,9 +258,12 @@ impl Inner {
         for ticket in tickets {
             // Under the lock, so that one who leaves now finds it here.
             if ticket.caller.waits_again() {
-                self.waiting += Load::of(&ticket);
                 self.in_flight -= Load::of(&ticket);
-                self.tickets.insert(ticket.number, ticket);
+                // A change may have been served before it had room in the queue.
+                if ticket.number < self.admitted {
+                    self.waiting += Load::of(&ticket);
+                }
+                self.insert(ticket);
             } else {
                 gone.push(ticket);
             }
@@ -248,14 +301,16 @@ impl Inner {
 
     fn clear(&mut self) -> BTreeMap<u64, Ticket> {
         self.waiting = Load::default();
+        self.changes.clear();
         std::mem::take(&mut self.tickets)
     }
 }
 
 impl Queue {
-    pub(super) fn new(options: Options) -> Self {
+    pub(super) fn new(options: Options, state: Arc<Shared>) -> Self {
         Queue {
             options,
+            state,
             inner: Mutex::default(),
             arrived: Notify::new(),
             vacated: Notify::new(),
@@ -267,6 +322,16 @@ impl Queue {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// How much memory there is left for rows that aren't flushed.
+    ///
+    /// Whoever sends a record has to ask for it with the end of the log already known. The record only gets its
+    /// position if that was all of the log, whoever wrote the rest. So the rows that nobody has flushed never
+    /// take up more than the greatest limit of those who write, also in a handle that only reads.
+    fn room(&self) -> usize {
+        let limit = self.options.max_unflushed_bytes;
+        limit.saturating_sub(self.state.unflushed_bytes())
+    }
+
     /// Puts `work` behind all the others. Also returns the place of the task that has to be started for it in
     /// `here`, if there is none.
     pub(super) fn submit(self: &Arc<Self>, work: Work, size: Size, here: runtime::Id) -> (Waiter, Option<Post>) {
@@ -274,7 +339,7 @@ impl Queue {
         let number = inner.next;
         inner.next += 1;
         let (ticket, waiter) = Ticket::new(number, work, size, here, self);
-        inner.tickets.insert(number, ticket);
+        inner.insert(ticket);
         inner.admit(&self.options);
         self.arrived.notify_one();
         let post = inner.post.is_none().then(|| inner.new_post(here));
@@ -329,26 +394,28 @@ impl Queue {
         self.vacated.notified()
     }
 
-    /// Forgets the ticket of a caller who left. `true` if it was still waiting for room.
-    pub(super) fn leave(&self, number: u64) -> bool {
+    /// Forgets the ticket of a caller who left. Returns what it was still waiting for, if it was room.
+    pub(super) fn leave(&self, number: u64) -> Option<Lack> {
         let mut inner = self.lock();
         let group = inner.forget_group();
-        let Some(ticket) = inner.tickets.remove(&number) else {
+        let is_held_up = inner.is_held_up(self.room());
+        let Some(ticket) = inner.remove(number) else {
             drop(inner);
             drop(group);
-            return false;
+            return None;
         };
-        let had_room = number < inner.admitted;
-        if had_room {
-            inner.waiting -= Load::of(&ticket);
-        }
+        let lack = if is_held_up && !ticket.work.is_change() {
+            Some(Lack::Memory)
+        } else {
+            (number >= inner.admitted).then_some(Lack::Queue)
+        };
         inner.admit(&self.options);
         // Somebody may have got in.
         self.arrived.notify_one();
         drop(inner);
         // Only now, as its upload may be dropped with it.
         drop((ticket, group));
-        !had_room
+        lack
     }
 
     /// Whether the task leaves its runtime once `held` are back here, of whom it was about to send some.
@@ -360,6 +427,17 @@ impl Queue {
     pub(super) fn goes_on(&self) -> bool {
         let mut inner = self.lock();
         !inner.tickets.is_empty() && !inner.is_to_leave(std::iter::empty())
+    }
+
+    /// Whether nothing can be done until there is more memory for rows, or somebody comes or leaves.
+    pub(super) fn is_stuck(&self) -> bool {
+        let mut inner = self.lock();
+        inner.is_held_up(self.room()) && inner.changes.is_empty() && !inner.is_to_leave(std::iter::empty())
+    }
+
+    /// Comes when there is a new ticket, or one less.
+    pub(super) async fn changed(&self) {
+        self.arrived.notified().await;
     }
 
     pub(super) fn is_awaited(&self) -> bool {
@@ -398,10 +476,15 @@ impl Queue {
         if in_doubt.is_some() {
             return Step::Decide;
         }
-        if inner.group().0 > 0 {
-            return Step::Commits;
-        }
-        inner.take(1).pop().map_or(Step::Over, Step::Change)
+        // The changes overtake the commits that are held up. A flush is what they wait for, and any other adds no
+        // rows.
+        let next = match inner.is_held_up(self.room()) {
+            true => inner.changes.first().copied(),
+            false if inner.group(usize::MAX).0 > 0 => return Step::Commits,
+            false => inner.tickets.first_key_value().map(|(&number, _)| number),
+        };
+        next.and_then(|number| inner.take_one(number))
+            .map_or(Step::Full, Step::Change)
     }
 
     /// Waits until the next record is full, or its first commit has waited for long enough.
@@ -410,7 +493,7 @@ impl Queue {
             let since = {
                 let inner = self.lock();
                 match inner.tickets.first_key_value() {
-                    Some((_, first)) if !inner.group().1 => first.since,
+                    Some((_, first)) if !inner.group(self.room()).1 => first.since,
                     _ => return,
                 }
             };
@@ -421,10 +504,10 @@ impl Queue {
         }
     }
 
-    /// The commits that go in the next record. None if those that were there left.
+    /// The commits that go in the next record. None if those that were there left, or are held up by now.
     pub(super) fn take(&self) -> Vec<Ticket> {
         let mut inner = self.lock();
-        let (count, _) = inner.group();
+        let (count, _) = inner.group(self.room());
         inner.take(count)
     }
 

@@ -275,11 +275,12 @@ Escrita. Falta pasarla en `rtx` con el reloj desplazado y contra un servidor S3 
 | Fase | Qué |
 |---|---|
 | F3 | Transacciones que leen, serializable, claves de idempotencia, sesiones (G5), escritura sesgada |
-| F4 | Compactación, borrado de objetos y `Candidates`, historial, contrapresión por registros sin vaciar |
+| F4 | Compactación, borrado de objetos y `Candidates`, historial. La contrapresión por filas sin vaciar ya está hecha |
 | F6 | Recorridos y `subscribe`. F2 solo lee por clave |
 | F7 | Rotación de claves sobre el motor nuevo |
 
-Hasta F4, una base que nadie vacía crece en memoria sin freno, y los objetos abandonados se quedan.
+Hasta F4, los objetos abandonados se quedan. Una base que nadie vacía deja de admitir commits al llegar a su límite de
+memoria ([especificación, 5.8](s3db-commit-log.md#58-cuando-no-caben-más-filas-sin-vaciar)).
 
 ## 5. Decisiones que no bloquean F2
 

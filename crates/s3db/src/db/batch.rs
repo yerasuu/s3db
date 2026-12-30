@@ -4,6 +4,7 @@ use super::Version;
 use super::bin::Bin;
 use super::queue::Size;
 use super::record::{At, Txn, Write};
+use super::rows::ROW_OVERHEAD;
 use super::sst::{NO_VERSION, Row};
 use super::state::{Flushed, Shared, Tables, no_table};
 use super::upload::Apart;
@@ -13,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_NAME_LEN: usize = 64;
 const MAX_KEY_LEN: usize = 1024;
-const MAX_VALUE_LEN: usize = 1024 * 1024;
+pub(super) const MAX_VALUE_LEN: usize = 1024 * 1024;
 pub(super) const MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
 const MAX_OPERATIONS: usize = 10_000;
 
@@ -286,12 +287,20 @@ impl Batch {
         let written = self.written_bytes();
         let required = self.conditions.values().flatten().map(|(key, _)| key.len());
         let inline = self.inline_bytes();
+        let (stored, unflushed) = match inline > MAX_INLINE_BYTES {
+            true => {
+                let named = TXN_OVERHEAD + DATA_OVERHEAD + self.ranges_bytes();
+                // As `Live::bytes_apart`, but for what isn't known until it is stored.
+                (named, named + MAX_VALUE_LEN)
+            }
+            false => (inline, written + ROW_OVERHEAD * self.len()),
+        };
         Size {
             held: written + required.sum::<usize>(),
-            stored: match inline > MAX_INLINE_BYTES {
-                true => TXN_OVERHEAD + DATA_OVERHEAD + self.ranges_bytes(),
-                false => inline,
-            },
+            stored,
+            // Only one with thousands of tables gets there. It has to fit in the least that a handle can have, or
+            // it would wait in vain, with all those behind it.
+            unflushed: unflushed.min(MAX_BATCH_BYTES),
         }
     }
 

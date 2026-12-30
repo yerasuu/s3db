@@ -424,6 +424,7 @@ pueden subir después sin que una versión anterior tome por daño lo que escrib
 | Transacción | 16 MiB sumando claves y valores, con las claves de las condiciones, y 10 000 escrituras y condiciones |
 | Transacción sin escrituras | no se admite en F2 |
 | Cola de un manejador | 64 MiB y 10 000 transacciones, contando la que está en vuelo. Configurable, no por debajo de 16 MiB |
+| Filas sin vaciar | 256 MiB de memoria. Configurable, no por debajo de 16 MiB (sección 5.8) |
 
 Llena la cola, quien llama espera sitio hasta su plazo y entonces recibe `Overloaded`. El sitio se da por orden de
 llegada, y lo que está en vuelo ocupa el suyo hasta que se resuelve, aunque quien lo pidió se haya ido. Crear una tabla
@@ -477,7 +478,8 @@ con las transacciones de la cola, hasta llenar un lote o agotar la espera (5 ms,
 - **El último registro conocido se fija antes de validar.** Una lectura al día puede avanzar el estado a mitad: validar
   contra uno más nuevo solo lleva a una posición ocupada, y a validar otra vez; al revés se saltaría un commit.
 - Al perder se revalida **todo** lo que lee o tiene condición.
-- **La cola es estricta**: nada adelanta a lo que llegó antes. El turno se toma antes de buscar las tablas (sección
+- **La cola es estricta**: nada adelanta a lo que llegó antes, salvo un cambio a los commits que no caben en memoria
+  (sección 5.8). El turno se toma antes de buscar las tablas (sección
   4.4): si no, un commit pedido después podría pasar por delante de uno que sigue la cola para encontrar la suya. Si la
   primera transacción espera una lectura (sección 6), las demás esperan con ella, y las que perdieron una posición
   vuelven delante, en su orden.
@@ -653,6 +655,45 @@ Perder una posición no espera: algún otro ha avanzado.
 drivers de la biblioteca acaban antes por su cuenta; es para uno que no conteste nunca, que retendría para siempre los
 commits siguientes del manejador. No es el plazo de quien llama: cortar la subida en cada plazo la empezaría de nuevo
 cada vez, y en una red lenta no acabaría.
+
+### 5.8 Cuando no caben más filas sin vaciar
+
+Las filas que solo están en el registro ocupan memoria en todos los manejadores (sección 7.3), y nadie vacía por su
+cuenta. Sin un límite, quien escribe más deprisa de lo que alguien vacía acaba con la memoria de todos los procesos.
+
+**Un registro solo se envía si sus filas caben**, con las que ya hay sin vaciar, en el límite del proceso. Se mira al
+llenar cada lote, con el final del registro ya fijado, y otra vez tras perder una posición. De ahí sale la cota: quien
+ocupa `n+1` conocía todo hasta `n`, así que lo que hay en el registro sin vaciar no pasa nunca del mayor de los límites
+de quienes escriben, por muchos que sean. Una reserva al entrar en la cola no lo daría: cada proceso sumaría la suya.
+
+**Lo que se cuenta** es lo que el manejador tiene en memoria, no lo que dice el registro:
+
+- De cada versión de una fila, clave, valor y 336 bytes, que es lo medido con filas pequeñas. También las que solo están
+  por una instantánea y las que el vaciado aún no ha soltado: ocupan lo mismo.
+- De cada `data`, 1 MiB, su pie y las claves de su resumen. Sus filas no están en memoria, pero el vaciado necesita un
+  bloque de cada uno a la vez (sección 8.1), que puede ser un valor de 1 MiB. Su tamaño guardado no sirve: va comprimido.
+- Una transacción cuenta como 16 MiB como mucho, el menor límite que se admite. Así cualquiera cabe tras un vaciado, y
+  ninguna se queda esperando algo imposible.
+
+Si la primera de la cola no cabe:
+
+- Espera, y las de detrás con ella, también las que cabrían: si no, una grande podría no entrar nunca. En su plazo recibe
+  `Overloaded`, definitivo: no se ha enviado nada.
+- **Los cambios de la sección 4.4 la adelantan**, también si la cola está llena: vaciar, crear una tabla y el `Noop` que
+  aclara un `Unknown`. Vaciar es lo que ella espera, y los otros no añaden filas. Solo entonces: el resto del tiempo
+  guardan su turno.
+- **El confirmador sigue la cola del registro**, al momento y luego con las esperas de la sección 5.7, mientras alguien
+  espere. Pudo vaciar otro proceso, y un manejador que solo confirma no se enteraría nunca. Un error definitivo al
+  leerla es para todas las que esperan. Si el vaciado es del propio manejador, o se suelta una instantánea, sigue sin
+  esperar a eso.
+
+**Lo que escribieron otros se aplica siempre**, aunque pase del límite propio: no se puede rechazar lo que está en el
+registro, y dejar de leer sería no ver commits confirmados. Un proceso que solo lee no espera a nada, y lo acota el límite
+de quienes escriben. Si ellos tienen uno mayor, uno con uno menor no confirma hasta que alguien vacíe. Por eso conviene que
+todos tengan el mismo.
+
+**No se vacía solo.** Lo haría cada proceso a la vez, cuando menos memoria queda, y todos menos uno en balde; y dejaría
+SST que aún nada junta (F4). Una base que nadie mantiene deja de admitir escrituras, sin perder nada, y el error lo dice.
 
 ## 6. Validar
 
@@ -926,8 +967,8 @@ Las filas en memoria y las de los `data` se recorren a la vez, en orden, y de ca
 al día ya no nombra, otro proceso lo vació hace mucho: se abandona, como cuando `flushed` cambió.
 
 El nombre se apunta **antes** de enviar la subida, para no perderse un `Candidates` que se aplique mientras tanto. El
-plazo de quien llama cubre las dos cosas, subir y confirmar. Mientras nadie vacíe, las filas de los registros se acumulan en memoria y abrir los lee
-todos: el freno de la [sección 9.1 del roadmap](s3db-fulldb-roadmap.md#91-contrapresión) es de F4.
+plazo de quien llama cubre las dos cosas, subir y confirmar. Mientras nadie vacíe, las filas de los registros se acumulan
+en memoria, hasta el límite de la sección 5.8, y abrir los lee todos.
 
 ### 8.2 Punto de control
 
@@ -1319,7 +1360,8 @@ procesos o de commits. Además:
     la misma clave (`KeyReused`): las dos serían la misma condición rota. Van en el estado, en `keys`.
 18. **5.7, seguir la cola «en segundo plano».** En F2 no hay ninguna tarea que lo haga (sección 7.2).
 19. **13, el reparto entre F2 y F4.** El recorte del registro pasa a F2: sin él no se puede probar de verdad al escritor
-    que se queda atrás (G6 y sección 5.3). La compactación, el borrado de objetos y la contrapresión siguen en F4.
+    que se queda atrás (G6 y sección 5.3). La compactación y el borrado de objetos siguen en F4. La contrapresión por
+    filas sin vaciar también se adelanta (sección 5.8).
 
 ## 15. Preguntas para el dueño
 
@@ -1349,6 +1391,7 @@ S1 y S2 del [plan](s3db-f2-plan.md).
 | P16 | `trim` no lleva plazo y devuelve cuántos registros recortó esta llamada | Devolver hasta dónde está recortado diría más, y no si hizo algo |
 | P17 | Los bloques leídos se guardan en memoria, hasta 32 MiB por manejador, sin opción para cambiarlo (sección 7.4) | La mitad de lo que admite la cola por defecto, y unos 500 bloques. Una opción en `Options` se puede añadir después; quien abra muchas bases en un proceso la querría menor |
 | P18 | Borrar una base (sección 9.1): `Database::destroy` es una función sin manejador, pide el `id`, y deja siempre ocupado el registro. No dejar nada es otra función, `Database::destroy_leaving_nothing`. **Decidido por el dueño: lo más seguro, sin parámetro** | Elegir en cada llamada, como al principio, pone lo peligroso a la misma altura que lo seguro |
+| P19 | Al llegar al límite de filas sin vaciar, 256 MiB por defecto, `commit` espera y da `Overloaded`; nada se vacía solo (sección 5.8) | Que el manejador vacíe por su cuenta evitaría que una base sin mantener deje de escribir, a cambio de memoria y trabajo repetido en cada proceso. Se puede añadir con F4 |
 
 ### Pregunta abierta
 

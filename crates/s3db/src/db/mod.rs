@@ -2,7 +2,8 @@
 //! it.
 //!
 //! **Under construction, not for real data yet.** Rows are written and read by key. A handle
-//! keeps those that are only in the log in memory, until [`Database::flush`] moves them out of it. A
+//! keeps those that are only in the log in memory, until [`Database::flush`] moves them out of it, and commits
+//! wait for that [at some point](Options::with_max_unflushed_bytes). A
 //! [`Batch`] over 64 KiB has its rows in an object of its own from the start.
 //! Opening a database reads every commit since the last [`Database::checkpoint`], and those whose rows
 //! weren't flushed by then. [`Database::trim`] drops the commits that nobody has to read any more. The
@@ -146,6 +147,7 @@ pub struct Options {
     batch_wait: Duration,
     max_queued_bytes: usize,
     max_queued_commits: usize,
+    max_unflushed_bytes: usize,
 }
 
 impl Default for Options {
@@ -154,6 +156,7 @@ impl Default for Options {
             batch_wait: Duration::from_millis(5),
             max_queued_bytes: 64 * 1024 * 1024,
             max_queued_commits: 10_000,
+            max_unflushed_bytes: 256 * 1024 * 1024,
         }
     }
 }
@@ -187,11 +190,36 @@ impl Options {
         self
     }
 
+    /// How much memory the rows may take up that aren't [flushed](Database::flush), whoever wrote them. 256 MiB
+    /// if not set, and 16 MiB at least, so that any [`Batch`] fits.
+    ///
+    /// **A commit that doesn't fit waits for a flush**, of any process, and fails with
+    /// [`ErrorKind::Overloaded`](crate::ErrorKind::Overloaded) if there is none within its timeout. Nothing
+    /// flushes by itself. All else goes on meanwhile: reads, [`Database::flush`], [`Database::create_table`] and
+    /// [`Database::settle`].
+    ///
+    /// What counts is what this handle has in memory: keys, values and some 300 bytes for each row, also of the
+    /// rows that were flushed or replaced and that a [`Snapshot`] still needs. A batch over 64 KiB, whose rows
+    /// aren't in memory, counts as little more than 1 MiB whatever its size: a flush needs a part of each at once.
+    ///
+    /// Give the same to every process that writes to a database. A handle has to know what the others wrote,
+    /// also if it takes up more than its own limit, and only commits again once that is flushed.
+    #[must_use]
+    pub fn with_max_unflushed_bytes(mut self, bytes: usize) -> Self {
+        self.max_unflushed_bytes = bytes;
+        self
+    }
+
     fn validate(&self) -> Result<()> {
         check!(
             InvalidInput,
             self.max_queued_bytes >= MAX_BATCH_BYTES && self.max_queued_commits > 0,
             "the queue of a database has room for {MAX_BATCH_BYTES} bytes and one commit at least"
+        );
+        check!(
+            InvalidInput,
+            self.max_unflushed_bytes >= MAX_BATCH_BYTES,
+            "the rows of a database that aren't flushed have room for {MAX_BATCH_BYTES} bytes at least"
         );
         Ok(())
     }
@@ -455,7 +483,8 @@ impl Database {
     /// - `NotFound`: there is no table of that name.
     /// - `Conflict`: one of the conditions of `batch` doesn't hold, also after looking for the
     ///   commits of others. [`Self::snapshot`] has what broke it.
-    /// - `Overloaded`: the queue of the handle was full for all of `timeout`.
+    /// - `Overloaded`: the queue of the handle was full for all of `timeout`, or there was no room for its rows
+    ///   in memory with those that aren't flushed: see [`Options::with_max_unflushed_bytes`].
     /// - `Unavailable`: `timeout` was over, or the store kept failing, before anything was sent.
     ///   Also if the circuit breaker of [`crate::ThrottledBackend`] is open.
     /// - `Refused`: the store turned it down, or the database was [destroyed](Self::destroy).
@@ -472,9 +501,10 @@ impl Database {
     /// when they are needed. That frees their memory, in every handle once it learns of this one.
     /// `false` if there were none, or if another process moved them first.
     ///
-    /// Nothing does it by itself, so call it now and then where a database is written to. It doesn't
-    /// stop the commits, and what is committed meanwhile is left for the next one. Two at once are
-    /// fine, but one of them works in vain.
+    /// Nothing does it by itself, so call it now and then where a database is written to: once
+    /// [`Options::with_max_unflushed_bytes`] is reached, commits wait for it and fail. It doesn't
+    /// stop the commits, nor wait for those that wait for it, and what is committed meanwhile is left for the
+    /// next one. Two at once are fine, but one of them works in vain.
     ///
     /// It needs memory for 192 MiB more than the rows, or more after thousands of batches over 64 KiB,
     /// as it reads some of each at once. `timeout` is also for storing them all.

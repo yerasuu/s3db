@@ -7,6 +7,7 @@
 //! The rows of a large transaction are stored in the same format, as [`Data`].
 
 use super::Version;
+use super::batch::MAX_VALUE_LEN;
 use super::bin::{Bin, Digest, Id};
 use super::blocks::BlockId;
 use super::format::decode;
@@ -306,6 +307,17 @@ impl Live {
             footer: OnceLock::new(),
             reading: Relay::default(),
         }
+    }
+
+    /// What a transaction whose rows are apart takes up in memory until they are moved: what tells where they
+    /// are, and the block of each that whoever moves them has to have. That one may be a single value of the
+    /// greatest length, whatever it was compressed to.
+    pub(super) fn bytes_apart(&self) -> usize {
+        let ranges = self.ranges.iter();
+        let ranges = ranges.map(|((_, min), (_, max))| min.0.len() + max.0.len() + ROW_OVERHEAD);
+        let footer = usize::try_from(self.sst.footer).unwrap_or(usize::MAX);
+        // Of a forged record the number may be any.
+        (ranges.sum::<usize>() + MAX_VALUE_LEN).saturating_add(footer)
     }
 
     /// The rows of the transaction `written`. `None` if `data` says that it has none.

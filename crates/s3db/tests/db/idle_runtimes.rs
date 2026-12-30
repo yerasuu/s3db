@@ -24,7 +24,7 @@ const SOON: Duration = Duration::from_secs(20);
 
 type Call<T> = Pin<Box<dyn Future<Output = Result<T>>>>;
 
-fn runtime() -> Runtime {
+pub fn runtime() -> Runtime {
     Builder::new_current_thread().enable_all().build().unwrap()
 }
 

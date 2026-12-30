@@ -6,7 +6,7 @@ use super::Version;
 use super::batch::{Batch, Resolved, Writes};
 use super::drive::sleep;
 use super::error::Unknown;
-use super::queue::{Queue, Size};
+use super::queue::{Lack, Queue, Size};
 use super::record::Sst;
 use super::upload::Running;
 use crate::error::ErrorKind;
@@ -201,23 +201,28 @@ impl Waiter {
             Some(error) => (ErrorKind::of(&error), format!("{error:#}")),
             None => (ErrorKind::Unavailable, format!("no answer in {timeout:?}")),
         };
-        let (stage, found_no_room) = self.leave();
+        let (stage, lack) = self.leave();
         // It may have come between the deadline and leaving. None comes after that.
         if let Ok(answer) = self.answer.try_recv() {
             return answer;
         }
         Err(match stage {
             Stage::Sent(record) => record.because(cause),
-            Stage::Queued | Stage::Gone if found_no_room && kind == ErrorKind::Unavailable => ErrorKind::Overloaded
-                .tag(anyhow::anyhow!(
+            Stage::Queued | Stage::Gone => match lack.filter(|_| kind == ErrorKind::Unavailable) {
+                Some(Lack::Queue) => ErrorKind::Overloaded.tag(anyhow::anyhow!(
                     "nothing was written: the queue of commits is full, and there was no room in {timeout:?}"
                 )),
-            Stage::Queued | Stage::Gone => kind.tag(anyhow::anyhow!("nothing was written: {cause}")),
+                Some(Lack::Memory) => ErrorKind::Overloaded.tag(anyhow::anyhow!(
+                    "nothing was written: the rows that aren't flushed, or that a snapshot still needs, take up the \
+                     memory there is for them, and there was no room in {timeout:?}: call Database::flush more often"
+                )),
+                None => kind.tag(anyhow::anyhow!("nothing was written: {cause}")),
+            },
         })
     }
 
-    /// The stage it was in, and whether it was still waiting for room in the queue.
-    fn leave(&self) -> (Stage, bool) {
+    /// The stage it was in, and which room it was still waiting for.
+    fn leave(&self) -> (Stage, Option<Lack>) {
         // In this order, or the task could put it back in the queue after it was taken out.
         let stage = advance(&self.stage, |_| Stage::Gone);
         (stage, self.queue.leave(self.number))

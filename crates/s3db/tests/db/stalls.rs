@@ -4,7 +4,7 @@ use crate::bucket::Memory;
 use crate::commit::{WAIT, one, read, with_table};
 use crate::flush::has;
 use crate::log::{Edit, append, txn};
-use crate::many_rows::{all_but, fill, name};
+use crate::many_rows::{all_but, fill, name, with_room};
 use crate::open::{create, open, open_with};
 use crate::sst::named;
 use crate::trim::trimmed;
@@ -60,7 +60,7 @@ pub async fn leave_behind(backend: &Arc<dyn Backend>, database: &Database, behin
 /// The stalls of everything that goes over all the rows, with `rows` of them in memory, each with the
 /// longest time that is fine. They are committed `at_once`, up to some 40 000 in each record.
 async fn stalls(rows: usize, at_once: usize) -> [(&'static str, Stall, Duration); 4] {
-    let (_dir, backend, database) = with_table().await;
+    let (_dir, backend, database) = with_room().await;
     let fill_all = async |value| {
         for first in (0..rows).step_by(at_once) {
             fill(&database, first..rows.min(first + at_once), value).await;
@@ -298,7 +298,7 @@ async fn following_gets_past_a_flush_also_if_every_call_is_dropped_early() {
 /// How long it takes to drop a flush of so many rows halfway, as a share of the time until then. The least of
 /// several, as in some of them the machine may be busy with something else.
 async fn drop_of_a_flush(rows: usize) -> f64 {
-    let (_dir, _backend, database) = with_table().await;
+    let (_dir, _backend, database) = with_room().await;
     fill(&database, 0..rows, "x").await;
     // It gives way once for each block, after a few times to gather the rows. So it is among the blocks here.
     let polls = rows * 40 / (64 * 1024) / 2;

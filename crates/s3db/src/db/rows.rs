@@ -11,6 +11,10 @@ use std::ops::Bound;
 /// How many rows are gone over without letting others at them.
 pub(super) const AT_ONCE: usize = 1024;
 
+/// What a version of a row takes up besides its key and its value: its place in the maps and what the allocator
+/// adds. As measured with many small rows, which would take up many times the limit if only their bytes counted.
+pub(super) const ROW_OVERHEAD: usize = 336;
+
 /// By table and key, the versions of each row that somebody can still read here, oldest first. Also those
 /// that nobody can, until [`Rows::sweep`] gets to them: nothing that reads the rows may count on their
 /// being gone.
@@ -26,12 +30,21 @@ pub(super) struct Rows {
     /// By their position. One of an earlier position never has a later `flushed`.
     snapshots: BTreeMap<u64, Held>,
     flushed: u64,
+    /// What [`Self::tables`] and [`Self::past`] take up.
+    bytes: usize,
 }
 
 pub(super) struct Stored {
     pub(super) version: Version,
     /// `None` for a deletion.
     pub(super) value: Option<Vec<u8>>,
+}
+
+impl Stored {
+    /// What it takes up. The key counts for each version, although they share it.
+    fn bytes(&self, key_len: usize) -> usize {
+        key_len + self.value.as_ref().map_or(0, Vec::len) + ROW_OVERHEAD
+    }
 }
 
 /// Rows that were taken out. Dropping them takes a while, so not where others wait for it.
@@ -104,6 +117,12 @@ impl Rows {
         self.flushed
     }
 
+    /// How much memory they take up, more or less: also those that are only here for a snapshot, or until they
+    /// are [swept](Self::sweep).
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// None, for a state that starts when those up to `flushed` are in SSTs.
     pub(super) fn after(flushed: u64) -> Self {
         let mut rows = Rows::default();
@@ -116,6 +135,7 @@ impl Rows {
     /// is to be [swept](Self::sweep).
     pub(super) fn go_on_to(&mut self, applied: u64, mut later: Rows) {
         self.flush(later.flushed);
+        self.bytes += later.bytes;
         let before = std::mem::replace(&mut self.tables, std::mem::take(&mut later.tables));
         if !before.is_empty() {
             self.past.insert(applied, before);
@@ -128,10 +148,12 @@ impl Rows {
     }
 
     pub(super) fn write(&mut self, table: u32, key: Vec<u8>, new: Stored) {
+        let key_len = key.len();
+        self.bytes += new.bytes(key_len);
         let versions = self.tables.entry(table).or_default().entry(key).or_default();
         // A replaced version only matters to the snapshots taken while it was the last one.
         // Nobody would drop it otherwise: a row that is written often would keep them all.
-        keep(versions, new.version.lsn, |old, next| {
+        self.bytes -= keep(key_len, versions, new.version.lsn, |old, next| {
             self.snapshots.range(old..next).next().is_some()
         });
         versions.push(new);
@@ -239,6 +261,7 @@ impl Rows {
             past,
             snapshots,
             flushed,
+            bytes,
         } = self;
         let (until, tables) = match past.range_mut(start.until..).next() {
             Some((until, tables)) => (*until, tables),
@@ -264,12 +287,12 @@ impl Rows {
             Bound::Included(start),
             end.clone().map_or(Bound::Unbounded, Bound::Excluded),
         );
-        swept.extend(rows.extract_if(some, |_, versions| {
+        swept.extend(rows.extract_if(some, |key, versions| {
             // Most of those that were written while the others were flushed.
             if versions.first().is_some_and(|oldest| oldest.version.lsn > *flushed) {
                 return false;
             }
-            keep(versions, u64::MAX, |version, next| {
+            *bytes -= keep(key.len(), versions, u64::MAX, |version, next| {
                 version > *flushed || snapshots.range(version..next).any(|(_, held)| held.flushed < version)
             });
             versions.is_empty()
@@ -338,17 +361,23 @@ fn all_behind<'a>(tables: &'a Tables, after: Option<&'a Place>) -> impl Iterator
 }
 
 /// Drops the `versions` of a row that aren't needed, by the position of each and that of the one
-/// after it. `end` is that of the last one.
-fn keep(versions: &mut Vec<Stored>, end: u64, is_needed: impl Fn(u64, u64) -> bool) {
+/// after it. `end` is that of the last one. Returns how much they took up.
+fn keep(key_len: usize, versions: &mut Vec<Stored>, end: u64, is_needed: impl Fn(u64, u64) -> bool) -> usize {
+    let mut dropped = 0;
     let mut next = end;
     let mut kept: Vec<Stored> = std::mem::take(versions)
         .into_iter()
         .rev()
         .filter(|stored| {
             let version = stored.version.lsn;
-            is_needed(version, std::mem::replace(&mut next, version))
+            let is_kept = is_needed(version, std::mem::replace(&mut next, version));
+            if !is_kept {
+                dropped += stored.bytes(key_len);
+            }
+            is_kept
         })
         .collect();
     kept.reverse();
     *versions = kept;
+    dropped
 }

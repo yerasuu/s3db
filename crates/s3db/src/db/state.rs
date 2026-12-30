@@ -12,9 +12,10 @@ use super::sst::{Live, Row};
 use crate::error::{ErrorKind, check, fail};
 use anyhow::Result;
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 /// How long whoever goes over all the rows lets others go first each time, at most. Waking up takes
 /// far less, unless the machine is so busy that there is no point in waiting for them.
@@ -31,6 +32,10 @@ pub(super) struct Shared {
     /// checked against is always the same one, and what is swept meanwhile was flushed before.
     checked: Mutex<Option<(Digest, Checked)>>,
     sweeping: Mutex<Sweeping>,
+    /// [`State::unflushed_bytes`], without locking it.
+    unflushed_bytes: AtomicUsize,
+    /// They were less than before. Only the committer waits for it.
+    freed: Notify,
 }
 
 /// Whether anybody is [sweeping](Shared::sweep). Each pass goes over all the rows, so two at once would
@@ -38,7 +43,7 @@ pub(super) struct Shared {
 #[derive(Default)]
 struct Sweeping {
     is_running: bool,
-    /// There may be more to free since the last pass started.
+    /// There may be more to free since the last pass started, or there was no thread to go on with it.
     is_asked_for: bool,
 }
 
@@ -77,6 +82,8 @@ pub(super) struct State {
     ssts: Ssts,
     /// See [`Objects::data`].
     data: Ssts,
+    /// What [`Self::data`] takes up.
+    data_bytes: usize,
     /// The SSTs and the objects of transactions that aren't needed any more, and since which
     /// position, in its order. Nobody deletes one while it is here.
     retired: VecDeque<(u64, SstName)>,
@@ -211,6 +218,7 @@ impl Shared {
             rows: Rows::default(),
             ssts: Arc::default(),
             data: Arc::default(),
+            data_bytes: 0,
             retired: VecDeque::new(),
             uploads: HashSet::new(),
         };
@@ -220,6 +228,27 @@ impl Shared {
             got_it: AtomicU64::new(0),
             checked: Mutex::new(None),
             sweeping: Mutex::default(),
+            unflushed_bytes: AtomicUsize::new(0),
+            freed: Notify::new(),
+        }
+    }
+
+    /// How much memory the rows take up that no SST has. Those that a snapshot needs count too, and those that
+    /// are about to be freed. It is that of the last position known, or of a later one.
+    pub(super) fn unflushed_bytes(&self) -> usize {
+        self.unflushed_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Comes when [`Self::unflushed_bytes`] is less than before, also if that was since the last time.
+    pub(super) async fn freed(&self) {
+        self.freed.notified().await;
+    }
+
+    /// To be called with `state` still locked, or an older number could take the place of a newer one.
+    fn count(&self, state: &State) {
+        let now = state.unflushed_bytes();
+        if now < self.unflushed_bytes.swap(now, Ordering::Relaxed) {
+            self.freed.notify_one();
         }
     }
 
@@ -350,6 +379,7 @@ impl Shared {
             }
             let flushed = state.rows.flushed();
             state.apply(key, record, digest, &losing.0)?;
+            self.count(&state);
             state.rows.flushed() > flushed
         };
         if is_flushed {
@@ -387,8 +417,22 @@ impl Shared {
         let thread = std::thread::Builder::new().name("s3db-sweep".to_string());
         if let Err(error) = thread.spawn(move || go_on_sweeping(&state, next)) {
             // The rows only take up memory until somebody asks again.
-            self.sweeping().is_running = false;
+            *self.sweeping() = Sweeping {
+                is_running: false,
+                is_asked_for: true,
+            };
             tracing::warn!(target: "s3db::db", %error, "no thread to free the rows that were flushed");
+        }
+    }
+
+    /// Goes on freeing rows if there was no thread for it. Whoever waits for them would wait for good.
+    pub(super) fn sweep_rest(self: &Arc<Self>) {
+        let is_left = {
+            let sweeping = self.sweeping();
+            sweeping.is_asked_for && !sweeping.is_running
+        };
+        if is_left {
+            self.sweep();
         }
     }
 
@@ -402,9 +446,14 @@ impl Shared {
 
     /// Where to go on, or `None` at the end.
     fn sweep_some(&self, start: Sweep) -> Option<Sweep> {
-        let swept = self.write().rows.sweep(start);
-        // The rows aren't dropped until the state is unlocked.
-        let (_rows, next) = swept;
+        let (rows, next) = {
+            let mut state = self.write();
+            let swept = state.rows.sweep(start);
+            self.count(&state);
+            swept
+        };
+        // Only now that the state is unlocked.
+        drop(rows);
         self.give_way();
         next
     }
@@ -513,6 +562,7 @@ impl Shared {
         // deletion in a record that nobody can read any more.
         later.rows = rows;
         let before = std::mem::replace(&mut *state, later);
+        self.count(&state);
         drop(state);
         drop(before);
         self.sweep();
@@ -529,6 +579,12 @@ impl Shared {
 /// Whether one of the transactions with `data` may have written `row` after that `version`.
 fn replaces(data: &[Arc<Live>], row: At<'_>, version: Version) -> bool {
     data.iter().any(|live| live.newest() > version && live.covers(row))
+}
+
+/// What the objects of transactions take up.
+fn bytes_of(data: &[Arc<Live>]) -> usize {
+    let bytes = data.iter().map(|live| live.bytes_apart());
+    bytes.fold(0, usize::saturating_add)
 }
 
 impl State {
@@ -557,6 +613,7 @@ impl State {
             rows: Rows::after(checkpoint.flushed),
             ssts: Arc::new(ssts),
             data: Arc::default(),
+            data_bytes: 0,
             retired: checkpoint
                 .retired
                 .into_iter()
@@ -610,6 +667,7 @@ impl State {
             let version = Version { lsn: record.lsn, index };
             if let Some(named) = txn.data {
                 let live = self.data_of(key, named, version, &self.tables)?;
+                self.data_bytes = self.data_bytes.saturating_add(live.bytes_apart());
                 Arc::make_mut(&mut self.data).push(Arc::new(live));
             }
             for write in txn.writes {
@@ -627,6 +685,10 @@ impl State {
             }
         }
         Ok(())
+    }
+
+    fn unflushed_bytes(&self) -> usize {
+        self.rows.bytes().saturating_add(self.data_bytes)
     }
 
     fn objects(&self) -> Objects {
@@ -818,9 +880,12 @@ impl State {
         self.retention = retention;
         self.ssts = ssts;
         if flushed > self.rows.flushed() {
-            Arc::make_mut(&mut self.data).retain(|live| live.sst.newest.0 > flushed);
+            let data = Arc::make_mut(&mut self.data);
+            data.retain(|live| live.sst.newest.0 > flushed);
+            self.data_bytes = bytes_of(data);
         }
         if !data.is_empty() {
+            self.data_bytes = self.data_bytes.saturating_add(bytes_of(&data));
             Arc::make_mut(&mut self.data).extend(data);
         }
         // In the order that a checkpoint has them in.
