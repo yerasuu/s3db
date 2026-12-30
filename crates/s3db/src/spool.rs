@@ -977,7 +977,11 @@ impl SpooledBackend {
     ///   another spool directory. See the [module documentation](self).
     ///
     /// The body is stored as given, so seal it first, under this same key. Nothing that goes
-    /// with an entry (its history, its index claims) is written.
+    /// with an entry (its history, its creation time, its index claims) is written, not even on delivery.
+    ///
+    /// Until it is delivered, reads, listings, [`crate::ReadSnapshot`], backups and `reindex` go by what the store has, and
+    /// don't see it. What would lose it, or be undone by it, does: removals drop it, and
+    /// [`crate::migrate::migrate_entries`] and a restore into an empty collection fail until it is delivered.
     ///
     /// ```
     /// use s3db::{Cipher, CompressionStrategy, SpooledBackend};

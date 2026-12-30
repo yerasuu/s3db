@@ -243,6 +243,12 @@
 - **`expire_due` also removes what was queued when a sweep that died began with an entry** (CWE-367). If that one had
   claimed the deadline and not got further, the next one dropped the deadline and left what was queued, or had been
   delivered since, without any. What was queued or stored after the first sweep began stays, as before.
+- **A restore into an empty place sees what is queued to be created there.** `restore_collection` and `restore_blobs`
+  without `OnExisting::Overwrite` took it for empty, and the queued entries turned up among the restored ones, or were
+  set aside because the backup had them too. They now fail with `ErrorKind::Conflict` and write nothing, whichever
+  process of the spool directory queued them: call `recover_pending`, delete them, or pass `OnExisting::Overwrite`.
+  Backups, `reindex`, `ReadSnapshot` and reads still go by what is stored, and the documentation says so: call
+  `recover_pending` before a backup or a `reindex` that has to include what is queued.
 - **`clear_expiry` never waits for a `set_expiry` that was given up, nor is it refused over one.** That could take 31
   minutes, and the entry expired meanwhile. If the store may still apply what an earlier `set_expiry` or `clear_expiry` of
   the name sent, it now leaves a small object under `.expiry-at/` that says that there is no deadline, on any endpoint, as

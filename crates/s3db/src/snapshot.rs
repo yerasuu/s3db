@@ -17,6 +17,10 @@
 //! before 0.8.0. A snapshot opened before one of them answers with the newer
 //! value, or with none.
 //!
+//! Nor does a write queued with [`crate::SpooledBackend::enqueue`] record anything when it is delivered. An
+//! entry created that way after a snapshot was opened is in it, since nothing says that it wasn't there, and
+//! one that was replaced has the newer value.
+//!
 //! A [`ReadSnapshot`] only works for as long as the versions it needs stay
 //! in `.history/` -- nothing here prevents pruning by itself.
 //! [`SnapshotLease`] is the durable, hard-capped record that

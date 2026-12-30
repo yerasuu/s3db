@@ -28,6 +28,9 @@ Included: live entries, archived versions, creation times, expiry deadlines, tom
 finished backup id is never written again; several collections may share one. `backup_collection` refuses to copy a
 version whose archive time is damaged: delete the object its error names.
 
+What is [queued](cache-and-spool.md#write-spool) isn't in a backup either, of a collection or of blobs: call
+`recover_pending` first, in each process that has something queued.
+
 **A database of the new engine (`s3db::db`) isn't copied like this.** A collection with an empty suffix, or one that
 could end the key of an object of a database, such as `.sst`, would take those of a database below its prefix for entries:
 `Collection::new_with_suffix("app", "")` with a database at `app/main`. `backup_collection`, `restore_collection` and
@@ -103,6 +106,9 @@ let report = restore_collection(
   without archiving them and leaves the others. Each entry of the backup is also looked for by its key (since 0.8.1),
   one more read for each, because MinIO can
   [leave one out of its listings](configuration-and-backends.md#looking-for-hidden-entries).
+- Without `OnExisting::Overwrite` it is also refused, with `ErrorKind::Conflict`, while an entry is
+  [queued](cache-and-spool.md#write-spool) to be created there: call `recover_pending`, or delete it. With it, what is
+  queued for an entry of the backup is set aside in `rejected` when its turn comes, and any other is delivered.
 - **Keep writers out until it returns.** An interrupted restore continues when run again;
   `abandon_restore` gives it up, leaving the collection half restored, so that another backup can be restored over it
   (for when its backup is damaged by then). A version whose archive time is damaged in the backup comes back without it.
@@ -137,7 +143,7 @@ restore_blobs(
 
 `restore_blobs` keeps no cursor: run again after a failure, it starts over, and with `OnExisting::Refuse` takes the
 blobs that are there with the contents of the backup for restored, refusing any other. It looks for each blob of the
-backup by its key too (since 0.8.1), as `restore_collection` does.
+backup by its key too (since 0.8.1), and refuses while the manifest of a blob is queued, as `restore_collection` does.
 
 `delete_backup(backend, id)` deletes everything stored under a backup id. It waits for, or refuses over, a write of that
 backup that is still on its way, as [`delete_prefix`](blobs-and-streaming.md) does.

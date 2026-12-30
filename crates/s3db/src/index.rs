@@ -658,7 +658,9 @@ impl SecondaryIndex {
     /// same value, the one listed first gets it.
     ///
     /// Nothing else may write to the collection meanwhile: a value that an entry
-    /// gives up between being read and being claimed here stays claimed.
+    /// gives up between being read and being claimed here stays claimed. An entry that is
+    /// [queued](crate::SpooledBackend::enqueue) isn't read, and its delivery claims nothing:
+    /// run this after [`crate::SpooledBackend::recover_pending`].
     ///
     /// An index filled through [`Self::claim_once_typed`] can't be made this way.
     ///

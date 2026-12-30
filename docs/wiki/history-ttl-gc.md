@@ -70,7 +70,9 @@ snapshot.close(b).await?;
 ```
 
 This is per entry, not a consistent view across entries. It sees only what history recorded; after a transaction, or
-in a collection `without_history`, it returns the newer value. Past `max_duration` reads fail. The snapshot's lease
+in a collection `without_history`, it returns the newer value. The same goes for what
+[`enqueue`](cache-and-spool.md#write-spool) delivers after the snapshot was opened: it gives an entry created that way,
+or its newer value. Past `max_duration` reads fail. The snapshot's lease
 keeps GC from pruning the versions it needs.
 
 ## Expiry (TTL)

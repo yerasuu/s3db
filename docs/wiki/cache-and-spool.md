@@ -172,7 +172,11 @@ What `enqueue` promises, and what it doesn't:
   **Use the same value in every process that shares the directory.** Each goes by its own: with different ones the
   directory can grow up to the highest, and the processes with a lower one are refused meanwhile.
 - It stores one object. The history, index claims and creation time that go with an entry of a `Collection` aren't
-  written.
+  written, not on delivery either.
+- **Until it is delivered, whatever reads the store doesn't see it:** `get`, `exists`, listings and queries, a
+  `ReadSnapshot`, `backup_collection`, `backup_blobs` and `reindex`. Call `recover_pending` before a backup or a `reindex`
+  that has to include it. `migrate_entries` fails with `ErrorKind::Conflict` while an entry has something queued, and so do
+  `restore_collection` and `restore_blobs` without `OnExisting::Overwrite` if one is queued to be created there.
 - It refuses the keys this crate keeps its own state in (`.conf/encryption.json`, tombstones, deadlines, copies of
   history, the rows and the log of a database and the like) with `ErrorKind::InvalidInput`.
 
