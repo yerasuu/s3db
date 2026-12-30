@@ -65,6 +65,19 @@ pub(super) fn drop_apart<T: Send + 'static>(rows: T) {
     let _ = thread.spawn(move || drop(rows));
 }
 
+/// Rows on their way to an SST, up to millions of them. Whoever waits for a flush may leave at any point,
+/// and then they are dropped in a thread of the runtime.
+#[derive(Default)]
+pub(super) struct Gathered(pub(super) Vec<Row>);
+
+impl Drop for Gathered {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            drop_apart(std::mem::take(&mut self.0));
+        }
+    }
+}
+
 impl Drop for Rows {
     /// Also those of a state that nobody got to see: whoever was reading it left halfway, or others were
     /// faster.

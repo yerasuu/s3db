@@ -14,6 +14,7 @@ use anyhow::Result;
 use futures::future::try_join_all;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use tokio::sync::Mutex;
 
 /// How much is read ahead of the objects, all of them together. A block of each is read at least.
 const READ_AHEAD_BYTES: usize = 64 * 1024 * 1024;
@@ -30,6 +31,8 @@ pub(super) struct Merge<'a> {
     heads: BinaryHeap<Reverse<(Place, Reverse<Version>, usize)>>,
     /// The last row that was returned.
     last: Option<Place>,
+    /// To open blocks.
+    turns: Mutex<()>,
 }
 
 struct Source<'a> {
@@ -71,10 +74,11 @@ impl<'a> Merge<'a> {
             sources: origins.map(Source::new).collect(),
             heads: BinaryHeap::new(),
             last: None,
+            turns: Mutex::new(()),
         };
         // One after another they would take long: each has a request or two to make.
         for some in merge.sources.chunks_mut(MAX_READS) {
-            try_join_all(some.iter_mut().map(|source| source.advance(log, view))).await?;
+            try_join_all(some.iter_mut().map(|source| source.advance(log, view, &merge.turns))).await?;
         }
         let heads = merge.sources.iter().enumerate().filter_map(|(number, source)| {
             let next = source.next.as_ref()?;
@@ -94,7 +98,7 @@ impl<'a> Merge<'a> {
         {
             let source = &mut self.sources[number];
             let row = source.next.take();
-            source.advance(self.log, self.view).await?;
+            source.advance(self.log, self.view, &self.turns).await?;
             if let Some(next) = &source.next {
                 self.heads.push(Reverse((next.place(), Reverse(next.version), number)));
             }
@@ -135,10 +139,10 @@ impl<'a> Source<'a> {
     }
 
     /// Goes on to the next row, reading more if it has to.
-    async fn advance(&mut self, log: &Log, view: &View) -> Result<()> {
+    async fn advance(&mut self, log: &Log, view: &View, turns: &Mutex<()>) -> Result<()> {
         self.next = self.rows.next();
         if self.next.is_none() {
-            self.rows = self.origin.read(log, view).await?.into_iter();
+            self.rows = self.origin.read(log, view, turns).await?.into_iter();
             self.next = self.rows.next();
         }
         Ok(())
@@ -147,7 +151,7 @@ impl<'a> Source<'a> {
 
 impl Origin<'_> {
     /// More rows, or none at the end.
-    async fn read(&mut self, log: &Log, view: &View) -> Result<Vec<Row>> {
+    async fn read(&mut self, log: &Log, view: &View, turns: &Mutex<()>) -> Result<Vec<Row>> {
         match self {
             Origin::Memory(after) => {
                 // Without rows this would be the end of the source, and those further on would be lost.
@@ -174,7 +178,7 @@ impl Origin<'_> {
                     );
                     return Ok(Vec::new());
                 }
-                let more = insist(name, || live.blocks(log, footer, numbers.clone())).await?;
+                let more = insist(name, || live.blocks(log, footer, numbers.clone(), Some(turns))).await?;
                 *block = numbers.end;
                 *rows += more.len() as u64;
                 Ok(more)

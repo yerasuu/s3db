@@ -401,6 +401,34 @@ fn large_batch(txn: usize, rows: usize, len: usize) -> Batch {
     batch
 }
 
+/// The rows of large transactions are read ahead, and opened, many blocks at a time.
+#[tokio::test]
+async fn the_thread_is_not_kept_while_large_transactions_are_flushed() {
+    // One with many blocks, and many with a few that are far larger.
+    for (count, rows, len) in [(1, 9000, 1600), (16, 1, 500_000)] {
+        let mut least = f64::INFINITY;
+        for _ in 0..3 {
+            let (_dir, backend, database) = with_table().await;
+            for txn in 0..count {
+                database.commit(large_batch(txn, rows, len), WAIT).await.unwrap();
+            }
+            let (flushed, stall) = stall_of(database.flush(WAIT)).await;
+            assert!(flushed.unwrap());
+            println!("{count} with {rows} rows of {len} bytes: {stall:?}");
+            least = least.min(stall.longest.as_secs_f64() / stall.took.as_secs_f64());
+            let opened = open(backend).await.unwrap().snapshot();
+            for txn in 0..count {
+                let found = opened.get("t", format!("z{txn:04}{:06}", rows - 1)).await.unwrap();
+                assert_eq!(found.unwrap().value.len(), len);
+            }
+        }
+        assert!(
+            least < 0.1,
+            "{count} with {rows} rows: the thread was kept for {least} of the flush"
+        );
+    }
+}
+
 /// Whoever stops waiting for a flush also drops what it has read ahead of large transactions.
 #[tokio::test]
 async fn a_flush_that_is_dropped_halfway_does_not_free_what_it_read_ahead_there() {

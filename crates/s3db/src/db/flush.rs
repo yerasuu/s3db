@@ -8,7 +8,7 @@ use super::lookup::Failure;
 use super::merge::Merge;
 use super::queue::Size;
 use super::record::Sst;
-use super::rows::drop_apart;
+use super::rows::Gathered;
 use super::snapshot::Snapshot;
 use super::sst::Row;
 use super::state::View;
@@ -22,19 +22,6 @@ use tokio::time::Instant;
 
 /// An SST is closed before it goes over this, unless it has a single row.
 const MAX_SST_BYTES: usize = 64 * 1024 * 1024;
-
-/// The rows of the next SST, up to millions of them. Whoever waits for a flush may leave at any point,
-/// and then they are dropped in a thread of the runtime.
-#[derive(Default)]
-struct Gathered(Vec<Row>);
-
-impl Drop for Gathered {
-    fn drop(&mut self) {
-        if !self.0.is_empty() {
-            drop_apart(std::mem::take(&mut self.0));
-        }
-    }
-}
 
 impl Committer {
     pub(super) async fn flush(self: &Arc<Self>, timeout: Duration) -> Result<bool> {

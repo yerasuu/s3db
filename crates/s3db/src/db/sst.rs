@@ -12,6 +12,7 @@ use super::blocks::BlockId;
 use super::format::decode;
 use super::log::Log;
 use super::record::{At, Data, Place, Sst, SstName, at};
+use super::rows::Gathered;
 use super::thread::computed;
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::error::{ErrorKind, check, fail};
@@ -21,7 +22,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex, OnceCell};
 
 const VERSION: u32 = 1;
 /// The version of every row of a [`Data`].
@@ -437,14 +438,23 @@ impl Live {
         if let Some(rows) = log.blocks.get(&id) {
             return Ok(rows);
         }
-        let rows: Arc<[Row]> = self.blocks(log, footer, number..number + 1).await?.into();
+        let rows: Arc<[Row]> = self.blocks(log, footer, number..number + 1, None).await?.into();
         log.blocks.keep(id, Arc::clone(&rows));
         Ok(rows)
     }
 
     /// The rows of the blocks with these `numbers` of `footer`, which is that of this SST. It takes
     /// one request, always.
-    pub(super) async fn blocks(&self, log: &Log, footer: &Footer, numbers: Range<usize>) -> Result<Vec<Row>> {
+    ///
+    /// With `turns` it lets others at the thread after each block, and of all that share them only one opens
+    /// a block at a time: those that are waited for together would do one each before anybody else.
+    pub(super) async fn blocks(
+        &self,
+        log: &Log,
+        footer: &Footer,
+        numbers: Range<usize>,
+        turns: Option<&Mutex<()>>,
+    ) -> Result<Vec<Row>> {
         let key = log.root.sst(&self.sst.name);
         let blocks = footer.blocks.get(numbers.clone()).unwrap_or_default();
         let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else {
@@ -459,8 +469,12 @@ impl Live {
         let len = last.offset + u64::from(last.len) - first.offset;
         let stored = self.read(log, &key, first.offset, len).await?;
         let mut rest = stored.as_slice();
-        let mut found = Vec::new();
+        let mut found = Gathered::default();
         for (number, block) in numbers.zip(blocks) {
+            let turn = match turns {
+                Some(turns) => Some(turns.lock().await),
+                None => None,
+            };
             let sealed;
             (sealed, rest) = rest.split_at_checked(block.len as usize).unwrap_or_default();
             check_digest(&key, sealed, block.digest)?;
@@ -474,12 +488,15 @@ impl Live {
                     && rows.iter().all(|row| self.may_be_its_own(row)),
                 "a block of {key} doesn't have the rows that its footer says"
             );
-            found.extend(rows.into_iter().map(|row| Row {
+            found.0.extend(rows.into_iter().map(|row| Row {
                 version: self.written.unwrap_or(row.version),
                 ..row
             }));
+            if turn.is_some() {
+                tokio::task::yield_now().await;
+            }
         }
-        Ok(found)
+        Ok(std::mem::take(&mut found.0))
     }
 
     fn may_be_its_own(&self, row: &Row) -> bool {
