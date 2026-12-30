@@ -1,6 +1,7 @@
 //! Dropping what is queued for a key that a removal found nothing at, see [`crate::queued_at`].
 
 use super::file::SpoolFile;
+use super::pulse::watched;
 use super::sending::{Change, Kind};
 use super::turns::Doomed;
 use super::{SpooledBackend, pending_one, restore_modified, scan};
@@ -57,6 +58,11 @@ impl SpooledBackend {
                 return Ok(found);
             }
         }
+    }
+
+    /// Whether any process has a write of `key` queued.
+    pub(crate) async fn is_queued(&self, key: &str) -> Result<bool> {
+        Ok(watched(self.queued_ids(key, Look::ForAny)).await?.is_some())
     }
 
     /// `None` if nothing is queued for `key`. Not always all of them if the writes aren't looked for.

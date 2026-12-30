@@ -72,7 +72,7 @@ use crate::payload::{
     MAX_OBJECT_BYTES, SweepReport, delete_best_effort, get_cached_record, get_record_or_default, list_all_keys,
     open_record, put_json, sweep_matching,
 };
-use crate::queued_at::{Look, before_removing_key};
+use crate::queued_at::{Look, before_removing_key, is_queued};
 use crate::record_format::{RecordFormat, open_readable};
 use crate::record_keys::stored_as;
 use anyhow::{Context, Result};
@@ -883,6 +883,10 @@ impl Blob {
     /// fails if that keeps happening. Writers of releases before 0.8.0 don't notice, and
     /// publish a blob without parts.
     ///
+    /// While a write of the blob's manifest is [queued](crate::SpooledBackend::enqueue), by any process that shares the
+    /// spool directory, all its parts stay, as that manifest may name any of them. The first sweep after it has been
+    /// delivered removes those that aren't in use.
+    ///
     /// The parts of a write that was cut off right as it was replacing a blob stay until
     /// that blob is next written or deleted: until then, its manifest might still land.
     ///
@@ -925,8 +929,13 @@ impl Blob {
             // alone: without an age there's no way to tell it from an
             // in-flight write, and the cost of keeping it is storage, while
             // the cost of removing it could be someone else's blob.
-            .filter(|generation| Self::generation_age_ms(generation, now).is_some_and(|age| age >= min_age_ms));
+            .filter(|generation| Self::generation_age_ms(generation, now).is_some_and(|age| age >= min_age_ms))
+            .collect::<Vec<_>>();
         let mut report = SweepReport::default();
+        let manifest_key = self.manifest_key(name)?;
+        if orphans.is_empty() || is_queued(backend, &manifest_key).await? {
+            return Ok(report);
+        }
         let mut taken = Vec::new();
         for generation in orphans {
             let mark_key = self.mark_key(name, &generation)?;
@@ -938,8 +947,11 @@ impl Blob {
         if taken.is_empty() {
             return Ok(report);
         }
-        // Again, after the marks: what was published before they were taken is in use.
-        let manifest_key = self.manifest_key(name)?;
+        // Again, after the marks: what was published before they were taken is in use. In this order, as what is queued
+        // may be delivered in between.
+        if is_queued(backend, &manifest_key).await? {
+            return Ok(report);
+        }
         let (stored, etag) = match Self::manifest_if_readable(backend, cipher, &manifest_key).await? {
             Ok(stored) => stored,
             Err(error) => {

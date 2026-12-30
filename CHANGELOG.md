@@ -228,6 +228,10 @@
   creation had already landed: one that had got no answer was then stored again after its entry had been deleted. Now they
   stay, with a warning in the log, whichever process that shares the spool directory queued it. **To leave no copy of a
   secret, delete the entry first**, which drops what is queued, as before.
+- **`Blob::sweep_orphan_parts` and `sweep_all_orphan_parts` leave the parts of a blob whose manifest is queued.** They were
+  removed as nobody's, and once the manifest was delivered the blob had no contents. Nothing in this crate queues a
+  manifest, only an application that copies raw objects with `enqueue`. The first sweep after the delivery removes those
+  that aren't in use.
 - **`clear_expiry` never waits for a `set_expiry` that was given up, nor is it refused over one.** That could take 31
   minutes, and the entry expired meanwhile. If the store may still apply what an earlier `set_expiry` or `clear_expiry` of
   the name sent, it now leaves a small object under `.expiry-at/` that says that there is no deadline, on any endpoint, as

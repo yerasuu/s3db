@@ -27,6 +27,15 @@ pub(crate) async fn queued_under(backend: &dyn Backend, prefix: &str, wanted: Wa
     }
 }
 
+/// Whether any process has a write of `key` queued that may still be delivered, whatever is at the key now. Asked before
+/// reading it, as [`queued_under`].
+pub(crate) async fn is_queued(backend: &dyn Backend, key: &str) -> Result<bool> {
+    match backend.as_spool() {
+        Some(spool) => spool.is_queued(key).await,
+        None => Ok(false),
+    }
+}
+
 /// What a spool is asked to tell of what it has queued for the keys that are read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Look {
