@@ -12,7 +12,7 @@
 
 use super::batch::{Batch, Resolved, Writes, validate_table_name};
 use super::bin::{Digest, Id};
-use super::drive::{Drive, here, sleep};
+use super::drive::{Drive, here, in_runtime, shut_down, sleep};
 use super::error::{Unknown, not_stored, same_failure};
 use super::log::Log;
 use super::lookup::{Failure, Objects, Wanted};
@@ -158,17 +158,17 @@ impl Committer {
     pub(super) async fn settle(self: &Arc<Self>, unknown: Unknown, timeout: Duration) -> Result<bool> {
         let lsn = unknown.lsn();
         check!(InvalidInput, lsn > 0, "the first position of a log is 1");
-        here().map_err(|error| unknown.because(error))?;
-        let cause = match tokio::time::timeout(timeout, self.find(unknown, timeout)).await {
-            Ok(Ok(Some(is_stored))) => return Ok(is_stored),
-            Ok(Ok(None)) => fail!(
+        let found = in_runtime(async { Ok(tokio::time::timeout(timeout, self.find(unknown, timeout)).await) });
+        let cause = match found.await {
+            Ok(Ok(Ok(Some(is_stored)))) => return Ok(is_stored),
+            Ok(Ok(Ok(None))) => fail!(
                 Corrupt,
                 "the log ends before position {lsn}, and whoever wrote there had read up to it: it lost records, or it \
                  is that of another database"
             ),
             // Whatever its class, it is of the look, and says nothing of the record.
-            Ok(Err(error)) => format!("{error:#}"),
-            Err(_) => format!("no answer in {timeout:?}"),
+            Ok(Ok(Err(error))) | Err(error) => format!("{error:#}"),
+            Ok(Err(_)) => format!("no answer in {timeout:?}"),
         };
         Err(unknown.because(cause))
     }
@@ -262,7 +262,7 @@ impl Committer {
                 }
                 Watched::Waits(wait) => wait,
                 Watched::ShutDown => {
-                    return ErrorKind::Unavailable.tag(anyhow::anyhow!("the runtime of the call was shut down"));
+                    return shut_down();
                 }
             };
             let slept = tokio::select! {

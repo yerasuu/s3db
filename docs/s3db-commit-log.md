@@ -641,6 +641,13 @@ puesto libre y avisa, como al apagarse un ejecutor. No se va con una subida en m
 nuevo; si resulta que el ejecutor se para, queda el relevo. Tampoco si nunca esperó nadie en él: la arrancó una llamada que
 cambió de ejecutor, y la volvería a arrancar sin haber avanzado.
 
+**Ninguna llamada entra en pánico por su ejecutor.** Las que lo necesitan lo comprueban al empezar, y fuera de uno
+devuelven `InvalidInput` sin haber hecho nada. Tokio no dice si un ejecutor se apagó: mirar un temporizador de uno apagado
+es un pánico, y eso puede pasar con un `block_on` de otro hilo. Por eso cada llamada tiene en su ejecutor una tarea que no
+acaba nunca, y mira si se la han destruido: tokio destruye las tareas antes de parar los temporizadores. Lo apagado a
+mitad de una consulta sí llega a ser un pánico, que se recoge, y solo cuenta como apagado si esa tarea ya no está;
+cualquier otro sigue su curso. Se devuelve `Unconfirmed`, o `Unavailable` en un commit que no se envió.
+
 No se usa un hilo propio del manejador: con él, los plazos, las esperas y las peticiones de una llamada irían por otro
 reloj y otro ejecutor que los de quien llama.
 
@@ -1314,7 +1321,8 @@ taparía. Ningún error lleva claves de fila ni valores.
 objetos subidos que nadie nombra. La tabla es de lo que confirma. En `settle` ningún error dice que no se escribiera:
 es `Unknown`, `Corrupt` si el registro no llega hasta esa posición, o `InvalidInput` si es la 0. Leer al día, guardar
 un punto de control y abrir dan `Unconfirmed` cuando el almacén no contesta, sin `Unknown` dentro: ahí no hay nada
-escrito que aclarar.
+escrito que aclarar. Lo mismo si su ejecutor se apaga a mitad; fuera de un ejecutor, toda llamada que lo necesita da
+`InvalidInput` (sección 5.5).
 
 ## 11. Lo que detecta y lo que no
 

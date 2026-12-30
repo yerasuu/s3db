@@ -29,6 +29,12 @@ pub(super) struct Objects {
 }
 
 impl Objects {
+    /// Whether any of them has to be read for the last version of `row`.
+    pub(super) fn may_have(&self, row: &Wanted<'_>) -> bool {
+        let row = std::slice::from_ref(row);
+        self.newest_first().any(|live| live.wanted(row).next().is_some())
+    }
+
     fn newest_first(&self) -> impl Iterator<Item = &Arc<Live>> {
         self.data.iter().rev().chain(self.ssts.iter())
     }

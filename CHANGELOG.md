@@ -198,7 +198,11 @@
   with all that was asked for: at once if it was shut down or all of its own calls had ended, and after half a second or so
   otherwise.
 - **A write asked of `s3db::db` outside of a tokio runtime fails with `ErrorKind::InvalidInput`**, instead of a panic that
-  left the handle locked for everybody. One that is polled there halfway ends as if its time were over.
+  left the handle locked for everybody. One that is polled there halfway ends as if its time were over. So does any other
+  call that needs a runtime, such as `Database::open`, `latest`, `checkpoint`, `trim`, `destroy` or a `Snapshot::get` of
+  rows that aren't in memory.
+- **A call of `s3db::db` in a runtime that is shut down fails instead of panicking**, whether it was so from the start or
+  it happens halfway: `ErrorKind::Unconfirmed`, or `Unavailable` for a write that wasn't sent.
 - **Reads are of a `Snapshot`**, which never changes: `Database::snapshot` is what the handle knows, without any
   request, and `Database::latest` has every commit confirmed before the call. It ends also while others commit faster than
   it reads, as do `Database::open`, `flush` and `checkpoint`. `Snapshot::get` returns a `Row`, with its value and the
