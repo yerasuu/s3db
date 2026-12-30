@@ -322,6 +322,53 @@ async fn a_conditional_delete_takes_only_the_version_it_names() {
     .await;
 }
 
+/// [`delete_object_cas`] may leave a marker where there is no conditional delete, and looks the same
+/// either way. The driver's own call doesn't, so here the server either deletes by the condition or is
+/// refused, and every new backend has to come to the same of the two.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a real S3 server, see S3DB_REAL_S3_ENDPOINT"]
+async fn the_drivers_own_delete_goes_by_the_condition_or_is_refused() {
+    const BACKENDS: usize = 5;
+    let mut refusals = 0;
+    for _ in 0..BACKENDS {
+        let refused = Arc::new(AtomicBool::new(false));
+        let outcome = Arc::clone(&refused);
+        on_server(|backend| async move {
+            let first = create(&*backend, "a", b"one").await;
+            let replaced = backend.put_cas("a", b"two".to_vec(), Some(&first)).await.unwrap();
+            assert_eq!(replaced, Cas::Ok);
+            let second = etag_of(&*backend, "a").await;
+            match backend.delete_cas("a", &first).await {
+                Ok(stale) => {
+                    assert_eq!(stale, Cas::Conflict);
+                    assert_eq!(backend.get("a").await.unwrap().0, b"two");
+                    assert_eq!(backend.delete_cas("a", &second).await.unwrap(), Cas::Ok);
+                    assert_eq!(backend.get("a").await.unwrap(), (Vec::new(), None));
+                    assert_eq!(backend.delete_cas("a", &second).await.unwrap(), Cas::Conflict);
+                }
+                Err(error) => {
+                    assert_eq!(ErrorKind::of(&error), ErrorKind::Refused);
+                    let text = format!("{error:#}");
+                    assert!(
+                        text.contains("no conditional delete"),
+                        "refused for something else: {text}"
+                    );
+                    println!("refused: {text}");
+                    assert_eq!(backend.get("a").await.unwrap().0, b"two", "deleted all the same");
+                    outcome.store(true, Ordering::Relaxed);
+                }
+            }
+        })
+        .await;
+        refusals += usize::from(refused.load(Ordering::Relaxed));
+    }
+    println!("{refusals} of {BACKENDS} new backends refused to delete");
+    assert!(
+        refusals == 0 || refusals == BACKENDS,
+        "the driver doesn't always find out"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a real S3 server, see S3DB_REAL_S3_ENDPOINT"]
 async fn an_etag_that_names_more_than_one_version_changes_nothing() {
