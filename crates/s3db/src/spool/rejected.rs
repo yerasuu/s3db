@@ -1,7 +1,7 @@
 //! The `rejected` directory of a spool: writes that no sweep will deliver, each in a JSON
 //! file of its own, waiting for a person. See the notes of [`super`].
 
-use super::{MIN_ORPHAN_AGE, OP_ID_LEN, SpooledBackend, WriteSpool};
+use super::{Claim, MIN_ORPHAN_AGE, OP_ID_LEN, SpooledBackend, WriteSpool};
 use crate::blocking;
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{File, Metadata};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Directory under the spool's root for the writes that no sweep will deliver.
 const REJECTED_DIR: &str = "rejected";
@@ -216,11 +217,12 @@ impl WriteSpool {
     /// Stores `pending` in a file of its own, and returns its path. It is on
     /// disk for good by then, so the intent, maybe the only copy left, can be
     /// cleared. Doing it again after a crash in between replaces the file.
-    pub(super) async fn set_aside(&self, op_id: &str, pending: super::PendingWrite) -> Result<PathBuf> {
+    pub(super) async fn set_aside(&self, claim: &Arc<Claim>, pending: super::PendingWrite) -> Result<PathBuf> {
         let root = self.root.clone();
         let dir = root.join(REJECTED_DIR);
-        let path = dir.join(format!("{}.{EXTENSION}", self.owned_name(op_id)));
+        let path = dir.join(format!("{}.{EXTENSION}", self.owned_name(&claim.op_id)));
         let store_name = self.owner.clone();
+        let claim = Arc::clone(claim);
         blocking::run(move || -> Result<PathBuf> {
             let write = RejectedWrite {
                 store: store_name,
@@ -235,6 +237,8 @@ impl WriteSpool {
             store(&path, &write, None, || Ok(true))?;
             // The directory's own name included.
             sync_dir(&root)?;
+            // Not before: see `Claim`.
+            drop(claim);
             Ok(path)
         })
         .await

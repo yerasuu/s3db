@@ -383,6 +383,10 @@
   write could be dropped, or replaced by one queued before it, and a delete could leave a creation of another process
   queued, which brought the key back. The next change of a key that has a higher number recorded now corrects the
   counter. Still don't put one back: a number that couldn't be recorded isn't noticed, and 0.8.x doesn't look.
+- **A queued write is held until what was begun with it has ended**, also if the call was cancelled. A `recover_pending`
+  dropped while it set a write aside let another one do the same meanwhile, and the file in `rejected` came back after
+  somebody had dealt with it. Likewise a sweep could deliver a write whose `enqueue`, or a delete of its key, had been
+  dropped, before its order was on disk. The next sweep now leaves such a write for later, and a delete waits for it.
 
 ### Breaking changes
 

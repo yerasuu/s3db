@@ -298,10 +298,16 @@ struct WriteSpool {
     /// has to be asked.
     queued_bytes: Arc<Mutex<u64>>,
     /// Op ids a task of this process is acting on, the writes on their way, and the files it has adopted (see
-    /// [`file_claim`]) — see [`Claim`]. A plain lock over a set: held only for one
-    /// insert or remove, never across an `.await`.
-    claimed: Mutex<HashSet<String>>,
-    /// Woken whenever a [`Claim`] is released, for [`Self::claim_waiting`].
+    /// [`file_claim`]) — see [`Claim`].
+    claims: Arc<Claims>,
+}
+
+#[derive(Default)]
+struct Claims {
+    /// A plain lock over a set: held only for one insert or remove, never across an
+    /// `.await`.
+    held: Mutex<HashSet<String>>,
+    /// Woken whenever a [`Claim`] is released, for [`WriteSpool::claim_waiting`].
     released: Notify,
 }
 
@@ -316,19 +322,23 @@ fn file_claim(path: &Path) -> String {
 /// Exclusive right to act on one intent, or one file, within this process, released on
 /// drop — including when the future holding it is cancelled, which leaves the
 /// intent as a crash would: pending, and replayable by the next sweep.
-struct Claim<'a> {
-    spool: &'a WriteSpool,
+///
+/// A job that changes something under a claim has a share of it, as it goes on after its
+/// future is dropped: it could otherwise undo what somebody else has done with the intent
+/// since, such as bring back the file of a write that a person had dealt with.
+struct Claim {
+    claims: Arc<Claims>,
     op_id: String,
 }
 
-impl Drop for Claim<'_> {
+impl Drop for Claim {
     fn drop(&mut self) {
-        self.spool
-            .claimed
+        self.claims
+            .held
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.op_id);
-        self.spool.released.notify_waiters();
+        self.claims.released.notify_waiters();
     }
 }
 
@@ -342,29 +352,31 @@ impl WriteSpool {
             own: OnceCell::new(),
             max_queued_bytes: DEFAULT_MAX_QUEUED_BYTES,
             queued_bytes: Arc::default(),
-            claimed: Mutex::new(HashSet::new()),
-            released: Notify::new(),
+            claims: Arc::default(),
         }
     }
 
     /// `None` while another task of this process holds `op_id`.
-    fn claim(&self, op_id: &str) -> Option<Claim<'_>> {
+    fn claim(&self, op_id: &str) -> Option<Arc<Claim>> {
         let inserted = self
-            .claimed
+            .claims
+            .held
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(op_id.to_string());
-        inserted.then(|| Claim {
-            spool: self,
-            op_id: op_id.to_string(),
+        inserted.then(|| {
+            Arc::new(Claim {
+                claims: Arc::clone(&self.claims),
+                op_id: op_id.to_string(),
+            })
         })
     }
 
-    async fn claim_waiting(&self, op_id: &str) -> Claim<'_> {
+    async fn claim_waiting(&self, op_id: &str) -> Arc<Claim> {
         loop {
             // Registered before trying, so a release between the failed try
             // and the `.await` still wakes this task.
-            let released = self.released.notified();
+            let released = self.claims.released.notified();
             tokio::pin!(released);
             released.as_mut().enable();
             if let Some(claim) = self.claim(op_id) {
@@ -378,7 +390,7 @@ impl WriteSpool {
     /// meanwhile, or in a busy process it would never end.
     async fn writes_ended(&self) {
         let writing: Vec<String> = {
-            let claimed = self.claimed.lock().unwrap_or_else(PoisonError::into_inner);
+            let claimed = self.claims.held.lock().unwrap_or_else(PoisonError::into_inner);
             claimed.iter().filter(|id| id.starts_with(WRITING)).cloned().collect()
         };
         for id in writing {
@@ -424,10 +436,15 @@ impl WriteSpool {
 
     /// Queues a write, and records its order for the processes that can't look in here. All in
     /// one blocking task, so that a caller that is dropped leaves neither half done.
-    async fn record_intent(&self, op_id: &str, key: &str, expected_etag: Option<&str>, body: Vec<u8>) -> Result<()> {
+    async fn record_intent(
+        &self,
+        claim: Arc<Claim>,
+        key: &str,
+        expected_etag: Option<&str>,
+        body: Vec<u8>,
+    ) -> Result<()> {
         self.database().await?;
         let (own, db) = self.own.get().cloned().context("the spool file is open by now")?;
-        let op_id = op_id.to_string();
         let order = self.order.clone();
         let root = self.root.clone();
         let queued_bytes = Arc::clone(&self.queued_bytes);
@@ -467,14 +484,14 @@ impl WriteSpool {
             {
                 let mut table = write_txn.open_table(TABLE).context("opening spool table")?;
                 table
-                    .insert(op_id.as_str(), serialized.as_slice())
+                    .insert(claim.op_id.as_str(), serialized.as_slice())
                     .context("recording pending write")?;
             }
             write_txn.commit().context("committing spool write")?;
             *queued += size;
             drop(queued);
             // Not an error: the write is queued, and whoever got one would think it isn't.
-            if let Err(e) = order.leave(&pending.key, [Left::of(&op_id, &pending)]) {
+            if let Err(e) = order.leave(&pending.key, [Left::of(&claim.op_id, &pending)]) {
                 tracing::warn!(target: "s3db::spool", key = %crate::redact::key(&pending.key), cause = %crate::redact::cause(e.as_ref()), "couldn't record the order of a queued write, the next sweep of this process does");
             }
             Ok(())
@@ -484,15 +501,15 @@ impl WriteSpool {
     }
 
     /// Takes a write out of `db`, this instance's file or one it has adopted.
-    async fn clear_intent(&self, db: &Arc<Database>, op_id: String) -> Result<()> {
+    async fn clear_intent(&self, db: &Arc<Database>, claim: &Arc<Claim>) -> Result<()> {
         let is_own = self.own.get().is_some_and(|(_, own)| Arc::ptr_eq(own, db));
         let queued_bytes = is_own.then(|| Arc::clone(&self.queued_bytes));
-        let db = Arc::clone(db);
+        let (db, claim) = (Arc::clone(db), Arc::clone(claim));
         blocking::run(move || -> Result<()> {
             let write_txn = db.begin_write().context("beginning spool write transaction")?;
             let size = {
                 let mut table = write_txn.open_table(TABLE).context("opening spool table")?;
-                let removed = table.remove(op_id.as_str()).context("clearing pending write")?;
+                let removed = table.remove(claim.op_id.as_str()).context("clearing pending write")?;
                 removed.map_or(0, |write| write.value().len() as u64)
             };
             write_txn.commit().context("committing spool clear")?;
@@ -890,11 +907,11 @@ impl SpooledBackend {
         );
         let op_id = random_op_id()?;
         // Before it is in the queue, so that no sweep delivers it without its order.
-        let _claim = self
+        let claim = self
             .spool
             .claim(&op_id)
             .context("spool op id already in use (random id collision)")?;
-        self.spool.record_intent(&op_id, key, expected_etag, body).await
+        self.spool.record_intent(claim, key, expected_etag, body).await
     }
 
     /// Delivers every write that this instance has queued, or an earlier owner of a sibling
@@ -938,7 +955,7 @@ impl SpooledBackend {
             // there, or an older version could go over it.
             let mut pending = pending_in(Arc::clone(db)).await?.pending;
             pending.retain(|(op_id, _)| claims.iter().any(|claim| claim.op_id == *op_id));
-            self.leave(pending).await
+            self.leave(pending, &claims).await
         };
         if let Err(e) = left.await {
             tracing::warn!(target: "s3db::spool", cause = %crate::redact::cause(e.as_ref()), "couldn't record the order of the queued writes");
@@ -949,7 +966,7 @@ impl SpooledBackend {
     /// delivered: it may have died with one of them stored. What fails here is for
     /// [`Self::adopt`] to report.
     async fn leave_orphan(&self, path: &Path, modified: SystemTime) {
-        let Some(_claim) = self.spool.claim(&file_claim(path)) else {
+        let Some(claim) = self.spool.claim(&file_claim(path)) else {
             return;
         };
         let left = async {
@@ -959,21 +976,26 @@ impl SpooledBackend {
             let scan = pending_in(Arc::clone(&db)).await;
             close(db).await?;
             restore_modified(path, modified).await;
-            self.leave(scan?.pending).await
+            self.leave(scan?.pending, [&claim]).await
         };
         if let Err(e) = left.await {
             tracing::debug!(target: "s3db::spool", path = %path.display(), error = %e, "couldn't record the order of an orphan's writes");
         }
     }
 
-    async fn leave(&self, pending: Vec<(String, PendingWrite)>) -> Result<()> {
+    /// `claims` are those that `pending` is held by.
+    async fn leave(
+        &self,
+        pending: Vec<(String, PendingWrite)>,
+        claims: impl IntoIterator<Item = &Arc<Claim>>,
+    ) -> Result<()> {
         let mut by_key: BTreeMap<String, Vec<Left>> = BTreeMap::new();
         for (op_id, pending) in pending {
             let left = Left::of(&op_id, &pending);
             by_key.entry(pending.key).or_default().push(left);
         }
         self.spool
-            .ordering(move |order| {
+            .ordering_under(claims, move |order| {
                 by_key
                     .into_iter()
                     .try_for_each(|(key, left)| order.leave_missing(&key, left))
@@ -1039,7 +1061,7 @@ impl SpooledBackend {
         for (op_id, _) in scan.pending {
             // Held by another sweep or a delete, or being queued right now: theirs to
             // finish.
-            let Some(_claim) = self.spool.claim(&op_id) else {
+            let Some(claim) = self.spool.claim(&op_id) else {
                 continue;
             };
             // The scan above may predate the owner clearing it.
@@ -1047,15 +1069,15 @@ impl SpooledBackend {
                 continue;
             };
             let key = crate::redact::key(&pending.key);
-            match self.redo(&op_id, &pending, has_unseen).await {
+            match self.redo(&claim, &pending, has_unseen).await {
                 Ok(Redone::Settled) => {
-                    self.spool.clear_intent(&db, op_id).await?;
+                    self.spool.clear_intent(&db, &claim).await?;
                     report.resolved += 1;
                 }
-                Ok(Redone::SetAside(reason)) => match self.spool.set_aside(&op_id, pending).await {
+                Ok(Redone::SetAside(reason)) => match self.spool.set_aside(&claim, pending).await {
                     Ok(path) => {
                         tracing::warn!(target: "s3db::spool", op_id, key, set_aside = %path.display(), reason, "set aside a queued write, to be resolved by hand");
-                        self.spool.clear_intent(&db, op_id).await?;
+                        self.spool.clear_intent(&db, &claim).await?;
                         report.set_aside += 1;
                     }
                     Err(e) => {
@@ -1063,10 +1085,10 @@ impl SpooledBackend {
                         still_pending += 1;
                     }
                 },
-                Err(e) if crate::backend::never_lands(&e) => match self.spool.set_aside(&op_id, pending).await {
+                Err(e) if crate::backend::never_lands(&e) => match self.spool.set_aside(&claim, pending).await {
                     Ok(path) => {
                         tracing::warn!(target: "s3db::spool", op_id, key, set_aside = %path.display(), cause = %crate::redact::cause(e.as_ref()), "set aside a pending write that the store can never hold, to be resolved by hand");
-                        self.spool.clear_intent(&db, op_id).await?;
+                        self.spool.clear_intent(&db, &claim).await?;
                         report.set_aside += 1;
                     }
                     Err(e) => {
@@ -1090,7 +1112,8 @@ impl SpooledBackend {
 
     /// Delivers one queued write, unless the key is past it. `has_unseen` says that there
     /// are files that this sweep can't look into yet, whose writes may explain a conflict.
-    async fn redo(&self, op_id: &str, pending: &PendingWrite, has_unseen: bool) -> Result<Redone> {
+    async fn redo(&self, claim: &Arc<Claim>, pending: &PendingWrite, has_unseen: bool) -> Result<Redone> {
+        let op_id = claim.op_id.as_str();
         let key = pending.key.as_str();
         // Queued by an earlier release. If it did land there is nothing to do either, so
         // this doesn't wait for the store to answer.
@@ -1120,13 +1143,13 @@ impl SpooledBackend {
                 Err(e) if creates && has_conflicted => {
                     // The key existed, perhaps by this very write. The next sweep has to
                     // know, or it could undo a deletion.
-                    self.meet_another(op_id, pending).await?;
+                    self.meet_another(claim, pending).await?;
                     return Err(e);
                 }
                 Err(e) => return Err(e),
             };
             if stored.as_ref().is_some_and(|(body, _)| *body == pending.body) {
-                self.spool.land(op_id, pending).await;
+                self.spool.land(claim, pending).await;
                 return Ok(Redone::Settled);
             }
             if is_behind {
@@ -1165,7 +1188,9 @@ impl SpooledBackend {
                     // tell what this one replaced.
                     let left = Left::of(op_id, pending).over(etag, below);
                     let owned = key.to_string();
-                    self.spool.ordering(move |order| order.leave(&owned, [left])).await?;
+                    self.spool
+                        .ordering_under([claim], move |order| order.leave(&owned, [left]))
+                        .await?;
                     Some(etag)
                 }
                 None if has_conflicted && stored.is_some() && has_unseen => {
@@ -1178,7 +1203,7 @@ impl SpooledBackend {
             };
             match self.inner.put_cas(key, pending.body.clone(), expected_etag).await {
                 Ok(Cas::Ok) => {
-                    self.spool.land(op_id, pending).await;
+                    self.spool.land(claim, pending).await;
                     return Ok(Redone::Settled);
                 }
                 Err(e) if !(creates && crate::backend::is_unexplained_conflict(&e)) => return Err(e),
@@ -1194,10 +1219,12 @@ impl SpooledBackend {
     }
 
     /// Records that the key of a queued creation was there when it was sent.
-    async fn meet_another(&self, op_id: &str, pending: &PendingWrite) -> Result<()> {
-        let left = Left::of(op_id, pending).met_another();
+    async fn meet_another(&self, claim: &Arc<Claim>, pending: &PendingWrite) -> Result<()> {
+        let left = Left::of(&claim.op_id, pending).met_another();
         let key = pending.key.clone();
-        self.spool.ordering(move |order| order.leave(&key, [left])).await
+        self.spool
+            .ordering_under([claim], move |order| order.leave(&key, [left]))
+            .await
     }
 
     /// Whether `key` currently stores exactly `body`. A sealed body carries a
@@ -1249,10 +1276,11 @@ impl SpooledBackend {
         let outcome = delete.await?;
         if is_gone(&outcome) {
             if let Some(number) = number {
-                self.spool.settle(keys, number).await;
+                let claims = held.iter().map(|(_, claim)| claim);
+                self.spool.settle(keys, number, claims).await;
             }
             for (db, claim) in &held {
-                self.spool.clear_intent(db, claim.op_id.clone()).await?;
+                self.spool.clear_intent(db, claim).await?;
             }
         }
         Ok(outcome)
@@ -1307,7 +1335,7 @@ impl Backend for SpooledBackend {
             outcome => outcome,
         };
         if let (Ok(Cas::Ok), Some(number)) = (&outcome, number) {
-            self.spool.settle(&keys, number).await;
+            self.spool.settle(&keys, number, []).await;
         }
         outcome
     }

@@ -11,7 +11,7 @@
 //! - `<SHA-256 of a key>.log`, only for keys with queued writes: one line for
 //!   each, with what it takes to recognise its value in the store.
 
-use super::{PendingWrite, SpooledBackend, TABLE, WriteSpool};
+use super::{Claim, PendingWrite, SpooledBackend, TABLE, WriteSpool};
 use crate::blocking;
 use crate::durable_dir;
 use anyhow::{Context, Result, bail};
@@ -552,21 +552,45 @@ impl WriteSpool {
             .context("ordering the writes of a spool panicked")?
     }
 
-    /// Records that `keys` are past every write queued before `order`. A failure is only
-    /// logged: the store has done what was asked, and has to be reported so.
-    pub(super) async fn settle(&self, keys: &[String], order: u64) {
+    /// [`Self::ordering`] for what is done under `claims`, which are kept until it ends.
+    pub(super) async fn ordering_under<'a, T: Send + 'static>(
+        &self,
+        claims: impl IntoIterator<Item = &'a Arc<Claim>>,
+        work: impl FnOnce(&Order) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let claims: Vec<Arc<Claim>> = claims.into_iter().cloned().collect();
+        self.ordering(move |order| {
+            let done = work(order);
+            drop(claims);
+            done
+        })
+        .await
+    }
+
+    /// Records that `keys` are past every write queued before `order`, those of `claims`
+    /// among them. A failure is only logged: the store has done what was asked, and has to be
+    /// reported so.
+    pub(super) async fn settle<'a>(
+        &self,
+        keys: &[String],
+        order: u64,
+        claims: impl IntoIterator<Item = &'a Arc<Claim>>,
+    ) {
         let owned = keys.to_vec();
-        let settled = self.ordering(move |known| owned.iter().try_for_each(|key| known.settle(key, order)));
+        let settled = self.ordering_under(claims, move |known| {
+            owned.iter().try_for_each(|key| known.settle(key, order))
+        });
         if let Err(e) = settled.await {
             tracing::warn!(target: "s3db::spool", cause = %crate::redact::cause(e.as_ref()), "couldn't record that a key has moved on, an older queued write may still be tried on it");
         }
     }
 
-    /// Records that the queued write `op_id` was delivered. A failure is only logged, as in
+    /// Records that the queued write of `claim` was delivered. A failure is only logged, as in
     /// [`Self::settle`].
-    pub(super) async fn land(&self, op_id: &str, pending: &PendingWrite) {
-        let (op_id, key, order) = (op_id.to_string(), pending.key.clone(), pending.order);
-        if let Err(e) = self.ordering(move |known| known.land(&key, &op_id, order)).await {
+    pub(super) async fn land(&self, claim: &Arc<Claim>, pending: &PendingWrite) {
+        let (op_id, key, order) = (claim.op_id.clone(), pending.key.clone(), pending.order);
+        let landed = self.ordering_under([claim], move |known| known.land(&key, &op_id, order));
+        if let Err(e) = landed.await {
             tracing::warn!(target: "s3db::spool", key = %crate::redact::key(&pending.key), cause = %crate::redact::cause(e.as_ref()), "couldn't record that a queued write was delivered, it or an older one may still be tried on its key");
         }
     }
