@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::{Duration, Instant};
+use tokio::runtime::{Builder, Runtime};
 
 /// How long some work took, and the longest that another task of the same thread waited for its turn.
 #[derive(Debug)]
@@ -603,15 +604,13 @@ async fn whatever_happens_while_commits_are_resolved_they_keep_their_order_and_c
     }
 }
 
+fn runtime() -> Runtime {
+    Builder::new_current_thread().enable_all().build().unwrap()
+}
+
 /// Everybody is told what is true, and the handle goes on in another runtime.
 #[test]
 fn a_runtime_can_be_shut_down_at_any_turn_while_commits_are_resolved() {
-    let runtime = || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-    };
     let waiting = runtime();
     for turns in 0..=LARGE + 4 {
         let (backend, database) = waiting.block_on(at_once());
@@ -650,6 +649,44 @@ fn a_runtime_can_be_shut_down_at_any_turn_while_commits_are_resolved() {
             let reopened = open(backend).await.unwrap().snapshot();
             assert_eq!(read(&reopened, "t", "last").await.unwrap(), "after");
         });
+    }
+}
+
+/// Its tasks go no further once the last call returns, until the next one: what the committer still has to
+/// free may not keep others from committing.
+#[test]
+fn a_runtime_that_nobody_drives_after_large_commits_does_not_keep_the_handle() {
+    const SOON: Duration = Duration::from_secs(5);
+    let (idle, other) = (runtime(), runtime());
+    for count in [1, 2, LARGE] {
+        let (backend, database) = other.block_on(at_once());
+        let mut before = None;
+        for round in 0..3 {
+            let mut batches = large_batches();
+            batches.truncate(count);
+            for done in idle.block_on(join_all(batches.into_iter().map(|batch| database.commit(batch, WAIT)))) {
+                let version = done.unwrap();
+                assert!(before < Some(version), "{count} at once, round {round}");
+                before = Some(version);
+            }
+            other.block_on(async {
+                let last = read(&database.snapshot(), "t", "last").await.unwrap();
+                assert_eq!(last, (count - 1).to_string());
+                let after = database.commit(one("t", "last", "after"), SOON).await;
+                let after = after.unwrap_or_else(|error| panic!("{count} at once, round {round}: {error:#}"));
+                assert!(before < Some(after), "{count} at once, round {round}");
+                before = Some(after);
+                assert!(database.flush(SOON).await.unwrap());
+                for number in 0..count {
+                    assert!(
+                        has_rows_of(&database, number).await,
+                        "{number} of {count}, round {round}"
+                    );
+                }
+                let reopened = open(Arc::clone(&backend)).await.unwrap().snapshot();
+                assert_eq!(read(&reopened, "t", "last").await.unwrap(), "after");
+            });
+        }
     }
 }
 

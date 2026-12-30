@@ -117,6 +117,11 @@ impl Apart {
         }
     }
 
+    /// The record that names the object is decided, so the state needn't watch over it any more.
+    pub(super) fn forget_upload(&mut self) {
+        self.upload = Upload::Pending;
+    }
+
     /// Whether the next record may name the object.
     pub(super) fn is_ready(&self, state: &Shared) -> bool {
         self.data().is_some_and(|data| state.may_name(&data.name))

@@ -185,6 +185,7 @@ impl Committer {
                 committer: Arc::clone(self),
                 in_doubt: None,
                 looked: 0,
+                done: Vec::new(),
                 is_over: false,
             };
             tokio::spawn(turn.run());
@@ -405,6 +406,10 @@ struct Turn {
     /// asked for. Only to those can it be said that a table isn't there or a condition is broken:
     /// the handle doesn't follow the log on its own, and would say it forever.
     looked: u64,
+    /// Large transactions whose callers have their answer. Freeing the rows of each takes up to a millisecond,
+    /// and there may be many of them, so others are let at the thread in between. Not in a task or a thread
+    /// apart: it would fight for the allocator with this one, and commits would take longer.
+    done: Vec<Resolved>,
     is_over: bool,
 }
 
@@ -442,6 +447,12 @@ impl Turn {
                 Step::Change(ticket) => self.change(ticket).await,
                 Step::Over => {
                     self.is_over = true;
+                    // Only now that the next commit starts another task: nobody may drive the runtime of this
+                    // one any more, as all have their answer.
+                    while let Some(resolved) = self.done.pop() {
+                        drop(resolved);
+                        tokio::task::yield_now().await;
+                    }
                     return;
                 }
             }
@@ -725,6 +736,17 @@ impl Turn {
         }
     }
 
+    /// Frees `work`, whose record is decided, or keeps it in [`Self::done`].
+    fn leave_for_later(&mut self, work: Work) {
+        if let Work::Write(mut resolved) = work
+            && let Writes::Apart(apart) = &mut resolved.writes
+        {
+            // At once, as the rows may stay for as long as nobody drives the runtime.
+            apart.forget_upload();
+            self.done.push(resolved);
+        }
+    }
+
     /// Decides the position of the record in doubt, which stays there if it can't, and answers
     /// `group` or gives it back to the queue.
     async fn decide(&mut self, is_sent: bool, group: Group) {
@@ -748,28 +770,24 @@ impl Turn {
                 queue.give_back(beaten);
                 return leave_unknown(sent, name, error);
             }
-            let mut done = Vec::with_capacity(sent.len() + beaten.len());
             for (index, ticket) in (0..).zip(sent) {
                 let lsn = name.lsn();
                 ticket.caller.answer(Ok(Done {
                     at: Version { lsn, index },
                     is_written: true,
                 }));
-                done.push(ticket.work);
+                self.leave_for_later(ticket.work);
             }
             for ticket in beaten {
                 ticket.caller.answer(Err(conflict()));
-                done.push(ticket.work);
+                self.leave_for_later(ticket.work);
             }
-            // Freeing the rows of a large transaction takes up to a millisecond, and there may be many of them.
-            // Not in a thread apart: it would fight for the allocator with this one, and commits would take
-            // several times as long. All have their answer by now, so it doesn't matter if this ends here.
-            for work in done {
-                let is_large = matches!(&work, Work::Write(resolved) if matches!(resolved.writes, Writes::Apart(_)));
-                drop(work);
-                if is_large {
-                    tokio::task::yield_now().await;
-                }
+            // With nobody else waiting this has to end first, without letting go of the thread.
+            while queue.is_awaited()
+                && let Some(resolved) = self.done.pop()
+            {
+                drop(resolved);
+                tokio::task::yield_now().await;
             }
             return;
         }
