@@ -140,7 +140,8 @@ Hecho: secciones 4.6 a 4.8, 5.6 y 5.7 nuevas, y precisiones en las demás. D10, 
 - **Público**:
   - Plazo obligatorio: `[PUB] commit(Batch, timeout)` y `create_table(name, timeout)`.
   - `[PUB] ErrorKind::Unavailable`.
-  - `[PUB] Unknown`: `lsn()`, `record() -> [u8; 16]` y `Unknown::new(lsn, record)`, para preguntar desde otro proceso.
+  - `[PUB] Unknown`: `lsn()`, `record() -> [u8; 16]`, `digest() -> [u8; 32]` y `Unknown::new(lsn, record, digest)`, para
+    preguntar desde otro proceso.
     `ErrorKind::of` da `Unconfirmed`.
   - `[PUB] Database::settle(&Unknown, timeout) -> bool`.
 - **Reglas**:

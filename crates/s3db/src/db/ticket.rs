@@ -14,7 +14,7 @@ use anyhow::Result;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::runtime;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::time::Instant;
 
 pub(super) enum Work {
@@ -76,17 +76,26 @@ pub(super) struct Done {
 enum Stage {
     /// Nothing of it is stored, and nothing is on its way.
     Queued,
+    /// In a record that is being sealed. Nothing is on its way, but it will be at once, and only then has the
+    /// record the digest that an [`Unknown`] needs.
+    Taken,
     /// In a record that may be stored.
     Sent(Unknown),
     /// The caller doesn't wait any more, and may have been given an answer.
     Gone,
 }
 
-type Shared = Arc<Mutex<Stage>>;
+type Shared = Arc<Progress>;
+
+struct Progress {
+    stage: Mutex<Stage>,
+    /// It isn't [`Stage::Taken`] any more. Only the caller waits for it.
+    untaken: Notify,
+}
 
 /// Swaps the stage for what `next` says of it, and returns the one before.
 fn advance(stage: &Shared, next: impl FnOnce(&Stage) -> Stage) -> Stage {
-    let mut stage = stage.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut stage = stage.stage.lock().unwrap_or_else(PoisonError::into_inner);
     let next = next(&stage);
     std::mem::replace(&mut stage, next)
 }
@@ -119,7 +128,10 @@ pub(super) struct Waiter {
 impl Ticket {
     pub(super) fn new(number: u64, work: Work, size: Size, runtime: runtime::Id, queue: &Arc<Queue>) -> (Self, Waiter) {
         let (sender, receiver) = oneshot::channel();
-        let stage = Arc::new(Mutex::new(Stage::Queued));
+        let stage = Arc::new(Progress {
+            stage: Mutex::new(Stage::Queued),
+            untaken: Notify::new(),
+        });
         let ticket = Ticket {
             number,
             since: Instant::now(),
@@ -143,7 +155,7 @@ impl Ticket {
 
 impl Caller {
     pub(super) fn is_gone(&self) -> bool {
-        let stage = self.stage.lock().unwrap_or_else(PoisonError::into_inner);
+        let stage = self.stage.stage.lock().unwrap_or_else(PoisonError::into_inner);
         matches!(*stage, Stage::Gone)
     }
 
@@ -152,9 +164,17 @@ impl Caller {
         self.answer.closed().await;
     }
 
-    /// Its record is about to be sent. `false` if it mustn't be, as the caller left.
-    pub(super) fn sends(&self, record: Unknown) -> bool {
-        self.moves_to(Stage::Sent(record))
+    /// It goes in the record that is being put together. `false` if it mustn't, as the caller left.
+    ///
+    /// Without waiting for anything, what follows has to be [`Self::sends`], [`Self::waits_again`] or
+    /// [`Self::answer`]: a caller who runs out of time waits for that.
+    pub(super) fn goes_in(&self) -> bool {
+        self.moves_to(Stage::Taken)
+    }
+
+    /// Its `record` is about to be sent, also if the caller left since it was taken.
+    pub(super) fn sends(&self, record: Unknown) {
+        self.moves_to(Stage::Sent(record));
     }
 
     /// Nothing of it is on its way any more. `false` if it can't be sent again, as the caller
@@ -166,8 +186,11 @@ impl Caller {
     fn moves_to(&self, stage: Stage) -> bool {
         let before = advance(&self.stage, |now| match now {
             Stage::Gone => Stage::Gone,
-            Stage::Queued | Stage::Sent(_) => stage,
+            Stage::Queued | Stage::Taken | Stage::Sent(_) => stage,
         });
+        if let Stage::Taken = before {
+            self.stage.untaken.notify_one();
+        }
         !matches!(before, Stage::Gone)
     }
 
@@ -185,12 +208,17 @@ impl Waiter {
         timeout: Duration,
         stopped: impl Future<Output = anyhow::Error>,
     ) -> Result<Done> {
+        // Whether the task is gone, and the answer with it.
+        let mut is_lost = false;
         let failed = tokio::select! {
             biased;
             // First: with an answer nothing is left to be done for the others, by one who is about to leave.
             answered = &mut self.answer => match answered {
                 Ok(answer) => return answer,
-                Err(_) => Some(ErrorKind::Unavailable.tag(anyhow::anyhow!("the task that was committing panicked"))),
+                Err(_) => {
+                    is_lost = true;
+                    Some(ErrorKind::Unavailable.tag(anyhow::anyhow!("the task that was committing panicked")))
+                }
             },
             // Before the timeout, so that it is polled also if there is no time at all: calls that are always too
             // short would never find out that nobody drives the runtime of the task.
@@ -201,14 +229,27 @@ impl Waiter {
             Some(error) => (ErrorKind::of(&error), format!("{error:#}")),
             None => (ErrorKind::Unavailable, format!("no answer in {timeout:?}")),
         };
-        let (stage, lack) = self.leave();
+        // For as long as it takes to seal a record, which nobody lets go of the thread for.
+        let (stage, lack) = loop {
+            if let Some(left) = self.leave(is_lost) {
+                break left;
+            }
+            tokio::select! {
+                biased;
+                answered = &mut self.answer => match answered {
+                    Ok(answer) => return answer,
+                    Err(_) => is_lost = true,
+                },
+                () = self.stage.untaken.notified() => {}
+            }
+        };
         // It may have come between the deadline and leaving. None comes after that.
         if let Ok(answer) = self.answer.try_recv() {
             return answer;
         }
         Err(match stage {
             Stage::Sent(record) => record.because(cause),
-            Stage::Queued | Stage::Gone => match lack.filter(|_| kind == ErrorKind::Unavailable) {
+            Stage::Queued | Stage::Taken | Stage::Gone => match lack.filter(|_| kind == ErrorKind::Unavailable) {
                 Some(Lack::Queue) => ErrorKind::Overloaded.tag(anyhow::anyhow!(
                     "nothing was written: the queue of commits is full, and there was no room in {timeout:?}"
                 )),
@@ -221,16 +262,23 @@ impl Waiter {
         })
     }
 
-    /// The stage it was in, and which room it was still waiting for.
-    fn leave(&self) -> (Stage, Option<Lack>) {
+    /// The stage it was in, and which room it was still waiting for. `None` if it is [`Stage::Taken`], when
+    /// nobody can tell yet what to answer: then it hasn't left, unless it leaves `anyway`.
+    fn leave(&self, anyway: bool) -> Option<(Stage, Option<Lack>)> {
         // In this order, or the task could put it back in the queue after it was taken out.
-        let stage = advance(&self.stage, |_| Stage::Gone);
-        (stage, self.queue.leave(self.number))
+        let stage = advance(&self.stage, |now| match now {
+            Stage::Taken if !anyway => Stage::Taken,
+            _ => Stage::Gone,
+        });
+        match stage {
+            Stage::Taken if !anyway => None,
+            _ => Some((stage, self.queue.leave(self.number))),
+        }
     }
 }
 
 impl Drop for Waiter {
     fn drop(&mut self) {
-        self.leave();
+        self.leave(true);
     }
 }

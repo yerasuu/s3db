@@ -49,7 +49,7 @@ fn a_write_outside_of_a_runtime_fails_and_leaves_a_handle_that_works() {
             block_on(calls.commit(one("t", "k", "outside"), WAIT)),
             block_on(calls.create_table("u", WAIT)),
             block_on(calls.flush(WAIT)),
-            block_on(calls.settle(&Unknown::new(lsn + 1, [1; 16]), WAIT)),
+            block_on(calls.settle(&Unknown::new(lsn + 1, [1; 16], [1; 32]), WAIT)),
         )
     });
     assert_not_stored(committed, ErrorKind::InvalidInput);

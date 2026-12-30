@@ -17,6 +17,7 @@ use s3db::db::{Batch, Database, Unknown};
 use s3db::{Backend, Cas, ErrorKind};
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -25,6 +26,7 @@ struct Remnant {
     database: ByteBuf,
     lsn: u64,
     id: ByteBuf,
+    digest: ByteBuf,
 }
 
 /// Up to which position all are remnants, and that none after it is.
@@ -74,6 +76,10 @@ async fn a_trimmed_record_leaves_what_is_documented() {
     let (_dir, backend, database) = with_two_checkpoints().await;
     let before = records(backend.as_ref()).await;
     let rest = objects(backend.as_ref()).await;
+    let digest_of = |at: &str| {
+        let (_, body, _) = rest.iter().find(|(key, ..)| key == at).unwrap();
+        ByteBuf::from(Sha256::digest(body).to_vec())
+    };
     assert_eq!(database.trim().await.unwrap(), 4);
     assert_eq!(trimmed(backend.as_ref()).await, 4);
     for record in &before[..4] {
@@ -88,6 +94,7 @@ async fn a_trimmed_record_leaves_what_is_documented() {
             database: record.database.clone(),
             lsn: record.lsn,
             id: record.id.clone(),
+            digest: digest_of(&at),
         };
         assert_eq!(left, expected);
     }
@@ -208,7 +215,7 @@ async fn a_trim_goes_on_where_another_one_stopped() {
             let is_left = left_out.contains(&record.lsn);
             let body = match is_left {
                 true => sealed(&key(record.lsn), record),
-                false => remnant(record),
+                false => remnant(record, &sealed(&key(record.lsn), record)),
             };
             overwrite(backend.as_ref(), &key(record.lsn), body).await;
         }
@@ -350,7 +357,7 @@ async fn a_remnant_that_can_not_be_opened_leaves_in_doubt_only_what_was_sent() {
             "another key" => [HEADER, b"sealed under a key that was forgotten"].concat(),
             "another database" => {
                 theirs.database[0] ^= 1;
-                remnant(&theirs)
+                remnant(&theirs, b"")
             }
             _ => backend.get(&key(1)).await.unwrap().0,
         };
@@ -391,8 +398,8 @@ async fn what_is_left_of_a_record_tells_whether_a_commit_is_stored() {
     let other = open(Arc::clone(&backend)).await.unwrap();
     maintain(&other).await;
     assert_eq!(trimmed(backend.as_ref()).await, 2);
-    let same = Unknown::new(error.lsn(), error.record());
-    let not_there = Unknown::new(error.lsn(), [7; 16]);
+    let same = Unknown::new(error.lsn(), error.record(), error.digest());
+    let not_there = Unknown::new(error.lsn(), [7; 16], error.digest());
     for database in [&early, &other, &database, &open(backend).await.unwrap()] {
         assert!(database.settle(&same, WAIT).await.unwrap());
         assert!(!database.settle(&not_there, WAIT).await.unwrap());

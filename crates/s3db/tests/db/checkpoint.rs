@@ -90,18 +90,20 @@ pub async fn listed(backend: &dyn Backend) -> Vec<u64> {
     found
 }
 
-/// What section 4.3 of the document says that is left of a record.
-pub fn remnant(record: &Record) -> Vec<u8> {
+/// What section 4.3 of the document says that is left of a record, whose stored bytes these are.
+pub fn remnant(record: &Record, stored: &[u8]) -> Vec<u8> {
     #[derive(Serialize)]
     struct Remnant<'a> {
         database: &'a ByteBuf,
         lsn: u64,
         id: &'a ByteBuf,
+        digest: ByteBuf,
     }
     let left = Remnant {
         database: &record.database,
         lsn: record.lsn,
         id: &record.id,
+        digest: ByteBuf::from(Sha256::digest(stored).to_vec()),
     };
     let sealed = sealed(&format!("{}#remnant", log_key(record.lsn)), &left);
     [b"s3db remnant 1\n\0".as_slice(), &sealed].concat()
@@ -115,7 +117,9 @@ pub async fn trim(backend: &dyn Backend, positions: std::ops::RangeInclusive<u64
             continue;
         }
         let record = rmp_serde::from_slice(&cipher().open(&log_key(lsn), &body).unwrap()).unwrap();
-        let trimmed = backend.put_cas(&log_key(lsn), remnant(&record), etag.as_deref()).await;
+        let trimmed = backend
+            .put_cas(&log_key(lsn), remnant(&record, &body), etag.as_deref())
+            .await;
         assert_eq!(trimmed.unwrap(), Cas::Ok, "{lsn}");
     }
 }

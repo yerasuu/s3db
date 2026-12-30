@@ -193,11 +193,13 @@ impl Witness {
                 struct Remnant {
                     lsn: u64,
                     id: ByteBuf,
+                    digest: ByteBuf,
                 }
                 let sealed = remnant.strip_prefix(HEADER).unwrap();
                 let plain = cipher().open(&format!("{key}#remnant"), sealed).unwrap();
                 let left: Remnant = rmp_serde::from_slice(&plain).unwrap();
                 assert_eq!((left.lsn, &left.id), (lsn, &record.id), "the remnant of another record");
+                assert_eq!(left.digest, previous, "the remnant of other bytes");
             }
             found.push((*moment, record));
         }

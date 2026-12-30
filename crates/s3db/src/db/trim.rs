@@ -32,8 +32,10 @@ const MAX_FOOTERS: usize = 16;
 pub(super) struct Remnant {
     pub(super) database: Id,
     lsn: u64,
-    /// Of the record that was there. Whoever sent it and got no answer goes by this.
+    /// Of the record that was there, with the digest of its stored bytes. Whoever sent it and got no answer goes
+    /// by these: the identifier alone would also be that of one that was altered.
     id: Id,
+    digest: Digest,
 }
 
 /// The sealed part of `object`, and what it is sealed as, if it is what a trimmed record leaves at
@@ -109,11 +111,11 @@ pub(super) fn missing(key: &str) -> anyhow::Error {
 }
 
 impl Log {
-    /// The identifier of the record that left the remnant `stored` at the position `lsn`.
-    pub(super) fn id_in_remnant(&self, key: &str, stored: &[u8], lsn: u64) -> Result<Id> {
+    /// The identifier and the digest of the record that left the remnant `stored` at the position `lsn`.
+    pub(super) fn name_in_remnant(&self, key: &str, stored: &[u8], lsn: u64) -> Result<(Id, Digest)> {
         let remnant = open_remnant(&self.cipher, key, stored, lsn)?;
         check!(Corrupt, remnant.database == self.database, "{key} {OF_ANOTHER_PLACE}");
-        Ok(remnant.id)
+        Ok((remnant.id, remnant.digest))
     }
 
     /// Trims the records that the two newest checkpoints known to be stored make needless, and deletes the
@@ -315,7 +317,8 @@ impl Log {
                         // It has nothing to free, and whoever gets here is told more than by a remnant.
                         return Ok(false);
                     }
-                    (self.remnant_of(&key, opened.id_at(self.database, lsn)?, lsn)?, etag)
+                    let id = opened.id_at(self.database, lsn)?;
+                    (self.remnant_of(&key, id, Digest::of(&stored), lsn)?, etag)
                 }
                 Some((remnant, version, error)) => {
                     check!(
@@ -344,11 +347,12 @@ impl Log {
         }
     }
 
-    fn remnant_of(&self, key: &str, id: Id, lsn: u64) -> Result<Vec<u8>> {
+    fn remnant_of(&self, key: &str, id: Id, digest: Digest, lsn: u64) -> Result<Vec<u8>> {
         let remnant = Remnant {
             database: self.database,
             lsn,
             id,
+            digest,
         };
         let plain = rmp_serde::to_vec_named(&remnant).with_context(|| format!("encoding what is left of {key}"))?;
         let sealed = self

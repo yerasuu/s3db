@@ -1,11 +1,13 @@
 //! The three ways a commit ends: stored, not stored and never to be, and not known, which can
 //! be found out later. The clock is paused but where threads or the circuit breaker need it.
 
+use crate::checkpoint::overwrite;
 use crate::commit::{WAIT, one, read, with_table};
 use crate::commit_faults::{rival, through_store};
 use crate::log::{Edit, Record, create_table, key, next, records, sealed};
 use crate::open::open;
-use crate::store::{Dying, Fault, Op, Store, put, redb};
+use crate::store::{Dying, Fault, Op, Store, cipher, put, redb};
+use crate::trim::maintain;
 use anyhow::{Error, Result};
 use s3db::backend::is_permanent;
 use s3db::db::{Batch, Database, NewDatabase, Options, Unknown, Version};
@@ -13,6 +15,8 @@ use s3db::metrics::NoopMetrics;
 use s3db::{
     Backend, Cas, Cipher, ErrorKind, ResilienceConfig, RetryBackend, ThrottledBackend, build_resilient_backend,
 };
+use serde_bytes::ByteBuf;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -32,6 +36,17 @@ pub fn assert_not_stored(result: Result<Version>, kind: ErrorKind) {
     let error = result.unwrap_err();
     assert_eq!(ErrorKind::of(&error), kind, "{error:#}");
     assert!(error.downcast_ref::<Unknown>().is_none(), "{error:#}");
+}
+
+/// The record at the position `lsn` as whoever sent it would ask for it.
+async fn sent_to(backend: &dyn Backend, lsn: u64) -> Unknown {
+    let (stored, _) = backend.get(&key(lsn)).await.unwrap();
+    let record: Record = rmp_serde::from_slice(&cipher().open(&key(lsn), &stored).unwrap()).unwrap();
+    Unknown::new(
+        lsn,
+        record.id.into_vec().try_into().unwrap(),
+        Sha256::digest(&stored).into(),
+    )
 }
 
 async fn ids(backend: &dyn Backend) -> Vec<Vec<u8>> {
@@ -341,18 +356,34 @@ async fn an_own_record_that_was_altered_is_not_taken_for_the_one_sent() {
         database.commit(one("t", "k", "requested"), WAIT),
         behind(&database, one("t", "next", "v"), WAIT),
     );
-    assert_eq!(unknown(&altered.unwrap_err()).lsn(), 2);
+    let altered = unknown(&altered.unwrap_err());
+    assert_eq!(altered.lsn(), 2);
     assert_eq!(next.unwrap().lsn(), 4);
 
     // The next record follows what is stored, so the log can still be read.
     let reopened = Database::open(backend, cipher, "app/main", Options::default());
-    for snapshot in [database.snapshot(), reopened.await.unwrap().snapshot()] {
+    let reopened = reopened.await.unwrap();
+    for snapshot in [database.snapshot(), reopened.snapshot()] {
         assert_eq!(snapshot.lsn(), 4);
         assert_eq!(read(&snapshot, "t", "k").await.unwrap(), "Requested");
     }
+
+    // It is neither stored as it was asked for nor missing for good, whoever is asked, also once only what a
+    // trimmed record leaves is there.
+    for is_trimmed in [false, true] {
+        if is_trimmed {
+            assert!(maintain(&reopened).await >= 2);
+        }
+        for database in [&database, &reopened] {
+            let still = database.settle(&altered, WAIT).await.unwrap_err();
+            assert_eq!(unknown(&still), altered);
+            assert!(format!("{still:#}").contains("altered"), "{still:#}");
+        }
+    }
 }
 
-/// Its bytes are what the next record has the digest of. That it says the same isn't looked at.
+/// Its bytes are what the next record has the digest of. That it says the same isn't looked at, so nobody says
+/// that it is stored.
 #[tokio::test(start_paused = true)]
 async fn an_own_record_that_was_sealed_again_is_followed_as_it_is() {
     let (_dir, backend, store, database) = through_store().await;
@@ -367,7 +398,7 @@ async fn an_own_record_that_was_sealed_again_is_followed_as_it_is() {
     store.next(Op::Get, &key(2), Fault::After(Box::pin(seal_again)));
     let error = unknown(&database.commit(one("t", "k", "v"), WAIT).await.unwrap_err());
     assert_eq!(error.lsn(), 2);
-    assert!(database.settle(&error, WAIT).await.unwrap());
+    assert_eq!(unknown(&database.settle(&error, WAIT).await.unwrap_err()), error);
     database.commit(one("t", "k", "w"), WAIT).await.unwrap();
     assert_eq!(open(backend).await.unwrap().snapshot().lsn(), 3);
 }
@@ -394,7 +425,7 @@ async fn another_handle_tells_what_became_of_an_unknown_commit() {
             }
             Then::Nothing => {}
         }
-        let same = Unknown::new(error.lsn(), error.record());
+        let same = Unknown::new(error.lsn(), error.record(), error.digest());
         assert_eq!(same, error);
         for _ in 0..2 {
             assert_eq!(
@@ -444,9 +475,10 @@ async fn what_can_not_be_told_stays_unknown() {
     }
     through.come_back();
 
-    let far = other.settle(&Unknown::new(4, error.record()), WAIT).await.unwrap_err();
+    let at = |lsn| Unknown::new(lsn, error.record(), error.digest());
+    let far = other.settle(&at(4), WAIT).await.unwrap_err();
     assert_eq!(ErrorKind::of(&far), ErrorKind::Corrupt, "{far:#}");
-    let nowhere = other.settle(&Unknown::new(0, error.record()), WAIT).await.unwrap_err();
+    let nowhere = other.settle(&at(0), WAIT).await.unwrap_err();
     assert_eq!(ErrorKind::of(&nowhere), ErrorKind::InvalidInput, "{nowhere:#}");
     assert_eq!(records(backend.as_ref()).await.len(), 1, "neither wrote anything");
 
@@ -455,8 +487,8 @@ async fn what_can_not_be_told_stays_unknown() {
     theirs.requires = 2;
     put(backend.as_ref(), &key(2), &sealed(&key(2), &theirs)).await;
     assert!(!other.settle(&error, WAIT).await.unwrap());
-    let own = theirs.id.into_vec().try_into().unwrap();
-    assert!(other.settle(&Unknown::new(2, own), WAIT).await.unwrap());
+    let own = sent_to(backend.as_ref(), 2).await;
+    assert!(other.settle(&own, WAIT).await.unwrap());
 
     for body in [b"junk".as_slice(), b"s3db remnant 1\n\0and more"] {
         let (_dir, backend, store, database) = through_store().await;
@@ -466,6 +498,29 @@ async fn what_can_not_be_told_stays_unknown() {
             let still = database.settle(&error, WAIT).await.unwrap_err();
             assert_eq!(unknown(&still), error);
         }
+    }
+}
+
+/// The altered record is trimmed before whoever sent it looks. What is left has its identifier, but nobody may
+/// be told that it is stored, nor may the handle go on from the bytes that it sent.
+#[tokio::test(start_paused = true)]
+async fn an_own_record_that_was_altered_and_trimmed_stays_unknown() {
+    let (_dir, backend, store, database) = through_store().await;
+    store.next(Op::Put, &key(2), Fault::LandThenFail);
+    let other = Arc::clone(&backend);
+    let alter_and_trim = async move {
+        let mut record = records(other.as_ref()).await.remove(1);
+        record.txns[0].writes[0].2 = Some(ByteBuf::from("altered"));
+        overwrite(other.as_ref(), &key(2), sealed(&key(2), &record)).await;
+        assert!(maintain(&open(other).await.unwrap()).await >= 2);
+    };
+    store.next(Op::Get, &key(2), Fault::After(Box::pin(alter_and_trim)));
+    let error = unknown(&database.commit(one("t", "k", "sent"), WAIT).await.unwrap_err());
+    assert_eq!(unknown(&database.settle(&error, WAIT).await.unwrap_err()), error);
+    let next = database.commit(one("t", "next", "v"), WAIT).await.unwrap();
+    for database in [&database, &open(backend).await.unwrap()] {
+        assert_eq!(database.snapshot().lsn(), next.lsn());
+        assert_eq!(read(&database.snapshot(), "t", "k").await.unwrap(), "altered");
     }
 }
 
@@ -496,7 +551,7 @@ async fn a_commit_whose_record_was_lost_since_stays_unknown() {
     let (_dir, backend, _store, database) = through_store().await;
     database.commit(one("t", "k", "v"), WAIT).await.unwrap();
     let _ = backend.delete(&key(2)).await.unwrap();
-    let gone = Unknown::new(2, [7; 16]);
+    let gone = Unknown::new(2, [7; 16], [7; 32]);
     let still = database.settle(&gone, SHORT).await.unwrap_err();
     assert_eq!(unknown(&still), gone);
     assert!(format!("{still:#}").contains(&key(2)), "{still:#}");
@@ -511,11 +566,16 @@ async fn a_commit_behind_a_lost_record_is_told_at_once() {
     for value in ["lost", "kept"] {
         database.commit(one("t", "k", value), WAIT).await.unwrap();
     }
-    let own = ids(backend.as_ref()).await.remove(2).try_into().unwrap();
+    let own = sent_to(backend.as_ref(), 3).await;
     let _ = backend.delete(&key(2)).await.unwrap();
     let requests = store.requests();
-    assert!(behind.settle(&Unknown::new(3, own), SHORT).await.unwrap());
-    assert!(!behind.settle(&Unknown::new(3, [7; 16]), SHORT).await.unwrap());
+    assert!(behind.settle(&own, SHORT).await.unwrap());
+    assert!(
+        !behind
+            .settle(&Unknown::new(3, [7; 16], own.digest()), SHORT)
+            .await
+            .unwrap()
+    );
     // Two rounds each, of a look for the lost one and another at the position.
     assert_eq!(store.requests() - requests, 8);
 }

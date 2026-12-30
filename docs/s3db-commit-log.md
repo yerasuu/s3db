@@ -237,10 +237,12 @@ escribe otra vez, y aplicarla sería repetir la transacción.
 ### 4.3 Resto
 
 Los 16 bytes en claro `s3db remnant 1\n\0`, y detrás, sellado: `database`, `lsn` e `id` del registro al que
-sustituye.
+sustituye, y `digest`, el SHA-256 de los bytes que tenía guardados.
 
 - **El `id` es imprescindible.** Un escritor cuyo `PUT` se quedó sin respuesta puede encontrarse ya el resto. Sin el
   `id` no sabe si era suyo, y tanto repetir la transacción como darla por fallida puede estar mal.
+- **El `digest` también.** Sin cifrado, un registro cambiado conserva su `id`, y el resto diría que se escribió lo que
+  se pidió. Con el `id` propio y otro `digest`, la respuesta es `Unknown` (sección 5.1).
 - **La cabecera va en claro** porque un resto es para siempre y las claves de cifrado se rotan y se olvidan. Quien no
   puede abrir un resto sabe al menos que la posición está ocupada y recortada. Lo que no puede saber es de quién era:
   si tenía una transacción pendiente ahí, la respuesta es `Unknown`, nunca un fallo.
@@ -330,7 +332,7 @@ exacta. Un campo opcional ausente se omite. `[a, b]` es una lista de longitud fi
 | SST | `name` texto, `level` u8, `bytes` u64, `footer` u32, `digest` bin 32, `rows` u64, `min` y `max` `[tabla, clave]`, `oldest` y `newest` `[LSN, índice u32]` |
 | Cambio | `{tables: {from, to, remove: [nombre], add: [SST]}}`, `{candidates: {names}}`, `{create_table: {name}}`, `{options: {key_window, retention}}` o el texto `noop` |
 | Punto de control | `requires`, `database`, `applied`, `flushed`, `digest` bin 32, `next_table` u32, `tables`: lista de `{id, name}`, `sst`: lista de SST, `retired`: lista de `{name, at u64}`, `options: {key_window, retention}`, `keys_since` u64, `keys`: lista de `{at: [LSN, índice], key}` |
-| Resto, parte sellada | `database` bin 16, `lsn` u64, `id` bin 16 |
+| Resto, parte sellada | `database` bin 16, `lsn` u64, `id` bin 16, `digest` bin 32 |
 
 - **Orden de las listas**, estricto y sin repetidos: `writes` y `data.tables` por tabla y clave; `tables` por
   identificador; `sst` y `add` por nivel y nombre; `retired` por posición y nombre; `keys` por `at`; `remove` y `names`
@@ -448,8 +450,9 @@ con las transacciones de la cola, hasta llenar un lote o agotar la espera (5 ms,
   4. get log/<n+1>
        no está             → esperar y volver a 3, con LOS MISMOS bytes
        error               → esperar y repetir 4
-       los bytes enviados, o resto con id de R → 6
+       los bytes enviados, o resto con id y digest de R → 6
        registro con id de R y otros bytes → aplicar lo guardado; Unknown a cada transacción
+       resto con id de R y otro digest → Unknown a cada transacción; sección 5.3
        registro de otro    → 5
        resto de otro       → sección 5.3
   5. aplicar el registro ajeno (n pasa a n+1); retirar del lote lo que diga la sección 5.4;
@@ -464,7 +467,8 @@ con las transacciones de la cola, hasta llenar un lote o agotar la espera (5 ms,
   escritura por segundo y clave no afecta a las lecturas.
 - **El `id` de R con otros bytes no es un `Ok`.** Alguien cambió lo guardado, y el valor puede no ser el que se pidió;
   sin cifrado, nada más lo delata. La posición queda resuelta y el siguiente encadena con los bytes guardados. No se
-  mira si dice lo mismo. `settle` solo conoce el `id`, así que contesta `true`.
+  mira si dice lo mismo. `Unknown` lleva por eso el SHA-256 de los bytes enviados, y `settle` lo compara: con el mismo
+  `id` y otros bytes tampoco contesta `true`, ni `false`, porque ninguna de las dos sería cierta.
 - **Las filas de un `data` se suben entre el paso 1 y el 2.** La primera transacción que aún no las tiene subidas detiene
   el lote, como la que espera una lectura: las que van delante se envían antes, y las de detrás esperan con ella. Las
   subidas de las que esperan van a la vez, hasta 16, y siguen mientras se envían otros registros. Si una falla, solo falla
@@ -522,21 +526,24 @@ Al agotarse su plazo:
 
 - Si su transacción estaba en la cola: `Unavailable`, definitivo. Se retira. También si estuvo en un registro que perdió
   su posición y espera al siguiente: aquel ya no puede escribirse. Está en vuelo desde que se envía el primer `PUT`.
-- Si va en el registro en vuelo: `Unknown { lsn, record }`, con el LSN `n+1` y el `id`. El confirmador sigue con el
-  ciclo. Si pierde `n+1`, **esa transacción no pasa a la posición siguiente**: se retira del lote.
+- Si va en el registro en vuelo: `Unknown { lsn, record, digest }`, con el LSN `n+1`, el `id` y el SHA-256 de los bytes
+  enviados. Si aún se está sellando, no hay `digest`: espera a que lo haya, que es cosa de CPU y no del almacén. El
+  confirmador sigue con el ciclo. Si pierde `n+1`, **esa transacción no pasa a la posición siguiente**: se retira del
+  lote.
 
 Sin esa retirada, a alguien a quien se dijo «puede estar en 7 o en ningún sitio» le aparecería la escritura en la 9, y
 ya podría haberla repetido.
 
-`Unknown` se puede aclarar después, desde cualquier proceso, leyendo `log/<lsn>`: si tiene ese `id` (registro o
-resto), se escribió; si tiene otro, no se escribió ni se escribirá; si no hay nada, aún puede llegar. Quien necesite
+`Unknown` se puede aclarar después, desde cualquier proceso, leyendo `log/<lsn>`: si tiene ese `id` y ese `digest`
+(registro o resto), se escribió; si tiene el `id` y otro `digest`, alguien lo cambió, y sigue en `Unknown` para siempre;
+si tiene otro `id`, no se escribió ni se escribirá; si no hay nada, aún puede llegar. Quien necesite
 cerrarlo confirma un `Noop`: al ocupar la posición, la pregunta queda contestada.
 
 Eso es `settle`: `true` o `false`, para siempre. Para ocupar la posición, el proceso que pregunta tiene que haber
 llegado a `lsn − 1`. Si la cola termina antes, `Corrupt`: quien lo
 intentó había leído hasta ahí. No es ese caso que el confirmador del propio manejador ocupe `lsn` mientras se pregunta:
-entonces se vuelve a mirar. Un resto que no se puede abrir deja la respuesta en `Unknown`. `lsn` y `record` tienen
-que poder guardarse y volver a construirse, o no se podría preguntar desde otro proceso.
+entonces se vuelve a mirar. Un resto que no se puede abrir deja la respuesta en `Unknown`. `lsn`, `record` y `digest`
+tienen que poder guardarse y volver a construirse, o no se podría preguntar desde otro proceso.
 
 **Todo lo demás que impida contestar es otra vez el mismo `Unknown`**, con la causa en el texto: el plazo, un almacén que
 falla o que rechaza la lectura, un objeto dañado, un registro de una versión más nueva por delante, un registro que se tenía y ya no está. `Refused` o
@@ -566,7 +573,7 @@ escribió» de algo guardado. Si no espera nadie, la siguiente llamada arranca l
 se suelta sin esperar a ella.
 
 Si la tarea muere por un pánico, nadie la repite, porque volvería a pasar: quien espera recibe `Unknown` si su transacción
-estaba en vuelo, con `lsn` y `record`, y `Unavailable` si no. El manejador sigue valiendo: la siguiente llamada arranca otra
+estaba en vuelo, con `lsn`, `record` y `digest`, y `Unavailable` si no. El manejador sigue valiendo: la siguiente llamada arranca otra
 tarea, y la posición que quedó en duda sigue en duda.
 
 **Un ejecutor vivo también puede dejar de avanzar**: uno de un solo hilo, en cuanto vuelve su `block_on`. Su tarea ni
@@ -617,7 +624,7 @@ posición está **en duda**.
 | Un objeto que no abre, y no son los bytes enviados | `Unknown`, ya | `Corrupt` | En duda |
 | Un registro de otro `id` con `requires` más nuevo | `Config`, definitivo: la posición es de otro | `Config` | Resuelto, pero no puede seguir |
 | Un registro de otro `id`, dañado o que rompe la cadena | `Corrupt`, definitivo, por lo mismo | `Corrupt` | Igual |
-| Un resto que no abre | `Unknown`, ya | Siguen por la sección 5.3 | Resuelto |
+| Un resto que no abre, o con el `id` de `R` y otro `digest` | `Unknown`, ya | Siguen por la sección 5.3 | Resuelto |
 
 «Un error definitivo» es también el que dice que no hay permiso, venga con la clase que venga: a las de la cola les
 llega como `Refused`, o `Config` o `Corrupt` si es eso. El `previous` del siguiente es siempre el resumen de los bytes
@@ -1179,12 +1186,12 @@ entre esa lectura y la petición queda un margen.
 | `NotFound`: no hay esa base o esa tabla | No | No | `NotFound` |
 | `KeyTooOld` | Este intento, no. Uno anterior, no se sabe | No | falta |
 | `KeyReused { lsn }` | Este intento, no. En `lsn` está otra petición con la misma clave | No | falta: `InvalidInput` y `Conflict` no lo distinguen |
-| `Unknown { lsn, record }` | No se sabe | Solo en `lsn` | `Unconfirmed` |
+| `Unknown { lsn, record, digest }` | No se sabe | Solo en `lsn` | `Unconfirmed` |
 | `SnapshotTooOld` | — | — | `Conflict` |
 | `Corrupt` | No | No | `Corrupt` |
 
 Son `anyhow::Error`, como en el resto de la biblioteca, y se distinguen con `ErrorKind::of`. `Unknown` es además un tipo
-que se saca con `downcast_ref`, porque hacen falta sus dos datos; no puede quedar debajo de `ErrorKind::tag`, que lo
+que se saca con `downcast_ref`, porque hacen falta sus tres datos; no puede quedar debajo de `ErrorKind::tag`, que lo
 taparía. Ningún error lleva claves de fila ni valores.
 
 `flush` es también algo que confirma: un error que no sea `Unknown` dice que ninguna fila se ha movido, aunque queden
@@ -1266,7 +1273,7 @@ anterior.
 | Recorte | 1 `GET` y 1 `PUT` por registro. Además, 1 `GET` de cada uno de los dos puntos de control, 1 del registro del más viejo, 1 listado, 1 borrado si hay anteriores, y como mucho unos 20 `GET` para encontrar dónde seguir y 32 de restos. Si hay algo que recortar, 1 listado de `sst/` por cada 1 000 objetos y 1 `GET` del pie de cada SST con filas de esos registros |
 | Borrar la base | Unos `2·log2(n)` `GET` para encontrar el final, 2 `GET` y 2 `PUT` para el cierre y `FORMAT`, y, por directorio listado, 1 `PUT` y 1 borrado de más. Con `destroy`, 1 `GET` y 1 `PUT` por registro sin recortar, y dos listados de `log/`. Con `destroy_leaving_nothing`, 1 `GET` y 1 borrado por cada 1 000 posiciones |
 
-Un resto pesa del orden de 100 a 200 bytes con su sello, más lo que cueste su clave (cálculo, no medida).
+Un resto pesa del orden de 150 a 250 bytes con su sello, más lo que cueste su clave (cálculo, no medida).
 
 ## 13. El modelo
 
@@ -1421,7 +1428,7 @@ S1 y S2 del [plan](s3db-f2-plan.md).
 | P1 | El módulo se llama `s3db::db`, y el tipo principal, `Database`. No se reexportan en la raíz | `lsm::Table` sigue existiendo en la 0.9.0 |
 | P2 | Claves y valores son bytes, sin capa de tipos | Una capa con `serde` se puede poner encima; quitarla, no |
 | P3 | El plazo es un argumento obligatorio de lo que confirma: `commit`, `create_table`, `flush` y `settle` | Un valor por defecto en el manejador esconde cuándo sale `Unknown` |
-| P4 | Se añade `ErrorKind::Unavailable`, y `Unknown` se saca con `downcast_ref`. Se puede reconstruir a partir de sus dos datos | Un `enum` propio de resultados sería más explícito, y distinto del resto de la biblioteca |
+| P4 | Se añade `ErrorKind::Unavailable`, y `Unknown` se saca con `downcast_ref`. Se puede reconstruir a partir de sus tres datos | Un `enum` propio de resultados sería más explícito, y distinto del resto de la biblioteca |
 | P5 | El mantenimiento son tres llamadas: `flush`, `checkpoint` y `trim` | Una sola, `maintain`, se puede añadir encima |
 | P6 | Se abre con `Arc<dyn Backend>`, con los decoradores que traiga. Con `files` debajo, `Config` | Exigir el driver desnudo quitaría la caché y las métricas |
 | P7 | Los límites de la [sección 4.8](#48-límites): clave de 1 KiB, valor de 1 MiB, transacción de 16 MiB y 10 000 operaciones, 4 096 tablas | Subirlos no rompe a nadie; bajarlos, sí |

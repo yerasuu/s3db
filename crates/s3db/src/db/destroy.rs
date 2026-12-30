@@ -372,7 +372,7 @@ impl Demolition {
     fn what_is(&self, key: &str, stored: &[u8], lsn: u64) -> Taken {
         let Log { cipher, database, .. } = &self.log;
         let is_record = if is_remnant(stored) {
-            self.log.id_in_remnant(key, stored, lsn).is_ok()
+            self.log.name_in_remnant(key, stored, lsn).is_ok()
         } else {
             match Opened::new(key, stored, cipher) {
                 Ok(opened) if opened.is_fence_of(*database, lsn) => return Taken::Fence,

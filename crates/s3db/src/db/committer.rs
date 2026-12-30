@@ -66,7 +66,8 @@ enum Fate {
     /// It has a record with this one's identifier and other bytes, which is applied by now. What
     /// it says may not be what was asked for.
     Altered,
-    /// It has a remnant that can't be opened, so nobody can tell whose record it was.
+    /// It has a remnant that can't be opened, so nobody can tell whose record it was. Or it is of this one, but
+    /// with other bytes.
     Nameless(anyhow::Error),
     /// It has the record of somebody else, which is applied by now, or what is left of it. Then the
     /// handle [`Committer::is_behind`].
@@ -181,13 +182,13 @@ impl Committer {
             let followed = log.follow_to(lsn).await;
             let applied = log.state.applied();
             // Also if that failed: whose record it is can be told without being able to apply it.
-            if let Some(id) = log.id_at(lsn).await? {
+            if let Some((id, digest)) = log.name_at(lsn).await? {
                 if followed.is_ok() && applied < lsn && stopped.replace(applied).is_none_or(|before| before < applied) {
                     // It has just got there. The handle is to know of what it says is stored, unless a
                     // record before it was lost: then it never gets any further.
                     continue;
                 }
-                return Ok(Some(id == unknown.id()));
+                return unknown.is(id, digest).map(Some);
             }
             followed?;
             if applied >= lsn {
@@ -313,10 +314,10 @@ impl Committer {
         }
     }
 
-    /// What becomes of each of `tickets`, in their order, in the record that goes by `name`. It
+    /// What becomes of each of `tickets`, in their order, in the next record. It
     /// stops short at the first one that needs something from the store: those behind it can't
     /// overtake it. `looked` is as in [`Turn`].
-    fn judge(&self, tickets: &[Ticket], name: Unknown, looked: u64) -> (Vec<Verdict>, Need) {
+    fn judge(&self, tickets: &[Ticket], looked: u64) -> (Vec<Verdict>, Need) {
         let resolved = tickets.iter().filter_map(|ticket| match &ticket.work {
             Work::Write(resolved) => Some((ticket, resolved)),
             _ => None,
@@ -349,7 +350,7 @@ impl Committer {
             match verdict {
                 Verdict::Broken if ticket.number >= looked => return (verdicts, Need::Log),
                 Verdict::Holds if !writes.is_ready(&self.log.state) => return (verdicts, Need::Upload),
-                Verdict::Holds if !ticket.caller.sends(name) => verdict = Verdict::Gone,
+                Verdict::Holds if !ticket.caller.goes_in() => verdict = Verdict::Gone,
                 Verdict::Holds if has_conditions => written.extend(writes.written()),
                 Verdict::Holds | Verdict::Beaten | Verdict::Broken | Verdict::Gone => {}
             }
@@ -414,10 +415,11 @@ impl Committer {
         }
         if is_remnant(stored) {
             self.trimmed.store(name.lsn(), Ordering::Relaxed);
-            return match self.log.id_in_remnant(key, stored, name.lsn()) {
+            let trimmed = self.log.name_in_remnant(key, stored, name.lsn());
+            return match trimmed.and_then(|(id, digest)| name.is(id, digest)) {
                 // It was stored, others went on from it, and it was trimmed since.
-                Ok(id) if id == name.id() => Fate::Won,
-                Ok(_) => Fate::Lost,
+                Ok(true) => Fate::Won,
+                Ok(false) => Fate::Lost,
                 Err(error) => Fate::Nameless(error),
             };
         }
@@ -600,16 +602,12 @@ impl Turn {
             }
             Err(error) => return ticket.caller.answer(Err(error)),
         };
-        let name = match Id::random() {
-            Ok(id) => Unknown::of(tail.applied + 1, id),
-            Err(error) => return ticket.caller.answer(Err(not_stored(error))),
-        };
-        if ticket.caller.sends(name) {
+        if ticket.caller.goes_in() {
             let group = Group {
                 sent: vec![ticket],
                 beaten: Vec::new(),
             };
-            self.send(&tail, name, Vec::new(), vec![edit], group).await;
+            self.send(&tail, Vec::new(), vec![edit], group).await;
         }
     }
 
@@ -628,14 +626,7 @@ impl Turn {
         // would pass over a commit.
         let tail = log.state.tail();
         let (mut tickets, behind) = self.resolve(queue.take(), &tail).await;
-        let name = match Id::random() {
-            Ok(id) => Unknown::of(tail.applied + 1, id),
-            Err(error) => {
-                queue.give_back(behind);
-                return fail_each(tickets, not_stored(error));
-            }
-        };
-        let (verdicts, need) = committer.judge(&tickets, name, self.looked);
+        let (verdicts, need) = committer.judge(&tickets, self.looked);
         let mut behind: Vec<Ticket> = tickets.split_off(verdicts.len()).into_iter().chain(behind).collect();
         let judged = tickets.iter().zip(&verdicts);
         let held = judged.filter_map(|(ticket, verdict)| match verdict {
@@ -683,7 +674,7 @@ impl Turn {
         }
         if !group.sent.is_empty() {
             queue.give_back(behind);
-            return self.send(&tail, name, txns, Vec::new(), group).await;
+            return self.send(&tail, txns, Vec::new(), group).await;
         }
         match need {
             Need::Rows => self.read(behind).await,
@@ -922,22 +913,33 @@ impl Turn {
         queue.give_back(tickets);
     }
 
-    /// Sends the record that goes by `name`, right after `tail`, and answers `group`.
-    async fn send(&mut self, tail: &Tail, name: Unknown, txns: Vec<Txn>, edits: Vec<Edit>, group: Group) {
+    /// Sends a record with `txns` or `edits`, right after `tail`, and answers `group`.
+    ///
+    /// Nothing may wait before the callers have the name of the record: those who leave wait for it.
+    async fn send(&mut self, tail: &Tail, txns: Vec<Txn>, edits: Vec<Edit>, group: Group) {
         let log = &self.committer.log;
-        let record = Record {
-            requires: VERSION,
-            database: log.database,
-            lsn: name.lsn(),
-            // Of this position alone: at another one it would tell of a write that isn't there.
-            id: name.id(),
-            previous: tail.digest,
-            txns,
-            edits,
-        };
-        let key = log.root.log(name.lsn());
-        match record.seal(&key, &log.cipher) {
-            Ok(sealed) => {
+        let lsn = tail.applied + 1;
+        let key = log.root.log(lsn);
+        // Of this position alone: at another one it would tell of a write that isn't there.
+        let sealed = Id::random().and_then(|id| {
+            let record = Record {
+                requires: VERSION,
+                database: log.database,
+                lsn,
+                id,
+                previous: tail.digest,
+                txns,
+                edits,
+            };
+            let sealed = record.seal(&key, &log.cipher)?;
+            Ok((record, sealed))
+        });
+        match sealed {
+            Ok((record, sealed)) => {
+                let name = Unknown::of(lsn, record.id, Digest::of(&sealed));
+                for ticket in &group.sent {
+                    ticket.caller.sends(name);
+                }
                 let proposal = Proposal {
                     key,
                     name,
@@ -984,7 +986,7 @@ impl Turn {
 
         if let Fate::Won = fate {
             // With the record still in doubt: if the task goes no further, the next one finds it stored.
-            let digest = Digest::of(&proposal.sealed);
+            let digest = name.sent();
             let losing = log.state.losing(&proposal.key, &proposal.record, digest).await;
             let Some(InDoubt { proposal, group }) = self.in_doubt.take() else {
                 return;

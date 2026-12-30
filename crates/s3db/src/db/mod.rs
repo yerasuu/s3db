@@ -597,15 +597,16 @@ impl Database {
     /// can't arrive any more. If it was this handle that sent it, and couldn't find out, it is
     /// sent again instead, and ends stored unless somebody else gets there first.
     ///
-    /// It goes by the identifier of the record. If something altered the record in the store,
-    /// which encryption prevents, it is still `true`.
+    /// It goes by the identifier of the record and by the digest of its bytes. If something altered the record
+    /// in the store, which encryption prevents, it can never be told: neither answer would be true.
     ///
     /// # Errors
     ///
     /// **None of them says that it isn't stored.** [`ErrorKind`](crate::ErrorKind):
     ///
     /// - `Unconfirmed`: it still isn't known, for whatever reason, which the text has. The error
-    ///   has the same [`Unknown`] again.
+    ///   has the same [`Unknown`] again. If the text says that the record was altered, asking again doesn't
+    ///   help: read what is there.
     /// - `Corrupt`: the log ends before that position. It lost records, or `unknown` is of
     ///   another database.
     /// - `InvalidInput`: no log has that position.

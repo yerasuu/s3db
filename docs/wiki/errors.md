@@ -65,12 +65,14 @@ async fn is_committed(database: &Database, batch: Batch) -> anyhow::Result<bool>
 }
 ```
 
-- To ask later, or from another process, keep `Unknown::lsn` and `Unknown::record` and build it again with
-  `Unknown::new`.
+- To ask later, or from another process, keep `Unknown::lsn`, `Unknown::record` and `Unknown::digest` and build it again
+  with `Unknown::new`.
 - `settle` closes the question: after a `false` the commit can't arrive any more. Asked of the handle that sent it, it
   may send it again, and answer `true`.
 - **An error of `settle` never means that the commit isn't stored.** While it can't tell, it is `Unconfirmed` with the
   same `Unknown`, also if the store refuses the read.
+- If something altered the record in the store, which can go unnoticed only without encryption, `settle` never says that
+  the commit is stored: it is `Unconfirmed` for good, and the text says why. Read the rows to see what is there.
 - `Conflict` is a condition of the batch (`require_absent`, `require_version`) that doesn't hold. Read the row again with
   `Database::latest`, and build another batch from it.
 - `flush` only moves rows that are stored already, so none is lost however it ends, and calling it again is always fine.

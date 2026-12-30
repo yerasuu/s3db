@@ -107,8 +107,11 @@
 - **A commit ends stored, not stored, or not known, and it says which.** `commit` and `create_table` take a timeout.
   An error other than `ErrorKind::Unconfirmed` means that nothing was written, nor will be; if the store couldn't be
   reached in time, it is the new `ErrorKind::Unavailable`. With `Unconfirmed` the error has a `db::Unknown`, and
-  `Database::settle` finds out whether it was stored, from any process: `Unknown::new` builds it again from its `lsn` and
-  `record`. A handle works again as soon as the store does.
+  `Database::settle` finds out whether it was stored, from any process: `Unknown::new` builds it again from its `lsn`,
+  `record` and `digest`. A handle works again as soon as the store does.
+- **`Database::settle` doesn't say that a commit is stored if its record was altered in the store.** Without encryption
+  nothing else tells. `db::Unknown` has the SHA-256 of what was sent, `Unknown::digest`, `Unknown::new` takes it as a third
+  argument, and what a trimmed commit leaves has it too.
 - **A handle can be used from several runtimes, also if one of them is shut down or left without anybody driving it**, as
   one of a single thread is once its `block_on` returns. If it was committing, a call that waits in another runtime goes on
   with all that was asked for: at once if it was shut down or all of its own calls had ended, and after half a second or so

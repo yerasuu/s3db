@@ -164,20 +164,19 @@ impl Log {
         Ok(())
     }
 
-    /// The identifier of the record at the position `lsn`, also if it was trimmed. `None` if there never
-    /// was one.
-    pub(super) async fn id_at(&self, lsn: u64) -> Result<Option<Id>> {
+    /// The identifier and the digest of the record at the position `lsn`, also if it was trimmed. `None` if
+    /// there never was one.
+    pub(super) async fn name_at(&self, lsn: u64) -> Result<Option<(Id, Digest)>> {
         let key = self.root.log(lsn);
         let (stored, etag) = insist(&key, || self.backend.get_uncached(&key)).await?;
         if etag.is_none() {
             return Ok(None);
         }
         if is_remnant(&stored) {
-            return self.id_in_remnant(&key, &stored, lsn).map(Some);
+            return self.name_in_remnant(&key, &stored, lsn).map(Some);
         }
-        Opened::new(&key, &stored, &self.cipher)?
-            .id_at(self.database, lsn)
-            .map(Some)
+        let id = Opened::new(&key, &stored, &self.cipher)?.id_at(self.database, lsn)?;
+        Ok(Some((id, Digest::of(&stored))))
     }
 
     /// Applies the next record, if there is one.
