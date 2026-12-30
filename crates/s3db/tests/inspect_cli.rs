@@ -1658,3 +1658,80 @@ async fn verify_checks_the_blocks_of_an_unencrypted_database_by_their_digests() 
     assert!(!out.success, "{}", out.stdout);
     assert!(out.stdout.contains(&format!("FAIL {sst}: ")), "{}", out.stdout);
 }
+
+/// Records of a database at `root`, sealed as records are, at these positions.
+async fn put_records(bucket: &LocalBackend, cipher: &s3db::Cipher, root: &str, positions: &[u64]) {
+    for lsn in positions {
+        let key = format!("{root}/log/{:016}/{:04}", lsn / 10_000, lsn % 10_000);
+        let sealed = cipher.seal(&key, b"\x80", s3db::CompressionStrategy::None).unwrap();
+        assert_eq!(bucket.put_cas(&key, sealed, None).await.unwrap(), Cas::Ok);
+    }
+}
+
+/// The log is never deleted from, and trimming leaves an object in place of the record, so a
+/// hole is always a loss.
+#[tokio::test]
+async fn verify_reports_a_hole_in_the_log_of_a_database() {
+    let dir = tempfile::tempdir().unwrap();
+    seeded(dir.path()).await;
+    let bucket = backend(dir.path());
+    let cipher = s3db::bootstrap::open_cipher(&bucket, PASSPHRASE).await.unwrap();
+    put_records(&bucket, &cipher, "app/main", &[1, 2, 4]).await;
+    // Another database, whole: its log starts over.
+    put_records(&bucket, &cipher, "other", &[1, 2]).await;
+
+    for prefix in ["", "app/", "app/main/log/"] {
+        let out = run(dir.path(), Some(PASSPHRASE), &["verify", prefix]);
+        assert!(!out.success, "{prefix}: {}", out.stdout);
+        assert!(
+            out.stdout.contains("FAIL app/main/log/0000000000000000/0003: missing"),
+            "{prefix}: {}",
+            out.stdout
+        );
+        assert!(out.stdout.contains("0 failed to decrypt"), "{}", out.stdout);
+        assert!(out.stdout.contains("1 hole(s)"), "{}", out.stdout);
+        assert!(!out.stdout.contains("FAIL other"), "{}", out.stdout);
+    }
+    let whole = run(dir.path(), Some(PASSPHRASE), &["verify", "other/"]);
+    assert!(whole.success, "{}", whole.stdout);
+}
+
+#[tokio::test]
+async fn verify_reports_a_log_without_its_first_records() {
+    let dir = tempfile::tempdir().unwrap();
+    seeded(dir.path()).await;
+    let bucket = backend(dir.path());
+    let cipher = s3db::bootstrap::open_cipher(&bucket, PASSPHRASE).await.unwrap();
+    put_records(&bucket, &cipher, "app", &[3, 4]).await;
+
+    let out = run(dir.path(), Some(PASSPHRASE), &["verify", "app/"]);
+    assert!(!out.success, "{}", out.stdout);
+    assert!(
+        out.stdout.contains("FAIL app/log/0000000000000000/0001: missing"),
+        "{}",
+        out.stdout
+    );
+    assert!(out.stdout.contains("1 hole(s)"), "{}", out.stdout);
+}
+
+/// A prefix that takes only part of a log says nothing of what comes before it.
+#[tokio::test]
+async fn verify_of_part_of_a_log_looks_for_holes_only_within_it() {
+    let dir = tempfile::tempdir().unwrap();
+    seeded(dir.path()).await;
+    let bucket = backend(dir.path());
+    let cipher = s3db::bootstrap::open_cipher(&bucket, PASSPHRASE).await.unwrap();
+    // Across the two directories of the log.
+    put_records(&bucket, &cipher, "app", &[9998, 9999, 10_000, 10_002]).await;
+
+    let part = run(dir.path(), Some(PASSPHRASE), &["verify", "app/log/000000000000000"]);
+    assert!(!part.success, "{}", part.stdout);
+    assert!(
+        part.stdout.contains("FAIL app/log/0000000000000001/0001: missing"),
+        "{}",
+        part.stdout
+    );
+    assert!(part.stdout.contains("1 hole(s)"), "{}", part.stdout);
+    let first = run(dir.path(), Some(PASSPHRASE), &["verify", "app/log/0000000000000000/"]);
+    assert!(first.success, "{}", first.stdout);
+}

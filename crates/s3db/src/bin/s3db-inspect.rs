@@ -32,6 +32,8 @@ mod forms;
 #[path = "../msgpack.rs"]
 mod msgpack;
 mod shared;
+#[path = "shared/verify_log.rs"]
+mod verify_log;
 #[path = "shared/verify_sst.rs"]
 mod verify_sst;
 
@@ -68,8 +70,9 @@ commands:
   schema <collection>     a Collection's migration bookkeeping
   verify <prefix>         try to decrypt everything under a prefix, report what fails
                           (large stream-sealed objects are listed, not checked).
-                          It checks what is there: it doesn't tell that an object
-                          is missing
+                          Reports a record missing from the log of a database of
+                          s3db::db, but not the ones after the last record there is,
+                          and no other object that is missing
   rm <key> --yes          delete one object. Refused for one of a database of
                           s3db::db, which it would break. One called FORMAT is
                           opened to tell, and needs S3DB_PASSPHRASE
@@ -575,6 +578,8 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
     let mut checked = 0u64;
     let mut failed = 0u64;
     let mut skipped = 0u64;
+    let mut holes = 0u64;
+    let mut log = verify_log::Holes::new(prefix);
     let mut after: Option<String> = None;
     loop {
         let page = backend.list_page(prefix, after.as_deref(), PAGE).await?;
@@ -591,6 +596,10 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
                 );
                 skipped += 1;
                 continue;
+            }
+            if let Some(hole) = log.before(backend.as_ref(), key).await? {
+                println!("FAIL {}", printable(&hole));
+                holes += 1;
             }
             let (sealed, _etag) = backend.get(key).await?;
             // By its key alone, before anything that goes by the first bytes: without encryption the
@@ -638,7 +647,10 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
         }
     }
     println!("checked {checked} object(s), {failed} failed to decrypt, {skipped} skipped");
-    if failed > 0 {
+    if holes > 0 {
+        println!("{holes} hole(s) in the log of a database");
+    }
+    if failed > 0 || holes > 0 {
         // A nonzero exit so this is usable from a cron job or a CI step
         // without parsing the output.
         std::process::exit(1);

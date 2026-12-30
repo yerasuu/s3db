@@ -1,5 +1,5 @@
 //! How the objects of a database are told from any others, by their key and by what `FORMAT`
-//! holds. `s3db-inspect` compiles this file too, to know what it is about to delete.
+//! holds. `s3db-inspect` compiles this file too, to know what it is about to delete or check.
 
 use crate::msgpack;
 use rmp_serde::decode::Error;
@@ -13,6 +13,15 @@ pub(super) const REMNANT: &[u8; 16] = b"s3db remnant 1\n\0";
 /// What a database has directly under its root. The root of another one there would put
 /// its objects among this one's records, or below an object of this one.
 const TAKEN: [&str; 5] = ["FORMAT", "log", "ckpt", "sst", "blob"];
+
+/// How many positions of the log share a directory. The remnants of trimmed records are
+/// never deleted, and MinIO keeps each object as a directory entry.
+pub(super) const LOG_DIRECTORY: u64 = 10_000;
+
+/// The key of the record at the position `lsn` of the log of the database at `root`.
+pub(super) fn log_key(root: &str, lsn: u64) -> String {
+    format!("{root}/log/{:016}/{:04}", lsn / LOG_DIRECTORY, lsn % LOG_DIRECTORY)
+}
 
 /// Why no database can be at `root`. `None` if one can.
 pub(super) fn root_fault(root: &str) -> Option<String> {

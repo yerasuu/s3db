@@ -4,17 +4,13 @@
 //! fixed depth, and none of the directories under the root is the name of an object.
 
 use super::format::FIRST_LSN;
-use super::forms::{MAX_ROOT_PARTS, is_root_part, root_fault};
+use super::forms::{LOG_DIRECTORY, MAX_ROOT_PARTS, is_root_part, log_key, root_fault};
 use super::record::SstName;
 use crate::error::fail;
 use anyhow::Result;
 
 /// How many directories there are at most between the root and an object: `log/` has two.
 const MAX_DIRECTORIES: usize = 2;
-
-/// How many positions of the log share a directory. The remnants of trimmed records are
-/// never deleted, and MinIO keeps each object as a directory entry.
-const LOG_DIRECTORY: u64 = 10_000;
 
 /// Where a database is, checked: the only text of a caller that gets into a key.
 #[derive(Debug)]
@@ -43,7 +39,7 @@ impl Root {
     }
 
     pub(super) fn log(&self, lsn: u64) -> String {
-        format!("{}/log/{:016}/{:04}", self.0, lsn / LOG_DIRECTORY, lsn % LOG_DIRECTORY)
+        log_key(&self.0, lsn)
     }
 
     /// The prefix of every record.
