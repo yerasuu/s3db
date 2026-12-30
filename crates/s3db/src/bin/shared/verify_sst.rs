@@ -1,8 +1,11 @@
 //! `verify` of the objects that are sealed in parts: the SSTables of `s3db::lsm` and the SSTs of
 //! `s3db::db` (section 4.7 of `docs/s3db-commit-log.md`). Both are
-//! `(length ‖ sealed block)… ‖ sealed footer ‖ footer length`, and differ in what the footer says.
+//! `(length ‖ sealed block)… ‖ sealed footer ‖ footer length`, and differ in what the footer says. Behind that, those
+//! of a database have the digest of the footer and its length.
 
+use crate::forms::SST_TAIL_BYTES;
 use crate::msgpack;
+use crate::verify_state::unaltered;
 use anyhow::{Context, Result, bail, ensure};
 use s3db::Cipher;
 use serde::de::{Error, IgnoredAny, Visitor};
@@ -11,6 +14,8 @@ use sha2::{Digest, Sha256};
 
 /// The newest format of an SST of a database that this reads.
 const FORMAT: u32 = 1;
+/// The length of the footer of an SSTable of `s3db::lsm`.
+const TABLE_TAIL_BYTES: usize = 8;
 
 pub(crate) enum Checked {
     Whole,
@@ -20,7 +25,7 @@ pub(crate) enum Checked {
 
 /// An SSTable of `s3db::lsm`.
 pub(crate) fn table(cipher: &Cipher, key: &str, object: &[u8]) -> Result<Checked> {
-    let (body, footer) = split(cipher, key, object)?;
+    let (body, footer) = split(cipher, key, object, TABLE_TAIL_BYTES)?;
     let index: Vec<s3db::lsm::sstable::BlockIndexEntry> =
         msgpack::from_slice(index_of(&footer)?).context("parsing SSTable block index")?;
     let mut blocks = Blocks::new(body);
@@ -34,10 +39,10 @@ pub(crate) fn table(cipher: &Cipher, key: &str, object: &[u8]) -> Result<Checked
     Ok(Checked::Whole)
 }
 
-/// An SST of a database. The digest of the footer is in the log, which isn't read here: without
-/// encryption, a change to the footer that leaves it consistent with the blocks doesn't show.
+/// An SST of a database. That it is the one that the log names isn't checked: the log isn't read here.
 pub(crate) fn database(cipher: &Cipher, key: &str, object: &[u8]) -> Result<Checked> {
-    let (body, footer) = split(cipher, key, object)?;
+    let (body, footer) = split(cipher, key, object, SST_TAIL_BYTES)?;
+    unaltered(&object[body.len()..]).context("the footer")?;
     let index = index_of(&footer)?;
     let Header { format } = msgpack::from_slice(index).context("parsing the SST's index")?;
     if format > FORMAT {
@@ -86,9 +91,11 @@ pub(crate) fn database(cipher: &Cipher, key: &str, object: &[u8]) -> Result<Chec
     Ok(Checked::Whole)
 }
 
-/// What is before the footer, and the footer, opened.
-fn split<'a>(cipher: &Cipher, key: &str, object: &'a [u8]) -> Result<(&'a [u8], Vec<u8>)> {
-    let (body, footer_len) = object.split_last_chunk::<8>().context("SSTable too short")?;
+/// What is before the footer, and the footer, opened. The last `tail` bytes begin with the length of the footer.
+fn split<'a>(cipher: &Cipher, key: &str, object: &'a [u8], tail: usize) -> Result<(&'a [u8], Vec<u8>)> {
+    let tail_start = object.len().checked_sub(tail).context("SSTable too short")?;
+    let (body, tail) = object.split_at(tail_start);
+    let (footer_len, _) = tail.split_first_chunk::<8>().context("SSTable too short")?;
     let footer_start = usize::try_from(u64::from_le_bytes(*footer_len))
         .ok()
         .and_then(|len| body.len().checked_sub(len))

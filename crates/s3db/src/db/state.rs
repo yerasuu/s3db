@@ -171,12 +171,25 @@ pub(super) fn no_table(name: &str) -> anyhow::Error {
     ErrorKind::NotFound.tag(anyhow::anyhow!("there is no table {name:?}"))
 }
 
-/// The idempotency keys of the transactions from position `since` on.
+/// The idempotency keys of the last transactions. Counting positions instead would keep up to a thousand times as
+/// many, as that is how many transactions a record can have.
 struct Remembered {
+    /// Those of all the transactions from this position on are here. A few before it may be too.
     since: u64,
+    /// How many transactions there were in the whole log, with a key or without.
+    committed: u64,
     /// In the order of the log.
-    keys: VecDeque<(Version, IdempotencyKey)>,
+    keys: VecDeque<Keyed>,
     names: HashSet<KeyName>,
+}
+
+/// A transaction with an idempotency key.
+#[derive(Clone)]
+pub(super) struct Keyed {
+    pub(super) version: Version,
+    /// How many transactions there were up to this one.
+    pub(super) number: u64,
+    pub(super) key: IdempotencyKey,
 }
 
 /// Which key it is. One of a client is never one of this crate's, whatever its bytes.
@@ -196,15 +209,18 @@ impl IdempotencyKey {
 }
 
 impl Remembered {
-    fn remember(&mut self, at: Version, key: IdempotencyKey) {
-        self.names.insert(key.name());
-        self.keys.push_back((at, key));
+    fn remember(&mut self, keyed: Keyed) {
+        self.names.insert(keyed.key.name());
+        self.keys.push_back(keyed);
     }
 
-    fn forget_before(&mut self, since: u64) {
-        self.since = self.since.max(since);
-        while let Some((_, key)) = self.keys.pop_front_if(|(at, _)| at.lsn < self.since) {
-            self.names.remove(&key.name());
+    /// Leaves those of the last `window` transactions.
+    fn forget(&mut self, window: u64) {
+        let forgotten = self.committed.saturating_sub(window);
+        while let Some(keyed) = self.keys.pop_front_if(|keyed| keyed.number <= forgotten) {
+            self.names.remove(&keyed.key.name());
+            // Whoever may have written this one can't be told whether it did, so it is turned down by its position.
+            self.since = keyed.version.lsn + 1;
         }
     }
 }
@@ -221,6 +237,7 @@ impl Shared {
             retention,
             keys: Remembered {
                 since: 1,
+                committed: 0,
                 keys: VecDeque::new(),
                 names: HashSet::new(),
             },
@@ -611,12 +628,12 @@ impl State {
         ssts.sort_by_key(|live| std::cmp::Reverse(live.sst.newest));
         let mut keys = Remembered {
             since: checkpoint.keys_since,
+            committed: checkpoint.committed,
             keys: VecDeque::with_capacity(checkpoint.keys.len()),
             names: HashSet::with_capacity(checkpoint.keys.len()),
         };
         for remembered in checkpoint.keys {
-            let (lsn, index) = remembered.at;
-            keys.remember(Version { lsn, index }, remembered.key);
+            keys.remember(remembered.into());
         }
         let tables = checkpoint.tables.into_iter().map(|table| (table.name, table.id));
         State {
@@ -671,6 +688,7 @@ impl State {
                 key_window: self.key_window,
                 retention: self.retention,
             },
+            committed: self.keys.committed,
             keys_since: self.keys.since,
             keys: self.keys.keys.iter().cloned().map(Into::into).collect(),
         }
@@ -788,6 +806,10 @@ impl State {
 
         // The next one is always asked for. Only a checkpoint that was forged gets anywhere near.
         check!(Corrupt, lsn < u64::MAX, "{key} is past the end of any log");
+        let before = self.keys.committed;
+        let Some(committed) = before.checked_add(record.txns.len() as u64) else {
+            fail!(Corrupt, "{key} has more transactions than can be counted");
+        };
 
         let last_work = if record.is_maintenance() { self.last_work } else { lsn };
         let mut tables = Arc::clone(&self.tables);
@@ -891,10 +913,12 @@ impl State {
                 self.rows.write(write.table, write.key.0, Stored { version, value });
             }
             if let Some(key) = txn.key {
-                self.keys.remember(version, key);
+                let number = before + u64::from(index) + 1;
+                self.keys.remember(Keyed { version, number, key });
             }
         }
-        self.keys.forget_before((lsn + 1).saturating_sub(key_window));
+        self.keys.committed = committed;
+        self.keys.forget(key_window);
         self.applied = lsn;
         self.digest = digest;
         self.last_work = last_work;

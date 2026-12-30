@@ -3,9 +3,10 @@
 
 use crate::bucket::Memory;
 use crate::checkpoint::{
-    DAMAGES, damage, digested, forged, has_all, key, listed, overwrite, stored, with_two_checkpoints, write_checkpoint,
+    DAMAGES, damage, forged, has_all, key, listed, overwrite, stored, with_two_checkpoints, write_checkpoint,
 };
 use crate::commit::WAIT;
+use crate::log::digested;
 use crate::open::{create, open};
 use crate::store::{Dying, Fault, Op, Store, put};
 use s3db::cipher::SALT_LEN;
@@ -13,7 +14,7 @@ use s3db::db::{Database, NewDatabase, Options};
 use s3db::{Backend, Cas, Cipher, CompressionStrategy, ErrorKind};
 use std::sync::Arc;
 
-async fn open_unencrypted(backend: &Arc<dyn Backend>) -> Database {
+pub async fn open_unencrypted(backend: &Arc<dyn Backend>) -> Database {
     let (backend, cipher) = (Arc::clone(backend), Arc::new(Cipher::disabled()));
     let new = NewDatabase::new(1000, 100);
     let database = Database::open_or_create(backend, cipher, "app/main", new, Options::default()).await;

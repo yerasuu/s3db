@@ -4,7 +4,7 @@
 //! In memory, so that with the clock paused a run has the same order of requests each time, but for
 //! the waits that the engine takes at random.
 
-use crate::log::{HEADER, Record, key as log_key};
+use crate::log::{HEADER, Record, key as log_key, opened, undigested};
 use crate::store::{Op, cipher};
 use anyhow::{Result, bail};
 use futures::future::BoxFuture;
@@ -184,7 +184,7 @@ impl Witness {
         let mut found = Vec::with_capacity(seen.records.len());
         for (lsn, (moment, stored)) in (1..).zip(seen.records.values()) {
             let key = log_key(lsn);
-            let plain = cipher().open(&key, stored).unwrap();
+            let plain = opened(&key, stored);
             let record: Record = rmp_serde::from_slice(&plain).unwrap();
             assert_eq!((record.lsn, record.previous.as_slice()), (lsn, previous.as_slice()));
             previous = Sha256::digest(stored).to_vec();
@@ -195,7 +195,7 @@ impl Witness {
                     id: ByteBuf,
                     digest: ByteBuf,
                 }
-                let sealed = remnant.strip_prefix(HEADER).unwrap();
+                let sealed = undigested(remnant).strip_prefix(HEADER).unwrap();
                 let plain = cipher().open(&format!("{key}#remnant"), sealed).unwrap();
                 let left: Remnant = rmp_serde::from_slice(&plain).unwrap();
                 assert_eq!((left.lsn, &left.id), (lsn, &record.id), "the remnant of another record");

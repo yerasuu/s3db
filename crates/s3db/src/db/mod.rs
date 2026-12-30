@@ -69,12 +69,16 @@ mod record;
 mod relay;
 mod rows;
 mod snapshot;
+mod spare;
 mod sst;
 mod state;
 mod thread;
 mod ticket;
 mod trim;
 mod upload;
+
+/// How many bytes an SSTable of this engine has behind its sealed footer. The first eight are its length.
+pub(crate) const SST_TAIL_BYTES: usize = forms::SST_TAIL_BYTES;
 
 pub use batch::Batch;
 pub use destroy::DatabaseId;
@@ -103,13 +107,15 @@ use std::sync::Arc;
 use std::time::Duration;
 use trim::Past;
 
-/// The sealed part of `object`, and what it is sealed as, if it is one of a database that has more than that: a
-/// checkpoint, or what a trimmed record leaves.
+/// The sealed part of `object`, and what it is sealed as, if it is one of a database that is sealed whole, and
+/// undamaged. The rest of it is in the clear.
 pub(crate) fn sealed_in_object<'a>(key: &str, object: &'a [u8]) -> Option<(String, &'a [u8])> {
-    if forms::is_checkpoint(key) {
-        return forms::sealed_in_checkpoint(object).map(|sealed| (key.to_string(), sealed));
+    let is_of_database = forms::root_of_data(key).is_some() || forms::root_of_format(key).is_some();
+    if !is_of_database || is_sst_key(key) {
+        return None;
     }
-    trim::sealed_in_remnant(key, object)
+    let whole = || forms::before_digest(object).map(|sealed| (key.to_string(), sealed));
+    trim::sealed_in_remnant(key, object).or_else(whole)
 }
 
 /// Whether `key` is that of an SSTable of this engine, which is only ever read by range.
@@ -131,7 +137,9 @@ pub struct NewDatabase {
 
 impl NewDatabase {
     /// `key_window` is for how many commits the idempotency key of a transaction is
-    /// remembered: repeating one later may apply it twice. `retention` is for how many the
+    /// remembered: repeating one later may apply it twice. Those of the last `key_window` commits are in the memory
+    /// of every process with the database open and in each checkpoint, some 100 bytes each, and never more
+    /// than those. `retention` is for how many the
     /// data that was replaced is kept, for the reads still using it.
     ///
     /// Both have to be 1 at least, which is checked when they are used.
@@ -544,6 +552,10 @@ impl Database {
     /// database reads the commits whose rows were still in the log, and those that came later. It
     /// doesn't stop the commits, and several at once are fine.
     ///
+    /// With the log trimmed, the database can only be opened from a checkpoint, so there should be two. If the others are
+    /// damaged or lost and nobody has committed since the newest one, this adds a commit without changes and stores
+    /// another one, whose position it returns. A damaged one stays until [`Self::trim`] deletes it.
+    ///
     /// It has no timeout of its own. If you put one around it in a runtime whose clock is paused, as in
     /// tests, it may be over early: a checkpoint that lists more than some 1000 things (tables, objects and
     /// idempotency keys) is sealed in a thread that such a clock doesn't wait for. That does no harm, as
@@ -560,8 +572,9 @@ impl Database {
     ///   something else, or that is sealed under a key that this handle doesn't have. It stays as it is, and
     ///   is no obstacle once there is another commit. One that is damaged is replaced.
     /// - `Config`: a newer version of this crate writes to the database.
+    /// - `InvalidInput`: a commit had to be added, and the call was polled outside of a runtime of tokio.
     pub async fn checkpoint(&self) -> Result<u64> {
-        self.0.log.checkpoint().await
+        self.0.checkpoint().await
     }
 
     /// Drops from the log the commits that nobody has to read any more, and returns how many. What they

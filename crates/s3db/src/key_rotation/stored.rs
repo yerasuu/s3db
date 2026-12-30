@@ -2,26 +2,32 @@
 //! sweeps that go over a whole bucket knowing nothing but its keys.
 
 use crate::cipher::{Cipher, SealedFormat};
-use crate::db::sealed_in_object;
+use crate::db::{SST_TAIL_BYTES, is_sst_key, sealed_in_object};
 use anyhow::Result;
 use std::ops::Range;
 
 /// The length that comes before each block of an SSTable.
 const BLOCK_LEN_PREFIX: usize = 4;
-/// The footer's length, the last thing in an SSTable.
+/// The footer's length, right behind it. In an SSTable of LSM it is the last thing.
 const FOOTER_LEN_SUFFIX: usize = 8;
 /// How every release has named the SSTables of a table.
 const SSTABLE_SUFFIX: &str = ".sst";
 
-/// The parts of an LSM SSTable stored at `key` that are sealed on their own,
+/// The parts of an SSTable, of LSM or of a [`crate::db`], stored at `key` that are sealed on their own,
 /// each with its AAD. `None` if `object` isn't laid out as one.
 ///
 /// Only the framing is looked at, as [`crate::lsm::sstable`] documents it.
 /// Nothing in it is authenticated, so an object is only an SSTable if its
 /// parts open too.
 fn sstable_units(key: &str, object: &[u8]) -> Option<Vec<(String, Range<usize>)>> {
-    let footer_end = object.len().checked_sub(FOOTER_LEN_SUFFIX)?;
-    let footer_len = u64::from_le_bytes(object[footer_end..].try_into().ok()?);
+    let tail = if is_sst_key(key) {
+        SST_TAIL_BYTES
+    } else {
+        FOOTER_LEN_SUFFIX
+    };
+    let footer_end = object.len().checked_sub(tail)?;
+    let (footer_len, _) = object[footer_end..].split_first_chunk::<FOOTER_LEN_SUFFIX>()?;
+    let footer_len = u64::from_le_bytes(*footer_len);
     let blocks_end = footer_end.checked_sub(usize::try_from(footer_len).ok()?)?;
     let mut units = Vec::new();
     let mut at = 0;
@@ -62,8 +68,8 @@ pub(super) fn in_current_format(key: &str, object: &[u8]) -> bool {
 }
 
 /// Whether `cipher` opens all of the object stored at `key`: a small one, a
-/// stream (judged by its first chunk, the rest shares its key), an SSTable, or a checkpoint
-/// of a [`crate::db`] or what a trimmed record of one leaves.
+/// stream (judged by its first chunk, the rest shares its key), an SSTable, or any
+/// other object of a [`crate::db`], which has more than what is sealed.
 ///
 /// What an object expands to doesn't matter here: one that is over the
 /// decompression limit can't be read, but it is sealed under a key all the same.

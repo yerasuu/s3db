@@ -34,7 +34,8 @@ assert_eq!(row.version, version);
   rules included: see [bucket layout](bucket-layout.md#databases-root).
 - `open_or_create` creates one if there is none, so a mistyped root gives an empty database. Where one has to be there,
   use `Database::open`, which fails with `NotFound`.
-- `NewDatabase` only counts when the database is created. Both numbers are commits, not time.
+- `NewDatabase` only counts when the database is created. Both numbers are commits, not time. The first is
+  how many commits an idempotency key is remembered for, at most some 100 bytes of memory and of each checkpoint for each.
 - `Database` is cheap to clone, and the clones are the same handle. Make commits from several tasks at once rather than
   one after another: they share requests.
 - Any number of processes can have it open and write. There is no lease and nobody to wait for if one dies.
@@ -120,8 +121,9 @@ database.trim().await?;                         // drops the commits that nobody
   lost, the database still opens from the other one and the log, with every row, and a warning is logged. So the commits
   of a flush are dropped the next time around: the first `trim` of a database drops nothing.
 - A damaged checkpoint doesn't count as one of the two, and goes away once there are two later ones. `s3db-inspect verify`
-  tells of it, and also of a trimmed database that has one left alone. If nobody has committed since, calling `checkpoint`
-  stores it again.
+  tells of it, and also of a trimmed database that has one left alone. Calling `checkpoint` is
+  enough to have two again: it stores a damaged one of the last commit again, and if it is the older one that is damaged or
+  lost, it adds a commit without changes to have a position for another one.
 - None of them stops the commits. Several processes at once are fine, and so is dying or giving up halfway: call them
   again. No row is lost, and there is nothing to repair.
 - `trim` fails with `Corrupt`, and drops nothing, while an object under `sst/` that the database needs is missing or

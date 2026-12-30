@@ -178,7 +178,7 @@ pub(crate) fn is_value(key: &str) -> bool {
 
 /// The database that `key` is a checkpoint of.
 fn checkpoint_root(key: &str) -> Option<&str> {
-    forms::root_of_data(key).filter(|_| forms::is_checkpoint(key))
+    forms::root_of_data(key).filter(|root| key[root.len()..].starts_with("/ckpt/"))
 }
 
 /// The database that `key` is an SST of, or the rows of a large transaction, which are stored alike.

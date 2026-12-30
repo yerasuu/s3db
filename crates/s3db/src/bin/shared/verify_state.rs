@@ -24,10 +24,14 @@ const MAX_READS: usize = 16;
 /// How many times it starts again because others were doing the maintenance.
 const MAX_TURNS: u32 = 8;
 
-/// What is inside the seal of the checkpoint `stored` at `key`.
-pub(crate) fn open_checkpoint(cipher: &Cipher, key: &str, stored: &[u8]) -> Result<Vec<u8>> {
-    let sealed = forms::sealed_in_checkpoint(stored).context("not what was stored: it is damaged")?;
-    cipher.open(key, sealed)
+/// What is inside the seal of the object `stored` at `key`: a `FORMAT`, a record or a checkpoint.
+pub(crate) fn open_whole(cipher: &Cipher, key: &str, stored: &[u8]) -> Result<Vec<u8>> {
+    cipher.open(key, unaltered(stored)?)
+}
+
+/// `stored` without the digest that every object of a database ends with, which has to be right.
+pub(crate) fn unaltered(stored: &[u8]) -> Result<&[u8]> {
+    forms::before_digest(stored).context("not what was stored: it is damaged")
 }
 
 /// To be reported.
@@ -94,11 +98,10 @@ async fn checkpoints(backend: &dyn Backend, root: &str) -> Result<Vec<u64>> {
 /// Whether `FORMAT` says so. Such a log is all remnants and has no checkpoint, as it should.
 async fn is_destroyed(backend: &dyn Backend, cipher: &Cipher, root: &str) -> Result<bool> {
     let key = format!("{root}/FORMAT");
-    let (sealed, etag) = backend.get_uncached(&key).await?;
+    let (stored, etag) = backend.get_uncached(&key).await?;
     // One that is missing or damaged is reported on its own.
     Ok(etag.is_some()
-        && cipher
-            .open(&key, &sealed)
+        && open_whole(cipher, &key, &stored)
             .is_ok_and(|plain| forms::format_number(&plain).is_ok_and(|format| format == DESTROYED)))
 }
 
@@ -180,8 +183,7 @@ impl State<'_> {
         match usable.first() {
             Some((lsn, _)) => format!(
                 "{root}: the log is trimmed, and the database can only be opened from one checkpoint ({}) instead of \
-                 two: if it is lost too, so is the database. Call `Database::checkpoint`, and once more after the next \
-                 commit",
+                 two: if it is lost too, so is the database. Call `Database::checkpoint`",
                 self.key_of(*lsn)
             ),
             None => format!(
@@ -208,7 +210,7 @@ impl State<'_> {
         if etag.is_none() {
             return Ok(None);
         }
-        let Ok(plain) = open_checkpoint(self.cipher, &key, &stored) else {
+        let Ok(plain) = open_whole(self.cipher, &key, &stored) else {
             return Ok(None);
         };
         // Before the rest, which a newer version may change.
@@ -238,13 +240,13 @@ impl State<'_> {
         let reads = futures::stream::iter(named.flushed + 1..).map(|lsn| async move { (lsn, self.at(lsn).await) });
         let mut reads = pin!(reads.buffered(MAX_READS));
         while let Some((lsn, at)) = reads.next().await {
-            let sealed = match at? {
+            let stored = match at? {
                 At::Nothing => break,
                 At::Remnant => return Ok(false),
-                At::Record(sealed) => sealed,
+                At::Record(stored) => stored,
             };
             let key = forms::log_key(self.root, lsn);
-            match self.record(&key, &sealed) {
+            match self.record(&key, &stored) {
                 Ok(Read::Record(record)) => named.apply(lsn, record),
                 Ok(Read::Fence) => break,
                 Ok(Read::Newer) => {
@@ -262,8 +264,8 @@ impl State<'_> {
         Ok(true)
     }
 
-    fn record(self, key: &str, sealed: &[u8]) -> Result<Read> {
-        let plain = self.cipher.open(key, sealed)?;
+    fn record(self, key: &str, stored: &[u8]) -> Result<Read> {
+        let plain = open_whole(self.cipher, key, stored)?;
         let Header { requires } = msgpack::from_slice(&plain)?;
         Ok(match requires {
             DESTROYED => Read::Fence,

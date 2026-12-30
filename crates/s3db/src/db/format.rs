@@ -2,15 +2,16 @@
 //! `docs/s3db-commit-log.md`.
 
 use super::NewDatabase;
-use super::bin::Id;
+use super::bin::{Id, digested};
 use super::checkpoint::PAGE_KEYS;
-use super::forms::{format_number, root_of_data};
+use super::forms::{before_digest, format_number, root_of_data};
 use super::keys::Root;
 use super::patience::{MAX_TURNS, gave_up, insist, is_definitive, pause};
 use super::record::destroyed;
+use super::sst::open_as;
 use crate::backend::{Backend, Cas, for_database, is_permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
-use crate::error::{ErrorKind, check};
+use crate::error::{ErrorKind, check, fail};
 use crate::msgpack;
 use crate::nesting::is_witness;
 use crate::resilience::in_doubt;
@@ -57,11 +58,19 @@ impl Destroyed {
     }
 }
 
-fn seal(format: &impl Serialize, key: &str, cipher: &Cipher) -> Result<Vec<u8>> {
-    let plain = rmp_serde::to_vec_named(format).with_context(|| format!("encoding {key}"))?;
-    cipher
-        .seal(key, &plain, CompressionStrategy::None)
-        .with_context(|| format!("sealing {key}"))
+/// `value` as the object `key` is stored. [`unseal`] and [`decode`] are the way back.
+pub(super) fn seal(value: &impl Serialize, key: &str, cipher: &Cipher) -> Result<Vec<u8>> {
+    let plain = rmp_serde::to_vec_named(value).with_context(|| format!("encoding {key}"))?;
+    let sealed = cipher.seal(key, &plain, CompressionStrategy::None);
+    sealed.map(digested).with_context(|| format!("sealing {key}"))
+}
+
+/// What is inside the seal of the object `stored` at `key`, which is sealed whole.
+pub(super) fn unseal(cipher: &Cipher, key: &str, stored: &[u8]) -> Result<Vec<u8>> {
+    let Some(sealed) = before_digest(stored) else {
+        fail!(Corrupt, "{key} isn't what was stored there: it is damaged");
+    };
+    open_as(cipher, key, key, sealed)
 }
 
 /// What there is at `FORMAT`.
@@ -78,11 +87,8 @@ impl Stored {
         }
     }
 
-    fn open(key: &str, sealed: &[u8], cipher: &Cipher) -> Result<Self> {
-        let plain = cipher
-            .open(key, sealed)
-            .with_context(|| format!("couldn't open {key}: it is damaged, or sealed under another key"))
-            .map_err(|e| ErrorKind::Corrupt.tag(e))?;
+    fn open(key: &str, stored: &[u8], cipher: &Cipher) -> Result<Self> {
+        let plain = unseal(cipher, key, stored)?;
         // Before the strict decoding, which would take a field of a newer version for damage.
         let format = format_number(&plain).map_err(|e| damaged(key, e))?;
         check!(
@@ -211,8 +217,8 @@ impl Place<'_> {
     /// What is there, whatever it says, with its etag.
     pub(super) async fn look(&self) -> Result<Option<(Stored, String)>> {
         let key = self.root.format();
-        let (sealed, etag) = for_database(self.backend.get_uncached(&key)).await?;
-        etag.map(|etag| Ok((Stored::open(&key, &sealed, self.cipher)?, etag)))
+        let (stored, etag) = for_database(self.backend.get_uncached(&key)).await?;
+        etag.map(|etag| Ok((Stored::open(&key, &stored, self.cipher)?, etag)))
             .transpose()
     }
 

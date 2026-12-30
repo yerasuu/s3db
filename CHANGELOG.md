@@ -183,6 +183,12 @@
 - **`Database::checkpoint` replaces a damaged checkpoint of the same position.** It failed with `ErrorKind::Corrupt` until
   there was another commit. Only one whose digest is wrong is replaced: one that is whole and says something else, is under
   another key or is of a newer version stays as it is, and is an error.
+- **`key_window` of `NewDatabase` counts commits, as it says.** It counted records, which have up to 1000 commits each, so
+  the idempotency keys in memory and in each checkpoint could be a thousand times as many. Nor does maintenance use up the
+  window any more. A retry with fewer than `key_window` commits after the first attempt is still recognised.
+- **`Database::checkpoint` is enough to have two good checkpoints again.** With the older one damaged or lost and nobody
+  committing, there was no way to store a second one, and losing the other was losing the database. It now adds a commit
+  without changes then, and stores a checkpoint of it. The damaged one stays until the next `trim`.
 - **`Database::trim` drops from the log the commits that the stored checkpoints make needless**, and the older checkpoints,
   and returns how many commits it dropped. Call it after `flush` and `checkpoint`: nothing calls it by itself. No row is
   lost. Each commit leaves an object of some 200 bytes for good, so that no write that arrives late takes its place. A
@@ -192,10 +198,12 @@
   commits that the older one covers, and opening passes over a damaged one, with a warning, for the one before it and the
   log. It fails with `ErrorKind::Corrupt` if that doesn't show everything there was. The first `trim` of a database drops
   nothing, as there is one checkpoint alone, and from then on each drops the commits of the maintenance before.
-- **A checkpoint that was altered is found out also without encryption.** It ends with the SHA-256 of the rest, which
-  opening, `trim` and `s3db-inspect verify` check. One with, say, a table of another name was taken for sound. Whoever can
-  write to an unencrypted bucket can still forge one. Checkpoints stored by earlier builds of this unreleased version
-  count as damaged.
+- **An object of a database that was altered is found out also without encryption.** `FORMAT`, commits, what `trim` leaves
+  of them and checkpoints end with the SHA-256 of the rest, and it is `ErrorKind::Corrupt` if it doesn't match. A
+  checkpoint with, say, a table of another name was taken for sound, and so was any change to the last commit. Those under
+  `sst/`, which the log has the digest of, end with that of their footer for `s3db-inspect verify`. Whoever can write to
+  an unencrypted bucket can still forge one. **Databases created by earlier builds of this unreleased version can't be
+  opened or destroyed any more**: delete everything below their root with the tools of the store.
 - **`Database::trim` drops nothing while an object with flushed rows is missing or damaged.** It looks for every object
   under `sst/` that the database names, and reads whole, some 4 MiB at a time, those with rows of the commits that it is
   about to drop: the log may be the last thing that has them. It fails with `ErrorKind::Corrupt` and names the object. Lifecycle rules
@@ -234,8 +242,7 @@
   counted each as unreadable, and no key of a bucket with a trimmed database could have been forgotten, not even one that
   the database never used.
 - **`s3db-inspect verify` checks the objects that `flush` stores**, block by block, instead of reporting each of them as
-  damaged. Without encryption it can miss a change to the footer of one that
-  leaves it consistent with its blocks.
+  damaged.
 - **`key_rotation::reencrypt` and `Step::ResealOlderFormats` of `compat::apply` refuse a bucket that holds such a
   database**, or what is left of one, before changing any object: sealing its records again in place would break it.
   `reencrypt` fails with `ErrorKind::Refused`, and the step ends as `StepOutcome::Refused`. An object

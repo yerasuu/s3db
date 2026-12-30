@@ -153,7 +153,7 @@ registro no puede aplicarlo. La codificación exacta está en la [sección 4.6](
 |---|---|---|
 | `format` | u32 | 1 |
 | `database` | 16 bytes | aleatorio; lo repite todo lo demás |
-| `key_window` | u64 | valor inicial: durante cuántas posiciones se recuerda una clave de idempotencia (sección 6.3) |
+| `key_window` | u64 | valor inicial: durante cuántas transacciones se recuerda una clave de idempotencia (sección 6.3) |
 | `retention` | u64 | valor inicial de `K`: durante cuántas posiciones se guarda lo sustituido (sección 9) |
 
 Los dos últimos son 1 como mínimo.
@@ -236,8 +236,8 @@ escribe otra vez, y aplicarla sería repetir la transacción.
 
 ### 4.3 Resto
 
-Los 16 bytes en claro `s3db remnant 1\n\0`, y detrás, sellado: `database`, `lsn` e `id` del registro al que
-sustituye, y `digest`, el SHA-256 de los bytes que tenía guardados.
+Los 16 bytes en claro `s3db remnant 1\n\0`; detrás, sellado: `database`, `lsn` e `id` del registro al que
+sustituye, y `digest`, el SHA-256 de los bytes que tenía guardados; y al final, el digest de todo eso (sección 4.6).
 
 - **El `id` es imprescindible.** Un escritor cuyo `PUT` se quedó sin respuesta puede encontrarse ya el resto. Sin el
   `id` no sabe si era suyo, y tanto repetir la transacción como darla por fallida puede estar mal.
@@ -302,7 +302,8 @@ guarda, sin las filas que aún están solo en el registro:
 | `sst` | SST vivas con su nivel, tamaño, pie, filas, rango de claves y rango de versiones |
 | `retired` | SST y objetos `data` que ya no hacen falta, con la posición en que dejaron de hacerla |
 | `options` | `key_window` y `retention` vigentes |
-| `keys`, `keys_since` | claves de idempotencia recordadas, con la posición y el índice de su transacción y, si son ajenas, su huella; y la posición desde la que están todas |
+| `committed` | cuántas transacciones hay en los registros 1 a `n`, con clave o sin ella |
+| `keys`, `keys_since` | claves de idempotencia recordadas, con la posición, el índice y el número (`number`) de su transacción y, si son ajenas, su huella; y la posición desde la que están todas (sección 6.3) |
 
 **`F` y `n` son distintos, y los dos importan.** Un punto de control en `n` no permite recortar hasta `n`, sino hasta
 `F`; y quien lo carga tiene que leer además los registros `F+1` a `n`. El propio registro del `Tables` que fija `F` va
@@ -315,16 +316,7 @@ No hay punto de control en 0: una base sin registros no tiene nada que guardar.
 Es función del prefijo del registro y de nada más: dos procesos que calculen el de `n` obtienen el mismo contenido
 (los bytes sellados difieren por el nonce).
 
-**El objeto acaba con el SHA-256 de todo lo que va delante, en claro**: `sellado ‖ digest`, 32 bytes. Si no coincide, el
-punto de control está dañado, y se sabe antes de abrirlo. Hace falta por dos cosas:
-
-- **Sin cifrado nada más lo dice.** Un registro lo comprueba `previous` y una SST, su `digest`, pero a un punto de control no
-  lo nombra nadie. Un byte cambiado en el nombre de una tabla o en `keys` dejaría uno que cumple todas las reglas.
-- **Con cifrado, que no abra no prueba nada**: puede estar sellado con una clave que este proceso no tiene. El digest no
-  depende de la clave, así que distingue eso de un daño (sección 8.2).
-
-No protege de quien escribe en el bucket a propósito y calcula otro digest. Sin cifrado nada lo hace: también podría
-rehacer el registro entero con su cadena.
+Un punto de control dañado se distingue de los demás que no valen por el digest con que acaba (sección 4.6).
 
 ### 4.6 Codificación
 
@@ -343,8 +335,26 @@ exacta. Un campo opcional ausente se omite. `[a, b]` es una lista de longitud fi
 | `data` | `name` texto, `bytes` u64, `footer` u32, `digest` bin 32, `tables`: lista de `[tabla, menor, mayor, filas u64]` |
 | SST | `name` texto, `level` u8, `bytes` u64, `footer` u32, `digest` bin 32, `rows` u64, `min` y `max` `[tabla, clave]`, `oldest` y `newest` `[LSN, índice u32]` |
 | Cambio | `{tables: {from, to, remove: [nombre], add: [SST]}}`, `{candidates: {names}}`, `{create_table: {name}}`, `{options: {key_window, retention}}` o el texto `noop` |
-| Punto de control | `requires`, `database`, `applied`, `flushed`, `digest` bin 32, `next_table` u32, `tables`: lista de `{id, name}`, `sst`: lista de SST, `retired`: lista de `{name, at u64}`, `options: {key_window, retention}`, `keys_since` u64, `keys`: lista de `{at: [LSN, índice], key}` |
+| Punto de control | `requires`, `database`, `applied`, `flushed`, `digest` bin 32, `next_table` u32, `tables`: lista de `{id, name}`, `sst`: lista de SST, `retired`: lista de `{name, at u64}`, `options: {key_window, retention}`, `committed` u64, `keys_since` u64, `keys`: lista de `{at: [LSN, índice], number u64, key}` |
 | Resto, parte sellada | `database` bin 16, `lsn` u64, `id` bin 16, `digest` bin 32 |
+
+**Todo objeto que se sella entero acaba con el SHA-256 de lo que va delante, en claro**: `FORMAT`, también el de una base
+borrada, registro, cierre, resto (con su cabecera) y punto de control son `… ‖ sellado ‖ digest`, 32 bytes. Si no
+coincide, el objeto está dañado, y se sabe antes de abrirlo: `Corrupt`. Las SST y los `data` tienen otro final (sección
+4.7). Hace falta por dos cosas:
+
+- **Sin cifrado nada más lo dice.** A un registro lo comprueba el `previous` del siguiente, pero el último no lo tiene, y a
+  `FORMAT`, a un resto y a un punto de control no los nombra nadie. Un byte cambiado en `key_window`, en el nombre de una
+  tabla o en el `id` de un resto dejaría un objeto que cumple todas las reglas.
+- **Con cifrado, que no abra no prueba nada**: puede estar sellado con una clave que este proceso no tiene. El digest no
+  depende de la clave, así que distingue eso de un daño (sección 8.2).
+
+No protege de quien escribe en el bucket a propósito y calcula otro digest. Sin cifrado nada lo hace: también podría
+rehacer el registro entero con su cadena. «Los bytes guardados» de un registro, de los que hablan `previous` y los demás
+`digest`, son los del objeto entero, con el suyo.
+
+Es fijo: ninguna versión futura lo puede cambiar, porque se mira antes que `requires` y `format`. Las bases que
+escribieron versiones de desarrollo de la 0.9 anteriores a esto no lo llevan, y no se abren: `Corrupt`.
 
 - **Orden de las listas**, estricto y sin repetidos: `writes` y `data.tables` por tabla y clave; `tables` por
   identificador; `sst` y `add` por nivel y nombre; `retired` por posición y nombre; `keys` por `at`; `remove` y `names`
@@ -354,8 +364,9 @@ exacta. Un campo opcional ausente se omite. `[a, b]` es una lista de longitud fi
   uno mal puesto haría parecer que la fila no existe. En un punto de control, el `to` es su `flushed`.
 - **Un punto de control** cumple además lo que da siempre aplicar registros, y si no, `Corrupt`: `applied` es el LSN de su
   clave; `flushed < applied`; las tablas van de 1 a `next_table − 1`, sin huecos ni nombres repetidos; las opciones son 1 o
-  más; cada `retired` entró en `applied` o antes, y todavía no le toca salir; `keys_since` está entre 1 y `applied`, y a
-  menos de `key_window` de él; las claves son de `keys_since` a `applied`, sin repetir. Quien lo escribe lo comprueba antes de
+  más; cada `retired` entró en `applied` o antes, y todavía no le toca salir; `keys_since` está entre 1 y `applied + 1`; las
+  claves son de posiciones de `keys_since − 1` a `applied`, sin repetir, y sus números, mayores que `committed −
+  key_window`, no pasan de `committed`, crecen y cuadran con el índice de cada una. Quien lo escribe lo comprueba antes de
   guardarlo: con él se recortan los registros de los que salió.
 - **La última posición que existe es 2⁶⁴ − 2**: siempre hay que poder pedir la siguiente. Un registro o un punto de control
   más allá es `Corrupt`. Solo se llega con uno falsificado.
@@ -364,8 +375,6 @@ exacta. Un campo opcional ausente se omite. `[a, b]` es una lista de longitud fi
 - **«El mismo contenido»** de dos puntos de control (sección 8.2) es que lo que hay dentro del sello, una vez abierto,
   sea igual byte a byte. Por eso importan el orden y que los enteros vayan en su forma más corta, como los escribe
   `rmp-serde`.
-- **Lo que va detrás del sello de un punto de control** (sección 4.5) es fijo: ninguna versión futura lo puede cambiar,
-  porque se mira antes que `requires`.
 - **Qué va en el dato autenticado**: la clave del objeto; en un resto, la clave y `#remnant`; en las SST, sección 4.7.
 - **Compresión**: `CompressionStrategy::None` en `FORMAT`, registros y restos; `auto(4096)` en puntos de control y SST.
   La cabecera del sello dice cuál se usó, así que se puede cambiar sin tocar el formato.
@@ -386,7 +395,12 @@ bloque i   longitud del sellado (u32, little endian) ‖ sellado(clave#block<i>,
 …
 pie        sellado(clave#footer, longitud del filtro (u32, little endian) ‖ filtro ‖ índice)
 final      longitud del pie sellado (u64, little endian), 8 bytes
+           ‖ SHA-256 del pie sellado y de esa longitud, 32 bytes
 ```
+
+- **El final es para comprobar el objeto por sí solo**, como hace `s3db-inspect verify`: sin cifrado, un filtro cambiado
+  diría que no está una fila que sí está. Quien lee una fila no lo mira, porque el registro o el punto de control que
+  nombra el objeto le da la longitud del pie y su `digest`, y el pie, los de los bloques.
 
 - **Filas** de un bloque: lista MessagePack de `[tabla u32, clave bin, LSN u64, índice u32, valor bin o nil]`. `nil` es
   un borrado; un valor vacío no lo es.
@@ -479,8 +493,8 @@ con las transacciones de la cola, hasta llenar un lote o agotar la espera (5 ms,
 - **El `get` es tan concluyente como el `PUT`.** Una vez hay algo en `n+1`, eso no cambia salvo para convertirse en su
   resto. Tras un `429` o un `409` conviene preguntar con `get` antes de repetir el `PUT`: en R2 el límite de una
   escritura por segundo y clave no afecta a las lecturas.
-- **El `id` de R con otros bytes no es un `Ok`.** Alguien cambió lo guardado, y el valor puede no ser el que se pidió;
-  sin cifrado, nada más lo delata. La posición queda resuelta y el siguiente encadena con los bytes guardados. No se
+- **El `id` de R con otros bytes no es un `Ok`.** Alguien cambió lo guardado y calculó otra vez su digest (sin eso está
+  dañado, y no se aplica), y el valor puede no ser el que se pidió; sin cifrado, nada más lo delata. La posición queda resuelta y el siguiente encadena con los bytes guardados. No se
   mira si dice lo mismo. `Unknown` lleva por eso el SHA-256 de los bytes enviados, y `settle` lo compara: con el mismo
   `id` y otros bytes tampoco contesta `true`, ni `false`, porque ninguna de las dos sería cierta.
 - **Las filas de un `data` se suben entre el paso 1 y el 2.** La primera transacción que aún no las tiene subidas detiene
@@ -635,10 +649,10 @@ posición está **en duda**.
 | Un error definitivo (credencial revocada) | `Unknown`, ya | `Refused`: no se enviaron | En duda |
 | Nada, y el `PUT` que llevó aquí se rechazó con un error definitivo, tras otro sin saberse | `Unknown`, ya: repetirlo daría lo mismo | `Refused` | En duda |
 | Un registro con el `id` de `R` y otros bytes | `Unknown`, ya: puede no decir lo que se pidió (sección 5.1) | Siguen | Resuelto |
-| Un objeto que no abre, y no son los bytes enviados | `Unknown`, ya | `Corrupt` | En duda |
+| Un objeto dañado o que no abre, y no son los bytes enviados | `Unknown`, ya | `Corrupt` | En duda |
 | Un registro de otro `id` con `requires` más nuevo | `Config`, definitivo: la posición es de otro | `Config` | Resuelto, pero no puede seguir |
 | Un registro de otro `id`, dañado o que rompe la cadena | `Corrupt`, definitivo, por lo mismo | `Corrupt` | Igual |
-| Un resto que no abre, o con el `id` de `R` y otro `digest` | `Unknown`, ya | Siguen por la sección 5.3 | Resuelto |
+| Un resto dañado o que no abre, o con el `id` de `R` y otro `digest` | `Unknown`, ya | Siguen por la sección 5.3 | Resuelto |
 
 «Un error definitivo» es también el que dice que no hay permiso, venga con la clase que venga: a las de la cola les
 llega como `Refused`, o `Config` o `Corrupt` si es eso. El `previous` del siguiente es siempre el resumen de los bytes
@@ -772,7 +786,7 @@ Dentro de una sesión, las transacciones se validan y se envían en orden. Si un
 
 Hay dos clases de clave, con garantías distintas: la **propia**, que crea `s3db`, y la **ajena**, que trae un cliente
 de la aplicación (una cabecera HTTP, por ejemplo). Son espacios separados: una ajena nunca coincide con una propia
-aunque tengan los mismos 16 bytes. Las dos se recuerdan en `keys` durante el mismo número de posiciones.
+aunque tengan los mismos 16 bytes. Las dos se recuerdan en `keys` durante el mismo número de transacciones.
 
 La clave propia lleva **el LSN en que se creó**, `c`, además de sus 16 bytes. Quien llama la guarda antes del primer
 intento y la repite entera.
@@ -785,22 +799,35 @@ Al validar, con el estado hasta `n`:
 3. Si no: se escribe, con la clave. Con una propia, es seguro que nunca se había aplicado; con una ajena, solo que no
    se ha aplicado desde `keys_since`.
 
-`keys_since` empieza en 1. Al aplicar cada posición `n`, pasa a ser el mayor entre el que había y `n − key_window + 1`,
-y se olvidan las claves de posiciones anteriores. Un intento previo solo pudo escribirse en una posición mayor que `c`,
-así que el paso 2 rechaza justo cuando pudo haberse olvidado, también si `key_window` creció entre medias. Sin él, un
-reintento que llega tarde se aplicaría por segunda vez en silencio.
+**La ventana se cuenta en transacciones.** `committed` empieza en 0 y suma las de cada registro, tengan clave o no; el
+número de una transacción es el que da `committed` al contarla a ella. Tras aplicar un registro se olvidan las claves con
+número `≤ committed − key_window`, y `keys_since`, que empieza en 1, pasa a ser la posición siguiente a la de la última
+olvidada. Dos consecuencias:
+
+- **Nunca se recuerdan más de `key_window` claves**, ni en memoria ni en un punto de control. Contando posiciones, con
+  hasta 1 000 transacciones por registro, podían ser mil veces más de las que pidió quien creó la base.
+- **Los registros sin transacciones no gastan ventana**: ni vaciar, ni crear tablas, ni un `Noop` hacen olvidar nada.
+
+La cuenta sale solo del registro, así que todos los procesos olvidan lo mismo en la misma posición, también quien parte
+de un punto de control.
+
+Un intento previo solo pudo escribirse en una posición mayor que `c`, así que el paso 2 rechaza siempre que pudo haberse
+olvidado, también si `key_window` creció entre medias. Sin él, un reintento que llega tarde se aplicaría por segunda vez
+en silencio. De la posición `keys_since − 1` puede quedar alguna clave, la de una transacción posterior del mismo
+registro: el paso 1 va antes y la encuentra.
 
 **Clave ajena.** No lleva `c`, porque el cliente la elige sin conocer el registro, así que el paso 2 no se le puede
-aplicar: una clave olvidada y una nueva se ven igual. Sea `m` la posición en que se aplicó el primer intento y `w` el
-menor `key_window` que haya regido desde `m`. Quien llama puede contar con esto:
+aplicar: una clave olvidada y una nueva se ven igual. Sea `m` la posición en que se aplicó el primer intento, `w` el
+menor `key_window` que haya regido desde `m`, y `t` cuántas transacciones hay entre los dos intentos. Quien llama puede
+contar con esto:
 
-- Un intento que vaya a una posición `p ≤ m + w` no se aplica: recibe `Ok` con la posición `m`, o `KeyReused` si pide
+- Un intento con `t < w` no se aplica: recibe `Ok` con la posición `m`, o `KeyReused` si pide
   otra cosa. Vale también para
   intentos simultáneos desde varios procesos: compiten por la posición, y el que pierde revalida (sección 5.1) y
   encuentra la clave.
 - Más allá, el intento **puede aplicarse otra vez, sin error y sin aviso**: recibe `Ok` con una posición nueva, como si
-  fuera la primera vez. Pasa con `p > m + w` si `key_window` no ha cambiado.
-- La distancia son **commits de la base, no tiempo**, y los cuentan todos los que escriben. La biblioteca no promete
+  fuera la primera vez. Pasa con `t ≥ w` si `key_window` no ha cambiado.
+- La distancia son **transacciones de la base, no tiempo ni registros**, y cuentan las de todos los que escriben. La biblioteca no promete
   ningún plazo en segundos.
 - «Muy tardío» es cualquier intento que se valide tarde, no solo una petición que el cliente repite tarde: también uno
   que esperó en la cola de un proceso parado y que, al volver, salta a un punto de control (sección 5.3).
@@ -854,7 +881,7 @@ recorte la encuentra en el punto de control.
 
 **Qué cuesta.** Ninguna petición más al almacén. Un SHA-256 de la petición, una vez por llamada. Unos 30 bytes, con el
 nombre del campo, por transacción con clave ajena en el registro, y otros tantos por clave recordada en cada punto de
-control: con `key_window` de 10 000 y una clave por commit, unos 300 KB (cálculo, no medida). No se comprimen.
+control: con `key_window` de 10 000, unos 300 KB como mucho (cálculo, no medida). No se comprimen.
 
 **Qué deja ver.**
 
@@ -1036,7 +1063,7 @@ plazo: no confirma nada, y se puede soltar a medias. Ningún error suyo dice si 
 Uno que llega tarde, cuando ya se borró, no hace daño: quien lo cargue encuentra detrás un resto y busca otro.
 
 **Si el de `n` está dañado, se sustituye**, con `If-Match` del etag leído. En una base parada no hay otra posición donde
-guardar uno, y mientras tanto solo quedaría el penúltimo. Dañado es solo que su digest no coincida (sección 4.5): eso lo
+guardar uno, y mientras tanto solo quedaría el penúltimo. Dañado es solo que su digest no coincida (sección 4.6): eso lo
 prueba sin abrirlo, y nadie pierde nada, porque nadie puede leerlo. Todo lo demás se deja como está:
 
 - Uno entero que no abre: puede estar sellado con otra clave. `Corrupt`.
@@ -1046,6 +1073,19 @@ prueba sin abrirlo, y nadie pierde nada, porque nadie puede leerlo. Todo lo dem�
 - Uno dañado, si `FORMAT` ya no es el de esta base: puede ser de la que se creó después. `Corrupt`, o `Refused` si se borró.
 
 Una sustitución que llega tarde encuentra otro etag y no escribe nada.
+
+**Con el registro recortado tiene que haber dos** desde los que se pueda abrir (sección 8.3), y de una posición solo
+puede haber uno. Si nadie escribe y el otro está dañado o se perdió, no habría forma de recuperar el segundo. Por eso, si
+el de `n` ya estaba, o se acaba de sustituir, y `log/<1>` es un resto:
+
+1. Buscar, de los listados antes de `n` y del último al primero, uno que abra y cuyo registro `flushed+1` no sea un resto.
+   Uno de un formato más nuevo vale: quien lo entienda puede abrir con él.
+2. Si hay alguno, no hay nada que hacer: mantener una base parada no escribe nada.
+3. Si no, confirmar un `Noop` en `n+1`, salvo que la posición ya esté ocupada, y guardar un punto de control otra vez, una
+   sola. El que no valía no se toca: lo borra el siguiente recorte.
+
+Si el de `n` es nuevo no se mira: la base no está parada, y el siguiente ya da el segundo. Varios procesos a la vez
+piden la misma posición, así que añaden un registro entre todos.
 
 ### 8.3 Recortar
 
@@ -1272,15 +1312,14 @@ escrito que aclarar.
   (secciones 7.1 y 8.3), o el registro esté entero. `s3db-inspect verify` cuenta uno dañado
   y, si el registro está recortado, también que solo quede uno desde el que se pueda abrir, o ninguno, aunque el otro lo
   borrara alguien: que cubra lo recortado lo dice el registro `flushed+1`, que no puede ser un resto. Con los
-  dos perdidos y el registro recortado, abrir da `Corrupt`. Uno cambiado cuenta como dañado también sin cifrado, por su
-  digest (sección 4.5), salvo que quien lo cambió lo haya calculado otra vez.
+  dos perdidos y el registro recortado, abrir da `Corrupt`.
 - **Una SST borrada desde fuera** se detecta al leer una fila que podría tener, y al recortar (sección 8.3), que se niega
   mientras falte. Si sus registros ya se recortaron, sus filas se han perdido: solo están en una copia de seguridad.
   `s3db-inspect verify` lo cuenta sin esperar a eso: busca por su nombre las SST del último punto de control que se puede
   leer y las que nombran los registros de `flushed+1` en adelante, también los objetos `data`. Las retiradas no cuentan.
-- **Un objeto cambiado** no abre, con cifrado. Sin cifrado, `previous` detecta un registro cambiado si hay otro detrás.
-  Una SST o un `data` cambiados se detectan también sin cifrado, por los `digest`, mientras el registro o el punto de
-  control que los nombra sea de fiar.
+- **Un objeto cambiado** no abre, con cifrado. Sin cifrado lo delata el digest con que acaba (secciones 4.6 y 4.7), salvo
+  que quien lo cambió lo haya calculado otra vez. Aun así, `previous` detecta un registro cambiado si hay otro detrás, y
+  los `digest`, una SST o un `data`, mientras el registro o el punto de control que los nombra sea de fiar.
 
 **La rotación de claves de hoy no sirve aquí.** `key_rotation::reencrypt` recorre el bucket entero y vuelve a sellar
 cada objeto en su sitio. Eso cambia los bytes de los registros y rompe la cadena `previous`: la base no se podría abrir.
@@ -1327,7 +1366,7 @@ anterior.
 | Leer una fila vaciada, o de un commit de más de 64 KiB | 1 `GET` del bloque por cada objeto cuyo filtro no la descarta, hasta dar con la última versión; ninguno si el bloque sigue en memoria (sección 7.4). La primera vez, además, 1 `GET` del pie de cada uno que abarca la clave |
 | Commit con condiciones sobre filas vaciadas | Lo mismo que leerlas, y cada bloque una vez para todo el lote |
 | Vaciar | 1 `GET` que contesta «no está», 1 `PUT` por SST y 1 `PUT`; solo el `GET` si no hay nada que hacer. Por cada `data`, además, 1 `GET` del pie y los de sus bloques, varios por petición |
-| Punto de control | 1 `GET` que contesta «no está» y 1 `PUT`; si ya estaba, 1 `GET` más; y si estaba dañado, en total 3 `GET` y 2 `PUT` |
+| Punto de control | 1 `GET` que contesta «no está» y 1 `PUT`; si ya estaba, 1 `GET` más; y si estaba dañado, en total 3 `GET` y 2 `PUT`. Si no era nuevo, 1 `GET` más, y con el registro recortado, 1 listado y otros 2 `GET`, y 2 más por cada uno anterior que no valga |
 | Abrir | 4 `GET`, 2 listados y un `GET` por registro desde `flushed`, y los que se piden de más como en la lectura al día. Por cada punto de control dañado, 1 `GET` y 1 listado más. Sin ningún registro, 1 listado más |
 | Recorte | 1 `GET` y 1 `PUT` por registro. Además, 1 `GET` de cada uno de los dos puntos de control, 1 del registro del más viejo, 1 listado, 1 borrado si hay anteriores, y como mucho unos 20 `GET` para encontrar dónde seguir y 32 de restos. Si hay algo que recortar, hasta 33 `GET` más para encontrar el primer registro, 1 listado de `sst/` por cada 1 000 objetos y, de cada SST con filas de esos registros, 1 `GET` del pie y 1 por cada 4 MiB: se descarga entera |
 | Borrar la base | Unos `2·log2(n)` `GET` para encontrar el final, 2 `GET` y 2 `PUT` para el cierre y `FORMAT`, y, por directorio listado, 1 `PUT` y 1 borrado de más. Con `destroy`, 1 `GET` y 1 `PUT` por registro sin recortar, y dos listados de `log/`. Con `destroy_leaving_nothing`, 1 `GET` y 1 borrado por cada 1 000 posiciones |
@@ -1360,10 +1399,10 @@ mira. Todos los borrados y recortes se envían en cuanto se permite, con retenci
 | Sustitución | 1 escritor, 1 de mantenimiento, 1 lector | 1 muerte, 2 vaciados, 2 puntos de control | 101 830 |
 | Limpieza | 2 escritores, 1 de mantenimiento | 1 muerte, vaciado, recorte, 1 limpieza de abandonados | 45 065 |
 | Dos compactadores | 1 escritor, 2 de mantenimiento | 2 vaciados, 1 punto de control, 1 limpieza | 80 243 |
-| Claves olvidadas | 2 escritores, 1 de mantenimiento | 1 muerte, 1 plazo agotado, `key_window` de 1 | 64 832 |
+| Claves olvidadas | 2 escritores, 1 de mantenimiento | 1 muerte, 1 plazo agotado, `key_window` de 1 | 130 755 |
 | Claves ajenas | 3 escritores: la misma petición en 2, y otra con la misma clave | 1 muerte, 1 plazo agotado, `key_window` de 1 | 4 210 |
 | Claves ajenas en lotes | 3 escritores, uno con la petición repetida en su cola | 1 muerte, 1 plazo agotado | 2 822 |
-| Claves ajenas y recorte | Los de «Claves ajenas», 1 de mantenimiento | 1 muerte, vaciado, punto de control y recorte, `key_window` de 2 | 91 174 |
+| Claves ajenas y recorte | Los de «Claves ajenas», 1 de mantenimiento | 1 muerte, vaciado, punto de control y recorte, `key_window` de 1 | 118 450 |
 | Todo a la vez | 2 escritores, 1 de mantenimiento, 1 lector | 1 de cada cosa | 1 863 481 |
 
 Todo el conjunto, con las variantes rotas, tarda unos 25 s limitado a 4 núcleos, sin optimizar. CI lo ejecuta dos
@@ -1379,7 +1418,7 @@ ventana…): si dejaran de alcanzarse, la prueba falla.
 | Garantía | Invariante |
 |---|---|
 | G1 | Quien abre la base ahora encuentra todo lo confirmado, en la posición que se dijo; con una clave ajena, esa misma petición, la llevara quien la llevara |
-| G2 | Lo que se dio por fallido no está ni llega a estar; lo desconocido, solo en su posición; nada, dos veces, salvo una clave ajena a más de `key_window` posiciones; `KeyReused`, solo si en esa posición hay otra petición con la misma clave |
+| G2 | Lo que se dio por fallido no está ni llega a estar; lo desconocido, solo en su posición; nada, dos veces, salvo una clave ajena con `key_window` transacciones o más entre medias; `KeyReused`, solo si en esa posición hay otra petición con la misma clave |
 | G3 | Lo que se lee al abrir es la lista de registros, en orden de posición |
 | G4 | Cada proceso lee un prefijo entero o un error que se resuelve avanzando; nadie retrocede; quien está al final lo ve todo |
 | G5 | Lo escrito de cada sesión es un principio de ella, en orden; una petición ajena puede haberla escrito otro antes |
@@ -1506,7 +1545,7 @@ S1 y S2 del [plan](s3db-f2-plan.md).
 
 ### Pregunta abierta
 
-**`key_window` y retención (D11).** ¿Qué valores iniciales? Cuanto mayor `key_window`, más tarde se puede repetir una
+**`key_window` y retención (D11).** ¿Qué valores iniciales? El primero cuenta transacciones; el segundo, posiciones. Cuanto mayor `key_window`, más tarde se puede repetir una
 transacción y más grande es el punto de control. Es también toda la protección de una clave de idempotencia ajena. Se
 pueden cambiar después. No bloquea F2 (P11); hace falta antes de publicar.
 

@@ -7,14 +7,13 @@
 
 use super::Version;
 use super::ahead::MAX_READS;
-use super::bin::{Digest, Id};
-use super::format::decode;
-use super::forms::sealed_in_checkpoint;
+use super::bin::{Digest, Id, digested};
+use super::format::{decode, unseal};
+use super::forms::before_digest;
 use super::log::Log;
 use super::patience::{MAX_TURNS, answered, gave_up, insist, is_definitive, pause};
 use super::record::{IdempotencyKey, Opened, Sst, SstName, VERSION, is_remnant};
-use super::sst::open_as;
-use super::state::State;
+use super::state::{Keyed, State};
 use super::thread::computed;
 use crate::backend::Cas;
 use crate::cipher::{Cipher, CompressionStrategy};
@@ -49,6 +48,8 @@ pub(super) struct Checkpoint {
     pub(super) sst: Vec<Sst>,
     pub(super) retired: Vec<Retired>,
     pub(super) options: Kept,
+    /// How many transactions the records up to `applied` have.
+    pub(super) committed: u64,
     pub(super) keys_since: u64,
     pub(super) keys: Vec<Remembered>,
 }
@@ -78,6 +79,8 @@ pub(super) struct Kept {
 #[serde(deny_unknown_fields)]
 pub(super) struct Remembered {
     pub(super) at: (u64, u32),
+    /// How many transactions there were up to this one.
+    pub(super) number: u64,
     pub(super) key: IdempotencyKey,
 }
 
@@ -149,11 +152,25 @@ impl Checkpoint {
 
     fn has_its_keys(&self) -> bool {
         let mut names = HashSet::new();
-        (1..=self.applied).contains(&self.keys_since)
-            && self.keys_since.saturating_add(self.options.key_window) > self.applied
-            && self.keys.is_sorted_by(|a, b| a.at < b.at)
+        let forgotten = self.committed.saturating_sub(self.options.key_window);
+        // The number of the first transaction of its record, if there can be so many before it in the record.
+        let first = |key: &Remembered| key.number.checked_sub(u64::from(key.at.1)).filter(|first| *first > 0);
+        (1..=self.applied + 1).contains(&self.keys_since)
+            && self.keys.is_sorted_by(|a, b| {
+                a.at < b.at
+                    && match a.at.0 == b.at.0 {
+                        true => first(a) == first(b),
+                        false => first(b) > Some(a.number),
+                    }
+            })
             && self.keys.iter().all(|remembered| {
-                (self.keys_since..=self.applied).contains(&remembered.at.0) && names.insert(remembered.key.name())
+                let (lsn, number) = (remembered.at.0, remembered.number);
+                first(remembered).is_some()
+                    && number > forgotten
+                    && number <= self.committed
+                    // Others of the same record as the last one forgotten may be left.
+                    && (self.keys_since.max(2) - 1..=self.applied).contains(&lsn)
+                    && names.insert(remembered.key.name())
             })
     }
 
@@ -166,21 +183,10 @@ impl Checkpoint {
     fn seal(&self, key: &str, cipher: &Cipher) -> Result<(Vec<u8>, Vec<u8>)> {
         self.check(key)?;
         let plain = rmp_serde::to_vec_named(self).with_context(|| format!("encoding {key}"))?;
-        let mut object = cipher
-            .seal(key, &plain, COMPRESSION)
-            .with_context(|| format!("sealing {key}"))?;
-        let digest = Digest::of(&object);
-        object.extend(digest.bytes());
+        let sealed = cipher.seal(key, &plain, COMPRESSION);
+        let object = sealed.map(digested).with_context(|| format!("sealing {key}"))?;
         Ok((plain, object))
     }
-}
-
-/// What is inside the seal of the checkpoint `stored` at `key`.
-pub(super) fn unseal(cipher: &Cipher, key: &str, stored: &[u8]) -> Result<Vec<u8>> {
-    let Some(sealed) = sealed_in_checkpoint(stored) else {
-        fail!(Corrupt, "{key} isn't what was stored there: it is damaged");
-    };
-    open_as(cipher, key, key, sealed)
 }
 
 /// Before the strict decoding, which would take a field of a newer version for damage.
@@ -229,14 +235,20 @@ enum There {
     Damaged(String),
 }
 
+/// The position that a checkpoint was asked for, once it is stored. 0 if there are no records.
+pub(super) enum Placed {
+    /// Nothing was there before.
+    New(u64),
+    Known(u64),
+}
+
 impl Log {
-    /// Follows the log and stores its state. The position that it is of, or 0 if there are no
-    /// records.
-    pub(super) async fn checkpoint(&self) -> Result<u64> {
+    /// Follows the log and stores its state.
+    pub(super) async fn checkpoint(&self) -> Result<Placed> {
         // A handle that only does this would never see anything new.
         self.follow().await?;
         let Some(checkpoint) = self.state.checkpoint(self.database) else {
-            return Ok(0);
+            return Ok(Placed::Known(0));
         };
         let (lsn, flushed) = (checkpoint.applied, checkpoint.flushed);
         let key = self.root.checkpoint(lsn);
@@ -255,7 +267,10 @@ impl Log {
             let error = match answered(put, sealed.len()).await {
                 Ok(Cas::Ok) => {
                     self.past.has_checkpoint(lsn, flushed, &plain);
-                    return Ok(lsn);
+                    return Ok(match damaged {
+                        None => Placed::New(lsn),
+                        Some(_) => Placed::Known(lsn),
+                    });
                 }
                 Ok(Cas::Conflict) => anyhow::anyhow!("the store says that {key} changed, and it is the same"),
                 Err(error) if is_definitive(&error) => return Err(error),
@@ -265,7 +280,7 @@ impl Log {
                 There::Nothing => damaged = None,
                 There::Same => {
                     self.past.has_checkpoint(lsn, flushed, &plain);
-                    return Ok(lsn);
+                    return Ok(Placed::Known(lsn));
                 }
                 There::Damaged(etag) => {
                     if damaged.is_none() {
@@ -292,7 +307,7 @@ impl Log {
         let Some(etag) = etag else {
             return Ok(There::Nothing);
         };
-        if sealed_in_checkpoint(&stored).is_none() {
+        if before_digest(&stored).is_none() {
             return Ok(There::Damaged(etag));
         }
         let stored = unseal(&self.cipher, key, &stored)?;
@@ -451,8 +466,17 @@ impl Log {
     }
 }
 
-impl From<(Version, IdempotencyKey)> for Remembered {
-    fn from((Version { lsn, index }, key): (Version, IdempotencyKey)) -> Self {
-        Remembered { at: (lsn, index), key }
+impl From<Keyed> for Remembered {
+    fn from(Keyed { version, number, key }: Keyed) -> Self {
+        let at = (version.lsn, version.index);
+        Remembered { at, number, key }
+    }
+}
+
+impl From<Remembered> for Keyed {
+    fn from(Remembered { at, number, key }: Remembered) -> Self {
+        let (lsn, index) = at;
+        let version = Version { lsn, index };
+        Keyed { version, number, key }
     }
 }

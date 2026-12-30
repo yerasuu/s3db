@@ -54,9 +54,12 @@ data, or lets a late write take a position that was taken. To delete a whole dat
 |---|---|
 | `<root>/FORMAT` | what the database was created with. Rewritten only once, to say that the database was destroyed |
 | `<root>/log/<16 digits>/<4 digits>` | a commit by its position in the log, or what `trim` left of it. In a database that was destroyed, the last ones only keep their position taken |
-| `<root>/ckpt/<20 digits>` | checkpoint of the database after that position. `trim` keeps the last two, and opening needs one of them. It ends with the SHA-256 of the rest |
+| `<root>/ckpt/<20 digits>` | checkpoint of the database after that position. `trim` keeps the last two, and opening needs one of them |
 | `<root>/sst/<20 digits>-<32 hex>.sst` | rows that were flushed, or those of a batch over 64 KiB |
 | `<root>/blob/` | reserved |
+
+Each of these ends with a SHA-256 in the clear: of all the rest, or in one under `sst/` of its footer, which has those of
+its blocks. So one that was damaged is found out also without encryption, by the engine and by `s3db-inspect verify`.
 
 **An expiry rule loses rows for good here.** Objects under `sst/` are never rewritten and stay in use for as long as the
 database exists, so the oldest ones expire first, and by then `trim` has dropped the commits that had the same rows.

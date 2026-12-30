@@ -455,8 +455,8 @@ async fn get(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[Str
     }
 
     let cipher = cipher_for(backend, encryption).await?;
-    let opened = match forms::is_checkpoint(key) {
-        true => verify_state::open_checkpoint(&cipher, key, &sealed),
+    let opened = match verify_log::is_value(key) {
+        true => open_value(&cipher, key, &sealed),
         false => cipher.open(key, &sealed),
     };
     let plain = opened.with_context(|| {
@@ -690,15 +690,15 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
                 _ if is_database_sst => verify_sst::database(&cipher, key, &sealed),
                 // What a trimmed record leaves: a header in the clear, and the rest sealed
                 // under a name of its own (section 4.3 of `docs/s3db-commit-log.md`).
-                Some(rest) if forms::root_of_data(key).is_some() => cipher
-                    .open(&format!("{key}#remnant"), rest)
+                Some(_) if forms::root_of_data(key).is_some() => verify_state::unaltered(&sealed)
+                    .and_then(|object| object.strip_prefix(forms::REMNANT).context("too short"))
+                    .and_then(|object| cipher.open(&format!("{key}#remnant"), object))
                     .and_then(|plain| verify_log::whole(&plain))
                     .map(|()| Checked::Whole),
-                _ if forms::is_checkpoint(key) => verify_state::open_checkpoint(&cipher, key, &sealed)
+                _ if verify_log::is_value(key) => open_value(&cipher, key, &sealed)
                     .and_then(|plain| verify_log::whole(&plain))
                     .map(|()| Checked::Whole),
                 _ => match cipher.open(key, &sealed) {
-                    Ok(plain) if verify_log::is_value(key) => verify_log::whole(&plain).map(|()| Checked::Whole),
                     Ok(_) => Ok(Checked::Whole),
                     // An SSTable seals its parts one by one, never the object as a whole.
                     Err(_) if key.ends_with(".sst") => verify_sst::table(&cipher, key, &sealed),
@@ -744,6 +744,19 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// What is inside the seal of the object `stored` at `key`, which is a `FORMAT`, a record or a checkpoint by its key.
+/// An entry of the application can have the key of a `FORMAT` too, and it has no digest.
+fn open_value(cipher: &s3db::Cipher, key: &str, stored: &[u8]) -> Result<Vec<u8>> {
+    if forms::root_of_data(key).is_some() || forms::before_digest(stored).is_some() {
+        return verify_state::open_whole(cipher, key, stored);
+    }
+    let plain = cipher.open(key, stored)?;
+    if forms::may_be_format(&plain) {
+        bail!("not what was stored: it is damaged");
+    }
+    Ok(plain)
 }
 
 /// What a `files` directory lists that was never written as a key.
@@ -829,10 +842,7 @@ async fn refuse_database(backend: &Arc<dyn Backend>, encryption: Encryption, key
             "refusing to delete {key}: it may be the FORMAT of an s3db::db database at {root:?}, and has to be opened"
         )
     })?;
-    if cipher
-        .open(key, &sealed)
-        .map_or(true, |plain| forms::may_be_format(&plain))
-    {
+    if forms::may_be_stored_format(&sealed, |object| cipher.open(key, object)) {
         bail!(
             "refusing to delete {key}: it is the FORMAT of an s3db::db database at {root:?}, or can't be told from one"
         );
@@ -997,6 +1007,11 @@ async fn rebind(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
 
     let (sealed, etag) = backend.get(key).await?;
     let etag = etag.with_context(|| format!("{key} doesn't exist"))?;
+    if let Some(root) = [key, from].into_iter().find_map(forms::root_of_format)
+        && forms::before_digest(&sealed).is_some()
+    {
+        return Err(not_rebound(key, root));
+    }
     let cipher = cipher_with(backend, encryption, algorithm_of(&sealed)).await?;
     if cipher.open(key, &sealed).is_ok() {
         println!("{key}: already sealed under its own key, nothing to do");

@@ -64,21 +64,20 @@ fn landed(state: &State) -> impl Iterator<Item = (Lsn, &Txn)> {
     records.flat_map(|(lsn, record)| record.txns().iter().map(move |txn| (lsn, txn)))
 }
 
-/// Of two transactions, whether the later one may be there as well. A client's key promises nothing
-/// further on than the window, and up to there it stands for one request, whatever the other says.
-fn may_both_land(scenario: &Scenario, (first_at, first): (Lsn, &Txn), (at, txn): (Lsn, &Txn)) -> bool {
+/// Of two transactions, whether the later one, with so many others `between`, may be there as well. A client's key
+/// promises nothing further on than the window, and up to there it stands for one request, whatever the other says.
+fn may_both_land(scenario: &Scenario, first: &Txn, between: usize, txn: &Txn) -> bool {
     let key = |txn: &Txn| txn.client().map(|request| request.key);
     if key(txn).is_some() && key(txn) == key(first) {
-        return scenario.key_window.is_some_and(|window| at > first_at + window);
+        return scenario.key_window.is_some_and(|window| between >= usize::from(window));
     }
     txn.id != first.id
 }
 
 fn is_truthful(scenario: &Scenario, state: &State) -> bool {
-    let is_once = (1..).zip(landed(state)).all(|(next, first)| {
-        landed(state)
-            .skip(next)
-            .all(|later| may_both_land(scenario, first, later))
+    let is_once = (1..).zip(landed(state)).all(|(next, (_, first))| {
+        let mut later = landed(state).skip(next).enumerate();
+        later.all(|(between, (_, txn))| may_both_land(scenario, first, between, txn))
     });
     let mut answers = state.writers.iter().flat_map(|writer| &writer.answers);
     is_once

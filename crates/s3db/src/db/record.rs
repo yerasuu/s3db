@@ -1,11 +1,11 @@
 //! A record of the log, sections 4.2, 4.4 and 4.6 of `docs/s3db-commit-log.md`.
 
 use super::bin::{Bin, Digest, Id};
-use super::format::decode;
+use super::format::{decode, seal, unseal};
 use super::forms::REMNANT;
-use crate::cipher::{Cipher, CompressionStrategy};
+use crate::cipher::Cipher;
 use crate::error::{ErrorKind, check};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -226,13 +226,6 @@ impl Fence {
     }
 }
 
-fn seal(record: &impl Serialize, key: &str, cipher: &Cipher) -> Result<Vec<u8>> {
-    let plain = rmp_serde::to_vec_named(record).with_context(|| format!("encoding {key}"))?;
-    cipher
-        .seal(key, &plain, CompressionStrategy::None)
-        .with_context(|| format!("sealing {key}"))
-}
-
 /// The answer to whoever still uses a database that is destroyed. `key` is what says so.
 pub(super) fn destroyed(key: &str) -> anyhow::Error {
     ErrorKind::Refused.tag(anyhow::anyhow!(
@@ -248,11 +241,8 @@ pub(super) struct Opened<'a> {
 }
 
 impl<'a> Opened<'a> {
-    pub(super) fn new(key: &'a str, sealed: &[u8], cipher: &Cipher) -> Result<Self> {
-        let plain = cipher
-            .open(key, sealed)
-            .with_context(|| format!("couldn't open {key}: it is damaged, or sealed under another key"))
-            .map_err(|e| ErrorKind::Corrupt.tag(e))?;
+    pub(super) fn new(key: &'a str, stored: &[u8], cipher: &Cipher) -> Result<Self> {
+        let plain = unseal(cipher, key, stored)?;
         let header = decode(key, &plain)?;
         Ok(Opened { key, plain, header })
     }

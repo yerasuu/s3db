@@ -5,7 +5,7 @@ use crate::commit_faults::through_store;
 use crate::log::{Edit, Sst, append, create_table, key, records, txn};
 use crate::open::{open, open_with};
 use crate::outcomes::assert_not_stored;
-use crate::sst::{blocks, key as sst_key, named};
+use crate::sst::{TAIL, blocks, key as sst_key, named};
 use crate::store::{Fault, Op, Store, redb};
 use futures::future::join_all;
 use s3db::cipher::SALT_LEN;
@@ -464,8 +464,8 @@ async fn a_damaged_sst_is_never_taken_for_missing_rows() {
             let (other, _) = backend.get(&first).await.unwrap();
             let (mut object, _) = backend.get(&last).await.unwrap();
             let len = object.len();
-            let footer = u64::from_le_bytes(object[len - 8..].try_into().unwrap());
-            damage(&mut object, len - 8 - usize::try_from(footer).unwrap(), other);
+            let footer = u64::from_le_bytes(object[len - TAIL..][..8].try_into().unwrap());
+            damage(&mut object, len - TAIL - usize::try_from(footer).unwrap(), other);
             overwrite(backend.as_ref(), &last, object).await;
             let what = format!("{what}, {:?}", cipher.mode());
             // The older one has them too, but it can't be known that they are the last ones.
