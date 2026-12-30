@@ -292,7 +292,8 @@ impl Table {
     /// stored, and can be another one the next time.
     ///
     /// Fails if another handle, in this process or another, has the same
-    /// [`TableConfig::wal_path`] open; dropping that one is what frees it. Also
+    /// [`TableConfig::wal_path`] open; dropping that one is what frees it, once a write to
+    /// it that was cancelled, if any, has got to its end. Also
     /// fails, before touching the log, if [`TableConfig::root`] is invalid or
     /// the lease was acquired for another root.
     ///

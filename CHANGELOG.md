@@ -309,6 +309,15 @@
   hidden entries could have if an older copy of the secret was put back. The directories are named accordingly:
   `.h1-7340212/` instead of `.h1-2/`.
 
+### LSM tables
+
+- **The log of a table stays locked until the last write to it has ended**, also if that one was cancelled. If a `put`,
+  `delete` or `flush` was dropped before the disk was done with it, as by a timeout, and then the `Table` was too, the lock
+  was given up with the write still to come. Another handle could open the log in between, and the late write went into
+  what it was appending to: a damaged log, or one with an acknowledged row missing. `Table::open` now fails with
+  `ErrorKind::Conflict` for that moment, as it does while the other handle is open. Try again if you open a table
+  right after giving up on a write to it.
+
 ### Local drivers
 
 - **The `files` engine no longer gives out a write or delete that a power loss could still undo.** If a process died, or

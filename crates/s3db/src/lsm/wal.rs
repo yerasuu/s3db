@@ -198,7 +198,8 @@ pub(super) async fn require_sync(path: &Path) -> Result<()> {
 }
 
 /// The right to use the WAL at one path, given up when dropped (or by the
-/// kernel, if the process dies).
+/// kernel, if the process dies). What writes to the log has a share of it, see
+/// [`LogFile`].
 ///
 /// An advisory lock on a `<path>.lock` sibling, because the log itself won't
 /// do: [`Wal::rotate`] and [`heal_rotating_wal`] put other files in its place.
@@ -226,8 +227,8 @@ impl WalLock {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => crate::error::fail!(
                 Conflict,
-                "WAL {} is already open, in this process or another -- a table's log takes one handle at a time; \
-                 open the table read-only to read it",
+                "WAL {} is already open, in this process or another, or a write that was cancelled is still on its \
+                 way to it -- a table's log takes one handle at a time; open the table read-only to read it",
                 path.display()
             ),
             // A filesystem without locks is no reason to stop working on it:
@@ -547,16 +548,26 @@ const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
 /// The file of a log, for one job at a time. An append goes on after its future is dropped,
 /// and has the file until it ends: whatever comes next, such as cutting off what it left,
 /// waits for that.
-struct LogFile(Arc<Mutex<File>>);
+struct LogFile(Arc<Mutex<LockedFile>>);
+
+/// The two together, so that whoever has the file keeps other handles off the log too: were
+/// the lock only the [`Wal`]'s, dropping that would let another one read the log, and
+/// append to it, with a write still to land.
+struct LockedFile {
+    // Declared first, so that it is closed before the lock goes.
+    file: File,
+    _lock: Arc<WalLock>,
+}
 
 impl LogFile {
-    fn new(file: File) -> Self {
-        LogFile(Arc::new(Mutex::new(file)))
+    fn new(file: File, lock: &Arc<WalLock>) -> Self {
+        let _lock = Arc::clone(lock);
+        LogFile(Arc::new(Mutex::new(LockedFile { file, _lock })))
     }
 
     async fn with<T: Send + 'static>(&self, work: impl FnOnce(&mut File) -> T + Send + 'static) -> Result<T> {
-        let mut file = Arc::clone(&self.0).lock_owned().await;
-        blocking::run(move || work(&mut file))
+        let mut locked = Arc::clone(&self.0).lock_owned().await;
+        blocking::run(move || work(&mut locked.file))
             .await
             .context("the last operation on a log panicked")
     }
@@ -584,7 +595,7 @@ pub struct Wal {
     /// Set from before `path` is renamed or created until its directory is
     /// synced, so that it stays set if that fails or is cancelled.
     dir_unsynced: bool,
-    _lock: WalLock,
+    lock: Arc<WalLock>,
 }
 
 /// What a log says of itself in its first frame, see this module's doc comment.
@@ -667,9 +678,16 @@ impl Wal {
         // size still describe this table's write activity, and there is no
         // reason for any other account on the machine to read it.
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = blocking::on_path(&path, move |path| options.open(path))
-            .await
-            .with_context(|| format!("opening WAL {}", path.display()))?;
+        let lock = Arc::new(lock);
+        let held = Arc::clone(&lock);
+        let file = blocking::on_path(&path, move |path| {
+            let opened = options.open(path);
+            // It may have created the file, which is a change to the log as any other.
+            drop(held);
+            opened
+        })
+        .await
+        .with_context(|| format!("opening WAL {}", path.display()))?;
         let bytes = blocking::read(&path)
             .await
             .with_context(|| format!("reading WAL {}", path.display()))?;
@@ -704,7 +722,7 @@ impl Wal {
         let head = open_head(&path)?;
         let mut wal = Wal {
             path,
-            file: LogFile::new(file),
+            file: LogFile::new(file, &lock),
             head,
             header,
             cipher,
@@ -712,7 +730,7 @@ impl Wal {
             intact_len: intact_len as u64,
             append_unfinished: intact_len < bytes.len(),
             dir_unsynced: true,
-            _lock: lock,
+            lock,
         };
         if intact_len < bytes.len() {
             tracing::warn!(
@@ -891,7 +909,7 @@ impl Wal {
         // Folding takes the count from the file.
         self.write_header()?;
         if let Some(folded) = fold_rotating_wal(&self.path, &self.cipher, &self.aad).await? {
-            self.file = LogFile::new(folded.file);
+            self.file = LogFile::new(folded.file, &self.lock);
             self.head = folded.head;
             self.intact_len = folded.len;
             self.header = folded.header;
@@ -910,7 +928,7 @@ impl Wal {
             .open(&self.path)
             .with_context(|| format!("reopening WAL {}", self.path.display()))?;
         self.head = open_head(&self.path)?;
-        self.file = LogFile::new(file);
+        self.file = LogFile::new(file, &self.lock);
         self.intact_len = 0;
         self.header = Some(Header::default());
         self.ensure_dir_synced().await?;
