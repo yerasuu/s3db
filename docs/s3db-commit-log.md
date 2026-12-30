@@ -685,7 +685,8 @@ Si la primera de la cola no cabe:
   aclara un `Unknown`. Vaciar es lo que ella espera, y los otros no añaden filas. Solo entonces: el resto del tiempo
   guardan su turno.
 - **El confirmador sigue la cola del registro**, al momento y luego con las esperas de la sección 5.7, mientras alguien
-  espere. Pudo vaciar otro proceso, y un manejador que solo confirma no se enteraría nunca. Un error definitivo al
+  espere. Pudo vaciar otro proceso, y un manejador que solo confirma no se enteraría nunca. Los cambios que la adelantan
+  no lo interrumpen, y va a la vez que ellos: si empezara de nuevo con cada uno, podría no acabar. Un error definitivo al
   leerla es para todas las que esperan. Si el vaciado es del propio manejador, o se suelta una instantánea, sigue sin
   esperar a eso.
 

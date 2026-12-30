@@ -28,6 +28,7 @@ use crate::backend::{Cas, is_permanent, is_unsent, never_deleted};
 use crate::error::{ErrorKind, check, fail};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -226,6 +227,7 @@ impl Committer {
             unresolved: Vec::new().into_iter(),
             looked: 0,
             full: 0,
+            look: None,
             done: Vec::new(),
             is_over: false,
         };
@@ -495,11 +497,35 @@ struct Turn {
     looked: u64,
     /// How many times it looked in vain for the flush of another process since it last had room.
     full: u32,
+    /// The next one, while there is no room.
+    look: Option<Look>,
     /// Large transactions whose callers have their answer. Freeing the rows of each takes up to a millisecond,
     /// and there may be many of them, so others are let at the thread in between. Not in a task or a thread
     /// apart: it would fight for the allocator with this one, and commits would take longer.
     done: Vec<Resolved>,
     is_over: bool,
+}
+
+/// Following the log for a flush that makes room.
+type Look = Pin<Box<dyn Future<Output = Looked> + Send>>;
+
+struct Looked {
+    /// The state has every commit that was confirmed before the ticket of this number was asked for.
+    end: u64,
+    followed: Result<()>,
+}
+
+/// Looks at once the first time, and waits longer each time that it was in vain `before`.
+fn look_again(committer: &Committer, before: u32) -> Look {
+    let (log, queue) = (Arc::clone(&committer.log), Arc::clone(&committer.queue));
+    Box::pin(async move {
+        if before > 0 {
+            pause(before - 1).await;
+        }
+        let end = queue.end();
+        let followed = log.follow().await;
+        Looked { end, followed }
+    })
 }
 
 fn conflict() -> anyhow::Error {
@@ -530,15 +556,14 @@ impl Turn {
         loop {
             let applied = self.committer.log.state.applied();
             match self.committer.queue.next(&mut self.in_doubt, applied) {
-                Step::Decide => self.decide(true).await,
+                step @ (Step::Decide | Step::Change(_)) => self.beside_look(step).await,
                 Step::Commits => {
-                    self.full = 0;
+                    (self.full, self.look) = (0, None);
                     self.commit().await;
                 }
                 Step::Full => self.wait_for_room().await,
-                Step::Change(ticket) => self.change(ticket).await,
                 Step::Over => {
-                    self.is_over = true;
+                    (self.is_over, self.look) = (true, None);
                     // Only now that the next commit starts another task: nobody may drive the runtime of this
                     // one any more, as all have their answer.
                     while let Some(resolved) = self.done.pop() {
@@ -548,7 +573,7 @@ impl Turn {
                     return;
                 }
                 Step::Leave => {
-                    self.is_over = true;
+                    (self.is_over, self.look) = (true, None);
                     if !self.done.is_empty() {
                         // Here it might stay in memory for as long as nobody drives the runtime.
                         drop_apart(std::mem::take(&mut self.done));
@@ -748,44 +773,73 @@ impl Turn {
     /// Nobody else may be following the log for this handle, and it learns of the flush of another process only
     /// there. So it is followed now and then: otherwise a handle that only commits would never commit again.
     async fn wait_for_room(&mut self) {
-        let Committer {
-            log, queue, trimmed, ..
-        } = self.committer.as_ref();
+        let committer = Arc::clone(&self.committer);
+        let Committer { log, queue, .. } = committer.as_ref();
         log.state.sweep_rest();
-        let (end, before) = (queue.end(), self.full);
-        self.full = self.full.saturating_add(1);
-        // The first time at once, and only then waiting longer each time.
-        let look = async {
-            if before > 0 {
-                pause(before - 1).await;
-            }
-            log.follow().await
-        };
-        tokio::pin!(look);
+        let before = self.full;
+        let mut look = self.look.take().unwrap_or_else(|| look_again(&committer, before));
         loop {
             tokio::select! {
                 biased;
-                followed = &mut look => {
-                    match followed {
-                        Ok(()) => {
-                            self.looked = end;
-                            trimmed.store(0, Ordering::Relaxed);
-                        }
-                        // Nor could any of them be sent.
-                        Err(error) if is_definitive(&error) => queue.fail_all(&error),
-                        // As long as they wait there may be an answer yet.
-                        Err(error) => tracing::debug!(target: "s3db::db", %error, "looking for a flush"),
-                    }
-                    return;
-                }
+                looked = &mut look => return self.has_looked(looked),
                 () = log.state.freed() => {}
                 () = queue.changed() => {}
             }
             log.state.sweep_rest();
-            // Without starting to look again for each one who comes.
             if !queue.is_stuck() {
+                self.look = Some(look);
                 return;
             }
+        }
+    }
+
+    fn has_looked(&mut self, Looked { end, followed }: Looked) {
+        self.full = self.full.saturating_add(1);
+        match followed {
+            Ok(()) => {
+                self.looked = end;
+                self.committer.trimmed.store(0, Ordering::Relaxed);
+            }
+            // Nor could any of them be sent.
+            Err(error) if is_definitive(&error) => self.committer.queue.fail_all(&error),
+            // As long as they wait there may be an answer yet.
+            Err(error) => tracing::debug!(target: "s3db::db", %error, "looking for a flush"),
+        }
+    }
+
+    /// Does `step`, a change or a record in doubt, and goes on meanwhile with the look for a flush, if there is one.
+    ///
+    /// Without that a change after another would keep the look from ever ending. Nor can it be left halfway
+    /// until the change ends: it may have what the change needs of the store, as one of a few permits.
+    async fn beside_look(&mut self, step: Step) {
+        let mut look = self.look.take();
+        let mut looked = None;
+        {
+            let step = async {
+                match step {
+                    Step::Change(ticket) => self.change(ticket).await,
+                    _ => self.decide(true).await,
+                }
+            };
+            tokio::pin!(step);
+            loop {
+                let Some(going_on) = &mut look else {
+                    step.await;
+                    break;
+                };
+                tokio::select! {
+                    biased;
+                    () = &mut step => break,
+                    ended = going_on => {
+                        looked = Some(ended);
+                        look = None;
+                    }
+                }
+            }
+        }
+        self.look = look;
+        if let Some(looked) = looked {
+            self.has_looked(looked);
         }
     }
 

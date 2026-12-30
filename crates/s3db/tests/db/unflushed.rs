@@ -441,3 +441,29 @@ async fn an_older_snapshot_does_not_keep_the_rows_of_one_that_is_dropped() {
         assert_eq!(read(&oldest, "t", "a0").await, None);
     }
 }
+
+/// Those overtake the commit that waits, but not what it waits for.
+#[tokio::test(start_paused = true)]
+async fn changes_do_not_keep_it_from_learning_of_a_flush() {
+    let (_dir, backend, _) = with_least().await;
+    let store = Store::over(&backend);
+    let database = open_with(store.clone(), least()).await.unwrap();
+    fill_up(&database, "a", VALUE).await;
+    let next = key(database.snapshot().lsn() + 1);
+    assert!(open(backend).await.unwrap().flush(WAIT).await.unwrap());
+    // It takes longer to be told than there is between one change and the next.
+    for _ in 0..2000 {
+        let late = Fault::ReplyAfter(Box::pin(sleep(Duration::from_millis(100))));
+        store.next(Op::Get, &next, late);
+    }
+    let changes = async {
+        loop {
+            database.create_table("t", WAIT).await.unwrap();
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        ended = database.commit(no_fit(), SHORT) => drop(ended.unwrap()),
+        () = changes => {}
+    }
+}
