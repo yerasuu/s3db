@@ -105,6 +105,11 @@ on ends, other changes of its keys through the same backend wait for it. Whoever
 `ErrorKind::Conflict` after some 5 seconds if nobody goes on with the call: its future isn't polled any more, or its
 runtime isn't driven, as one of a single thread once its `block_on` returns.
 
+Shutting a runtime down cuts off the writes on their way in it, and the store may still apply them. For 16 minutes after
+that `forget_key` fails with `ErrorKind::Conflict` through that backend, as one of them may be sealed under the key. A new
+process doesn't know of them, so wait for the writes to end before shutting down, or for those 16 minutes before you
+forget a key.
+
 For a write that is better late than refused there is a separate call, `enqueue`, with a weaker promise:
 
 ```rust

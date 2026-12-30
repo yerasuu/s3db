@@ -230,6 +230,10 @@
   over for both, under the same rule. Without a cipher or `sealed_formats` entries aren't read, and it is still counted.
 - **`compat::check` no longer counts the epoch record of a sharded index as evidence of `IndexEntries`.** A hashed index
   keeps `.shard-epoch.json` in its own directory, and it isn't an entry.
+- **`forget_key` no longer misses a write that the store applies after its runtime was shut down** (CWE-367). The request
+  was sent, and with its runtime gone nobody waited for its answer, so the key could be dropped right before a value sealed
+  under it landed: that value would never open again. Now `forget_key`, `reencrypt`, `scan_key_usage` and what else looks
+  at the queue of a spool fail with `ErrorKind::Conflict` for 16 minutes after that, through the same backend.
 
 ### New engine, under construction
 

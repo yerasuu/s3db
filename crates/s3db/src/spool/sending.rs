@@ -5,6 +5,9 @@
 //! and whatever has to be held until then is: the mark that [`WriteSpool::writes_ended`] waits for, and the claims
 //! of the queued writes that it sends or makes too old.
 //!
+//! It can't go on once its runtime is shut down, and the store may apply it all the same. That is noted, for
+//! [`WriteSpool::ensure_none_cut_off`]; what was held is let go of.
+//!
 //! One that has no condition could then land over what was stored after its caller gave up on it, so what comes
 //! next to its keys waits for it. See [`Change::waits_for`].
 
@@ -17,6 +20,7 @@ use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 
 /// How much memory the changes that were given up may take before no other is begun. While the store
@@ -24,6 +28,9 @@ use tokio::runtime::Handle;
 const MAX_GIVEN_UP_BYTES: usize = 256 * 1024 * 1024;
 /// What a change takes besides its bodies and keys, by far.
 const CHANGE_OVERHEAD: usize = 16 * 1024;
+/// How long after its runtime was shut down a change may still be applied. S3 and R2 refuse a request 15 minutes after it
+/// was signed, which was before, and one that got there in time doesn't take as long as the minute on top.
+const MAY_STILL_LAND: Duration = Duration::from_secs(16 * 60);
 
 /// What is known of a change to the store before it is sent.
 pub(super) struct Change {
@@ -148,7 +155,41 @@ impl Drop for GivenUp {
     }
 }
 
+/// A change that was sent, and what is held until it ends.
+///
+/// Whoever gives up on it doesn't stop it, but the runtime that it is in may be shut down. The request was sent then, and
+/// nobody will know what became of it.
+struct Sent<H> {
+    claims: Arc<Claims>,
+    has_ended: bool,
+    /// Let go of after noting that it was cut off, or whoever waits for it could miss that.
+    _held: H,
+}
+
+impl<H> Drop for Sent<H> {
+    fn drop(&mut self) {
+        if !self.has_ended {
+            let mut cut_off = self.claims.cut_off.lock().unwrap_or_else(PoisonError::into_inner);
+            *cut_off = Some(Instant::now());
+        }
+    }
+}
+
 impl WriteSpool {
+    /// Fails while the store may still apply a change that was cut off.
+    pub(super) fn ensure_none_cut_off(&self) -> Result<()> {
+        let cut_off = *self.claims.cut_off.lock().unwrap_or_else(PoisonError::into_inner);
+        let left = cut_off.and_then(|at| MAY_STILL_LAND.checked_sub(at.elapsed()));
+        check!(
+            Conflict,
+            left.is_none(),
+            "nothing was done: a runtime was shut down with a write on its way to the store, which may still apply it. It \
+             can't any more in {} seconds: try again then",
+            left.unwrap_or_default().as_secs() + 1
+        );
+        Ok(())
+    }
+
     /// Marks a write as on its way, for [`Self::writes_ended`].
     pub(super) fn mark_writing(&self) -> Result<Arc<Claim>> {
         self.claim(&format!("{WRITING}{}", random_op_id()?))
@@ -198,10 +239,17 @@ impl WriteSpool {
              the store hasn't answered yet"
         );
         let runtime = Handle::try_current().context("a write needs a runtime of tokio")?;
+        let claims = Arc::clone(&self.claims);
         Ok(Sending {
             work: Some(Box::pin(async move {
+                // From here on: before it is polled, nothing was sent.
+                let mut sent = Sent {
+                    claims,
+                    has_ended: false,
+                    _held: held,
+                };
                 let ended = work.await;
-                drop(held);
+                sent.has_ended = true;
                 ended
             })),
             change,
