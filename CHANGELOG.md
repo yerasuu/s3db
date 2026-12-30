@@ -196,7 +196,8 @@
 - **A handle can be used from several runtimes, also if one of them is shut down or left without anybody driving it**, as
   one of a single thread is once its `block_on` returns. If it was committing, a call that waits in another runtime goes on
   with all that was asked for: at once if it was shut down or all of its own calls had ended, and after half a second or so
-  otherwise.
+  otherwise. Objects that were stored by then aren't stored again. The rows of a large batch are freed as soon as nobody
+  waits for it, also if nobody drives its runtime.
 - **A write asked of `s3db::db` outside of a tokio runtime fails with `ErrorKind::InvalidInput`**, instead of a panic that
   left the handle locked for everybody. One that is polled there halfway ends as if its time were over. So does any other
   call that needs a runtime, such as `Database::open`, `latest`, `checkpoint`, `trim`, `destroy` or a `Snapshot::get` of

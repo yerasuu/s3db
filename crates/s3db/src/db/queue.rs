@@ -59,6 +59,8 @@ struct Inner {
     shut_down: Option<runtime::Id>,
     /// How many times it was taken from a runtime since a position was last decided.
     taken: u32,
+    /// Those of the tickets, wherever they are.
+    waiters: usize,
 }
 
 /// The place of the task that serves the queue. There is one at most: the work of the one before is over, or
@@ -70,6 +72,10 @@ pub(super) struct Post {
     runtime: runtime::Id,
     /// Whether anybody of that runtime has waited since the task got it.
     had_own: bool,
+    /// Whether a record of the task may be on its way.
+    is_sending: bool,
+    /// Whether its work was taken for want of anybody who waits, and not because its runtime stopped.
+    is_unwanted: bool,
 }
 
 /// What there is to do about the task for one who waits.
@@ -247,6 +253,8 @@ impl Inner {
             work: Arc::new(Reachable::new(PATIENCE * 2_u32.pow(self.taken.min(MAX_DOUBLINGS)))),
             runtime,
             had_own: false,
+            is_sending: false,
+            is_unwanted: false,
         };
         self.post = Some(post.clone());
         post
@@ -255,9 +263,9 @@ impl Inner {
     /// Those of `tickets` whose callers left.
     fn give_back(&mut self, tickets: impl IntoIterator<Item = Ticket>) -> Vec<Ticket> {
         let mut gone = Vec::new();
-        for ticket in tickets {
+        for mut ticket in tickets {
             // Under the lock, so that one who leaves now finds it here.
-            if ticket.caller.waits_again() {
+            if ticket.waits_again() {
                 self.in_flight -= Load::of(&ticket);
                 // A change may have been served before it had room in the queue.
                 if ticket.number < self.admitted {
@@ -338,6 +346,7 @@ impl Queue {
         let mut inner = self.lock();
         let number = inner.next;
         inner.next += 1;
+        inner.waiters += 1;
         let (ticket, waiter) = Ticket::new(number, work, size, here, self);
         inner.insert(ticket);
         inner.admit(&self.options);
@@ -416,6 +425,36 @@ impl Queue {
         // Only now, as its upload may be dropped with it.
         drop((ticket, group));
         lack
+    }
+
+    /// A caller is gone, with an answer or without one.
+    ///
+    /// If it was the last one, nobody may ever drive the runtime of the task again, which would keep the rows of all
+    /// of them in memory. So what it was doing is dropped here, unless it is sending: a request on its way is to
+    /// end, and those who left it took their rows along. Nor if it is being polled right now, which is how it
+    /// notices by itself.
+    pub(super) fn has_one_less(&self) {
+        let mut inner = self.lock();
+        inner.waiters -= 1;
+        if inner.waiters > 0 {
+            return;
+        }
+        let post = inner.post.as_mut().filter(|post| !post.is_sending);
+        let work = post.and_then(|post| {
+            let work = post.work.take()?;
+            // It keeps the place until all that it had is back here. Whoever comes meanwhile is told then.
+            post.is_unwanted = true;
+            Some(work)
+        });
+        drop(inner);
+        drop(work);
+    }
+
+    /// Whether a record of the task may be on its way from now on.
+    pub(super) fn sends(&self, is_sending: bool) {
+        if let Some(post) = &mut self.lock().post {
+            post.is_sending = is_sending;
+        }
     }
 
     /// Whether the task leaves its runtime once `held` are back here, of whom it was about to send some.
@@ -542,7 +581,9 @@ impl Queue {
         if own.as_ref().is_some_and(|post| post.work.has_panicked()) {
             return Self::fail(inner);
         }
-        inner.shut_down = own.as_ref().map(|post| post.runtime).or(inner.shut_down);
+        if let Some(own) = own.as_ref().filter(|own| !own.is_unwanted) {
+            inner.shut_down = Some(own.runtime);
+        }
         let gone = inner.give_back(tickets);
         // They are tasks of the runtime that stopped, and wouldn't end either.
         let Inner { tickets, in_doubt, .. } = &mut *inner;

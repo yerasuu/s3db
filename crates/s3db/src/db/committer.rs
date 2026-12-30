@@ -503,7 +503,7 @@ struct Turn {
     look: Option<Look>,
     /// Large transactions whose callers have their answer. Freeing the rows of each takes up to a millisecond,
     /// and there may be many of them, so others are let at the thread in between. Not in a task or a thread
-    /// apart: it would fight for the allocator with this one, and commits would take longer.
+    /// apart while there are more: it would fight for the allocator with this one, and commits would take longer.
     done: Vec<Resolved>,
     is_over: bool,
 }
@@ -568,9 +568,9 @@ impl Turn {
                     (self.is_over, self.look) = (true, None);
                     // Only now that the next commit starts another task: nobody may drive the runtime of this
                     // one any more, as all have their answer.
-                    while let Some(resolved) = self.done.pop() {
-                        drop(resolved);
-                        tokio::task::yield_now().await;
+                    drop(self.done.pop());
+                    if !self.done.is_empty() {
+                        drop_apart(std::mem::take(&mut self.done));
                     }
                     return;
                 }
@@ -937,6 +937,10 @@ impl Turn {
         match sealed {
             Ok((record, sealed)) => {
                 let name = Unknown::of(lsn, record.id, Digest::of(&sealed));
+                let mut group = group;
+                for ticket in group.sent.iter_mut().chain(&mut group.beaten) {
+                    ticket.lends();
+                }
                 for ticket in &group.sent {
                     ticket.caller.sends(name);
                 }
@@ -976,6 +980,7 @@ impl Turn {
             return;
         };
         let name = proposal.name;
+        queue.sends(true);
         let fate = committer.decide(proposal, is_sent, group).await;
         match fate {
             Fate::InDoubt(_) | Fate::Left => {}
@@ -988,6 +993,7 @@ impl Turn {
             // With the record still in doubt: if the task goes no further, the next one finds it stored.
             let digest = name.sent();
             let losing = log.state.losing(&proposal.key, &proposal.record, digest).await;
+            queue.sends(false);
             let Some(InDoubt { proposal, group }) = self.in_doubt.take() else {
                 return;
             };
@@ -999,15 +1005,18 @@ impl Turn {
                 queue.give_back(beaten);
                 return leave_unknown(sent, name, error);
             }
-            for (index, ticket) in (0..).zip(sent) {
+            for (index, mut ticket) in (0..).zip(sent) {
                 let lsn = name.lsn();
+                // Or the caller would have to free them.
+                ticket.gets_back();
                 ticket.caller.answer(Ok(Done {
                     at: Version { lsn, index },
                     is_written: true,
                 }));
                 self.leave_for_later(ticket.work);
             }
-            for ticket in beaten {
+            for mut ticket in beaten {
+                ticket.gets_back();
                 ticket.caller.answer(Err(conflict()));
                 self.leave_for_later(ticket.work);
             }
@@ -1021,6 +1030,7 @@ impl Turn {
             return;
         }
 
+        queue.sends(false);
         let Group { mut sent, beaten } = std::mem::take(group);
         // Nothing of theirs was sent. First, so that what stops the queue reaches them too.
         queue.give_back(beaten);

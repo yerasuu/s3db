@@ -26,6 +26,7 @@ mod history;
 mod idle_runtimes;
 mod key_window;
 mod large;
+mod left_halfway;
 mod log;
 mod many_rows;
 mod open;

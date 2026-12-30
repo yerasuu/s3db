@@ -9,6 +9,7 @@ use super::sst::{Row, as_data, build};
 use super::state::Shared;
 use crate::backend::Cas;
 use anyhow::{Context, Result};
+use futures::FutureExt;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
@@ -71,10 +72,13 @@ impl Log {
 
 /// The rows of a transaction that go in an object of their own.
 pub(super) struct Apart {
-    /// Kept until the record is stored: the object may have to be stored again under another name.
-    rows: Arc<Vec<Row>>,
+    /// Kept until the record is stored: the object may have to be stored again under another name. None while they
+    /// are [lent](Self::lend).
+    rows: Lent,
     upload: Upload,
 }
+
+pub(super) type Lent = Arc<Vec<Row>>;
 
 enum Upload {
     Pending,
@@ -92,6 +96,18 @@ struct Stored {
 pub(super) struct Running {
     task: JoinHandle<Option<Result<Stored>>>,
     work: Arc<Reachable<Result<Stored>>>,
+}
+
+impl Running {
+    /// What it stored, if it ended well and nobody was told yet. It says so also if its runtime is gone.
+    fn stored(&mut self) -> Option<Stored> {
+        if !self.task.is_finished() {
+            return None;
+        }
+        // Whoever asks may have used up its turns, and would be told that it hasn't ended.
+        let ended = tokio::task::coop::unconstrained(&mut self.task).now_or_never()?;
+        ended.ok()??.ok()
+    }
 }
 
 impl Drop for Running {
@@ -115,6 +131,16 @@ impl Apart {
     /// The rows it writes, and whether each is there afterwards.
     pub(super) fn written(&self) -> impl Iterator<Item = (At<'_>, bool)> {
         self.rows.iter().map(|row| (row.at(), row.value.is_some()))
+    }
+
+    /// Hands out the rows while a record names the object, when nothing here needs them.
+    pub(super) fn lend(&mut self) -> Lent {
+        std::mem::take(&mut self.rows)
+    }
+
+    /// What [`Self::lend`] handed out.
+    pub(super) fn get_back(&mut self, rows: Lent) {
+        self.rows = rows;
     }
 
     /// What names the object in a record, once it is stored.
@@ -156,10 +182,16 @@ impl Apart {
         self.upload = Upload::Running(Running { task, work });
     }
 
-    /// What [`Self::start`] began, if it was still to be waited for. Then it has to be started again.
+    /// What [`Self::start`] began, if it hasn't stored the object yet. Then it has to be started again.
     pub(super) fn stop(&mut self) -> Option<Running> {
         match std::mem::replace(&mut self.upload, Upload::Pending) {
-            Upload::Running(running) => Some(running),
+            Upload::Running(mut running) => match running.stored() {
+                Some(stored) => {
+                    self.upload = Upload::Done(Box::new(stored));
+                    None
+                }
+                None => Some(running),
+            },
             before @ (Upload::Pending | Upload::Done(_)) => {
                 self.upload = before;
                 None

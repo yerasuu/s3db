@@ -610,6 +610,11 @@ por el paso 4. Solo fallan las del propio ejecutor apagado, que ya no pueden esp
 escribió» de algo guardado. Si no espera nadie, la siguiente llamada arranca la tarea, y lo que retenían los que se fueron
 se suelta sin esperar a ella.
 
+**Las filas de quien se va se sueltan en el momento**, aunque nadie vuelva a mover el ejecutor de la tarea: son hasta 16 MiB
+por transacción. Al irse la última llamada se destruye el trabajo de la tarea, con sus subidas, si no lo está ejecutando
+nadie. Con un registro en camino no, porque esa petición sigue su curso; pero mientras lo está, las filas de un objeto
+aparte solo harían falta para otro intento, y sin quien espere no lo hay: la llamada que se va se las lleva.
+
 Si la tarea muere por un pánico, nadie la repite, porque volvería a pasar: quien espera recibe `Unknown` si su transacción
 estaba en vuelo, con `lsn`, `record` y `digest`, y `Unavailable` si no. El manejador sigue valiendo: la siguiente llamada arranca otra
 tarea, y la posición que quedó en duda sigue en duda.
@@ -621,7 +626,7 @@ ejecutor: la despierta, y si en 250 ms no se ha ejecutado, la **releva**. Quien 
 1. Le quita el trabajo con la cola bloqueada, y solo si nadie lo está ejecutando en ese momento. Así nunca hay dos
    tareas enviando. El trabajo se destruye, y con él sus esperas y sus peticiones, que son del otro ejecutor.
 2. Devuelve a la cola, en su orden, las transacciones que no iban en ningún registro. Las subidas de objetos sin acabar
-   se vuelven a empezar, con otro nombre.
+   se vuelven a empezar, con otro nombre. Las que acabaron valen, aunque la tarea no llegara a enterarse.
 3. Arranca otra tarea en su propio ejecutor. Si había un registro en vuelo, queda en duda **con quienes esperan por
    él**, y la tarea empieza por el paso 4 con los mismos bytes: a cada uno se le dice lo que pasó de verdad.
 
