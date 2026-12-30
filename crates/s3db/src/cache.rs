@@ -44,8 +44,9 @@
 
 use crate::backend::{Backend, Cas, DeleteOutcome};
 use crate::blocking;
+use crate::redb_file::{self, Handle, Lease, SIDE_FILE_CACHE_BYTES};
 use anyhow::{Context, Result};
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{ConcurrencyMode, Database, ReadableDatabase, ReadableTable, TableDefinition};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
@@ -91,7 +92,8 @@ pub enum CacheBacking {
     #[non_exhaustive]
     Disk { dir: PathBuf },
     /// Same eviction/TTL bookkeeping as `Disk`, but the bytes live as rows in
-    /// one `s3db-cache.redb` file instead of one file each. The option once a
+    /// one `s3db-cache.redb` file instead of one file each, with some 8 MiB of it in
+    /// memory. If a read or write of that file fails, the cache starts again empty. The option once a
     /// cache is sized past a few thousand entries, where a file per object
     /// (and removing them all at the end) stops being free. No CAS/version
     /// logic -- a cache has nothing to compare-and-swap against, unlike
@@ -361,6 +363,13 @@ impl<B: Clone> Index<B> {
         }
     }
 
+    /// Every body is gone. The reads on their way here are still good.
+    fn forget_all(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+        self.dead.clear();
+    }
+
     fn retire(&mut self, entry: Entry<B>) {
         self.total_bytes = self.total_bytes.saturating_sub(entry.size);
         self.dead.push(entry.body);
@@ -476,14 +485,7 @@ fn abandoned_instances(parent: &Path) -> Vec<(PathBuf, Option<File>)> {
 /// this is a cache and starts empty anyway, so there is nothing a power cut
 /// could lose.
 fn write_body(dir: &Path, bytes: &[u8]) -> Result<TempPath> {
-    // Recreated if something cleaned it away (a tmp reaper), or the cache
-    // would stay cold until the next restart.
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder
-        .create(dir)
-        .with_context(|| format!("creating {}", dir.display()))?;
+    ensure_dir(dir)?;
     let mut file = tempfile::Builder::new()
         .prefix("entry-")
         .tempfile_in(dir)
@@ -493,9 +495,84 @@ fn write_body(dir: &Path, bytes: &[u8]) -> Result<TempPath> {
     Ok(file.into_temp_path())
 }
 
-fn open_cache_db(path: &Path) -> Result<Arc<Database>> {
-    let db = Database::create(path).with_context(|| format!("opening {}", path.display()))?;
-    Ok(Arc::new(db))
+/// Recreates `dir` if something cleaned it away (a tmp reaper), or the cache
+/// would stay cold until the next restart.
+fn ensure_dir(dir: &Path) -> Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(dir)
+        .with_context(|| format!("creating {}", dir.display()))
+}
+
+/// The file of a [`CacheBacking::Redb`], created by the first insert.
+struct RedbCache {
+    /// Shared with the blocking task that writes the row, so a caller
+    /// that stops waiting can't leave a row no entry knows about.
+    index: Arc<Mutex<Index<u64>>>,
+    db: Handle<Box<Database>>,
+    next_row: AtomicU64,
+    /// Last, so that the file is closed before its directory goes.
+    dir: Arc<InstanceDir>,
+}
+
+impl RedbCache {
+    /// After a failure the cache starts again in a new file: reading the old one whole, as
+    /// `redb` does to mend it, would cost more than what is in it, and on a full disk its room is
+    /// what is missing.
+    async fn lease(&self) -> Result<Lease<Box<Database>>> {
+        let (dir, index) = (Arc::clone(&self.dir), Arc::clone(&self.index));
+        self.db
+            .lease(move || {
+                // No other job has a row in hand, as each has a lease until its entry is there.
+                lock(&index).forget_all();
+                ensure_dir(dir.path())?;
+                let path = dir.path().join(CACHE_DB_FILENAME);
+                match std::fs::remove_file(&path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(e).with_context(|| format!("removing {}", path.display()));
+                    }
+                    Ok(()) | Err(_) => {}
+                }
+                let db = redb_file::builder(ConcurrencyMode::ExclusiveWriter, SIDE_FILE_CACHE_BYTES)
+                    .create(&path)
+                    .with_context(|| format!("opening {}", path.display()))?;
+                Ok(Box::new(db))
+            })
+            .await
+    }
+
+    async fn read(&self, row: u64) -> Result<Option<Vec<u8>>> {
+        self.lease().await?.run(move |db| read_row(db, row)).await
+    }
+
+    /// Stores the bytes and then their entry, unless a later write of the key made them old.
+    async fn insert(
+        &self,
+        key: String,
+        ticket: ReadTicket,
+        bytes: Vec<u8>,
+        etag: Option<String>,
+        max_bytes: Option<usize>,
+    ) -> Result<()> {
+        let index = Arc::clone(&self.index);
+        let row = self.next_row.fetch_add(1, Ordering::Relaxed);
+        let insert = move |db: &Database| {
+            let mut dead = std::mem::take(&mut lock(&index).dead);
+            let written = write_row(db, row, &bytes, &dead);
+            let mut index = lock(&index);
+            if written.is_ok() {
+                index.insert(&key, &ticket, row, bytes.len(), etag, max_bytes);
+            } else {
+                // It may be there all the same.
+                dead.push(row);
+                index.dead.extend(dead);
+            }
+            written
+        };
+        self.lease().await?.run(|db| insert(db)).await
+    }
 }
 
 /// Stores `body` as `row` and deletes `dead`, in one transaction so a churny
@@ -518,8 +595,8 @@ fn read_row(db: &Database, row: u64) -> Result<Option<Vec<u8>>> {
 }
 
 /// The actual storage behind [`CachedBackend`] -- see [`CacheBacking`] for
-/// the choice between them. `dir`/`db` are `None` when they couldn't be set
-/// up: the cache then never populates, rather than making its construction
+/// the choice between them. `dir`/`cache` are `None` when the directory couldn't be
+/// set up: the cache then never populates, rather than making its construction
 /// fallible.
 enum Store {
     Memory {
@@ -532,12 +609,8 @@ enum Store {
         dir: Option<Arc<InstanceDir>>,
     },
     Redb {
-        /// Shared with the blocking task that writes the row, so a caller
-        /// that stops waiting can't leave a row no entry knows about.
         index: Arc<Mutex<Index<u64>>>,
-        db: Option<Arc<Database>>,
-        next_row: AtomicU64,
-        _dir: Option<InstanceDir>,
+        cache: Option<RedbCache>,
     },
 }
 
@@ -562,20 +635,14 @@ impl Store {
                 // Where versions up to 0.6.3 kept this cache. Nothing reads it
                 // any more and it can be as large as the cache was.
                 let _ = std::fs::remove_file(dir.join(CACHE_DB_FILENAME));
-                let dir = instance(dir);
-                let db = dir.as_ref().and_then(|dir| {
-                    open_cache_db(&dir.path().join(CACHE_DB_FILENAME))
-                        .inspect_err(|e| {
-                            tracing::warn!(target: "s3db::cache", error = %e, "failed to open redb cache db, caching nothing");
-                        })
-                        .ok()
-                });
-                Store::Redb {
-                    index: Arc::new(Mutex::new(Index::new(config))),
-                    db,
+                let index = Arc::new(Mutex::new(Index::new(config)));
+                let cache = instance(dir).map(|dir| RedbCache {
+                    index: Arc::clone(&index),
+                    db: Handle::default(),
                     next_row: AtomicU64::new(0),
-                    _dir: dir,
-                }
+                    dir: Arc::new(dir),
+                });
+                Store::Redb { index, cache }
             }
         }
     }
@@ -620,11 +687,11 @@ impl Store {
                     }
                 }
             }
-            Store::Redb { index, db, .. } => {
-                let db = db.clone()?;
+            Store::Redb { index, cache } => {
+                let cache = cache.as_ref()?;
                 let (row, etag) = lock(index).lookup(key)?;
-                match blocking::run(move || read_row(&db, row)).await {
-                    Ok(Ok(Some(bytes))) => Some((bytes, etag)),
+                match cache.read(row).await {
+                    Ok(Some(bytes)) => Some((bytes, etag)),
                     // Unreadable, or replaced and deleted since the lookup.
                     _ => {
                         lock(index).discard_lost(key, |body| *body == row);
@@ -667,32 +734,13 @@ impl Store {
                     Err(e) => tracing::warn!(target: "s3db::cache", error = %e, "disk cache write task panicked"),
                 }
             }
-            Store::Redb {
-                index, db, next_row, ..
-            } => {
-                let Some(db) = db.clone() else { return };
+            Store::Redb { index, cache } => {
+                let Some(cache) = cache else { return };
                 if !lock(index).admits(key, &ticket, size, max_bytes) {
                     return;
                 }
-                let index = Arc::clone(index);
-                let row = next_row.fetch_add(1, Ordering::Relaxed);
-                let owned_key = key.to_string();
-                let task = blocking::run(move || {
-                    let dead = std::mem::take(&mut lock(&index).dead);
-                    let written = write_row(&db, row, &bytes, &dead);
-                    let mut index = lock(&index);
-                    match written {
-                        Ok(()) => index.insert(&owned_key, &ticket, row, size, etag, max_bytes),
-                        Err(_) => index.dead.extend(dead),
-                    }
-                    written
-                });
-                match task.await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        tracing::warn!(target: "s3db::cache", key = %crate::redact::key(key), error = %e, "failed to write redb cache entry");
-                    }
-                    Err(e) => tracing::warn!(target: "s3db::cache", error = %e, "redb insert task panicked"),
+                if let Err(e) = cache.insert(key.to_string(), ticket, bytes, etag, max_bytes).await {
+                    tracing::warn!(target: "s3db::cache", key = %crate::redact::key(key), error = %e, "failed to write redb cache entry");
                 }
             }
         }

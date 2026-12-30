@@ -379,6 +379,10 @@
 - **A `redb` bucket keeps at most 64 MiB of its database in memory** for each backend that has it open, and not up to
   1 GiB. `LocalParams::redb_cache_bytes`, also in a config file, sets another limit. A write can go beyond it by its own
   size.
+- **A cache with `CacheBacking::Redb` caches again after its disk was full or failed.** One read or write of its file that
+  failed left every later one failing, so nothing was cached until the process ended. It now starts again with a new, empty
+  file, which also gives back the room of the old one.
+- **It also keeps at most 8 MiB of its file in memory**, and not up to 1 GiB.
 
 ### Retries
 

@@ -1,8 +1,11 @@
-//! How much memory the write queue keeps its pages in: little, however much it holds.
+//! How much memory the write queue and a cache in a `redb` file keep their pages in: little, however
+//! much they hold.
 //!
 //! Each case runs in a process of its own, as what is measured is the memory of the whole process.
 
-use s3db::{Backend, LocalBackend, LocalEngine, LocalParams, SpooledBackend};
+use s3db::{
+    Backend, CacheBacking, CacheConfig, CachedBackend, Cas, LocalBackend, LocalEngine, LocalParams, SpooledBackend,
+};
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::process::Command;
@@ -56,8 +59,34 @@ async fn queue_child() {
     println!("\ngrown: {}", private_memory().saturating_sub(before) / MIB);
 }
 
+#[tokio::test]
+#[ignore = "run by a_cache_keeps_little_in_memory"]
+async fn cache_child() {
+    let Some(dir) = std::env::var_os(DIR_VAR) else { return };
+    let dir = Path::new(&dir);
+    let config = CacheConfig::default()
+        .with_max_bytes(None)
+        .with_backing(CacheBacking::redb(dir.join("cache")));
+    let cached = CachedBackend::new(store(dir), config);
+    let before = private_memory();
+    for i in 0..OBJECTS {
+        let put = cached.put_cas(&format!("{i:04}"), vec![i as u8; MIB], None).await;
+        assert_eq!(put.unwrap(), Cas::Ok);
+    }
+    for i in 0..OBJECTS {
+        assert_eq!(cached.get(&format!("{i:04}")).await.unwrap().0, vec![i as u8; MIB]);
+    }
+    println!("\ngrown: {}", private_memory().saturating_sub(before) / MIB);
+}
+
 #[test]
 fn the_queue_keeps_little_in_memory() {
     let grown = growth("queue_child");
+    assert!(grown < 48, "{grown} MiB");
+}
+
+#[test]
+fn a_cache_keeps_little_in_memory() {
+    let grown = growth("cache_child");
     assert!(grown < 48, "{grown} MiB");
 }
