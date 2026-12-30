@@ -121,6 +121,12 @@
   answer, once for each. Each runtime now has connections of its own, which it keeps for as long as it uses the backend
   every 90 seconds, up to 512 runtimes. Nor does a
   write or a conditional delete wait more than 5 seconds for another one that is finding out what the endpoint does.
+- **`ThrottledBackend` no longer loses a permit to a call left halfway in a runtime that nobody drives any more**, as one
+  of a single thread is once its `block_on` returns. The call kept it for good, also if it was only waiting for one, so
+  with enough of them every other call hung. One that was the trial of an open circuit breaker had all the others turned
+  down for good. Now those that wait get the permit within about a second.
+- **Nor does `WriteCoalescer::write_confirmed` wait for good for a task of such a runtime.** Another call for the key goes
+  on with it. Those whose value was already being sent get `ErrorKind::Unconfirmed`.
 
 ### Key rotation
 

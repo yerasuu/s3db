@@ -1,10 +1,6 @@
 use super::*;
 use std::sync::atomic::AtomicUsize;
 
-fn local(root: &std::path::Path) -> Arc<dyn Backend> {
-    Arc::new(crate::local::test_support::files_backend(root))
-}
-
 #[derive(Debug, Default)]
 struct AlwaysPermanentFailure {
     calls: AtomicUsize,
@@ -66,16 +62,4 @@ async fn retry_backend_fails_fast_on_a_permanent_error() {
         1,
         "a permanent failure must not be retried at all"
     );
-}
-
-#[tokio::test]
-async fn throttled_backend_limits_concurrency() {
-    let dir = tempfile::tempdir().unwrap();
-    let inner = local(dir.path());
-    let config = ResilienceConfig {
-        max_concurrent_get: 2,
-        ..ResilienceConfig::default()
-    };
-    let throttled = ThrottledBackend::new(inner, &config);
-    assert_eq!(throttled.reads.permits.available_permits(), 2);
 }

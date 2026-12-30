@@ -36,6 +36,9 @@ added for every backend that isn't `local`, so `stack.spool` is `None` there.
 | `cache` | see below |
 
 Reads, writes and listings each have their own concurrency budget and breaker. A `Cas::Conflict` is never retried.
+A call left halfway in a runtime that nobody drives any more (one of a single thread, after its `block_on` returned) loses
+its place in that budget to those that wait, within about a second, and the breaker takes another call for its trial. It
+still ends if that runtime is driven again.
 
 **An `Err` from a conditional write may still have been applied.** The S3/R2 driver gives `put_cas` and `delete_cas` a
 single attempt. `RetryBackend` (part of the stack above) retries and re-reads to recognise its own write; with the bare
@@ -199,3 +202,5 @@ let ready = probe.ready().await;
 value, so call it from several tasks at once: a loop that awaits each call joins nothing. After an error the value may
 have been stored (only the reply was lost), and is never stored later. It takes any key, also one that MinIO would
 [leave out of listings](configuration-and-backends.md#looking-for-hidden-entries).
+The calls for a key are stored in the runtime of the first one. If nobody drives that any more, another call goes on with
+it in its own, and those whose value was already being sent get `ErrorKind::Unconfirmed`.

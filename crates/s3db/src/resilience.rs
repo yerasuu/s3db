@@ -59,7 +59,9 @@ use crate::backend::{
 };
 use crate::cache::{CacheConfig, CachedBackend};
 use crate::metrics::SharedMetrics;
+use crate::pulse::Pulse;
 use anyhow::Result;
+use permits::Permits;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::num::NonZeroU64;
@@ -69,13 +71,15 @@ use std::path::PathBuf;
 #[cfg(feature = "streaming")]
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::Waker;
 #[cfg(feature = "streaming")]
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 #[cfg(feature = "streaming")]
 use tokio::io::AsyncWrite;
-use tokio::sync::Semaphore;
+
+mod permits;
 
 /// Sizing/policy for the whole stack. Connection-pool sizing for the
 /// underlying HTTP client (`s3`'s own driver construction)
@@ -895,19 +899,20 @@ impl Default for CircuitBreakerConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum CircuitState {
     Closed,
-    Open,
+    /// Since then.
+    Open(Instant),
     /// One trial call is allowed through; its outcome decides `Closed` vs
     /// re-`Open`.
-    HalfOpen,
+    HalfOpen(Arc<Pulse>),
 }
 
 struct CircuitBreaker {
     config: CircuitBreakerConfig,
     consecutive_failures: AtomicU32,
-    state: Mutex<(CircuitState, Option<Instant>)>,
+    state: Mutex<CircuitState>,
 }
 
 impl CircuitBreaker {
@@ -915,37 +920,35 @@ impl CircuitBreaker {
         CircuitBreaker {
             config,
             consecutive_failures: AtomicU32::new(0),
-            state: Mutex::new((CircuitState::Closed, None)),
+            state: Mutex::new(CircuitState::Closed),
         }
     }
 
     /// `Some` if a call should even be attempted right now. The caller must
-    /// hold the returned [`Admission`] until the call has an outcome.
-    fn admit(&self) -> Option<Admission<'_>> {
+    /// hold the returned [`Admission`] until the call, which `pulse` follows,
+    /// has an outcome.
+    fn admit(&self, pulse: &Arc<Pulse>) -> Option<Admission<'_>> {
+        let mut wakers = Vec::new();
         let mut state = self.lock_state();
-        let admitted = |unsettled_trial| {
-            Some(Admission {
-                breaker: self,
-                unsettled_trial,
-            })
-        };
-        match state.0 {
-            CircuitState::Closed => admitted(false),
-            CircuitState::HalfOpen => None, // a trial is already in flight
-            CircuitState::Open => {
-                // Missing `opened_at` shouldn't happen (`Open` is always set
-                // together with `Some(Instant::now())`), but treating it as
-                // "just opened" is a safe fallback -- fail closed rather
-                // than panic and poison this lock for every future call.
-                let opened_at = state.1.unwrap_or_else(Instant::now);
-                if opened_at.elapsed() >= self.config.open_duration {
-                    state.0 = CircuitState::HalfOpen;
-                    admitted(true)
-                } else {
-                    None
-                }
+        let is_trial = match &*state {
+            CircuitState::Closed => false,
+            CircuitState::Open(since) if since.elapsed() >= self.config.open_duration => true,
+            // A trial is already in flight, unless nobody goes on with it: with no
+            // outcome to come, the breaker would stay like this for good.
+            CircuitState::HalfOpen(trial) if trial.has_stopped(&mut wakers) => true,
+            CircuitState::Open(_) | CircuitState::HalfOpen(_) => {
+                drop(state);
+                wakers.into_iter().for_each(Waker::wake);
+                return None;
             }
+        };
+        if is_trial {
+            *state = CircuitState::HalfOpen(Arc::clone(pulse));
         }
+        Some(Admission {
+            breaker: self,
+            unsettled_trial: is_trial.then(|| Arc::clone(pulse)),
+        })
     }
 
     /// Admission only while nothing is wrong, never as the trial: for a call
@@ -953,33 +956,34 @@ impl CircuitBreaker {
     /// keep every other call out.
     #[cfg(feature = "streaming")]
     fn admit_closed(&self) -> Option<Admission<'_>> {
-        (self.lock_state().0 == CircuitState::Closed).then_some(Admission {
+        matches!(*self.lock_state(), CircuitState::Closed).then_some(Admission {
             breaker: self,
-            unsettled_trial: false,
+            unsettled_trial: None,
         })
     }
 
     /// The trial was dropped with no outcome: open again for a fresh
     /// `open_duration`, since a caller giving up is usually what a hung
-    /// backend looks like. Only from `HalfOpen`: a call admitted before the
-    /// breaker opened may have settled the state in the meantime.
-    fn abandon_trial(&self) {
+    /// backend looks like. Only if it still is the trial: a call admitted before
+    /// the breaker opened may have settled the state in the meantime, or another
+    /// one taken its place.
+    fn abandon_trial(&self, trial: &Arc<Pulse>) {
         let mut state = self.lock_state();
-        if state.0 == CircuitState::HalfOpen {
-            *state = (CircuitState::Open, Some(Instant::now()));
+        if matches!(&*state, CircuitState::HalfOpen(current) if Arc::ptr_eq(current, trial)) {
+            *state = CircuitState::Open(Instant::now());
         }
     }
 
     fn record_success(&self) {
         self.consecutive_failures.store(0, Ordering::SeqCst);
-        *self.lock_state() = (CircuitState::Closed, None);
+        *self.lock_state() = CircuitState::Closed;
     }
 
     fn record_failure(&self) {
         let failures = self.consecutive_failures.fetch_add(1, Ordering::SeqCst) + 1;
         let mut state = self.lock_state();
-        if state.0 == CircuitState::HalfOpen || failures >= self.config.failure_threshold {
-            *state = (CircuitState::Open, Some(Instant::now()));
+        if matches!(*state, CircuitState::HalfOpen(_)) || failures >= self.config.failure_threshold {
+            *state = CircuitState::Open(Instant::now());
         }
     }
 
@@ -991,16 +995,16 @@ impl CircuitBreaker {
     /// count left where it was, the next real failure opens it again.
     fn record_rejection(&self) {
         let mut state = self.lock_state();
-        if state.0 == CircuitState::HalfOpen {
-            *state = (CircuitState::Closed, None);
+        if matches!(*state, CircuitState::HalfOpen(_)) {
+            *state = CircuitState::Closed;
         }
     }
 
     /// A panic while holding this lock elsewhere must not wedge the breaker
     /// shut forever -- recover the (possibly stale but still usable) state
     /// instead of propagating the poison.
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, (CircuitState, Option<Instant>)> {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn lock_state(&self) -> MutexGuard<'_, CircuitState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -1010,12 +1014,12 @@ impl CircuitBreaker {
 /// reaching its end: dropping an unsettled trial reopens the breaker.
 struct Admission<'a> {
     breaker: &'a CircuitBreaker,
-    unsettled_trial: bool,
+    unsettled_trial: Option<Arc<Pulse>>,
 }
 
 impl Admission<'_> {
     fn settle<T>(mut self, result: &Result<T>) {
-        self.unsettled_trial = false;
+        self.unsettled_trial = None;
         match result {
             Ok(_) => self.breaker.record_success(),
             Err(err) if is_final(err) => self.breaker.record_rejection(),
@@ -1026,8 +1030,8 @@ impl Admission<'_> {
 
 impl Drop for Admission<'_> {
     fn drop(&mut self) {
-        if self.unsettled_trial {
-            self.breaker.abandon_trial();
+        if let Some(trial) = &self.unsettled_trial {
+            self.breaker.abandon_trial(trial);
         }
     }
 }
@@ -1039,7 +1043,7 @@ impl Admission<'_> {
     fn settle_delete(mut self, result: &Result<DeleteOutcome>, transient: bool) {
         match result {
             Ok(outcome) if !outcome.all_confirmed() => {
-                self.unsettled_trial = false;
+                self.unsettled_trial = None;
                 match transient {
                     true => self.breaker.record_failure(),
                     false => self.breaker.record_rejection(),
@@ -1064,7 +1068,7 @@ struct Lane {
     /// Names the lane in the fail-fast error, so an open breaker says which
     /// path is actually down instead of just "the backend".
     name: &'static str,
-    permits: Semaphore,
+    permits: Permits,
     breaker: CircuitBreaker,
 }
 
@@ -1072,16 +1076,16 @@ impl Lane {
     fn new(name: &'static str, max_concurrent: usize, breaker: CircuitBreakerConfig) -> Self {
         Lane {
             name,
-            // These limits come straight from a config file: zero would leave
-            // every call waiting forever, and tokio panics past its maximum.
-            permits: Semaphore::new(max_concurrent.clamp(1, Semaphore::MAX_PERMITS)),
+            // This limit comes straight from a config file: zero would leave
+            // every call waiting forever.
+            permits: Permits::new(max_concurrent.max(1)),
             breaker: CircuitBreaker::new(breaker),
         }
     }
 
     /// [`CircuitBreaker::admit`], with the error an open breaker fails with.
-    fn admit(&self) -> Result<Admission<'_>> {
-        self.breaker.admit().ok_or_else(|| {
+    fn admit(&self, pulse: &Arc<Pulse>) -> Result<Admission<'_>> {
+        self.breaker.admit(pulse).ok_or_else(|| {
             unsent(format!(
                 "circuit breaker open for {}: too many recent failures, failing fast",
                 self.name
@@ -1097,6 +1101,10 @@ impl Lane {
 /// so it's `RetryBackend`'s job (outside this layer) to decide whether to
 /// call again, not this layer's.
 ///
+/// A call that nobody goes on with, left halfway in a runtime that isn't
+/// driven any more, loses its permit once another one waits for it, within
+/// about a second. If it is gone on with after all, it ends without one.
+///
 /// [`Backend::get_stream_to`] is the one call whose length its consumer
 /// decides. At most half the read permits are held that way; past that, and
 /// whenever the read breaker isn't closed, the object is copied through a
@@ -1108,7 +1116,7 @@ pub struct ThrottledBackend {
     lists: Lane,
     /// Downloads that may hold a read permit at their consumer's pace.
     #[cfg(feature = "streaming")]
-    direct_streams: Semaphore,
+    direct_streams: Permits,
 }
 
 impl std::fmt::Debug for ThrottledBackend {
@@ -1128,7 +1136,7 @@ impl ThrottledBackend {
             lists: Lane::new("listings", config.max_concurrent_list, config.circuit_breaker),
             // Zero with a single permit, which is never left to a consumer.
             #[cfg(feature = "streaming")]
-            direct_streams: Semaphore::new(config.max_concurrent_get.min(Semaphore::MAX_PERMITS) / 2),
+            direct_streams: Permits::new(config.max_concurrent_get / 2),
         }
     }
 
@@ -1136,21 +1144,29 @@ impl ThrottledBackend {
         &self,
         call: impl std::future::Future<Output = Result<DeleteOutcome>>,
     ) -> Result<DeleteOutcome> {
-        let lane = &self.writes;
-        let admission = lane.admit()?;
-        let _permit = lane.permits.acquire().await.expect("semaphore is never closed");
-        let (result, transient) = watch_delete(call).await;
-        let transient = !transient.is_empty();
-        admission.settle_delete(&result, transient);
-        result
+        let pulse = Pulse::new();
+        let guarded = async {
+            let lane = &self.writes;
+            let admission = lane.admit(&pulse)?;
+            let _permit = lane.permits.acquire(&pulse).await;
+            let (result, transient) = watch_delete(call).await;
+            let transient = !transient.is_empty();
+            admission.settle_delete(&result, transient);
+            result
+        };
+        pulse.follow(guarded).await
     }
 
     async fn guarded<T>(&self, lane: &Lane, call: impl std::future::Future<Output = Result<T>>) -> Result<T> {
-        let admission = lane.admit()?;
-        let _permit = lane.permits.acquire().await.expect("semaphore is never closed");
-        let result = call.await;
-        admission.settle(&result);
-        result
+        let pulse = Pulse::new();
+        let guarded = async {
+            let admission = lane.admit(&pulse)?;
+            let _permit = lane.permits.acquire(&pulse).await;
+            let result = call.await;
+            admission.settle(&result);
+            result
+        };
+        pulse.follow(guarded).await
     }
 }
 
@@ -1239,13 +1255,14 @@ impl Backend for ThrottledBackend {
     #[cfg(feature = "streaming")]
     async fn get_stream_to(&self, key: &str, dest: &mut (dyn AsyncWrite + Send + Unpin)) -> Result<()> {
         let lane = &self.reads;
+        let pulse = Pulse::new();
         // All or nothing and without waiting, so no slot is held while queuing.
-        if let Ok(_slot) = self.direct_streams.try_acquire()
-            && let Ok(_permit) = lane.permits.try_acquire()
+        if let Some(_slot) = self.direct_streams.try_acquire(&pulse)
+            && let Some(_permit) = lane.permits.try_acquire(&pulse)
             && let Some(admission) = lane.breaker.admit_closed()
         {
             let mut dest = WatchedWriter::new(dest);
-            let result = self.inner.get_stream_to(key, &mut dest).await;
+            let result = pulse.follow(self.inner.get_stream_to(key, &mut dest)).await;
             // The writer's failure says nothing about the backend, and after a
             // consumer's pace neither does an outcome that finds the breaker
             // opened by newer calls.
