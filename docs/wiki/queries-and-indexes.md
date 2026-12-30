@@ -124,7 +124,8 @@ let range: Vec<(String, Pointer)> = BY_EMAIL.resolve_range(b, &cipher, "a", "c")
 ```
 
 The entries are held in memory together. If they have more than `max_get_bytes` in all (256 MiB if not set), the call fails
-with `ErrorKind::Refused` and returns none: ask for shorter ranges, or raise the limit.
+with `ErrorKind::Refused` and returns none: ask for shorter ranges, or raise the limit. It counts them as they are stored
+and once more decompressed.
 
 ## Hashed indexes
 

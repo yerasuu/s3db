@@ -816,7 +816,7 @@ impl SecondaryIndex {
     /// Besides those of the store and of an entry that doesn't open, [`ErrorKind::InvalidInput`]
     /// for another segment or backend, and [`ErrorKind::Refused`] if the entries have more than
     /// [`max_range_bytes`](crate::RangeBackend::max_range_bytes) in all, those read one by one
-    /// included.
+    /// included, either as they are stored or once opened, as one may have been stored compressed.
     pub async fn resolve_range<T: DeserializeOwned>(
         &self,
         backend: &dyn Backend,
@@ -865,17 +865,14 @@ impl SecondaryIndex {
             taken += taken_by(&key, &sealed);
             // As in the scan, one that `get` returns is returned here as well, whatever its key adds.
             if taken > limit && !entries.is_empty() {
-                return Err(permanent(anyhow::anyhow!(
-                    "the entries of {}/{} in this range have more than {limit} bytes with their keys, the most that \
-                     is read into memory: raise max_get_bytes, or ask for a shorter range",
-                    self.root,
-                    self.kind
-                )));
+                return Err(self.range_too_large(limit));
             }
             entries.push((key, sealed));
         }
 
         let mut out = Vec::with_capacity(entries.len());
+        // Again for what is opened: a sealed entry may be compressed, and hold a thousand times its size.
+        let mut opened: u64 = 0;
         for (key, sealed) in entries {
             // The other side of the same mismatch: the scan includes a prefix
             // of `start_raw` whose suffix sorts it past the lower bound.
@@ -886,10 +883,23 @@ impl SecondaryIndex {
                 continue;
             }
             let plain = cipher.open(&key, &sealed).map_err(|e| ErrorKind::Corrupt.tag(e))?;
+            opened += taken_by(&key, &plain);
+            if opened > limit && !out.is_empty() {
+                return Err(self.range_too_large(limit));
+            }
             out.push((raw, decode::<T>(&key, &plain)?));
         }
         // Key order is not raw order, again because of the suffix.
         out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
+    }
+
+    fn range_too_large(&self, limit: u64) -> anyhow::Error {
+        permanent(anyhow::anyhow!(
+            "the entries of {}/{} in this range have more than {limit} bytes with their keys, the most that is read \
+             into memory: raise max_get_bytes, or ask for a shorter range",
+            self.root,
+            self.kind
+        ))
     }
 }
