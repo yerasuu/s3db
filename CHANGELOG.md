@@ -82,6 +82,7 @@
 - **A database that lost its log doesn't open as an empty one** if `flush` or a large batch had stored any object under
   `sst/`: `Database::open` and `open_or_create` fail with `ErrorKind::Corrupt`, also with `FORMAT` gone, and nothing is
   created over what is left. To create a new database where another one was deleted by hand, delete its `sst/` too.
+- **How to use it, and what it can't do yet, is in the wiki**: [databases](docs/wiki/databases.md).
 - **It is not for real data yet.** What isn't flushed stays in memory, and nothing merges or deletes the objects that
   `flush` stores.
 - **It doesn't work on the `files` engine**, bare or under any decorator of this crate: it fails with

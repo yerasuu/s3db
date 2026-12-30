@@ -2,6 +2,9 @@
 
 [Wiki index](README.md)
 
+These are transactions over collections and indexes. A [database](databases.md) of `s3db::db` commits its batches whole
+by itself, and shares nothing with them.
+
 S3 has no multi-object transaction; `s3db` builds two protocols out of conditional writes. On the `redb` engine both
 use one native transaction instead.
 

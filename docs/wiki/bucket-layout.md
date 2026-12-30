@@ -44,6 +44,22 @@ Creation times and deadlines of names too long for the usual key are under `.by-
 | `<table>/sst/<time>-<random>.sst` | SSTable |
 | `<table>/WRITER-LEASE.json` | writer lease |
 
+## Databases (`<root>/`)
+
+Of `s3db::db`, the [engine under construction](databases.md). **Nothing here is a leftover**: deleting one of these loses
+data, or lets a late write take a position that was taken.
+
+| Key | Content |
+|---|---|
+| `<root>/FORMAT` | what the database was created with, never rewritten |
+| `<root>/log/<16 digits>/<4 digits>` | a commit by its position in the log, or what `trim` left of it |
+| `<root>/ckpt/<20 digits>` | checkpoint of the database after that position |
+| `<root>/sst/<20 digits>-<32 hex>.sst` | rows that were flushed, or those of a batch over 64 KiB |
+| `<root>/blob/` | reserved |
+
+With encryption, table names, keys and values are inside the sealed objects. How many commits there were, their sizes and
+when they were stored are visible.
+
 ## The bucket's own records (`.conf/`)
 
 | Key | Content |

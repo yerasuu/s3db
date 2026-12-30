@@ -36,6 +36,8 @@ The enum is `#[non_exhaustive]`.
 
 ## Commits of `s3db::db`
 
+What a database is, and how to use one: [databases](databases.md).
+
 `Database::commit`, `create_table` and `flush` take a timeout and end in one of three ways:
 
 | Result | Is it stored? |

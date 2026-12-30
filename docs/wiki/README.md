@@ -23,19 +23,20 @@ Then what your application needs:
 7. [History, expiry and garbage collection](history-ttl-gc.md)
 8. [Blobs and streaming](blobs-and-streaming.md)
 9. [LSM tables](lsm-tables.md)
+10. [Databases](databases.md): `s3db::db`, the new engine, under construction
 
 Before going to production:
 
-10. [Encryption and key rotation](encryption-and-key-rotation.md)
-11. [Cache, spool and resilience](cache-and-spool.md)
-12. [Backup, restore and migration](backup-restore-migration.md)
-13. [Upgrading from older releases](upgrading-from-older-releases.md)
+11. [Encryption and key rotation](encryption-and-key-rotation.md)
+12. [Cache, spool and resilience](cache-and-spool.md)
+13. [Backup, restore and migration](backup-restore-migration.md)
+14. [Upgrading from older releases](upgrading-from-older-releases.md)
 
 Reference:
 
-14. [Command-line tools](command-line-tools.md)
-15. [REST browser](rest-browser.md)
-16. [Bucket layout](bucket-layout.md)
+15. [Command-line tools](command-line-tools.md)
+16. [REST browser](rest-browser.md)
+17. [Bucket layout](bucket-layout.md)
 
 ## Three rules that apply everywhere
 
