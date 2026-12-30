@@ -15,10 +15,13 @@
 //! What the body is read from is never the destination, whatever name leads to it: writing
 //! it would destroy what is being read, or the only copy of it. Nor is anything inside a
 //! directory that the caller keeps out, see [`Tree`].
+//!
+//! The body is synced before it takes its name, and the directory after: a name that outlived
+//! a power cut would otherwise lead to an empty file.
 
 use super::files::create;
-use super::on_path;
 use super::tree::Tree;
+use super::{on_path, run_io};
 use std::fs::{File, Metadata, Permissions};
 use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
@@ -67,9 +70,9 @@ struct Staged {
     temp: TempPath,
     /// What `temp` replaces.
     target: PathBuf,
-    /// Held, where a directory is kept out, so that the paths above keep leading to the one
-    /// that was looked at.
-    _dir: Option<File>,
+    /// Held so that the paths above keep leading to the directory that was looked at, and to
+    /// sync it.
+    dir: File,
 }
 
 impl Replacement {
@@ -80,6 +83,8 @@ impl Replacement {
     ///
     /// `source` is the file the body comes from, if it comes from one: a `dest` that leads
     /// to it is an [`ErrorKind::InvalidInput`], with nothing written.
+    ///
+    /// A file system that can't sync the directory of `dest` is an [`ErrorKind::Unsupported`].
     pub async fn begin(dest: &Path, permissions: Option<Permissions>, source: Option<FileId>) -> io::Result<Self> {
         Self::open(dest, permissions, source, None).await
     }
@@ -174,11 +179,14 @@ impl Replacement {
         let Some(name) = target.file_name() else {
             return Ok(None);
         };
-        // The directory that was looked at, whatever its path leads to by now.
-        let within = match &kept_out {
-            Some(dir) => through(dir)?,
-            None => directory_of(&target).to_path_buf(),
+        let dir = match kept_out {
+            Some(dir) => dir,
+            None => File::open(directory_of(&target))?,
         };
+        // Now, while there is nothing to undo: nothing could be confirmed where this fails.
+        sync_dir(&dir)?;
+        // The directory that was looked at, whatever its path leads to by now.
+        let within = through(&dir, directory_of(&target), tree.is_some())?;
         let target = within.join(name);
         let mut builder = tempfile::Builder::new();
         builder.prefix(PREFIX);
@@ -198,11 +206,7 @@ impl Replacement {
         }
         Ok(Some(Replacement {
             file,
-            staged: Some(Staged {
-                temp,
-                target,
-                _dir: kept_out,
-            }),
+            staged: Some(Staged { temp, target, dir }),
             replaced: found,
             permissions,
         }))
@@ -259,34 +263,78 @@ impl Replacement {
         Ok(self.len()? == 0)
     }
 
-    /// Puts the body at the destination. Only once every write has landed.
-    pub fn finish(self) -> io::Result<()> {
+    /// Puts the body at the destination, for good. Only once every write has landed.
+    ///
+    /// An error leaves a staged destination as it was, but for one: if its directory can't be
+    /// synced after the rename, the whole body is there and a power cut may still bring back
+    /// what was there before. The error says so.
+    pub async fn finish(self) -> io::Result<()> {
+        let file = self.file;
         let Some(staged) = self.staged else {
-            return Ok(());
+            // In place, what was there is gone already. A pipe or a character device has
+            // nothing to sync.
+            return run_io(move || {
+                use std::os::unix::fs::FileTypeExt;
+                let kind = file.metadata()?.file_type();
+                if kind.is_file() || kind.is_block_device() {
+                    file.sync_all()?;
+                }
+                Ok(())
+            })
+            .await;
         };
-        if let Some(permissions) = self.permissions {
-            self.file.set_permissions(permissions)?;
-        }
-        // After the permissions, which only the owner may change.
-        if let Some(replaced) = &self.replaced {
-            keep_owner(&self.file, replaced)?;
-        }
-        drop(self.file);
-        staged.temp.persist(&staged.target).map_err(|e| e.error)
+        let (permissions, replaced) = (self.permissions, self.replaced);
+        run_io(move || {
+            if let Some(permissions) = permissions {
+                file.set_permissions(permissions)?;
+            }
+            // After the permissions, which only the owner may change.
+            if let Some(replaced) = &replaced {
+                keep_owner(&file, replaced)?;
+            }
+            file.sync_all()
+        })
+        .await?;
+        // From the future itself: a call that was dropped meanwhile never gets here.
+        staged.temp.persist(&staged.target).map_err(|e| e.error)?;
+        let dir = staged.dir;
+        run_io(move || sync_dir(&dir)).await.map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("the new file is at the destination, but a power cut may undo that: {e}"),
+            )
+        })
     }
 }
 
-/// A path to the open `dir` that no change of its own path turns elsewhere.
-fn through(dir: &File) -> io::Result<PathBuf> {
+/// Makes the names in `dir` durable.
+fn sync_dir(dir: &File) -> io::Result<()> {
+    dir.sync_all().map_err(|e| match e.kind() {
+        // What a file system says that syncs no directory, as SMB shares do.
+        ErrorKind::InvalidInput | ErrorKind::Unsupported => io::Error::new(
+            ErrorKind::Unsupported,
+            "the file system of the destination refuses to sync a directory, so a power cut could take away \
+             what is written there",
+        ),
+        _ => e,
+    })
+}
+
+/// A path to the open `dir` that no change of `path` turns elsewhere. Without `/proc` there
+/// is only `path`, which `must` not do where a directory is kept out.
+fn through(dir: &File, path: &Path, must: bool) -> io::Result<PathBuf> {
     let open = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
     let id = FileId::of(&dir.metadata()?);
-    if !std::fs::metadata(&open).is_ok_and(|found| FileId::of(&found) == id) {
-        return Err(io::Error::new(
+    if std::fs::metadata(&open).is_ok_and(|found| FileId::of(&found) == id) {
+        Ok(open)
+    } else if must {
+        Err(io::Error::new(
             ErrorKind::Unsupported,
             "/proc isn't there to hold on to the directory of the destination",
-        ));
+        ))
+    } else {
+        Ok(path.to_path_buf())
     }
-    Ok(open)
 }
 
 /// Gives `file` the group of `old`, as far as this process may.

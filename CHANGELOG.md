@@ -29,6 +29,12 @@
   through the bucket to a link that leads out, with `ErrorKind::InvalidInput` and nothing written. So is a destination
   written in place (by descriptor, or a file that is a mount point) that has more than one hard link. Download outside
   the bucket; to write an object, use `put_cas` or `put_stream`.
+- **`get_stream`, `Cipher::seal_stream` and `open_stream` sync what they write**: the new file before it takes the
+  destination's name, and the directory after, so that a power cut leaves no empty destination. A sync that fails is an
+  error. **A destination on a file system that can't sync a directory, such as an SMB share, is refused** with nothing
+  written (`ErrorKind::Config` from `get_stream`), and its directory has to be readable by whoever writes. Only if the
+  sync after the rename fails is the new content there all the same, and the error says so. Downloads take the time of
+  the syncs, also the temporary file that `ThrottledBackend::get_stream_to` goes through.
 - **`Backend::put_stream` only uploads regular files**, with every driver and wrapper. A pipe, a device or anything else
   is `ErrorKind::InvalidInput`, with nothing written. The `s3` and `r2` drivers took the length from the file's metadata,
   `0` for a pipe, so they **stored an empty object over what was there and returned `Ok`: check what you uploaded from a

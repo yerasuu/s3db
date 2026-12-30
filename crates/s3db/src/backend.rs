@@ -175,7 +175,7 @@ pub(crate) async fn open_upload(key: &str, path: &Path) -> Result<(Arc<std::fs::
 pub(crate) fn download_refused(error: std::io::Error, doing: String) -> anyhow::Error {
     let class = match error.kind() {
         std::io::ErrorKind::InvalidInput => Some(ErrorKind::InvalidInput),
-        // What the destination's place can't do: moving it mends that.
+        // A file system that can't sync a directory: as for one that a bucket is on.
         std::io::ErrorKind::Unsupported => Some(ErrorKind::Config),
         _ => None,
     };
@@ -805,8 +805,11 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// call that fails leaves part of the object, and one that is dropped may
     /// still truncate `dest` or write to it afterwards.
     ///
-    /// For any other, the directory of `dest` has to accept new files and have room for the
-    /// object while the old file is still there. A replaced file keeps
+    /// For any other, the directory of `dest` has to accept new files, be readable and have
+    /// room for the object while the old file is still there. The new file is synced before
+    /// the rename and the directory after it: a sync that fails is an error, which leaves
+    /// `dest` as it was unless it is the last one, and then says so. A file system that
+    /// can't sync a directory is [`ErrorKind::Config`], with nothing written. A replaced file keeps
     /// its owner and group only as far as the process may set them, and it loses
     /// its hard links (other names keep the old content), ACLs and other
     /// extended attributes.

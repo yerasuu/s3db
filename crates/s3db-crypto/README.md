@@ -96,6 +96,9 @@ async fn round_trip(cipher: &Cipher) -> anyhow::Result<()> {
 
 `seal_stream` and `open_stream` replace their destination only once the whole result is there, and leave it as it was
 if they fail. Both paths have to be of regular files.
+The new file is synced before it takes the destination's name and the directory after, so a power cut leaves the old
+file or the whole new one. A file system that can't sync a directory is refused; if the sync after the rename fails, the
+new file is there and the error says so.
 
 `open_stream_to` decrypts from any reader to any writer and can emit data before it finds damage further on: only `Ok`
 means the whole object was good. `open_stream_verified` checks everything before writing the first byte.

@@ -1148,7 +1148,8 @@ impl Backend for S3Backend {
                 .map_err(|e| download_refused(e, creating()))?;
             let mut file = blocking::FileWriter::new(download.file().with_context(creating)?);
             if copy_body(key, object, md5, &mut file, dest.display()).await? == Copied::AsStored {
-                return download.finish().with_context(|| format!("writing {}", dest.display()));
+                let writing = || format!("writing {}", dest.display());
+                return download.finish().await.map_err(|e| download_refused(e, writing()));
             }
             attempts_left -= 1;
             if attempts_left == 0 || !download.is_staged() {

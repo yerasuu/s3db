@@ -129,7 +129,12 @@ and `Cipher::open_stream_to` / `open_stream_verified` decrypt from a reader into
 whole, so a call that fails or is dropped leaves the destination alone. What follows from that, with the drivers of
 this crate:
 
-- The destination's directory has to accept new files, and have room for the object while the old file is there.
+- The destination's directory has to accept new files, be readable, and have room for the object while the old file is
+  there.
+- The new file is synced before the rename and the directory after it, so a power cut leaves the old file or the whole
+  new one. A sync that fails is an error and leaves the old file; only if the last one fails, that of the directory, is
+  the new file there all the same, and the error says so. A file system that can't sync a directory, such as an SMB
+  share, is refused with nothing written (`ErrorKind::Config`). The same goes for `seal_stream` and `open_stream`.
 - A replaced file keeps its owner and group only as far as the process may set them (`root` can, another user
   only the group, and only to one of its own). It loses its hard links, whose other names keep the old content, its ACLs
   and its other extended attributes.

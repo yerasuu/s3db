@@ -785,7 +785,7 @@ impl Backend for RedbBackend {
             file.write_all(&body).await.with_context(writing)?;
             file.flush().await.with_context(writing)?;
         }
-        download.finish().with_context(writing)
+        download.finish().await.map_err(|e| download_refused(e, writing()))
     }
 
     /// Buffers the whole object, for the reason given in [`Self::put_stream`].

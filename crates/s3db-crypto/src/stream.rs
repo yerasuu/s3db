@@ -244,6 +244,7 @@ async fn finish_at(replacement: Replacement, len: u64, path: &Path) -> Result<()
     }
     replacement
         .finish()
+        .await
         .with_context(|| format!("putting {} in place", path.display()))
 }
 

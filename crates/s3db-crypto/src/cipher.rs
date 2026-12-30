@@ -609,7 +609,10 @@ impl Cipher {
     /// Reverses [`Self::seal_stream`] -- see `crate::stream::open_stream`.
     /// `plaintext_path` is replaced only once every chunk has been
     /// authenticated, as `sealed_path` is by [`Self::seal_stream`], with the same
-    /// limits to what it can be: unless this returns `Ok`, it is as it was. A
+    /// limits to what it can be: unless this returns `Ok`, it is as it was. Both
+    /// sync the new file before it takes the name and the directory after, and
+    /// refuse a file system that can't; only if that last sync fails is the new
+    /// file there with an error, which says so. A
     /// process that is killed can leave the `.s3db-download-*` file, with part of
     /// the plaintext. Both paths have to be of regular files: for a pipe there is
     /// [`Self::open_stream_to`]. A `plaintext_path` that is the file at

@@ -1388,7 +1388,7 @@ impl Backend for FilesBackend {
                 .await
                 .with_context(writing)?;
         }
-        download.finish().map_err(failed)
+        download.finish().await.map_err(failed)
     }
 
     #[cfg(feature = "streaming")]
