@@ -153,12 +153,16 @@ impl S3Backend {
 
     /// See [`crate::backend::before_removing`], for a listing: [`Self::keep_absent`] for every key under `prefix` that a
     /// creation without an answer may still store a value at. Before the listing, which shows those that are there after
-    /// all, and what deletes them goes by the same notes.
+    /// all, and what deletes them goes by the same notes. For one of [`crate::backend::creations_ended`] it only tells of
+    /// those keys.
     ///
     /// # Errors
     ///
     /// Those of [`super::Unanswered::removal`], among others.
     pub(super) async fn before_listing(&self, prefix: &str) -> Result<()> {
+        if crate::backend::is_noticing_creations() {
+            crate::backend::notice_creations(self.unanswered.created_under(prefix)?);
+        }
         if !crate::backend::is_before_removing() {
             return Ok(());
         }

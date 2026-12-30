@@ -6,6 +6,7 @@ use crate::error::ErrorKind;
 use anyhow::Context;
 use anyhow::Result;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::io::AsyncWrite;
@@ -271,6 +272,8 @@ tokio::task_local! {
     static BEFORE_REMOVING: ();
     /// Set while a prefix is listed by [`removing_all`].
     static REMOVING_ALL: ();
+    /// Set while a prefix is listed by [`creations_ended`], with the keys noticed.
+    static NOTICED_CREATIONS: RefCell<BTreeSet<String>>;
     /// Set while a key is read by [`noticing_late`], to `true` once something is noticed.
     static NOTICED_LATE: Cell<bool>;
     /// Set while [`taking_back`] is calling into the store.
@@ -439,6 +442,44 @@ pub(crate) async fn removing_all<F: Future>(sweep: F) -> F::Output {
 /// Whether the listing being run comes from [`removing_all`].
 pub(crate) fn is_removing_all() -> bool {
     REMOVING_ALL.try_with(|()| ()).is_ok()
+}
+
+/// Sees to it that no creation sent before this lands after it at a key under `prefix` that `matters`, as
+/// [`before_removing`] does for one key. For a caller that goes by a listing of the prefix, but removes only some of it:
+/// what is on its way to the other keys keeps nobody waiting, and is left to land.
+///
+/// It takes a listing of one key, and nothing more if there are no such creations. It isn't for what is queued, see
+/// [`crate::SpooledBackend::queued_creations`].
+///
+/// # Errors
+///
+/// Those of [`before_removing`]: [`crate::ErrorKind::Conflict`] while one that nobody can wait for may still land.
+pub(crate) async fn creations_ended(
+    backend: &dyn Backend,
+    prefix: &str,
+    matters: impl Fn(&str) -> bool + Send,
+) -> Result<()> {
+    let listed = async {
+        backend.list_page(prefix, None, 1).await?;
+        anyhow::Ok(NOTICED_CREATIONS.with(RefCell::take))
+    };
+    let mut keys = NOTICED_CREATIONS.scope(RefCell::default(), listed).await?;
+    keys.retain(|key| matters(key));
+    for key in keys {
+        before_removing(backend.get_uncached(&key)).await?;
+    }
+    Ok(())
+}
+
+/// Whether the listing being run comes from [`creations_ended`].
+pub(crate) fn is_noticing_creations() -> bool {
+    NOTICED_CREATIONS.try_with(|_| ()).is_ok()
+}
+
+/// Tells [`creations_ended`] of keys that a creation may still land at.
+pub(crate) fn notice_creations(keys: impl IntoIterator<Item = String>) {
+    // Nobody is listening for any other listing.
+    let _ = NOTICED_CREATIONS.try_with(|noticed| noticed.borrow_mut().extend(keys));
 }
 
 /// Runs `read`, the read of a key that its caller wants without a value, and also says whether the store may still apply

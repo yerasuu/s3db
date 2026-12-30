@@ -58,7 +58,7 @@
 //! reason about and CAS correctly than a family of them, and a rebalance is
 //! expected to be rare and short-lived, not a steady-state operation.
 
-use crate::backend::{Backend, Cas, before_removing, delete_marking};
+use crate::backend::{Backend, Cas, before_removing, creations_ended, delete_marking};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS};
 use crate::error::is_corrupt;
@@ -1048,6 +1048,11 @@ impl ShardedIndex {
     /// [`crate::ErrorKind::Refused`], with the rebalance in flight and every entry reachable, if
     /// the store leaves an old shard out of its listings, as MinIO does while there is an object
     /// at the key of its directory (`users.index/email/0`), or what is left of a deleted one.
+    ///
+    /// [`crate::ErrorKind::Conflict`], with the rebalance in flight as well, while a claim made in the old layout may
+    /// still land there, where nobody would find it afterwards: one that was cut off, as with [`crate::delete_prefix`],
+    /// or one that is [queued](crate::SpooledBackend::enqueue), by this backend or by a process that is gone, until
+    /// [`crate::SpooledBackend::recover_pending`] has delivered it. One that its caller only gave up on is waited for.
     pub async fn complete_rebalance(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
         let (epoch, etag) = self.stored_epoch(backend, cipher, Read::Uncached, Asker::Index).await?;
         let Some(prev_bits) = epoch.prev_prefix_bits else {
@@ -1056,6 +1061,27 @@ impl ShardedIndex {
         // A claim that isn't listed would be out of reach once the old layout is over.
         ensure_index_listed(backend, &self.root, &self.kind).await?;
         let old_shard_count = 1u32 << prev_bits;
+        let index = self.directory();
+        // The two layouts share directories, and what is on its way to the new one has nothing to wait for.
+        let has_to_move = |key: &str| {
+            let shard = key.strip_prefix(&index).and_then(|name| name.split_once('/'));
+            shard.is_some_and(|(shard, _)| {
+                let target = self.move_target(key, &format!("{index}{shard}/"), prev_bits, epoch.prefix_bits);
+                target.is_ok_and(|target| target.is_some())
+            })
+        };
+        if let Some(spool) = backend.as_spool() {
+            let queued = spool.queued_creations(&index).await?;
+            if queued.iter().any(|key| has_to_move(key)) {
+                crate::error::fail!(
+                    Conflict,
+                    "the rebalance of {}/{} stays in flight: there are queued writes that would create claims in its old \
+                     layout. Deliver them with SpooledBackend::recover_pending, and complete it again",
+                    self.root,
+                    self.kind
+                );
+            }
+        }
 
         // Copy in passes rather than once: a claimant that read the epoch
         // before this rebalance began can still land a write on the old
@@ -1068,6 +1094,8 @@ impl ShardedIndex {
         let mut settled = false;
         for _ in 0..MAX_COPY_PASSES {
             let mut moved_any = false;
+            // Before each pass, as the last one has to see them.
+            creations_ended(backend, &index, has_to_move).await?;
             for old_shard in 0..old_shard_count {
                 let prefix = self.shard_prefix(old_shard, prev_bits);
                 for old_key in list_all_keys(backend, &prefix).await? {

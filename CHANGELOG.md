@@ -186,6 +186,14 @@
   - **`enqueue` refuses the copies of history (`/.history/`) and the keys of the rows and the log of a database**, with
     `ErrorKind::InvalidInput`: `forget_deleted_history` and the destruction of a database couldn't tell that they were
     queued. Nothing in this crate queues them.
+- **`clear_unhashed` and `ShardedIndex::complete_rebalance` see to the creations on their way to the old layout** (CWE-367).
+  One that landed after them was left where nobody looks, though the report was complete or the rebalance over. They wait
+  for those that were given up through a `SpooledBackend`, and fail with `ErrorKind::Conflict`, for up to 31 minutes, over
+  those that a shutdown cut off. With the `s3` and `r2` drivers a marker keeps their key taken. What is on its way to the
+  names in use keeps nobody waiting.
+  - Queued ones aren't dropped, as the new layout may not have what they claim: `clear_unhashed` counts them in
+    `unconfirmed`, and `complete_rebalance` fails with `ErrorKind::Conflict`. Call `recover_pending` and then try again.
+    Those of another process that is running can't be seen: `clear_unhashed` and `complete_rebalance` log a warning.
 - **`clear_expiry` never waits for a `set_expiry` that was given up, nor is it refused over one.** That could take 31
   minutes, and the entry expired meanwhile. If the store may still apply what an earlier `set_expiry` or `clear_expiry` of
   the name sent, it now leaves a small object under `.expiry-at/` that says that there is no deadline, on any endpoint, as

@@ -16,7 +16,8 @@
 //!   file.
 //! - A delete, also a [`Backend::delete_cas`], waits for every write of its key that was given up: a creation that lands
 //!   after it would bring the key back. So does what finds nothing to remove, as [`crate::Collection::delete`] may, and
-//!   what removes all there is under a prefix, as [`crate::delete_prefix`], for the creations of keys under it.
+//!   what removes all there is under a prefix, as [`crate::delete_prefix`], for the creations of keys under it. The
+//!   `clear_unhashed` of an index and [`crate::ShardedIndex::complete_rebalance`] do for those of the layout they empty.
 //! - Whoever has to wait for another call, [`crate::key_rotation::forget_key`] included, fails with
 //!   [`crate::ErrorKind::Conflict`] after some 5 seconds if nobody goes on with that one: its future
 //!   isn't polled any more, or its runtime isn't driven.
@@ -1482,14 +1483,17 @@ impl SpooledBackend {
         self.spool.ensure_no_creation_cut_off(prefix)
     }
 
-    /// Runs `list`, a listing of `prefix` from its start. See [`crate::backend::removing_all`]
-    /// for what it does more if it comes from there.
+    /// Runs `list`, a listing of `prefix` from its start. See [`crate::backend::removing_all`] and
+    /// [`crate::backend::creations_ended`] for what it does more if it comes from there.
     async fn list_from_start<T>(
         &self,
         prefix: &str,
         list: impl Future<Output = Result<T>>,
         is_empty: impl FnOnce(&T) -> bool,
     ) -> Result<T> {
+        if crate::backend::is_noticing_creations() {
+            crate::backend::notice_creations(self.spool.creations_on_their_way(prefix));
+        }
         if crate::backend::is_removing_all() {
             return watched(self.list_removing_all(prefix, list, is_empty)).await;
         }
