@@ -71,6 +71,9 @@
 
 ### Security
 
+- **Opening a crafted object no longer takes up to 128 MiB for a small one** (CWE-409). A zstd frame says how large a
+  window its decoder needs. `Cipher::open` and `open_oversized` now refuse more than 2 MiB, which is what every release
+  has written, so all stored data still opens.
 - **A listing of the `s3` and `r2` drivers with a key outside the prefix asked for is an error**, `ErrorKind::Refused`.
   With an endpoint or a proxy that ignores `prefix`, `delete_prefix`, `MultiIndex::clear` and the other sweeps deleted
   whatever it listed, up to the whole bucket with its encryption config. Nothing is deleted now. The same goes for the
