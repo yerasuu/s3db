@@ -13,8 +13,8 @@ use anyhow::Result;
 use s3db::db::{Database, Options, Version};
 use s3db::{Backend, Cas, DeleteOutcome, ErrorKind, ListPage};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Semaphore;
@@ -36,6 +36,8 @@ struct Turns {
     permits: Semaphore,
     /// Requests that write to the log and that somebody still waits for.
     writing: AtomicUsize,
+    /// The parts of objects that were asked for.
+    parts: Mutex<Vec<(String, u64)>>,
 }
 
 struct Writing<'a>(&'a AtomicUsize);
@@ -61,6 +63,7 @@ impl Turns {
             // stopped halfway themselves, which nobody can take from them.
             permits: Semaphore::new(3),
             writing: AtomicUsize::new(0),
+            parts: Mutex::default(),
         })
     }
 
@@ -105,6 +108,7 @@ impl Backend for Turns {
     }
 
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.parts.lock().unwrap().push((key.to_string(), offset));
         self.run(self.inner.get_range(key, offset, len)).await
     }
 }
@@ -396,6 +400,29 @@ fn a_read_that_stopped_halfway_does_not_stop_commits_nor_flushes() {
             assert!(database.flush(SOON).await.unwrap());
         });
     }
+}
+
+/// Of all that wait for it only one goes on instead.
+#[test]
+fn a_read_that_stopped_halfway_is_replaced_by_one_of_those_that_wait() {
+    let (stopped, other) = (runtime(), runtime());
+    let turns = other.block_on(async { Turns::over(&with_old_row().await.0) });
+    let database = other.block_on(at_once(Arc::clone(&turns)));
+    let read = |database: Database| async move { database.snapshot().get("t", "old").await };
+    let mut reads = [call(&database, read)];
+    stopped.block_on(begin(&mut reads, 0));
+    let turns = turns.as_any().downcast_ref::<Turns>().unwrap();
+    let footer = turns.parts.lock().unwrap().last().unwrap().clone();
+    other.block_on(async {
+        let reads = (0..20).map(|_| call(&database, read));
+        for row in futures::future::join_all(reads).await {
+            assert_eq!(row.unwrap().unwrap().value, b"0");
+        }
+    });
+    let parts = turns.parts.lock().unwrap();
+    let count = parts.iter().filter(|part| **part == footer).count();
+    // The second one may be slow too, with the machine busy.
+    assert!((2..6).contains(&count), "read {count} times");
 }
 
 /// Neither when it is dropped later on, inside another runtime or not, nor when the handle is.

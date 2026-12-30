@@ -577,8 +577,9 @@ se haya despertado a la tarea vale para todas las llamadas, así que las de plaz
 No se usa un hilo propio del manejador: con él, los plazos, las esperas y las peticiones de una llamada irían por otro
 reloj y otro ejecutor que los de quien llama.
 
-Por lo mismo, nadie espera sin límite a otra llamada: la lectura de un pie se comparte, pero quien la espera más de
-250 ms lo lee por su cuenta.
+Por lo mismo, nadie espera sin límite a otra llamada. La lectura de un pie se comparte, y si la de turno no ha acabado en
+250 ms, **una** de las que esperan lo lee también, y las demás pasan a esperarla a ella. Con un almacén lento son cuatro
+lecturas por segundo como mucho, no una por cada una que espera.
 
 ### 5.6 Cuándo deja de insistir el confirmador
 

@@ -64,6 +64,7 @@ mod patience;
 mod presence;
 mod queue;
 mod record;
+mod relay;
 mod rows;
 mod snapshot;
 mod sst;
