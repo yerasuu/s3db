@@ -338,7 +338,7 @@ impl Live {
     }
 }
 
-fn open(log: &Log, key: &str, aad: &str, sealed: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn open(log: &Log, key: &str, aad: &str, sealed: &[u8]) -> Result<Vec<u8>> {
     log.cipher
         .open(aad, sealed)
         .with_context(|| format!("couldn't open {key}: it is damaged, or sealed under another key"))

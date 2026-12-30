@@ -297,7 +297,7 @@ impl Committer {
         }
         if is_remnant(stored) {
             // It may be the remnant of this very record.
-            let error = anyhow::anyhow!("the log was trimmed at {key}: use a newer version of s3db");
+            let error = anyhow::anyhow!("the log was trimmed at {key}: read it to its end, and commit again");
             return Fate::InDoubt(ErrorKind::Config.tag(error));
         }
         let opened = match Opened::new(key, stored, &self.log.cipher) {

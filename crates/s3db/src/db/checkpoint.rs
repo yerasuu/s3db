@@ -1,0 +1,341 @@
+//! The state as of a position, stored so that nobody has to read the records before it: sections
+//! 4.5, 7.1 and 8.2 of `docs/s3db-commit-log.md`.
+//!
+//! A listing only proposes which one is the newest. What shows that it wasn't is the log: a record
+//! that was trimmed is only so because a later checkpoint has what it said.
+
+use super::Version;
+use super::bin::{Digest, Id};
+use super::format::decode;
+use super::log::Log;
+use super::patience::{MAX_TURNS, answered, gave_up, insist, is_definitive, pause};
+use super::record::{IdempotencyKey, Opened, Sst, SstName, VERSION, is_remnant};
+use super::sst::open;
+use super::state::State;
+use crate::backend::Cas;
+use crate::cipher::{Cipher, CompressionStrategy};
+use crate::error::{check, fail};
+use anyhow::{Context, Result};
+use futures::StreamExt;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::pin::pin;
+use std::sync::Arc;
+
+const COMPRESSION: CompressionStrategy = CompressionStrategy::auto(4096);
+/// How many records are read at once.
+const MAX_READS: usize = 16;
+const PAGE_KEYS: usize = 1000;
+
+/// Its bytes depend on the records up to `applied` and on nothing else, so all the lists have an
+/// order: two processes that store the same one compare them.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Checkpoint {
+    pub(super) requires: u32,
+    pub(super) database: Id,
+    pub(super) applied: u64,
+    /// The rows of the records after this one are only in the log.
+    pub(super) flushed: u64,
+    /// Of the stored bytes of the record `applied`.
+    pub(super) digest: Digest,
+    pub(super) next_table: u32,
+    pub(super) tables: Vec<Table>,
+    pub(super) sst: Vec<Sst>,
+    pub(super) retired: Vec<Retired>,
+    pub(super) options: Kept,
+    pub(super) keys_since: u64,
+    pub(super) keys: Vec<Remembered>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Table {
+    pub(super) id: u32,
+    pub(super) name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Retired {
+    pub(super) name: SstName,
+    pub(super) at: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Kept {
+    pub(super) key_window: u64,
+    pub(super) retention: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Remembered {
+    pub(super) at: (u64, u32),
+    pub(super) key: IdempotencyKey,
+}
+
+/// What the checkpoints of every version have, whatever else a newer one adds.
+#[derive(Deserialize)]
+struct Header {
+    requires: u32,
+    database: Id,
+}
+
+impl Checkpoint {
+    /// The one of `database` at `lsn`, from what is inside the seal of the object `key`.
+    fn decode(key: &str, plain: &[u8], database: Id, lsn: u64) -> Result<Self> {
+        check_header(key, plain, database)?;
+        let checkpoint: Checkpoint = decode(key, plain)?;
+        check!(
+            Corrupt,
+            checkpoint.applied == lsn,
+            "{key} has the checkpoint of another place: it was copied there"
+        );
+        checkpoint.check(key)?;
+        Ok(checkpoint)
+    }
+
+    /// Also before storing one: the records that it stands for may be trimmed once it is there.
+    fn check(&self, key: &str) -> Result<()> {
+        check!(
+            Corrupt,
+            self.requires == VERSION && self.has_its_positions() && self.has_its_tables() && self.has_its_keys(),
+            "{key} breaks the rules of its format: it is damaged"
+        );
+        Ok(())
+    }
+
+    fn has_its_positions(&self) -> bool {
+        let Kept { key_window, retention } = self.options;
+        // The record that says up to where the rows are flushed comes after them.
+        self.flushed < self.applied
+            // There has to be a next one.
+            && self.applied < u64::MAX
+            && key_window > 0
+            && retention > 0
+            && self.sst.is_sorted_by(|a, b| (a.level, &a.name) < (b.level, &b.name))
+            && self.sst.iter().all(|sst| sst.is_well_formed(self.flushed))
+            && self.retired.is_sorted_by(|a, b| (a.at, &a.name) < (b.at, &b.name))
+            && self
+                .retired
+                .iter()
+                .all(|gone| gone.at <= self.applied && gone.at.saturating_add(retention) > self.applied)
+    }
+
+    fn has_its_tables(&self) -> bool {
+        let mut names = HashSet::new();
+        // Without gaps, since none can be deleted.
+        let are_numbered = (1..).zip(&self.tables).all(|(id, table)| table.id == id);
+        are_numbered
+            && u32::try_from(self.tables.len())
+                .ok()
+                .and_then(|last| last.checked_add(1))
+                == Some(self.next_table)
+            && self.tables.iter().all(|table| names.insert(table.name.as_str()))
+    }
+
+    fn has_its_keys(&self) -> bool {
+        let mut names = HashSet::new();
+        (1..=self.applied).contains(&self.keys_since)
+            && self.keys_since.saturating_add(self.options.key_window) > self.applied
+            && self.keys.is_sorted_by(|a, b| a.at < b.at)
+            && self.keys.iter().all(|remembered| {
+                (self.keys_since..=self.applied).contains(&remembered.at.0) && names.insert(remembered.key.name())
+            })
+    }
+
+    /// What goes inside the seal, and the object.
+    fn seal(&self, key: &str, cipher: &Cipher) -> Result<(Vec<u8>, Vec<u8>)> {
+        self.check(key)?;
+        let plain = rmp_serde::to_vec_named(self).with_context(|| format!("encoding {key}"))?;
+        let sealed = cipher
+            .seal(key, &plain, COMPRESSION)
+            .with_context(|| format!("sealing {key}"))?;
+        Ok((plain, sealed))
+    }
+}
+
+/// Before the strict decoding, which would take a field of a newer version for damage.
+fn check_header(key: &str, plain: &[u8], of: Id) -> Result<()> {
+    let Header { requires, database } = decode(key, plain)?;
+    check!(
+        Corrupt,
+        database == of,
+        "{key} has the checkpoint of another database: it was copied there"
+    );
+    check!(
+        Config,
+        requires <= VERSION,
+        "{key} needs format {requires}, and this version of s3db knows up to {VERSION}: use a newer one"
+    );
+    Ok(())
+}
+
+/// What came of a checkpoint that was listed.
+enum Load {
+    Done,
+    /// A later one took its place, and it was deleted.
+    Gone,
+    /// The record at this position was trimmed, so there is a later one.
+    Trimmed(u64),
+}
+
+impl Log {
+    /// Follows the log and stores its state. The position that it is of, or 0 if there are no
+    /// records.
+    pub(super) async fn checkpoint(&self) -> Result<u64> {
+        // A handle that only does this would never see anything new.
+        self.follow().await?;
+        let Some(checkpoint) = self.state.checkpoint(self.database) else {
+            return Ok(0);
+        };
+        let lsn = checkpoint.applied;
+        let key = self.root.checkpoint(lsn);
+        // With many idempotency keys it takes too long for the thread of the caller.
+        let sealing = {
+            let (key, cipher) = (key.clone(), Arc::clone(&self.cipher));
+            tokio::task::spawn_blocking(move || checkpoint.seal(&key, &cipher))
+        };
+        let (plain, sealed) = sealing.await.context("sealing the checkpoint")??;
+        let mut turn = 0;
+        loop {
+            let create = self.backend.put_cas(&key, sealed.clone(), None);
+            let error = match answered(create, sealed.len()).await {
+                Ok(Cas::Ok) => return Ok(lsn),
+                Ok(Cas::Conflict) => anyhow::anyhow!("the store says that {key} exists, and then doesn't have it"),
+                Err(error) if is_definitive(&error) => return Err(error),
+                Err(error) => error,
+            };
+            if self.has_same(&key, &plain).await? {
+                return Ok(lsn);
+            }
+            turn += 1;
+            if turn == MAX_TURNS {
+                return Err(gave_up(error, &key));
+            }
+            pause(turn - 1).await;
+        }
+    }
+
+    /// Whether the checkpoint at `key` is stored, by this handle or by another one. It has to say
+    /// what is in `plain`: if it doesn't, one of the two would lose what the other has.
+    async fn has_same(&self, key: &str, plain: &[u8]) -> Result<bool> {
+        let (stored, etag) = insist(key, || self.backend.get_uncached(key)).await?;
+        if etag.is_none() {
+            return Ok(false);
+        }
+        let stored = open(self, key, key, &stored)?;
+        if stored != plain {
+            check_header(key, &stored, self.database)?;
+            fail!(
+                Corrupt,
+                "{key} doesn't say the same as the log up to there: one of the two is damaged"
+            );
+        }
+        Ok(true)
+    }
+
+    /// Goes on to the newest checkpoint, if there is any after what this handle knows. If `trimmed`
+    /// isn't 0, the record there was: then there has to be one that covers it.
+    pub(super) async fn load_checkpoint(&self, mut trimmed: u64) -> Result<()> {
+        let mut tried = self.state.applied();
+        let mut turn = 0;
+        loop {
+            if let Some(lsn) = self.newest_checkpoint(tried).await? {
+                // One more each time, so this ends: it only has to insist with a listing that
+                // doesn't show what there is.
+                (tried, turn) = (lsn, 0);
+                match self.load(lsn, trimmed).await? {
+                    Load::Done => return Ok(()),
+                    Load::Gone => {}
+                    Load::Trimmed(at) => trimmed = at,
+                }
+                continue;
+            }
+            if trimmed == 0 {
+                return Ok(());
+            }
+            turn += 1;
+            check!(
+                Corrupt,
+                turn < MAX_TURNS,
+                "{} was trimmed, and there is no checkpoint with what it said: it was lost, or the store doesn't list it",
+                self.root.log(trimmed)
+            );
+            pause(turn - 1).await;
+        }
+    }
+
+    /// The position of the newest checkpoint listed after `after`.
+    async fn newest_checkpoint(&self, after: u64) -> Result<Option<u64>> {
+        let prefix = self.root.checkpoints();
+        let mut newest = None;
+        let mut from = Some(self.root.checkpoint(after));
+        while let Some(last) = from {
+            let page = insist(&prefix, || self.backend.list_page(&prefix, Some(&last), PAGE_KEYS)).await?;
+            let listed = page.entries.iter().filter_map(|(key, _)| self.root.checkpoint_of(key));
+            newest = listed.filter(|lsn| *lsn > after).chain(newest).max();
+            from = page.next_after;
+        }
+        Ok(newest)
+    }
+
+    /// Goes on to the checkpoint `lsn`, with the rows that only the log has. The state changes at
+    /// the end, once all of it was read.
+    async fn load(&self, lsn: u64, trimmed: u64) -> Result<Load> {
+        let at = self.root.checkpoint(lsn);
+        let (stored, etag) = insist(&at, || self.backend.get_uncached(&at)).await?;
+        if etag.is_none() {
+            return Ok(Load::Gone);
+        }
+        let checkpoint = Checkpoint::decode(&at, &open(self, &at, &at, &stored)?, self.database, lsn)?;
+        drop(stored);
+        let Checkpoint { flushed, digest, .. } = checkpoint;
+        if flushed < trimmed {
+            return Ok(Load::Trimmed(trimmed));
+        }
+        let mut state = State::of(checkpoint);
+        let reads = futures::stream::iter(flushed + 1..=lsn).map(|lsn| async move {
+            let key = self.root.log(lsn);
+            let read = insist(&key, || self.backend.get_uncached(&key)).await;
+            read.map(|(stored, etag)| (lsn, key, stored, etag))
+        });
+        let mut reads = pin!(reads.buffered(MAX_READS));
+        let mut last = None;
+        while let Some(read) = reads.next().await {
+            let (lsn, key, stored, etag) = read?;
+            check!(
+                Corrupt,
+                etag.is_some(),
+                "{key} is missing, and {at} needs it: restore it from a backup"
+            );
+            if is_remnant(&stored) {
+                return Ok(Load::Trimmed(lsn));
+            }
+            let record = Opened::new(&key, &stored, &self.cipher)?.record(self.database, lsn)?;
+            check!(
+                Corrupt,
+                last.is_none_or(|last| record.previous == last),
+                "{key} doesn't follow the record before it: one of them was replaced"
+            );
+            last = Some(Digest::of(&stored));
+            state.restore_rows(&key, record)?;
+        }
+        check!(
+            Corrupt,
+            last == Some(digest),
+            "{} isn't the record that {at} was made from: one of the two was replaced",
+            self.root.log(lsn)
+        );
+        self.state.jump(state);
+        Ok(Load::Done)
+    }
+}
+
+impl From<(Version, IdempotencyKey)> for Remembered {
+    fn from((Version { lsn, index }, key): (Version, IdempotencyKey)) -> Self {
+        Remembered { at: (lsn, index), key }
+    }
+}

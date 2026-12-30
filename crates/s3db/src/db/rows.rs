@@ -36,6 +36,26 @@ impl Rows {
         self.flushed
     }
 
+    /// None, for a state that starts when those up to `flushed` are in SSTs.
+    pub(super) fn after(flushed: u64) -> Self {
+        Rows {
+            flushed,
+            ..Rows::default()
+        }
+    }
+
+    /// Takes in the rows of a later state, which are all of later records than those here. What the
+    /// snapshots that are held need stays.
+    pub(super) fn go_on_to(&mut self, later: Rows) {
+        self.flush(later.flushed);
+        for (table, rows) in later.tables {
+            let here = self.tables.entry(table).or_default();
+            for (key, versions) in rows {
+                here.entry(key).or_default().extend(versions);
+            }
+        }
+    }
+
     pub(super) fn write(&mut self, table: u32, key: Vec<u8>, new: Stored) {
         let versions = self.tables.entry(table).or_default().entry(key).or_default();
         // A replaced version only matters to the snapshots taken while it was the last one.

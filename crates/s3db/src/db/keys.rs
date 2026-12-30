@@ -70,6 +70,16 @@ impl Root {
     pub(super) fn checkpoints(&self) -> String {
         format!("{}/ckpt/", self.0)
     }
+
+    pub(super) fn checkpoint(&self, lsn: u64) -> String {
+        format!("{}/ckpt/{lsn:020}", self.0)
+    }
+
+    /// The position of the checkpoint that `key` is of. `None` if it is something else.
+    pub(super) fn checkpoint_of(&self, key: &str) -> Option<u64> {
+        let lsn = key.rsplit('/').next()?.parse().ok()?;
+        (self.checkpoint(lsn) == key).then_some(lsn)
+    }
 }
 
 /// The root of the database that `key` would be a directory of. The database never has an

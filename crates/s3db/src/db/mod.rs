@@ -3,7 +3,8 @@
 //!
 //! **Under construction, not for real data yet.** Rows are written and read by key. A handle
 //! keeps those that are only in the log in memory, until [`Database::flush`] moves them out of it.
-//! Opening a database still reads every commit it ever had. The protocol is `docs/s3db-commit-log.md` in the repository.
+//! Opening a database reads every commit since the last [`Database::checkpoint`], and those whose rows
+//! weren't flushed by then. The protocol is `docs/s3db-commit-log.md` in the repository.
 //!
 //! A database is a root in a bucket: a prefix with everything of it below, next to
 //! whatever else the bucket holds. Nothing else may write or delete there, bucket
@@ -41,6 +42,7 @@
 
 mod batch;
 mod bin;
+mod checkpoint;
 mod committer;
 mod error;
 mod flush;
@@ -343,6 +345,28 @@ impl Database {
     /// stored in vain stays in the bucket for now.
     pub async fn flush(&self, timeout: Duration) -> Result<bool> {
         self.0.flush(timeout).await
+    }
+
+    /// Stores what this handle knows of the database besides its rows, with the commits of others up
+    /// to the end of the log, so that opening it doesn't have to read all of them. Returns the
+    /// position that it is of, or 0 if there are no commits, and then nothing is stored.
+    ///
+    /// Nothing does it by itself. The best moment is right after a [`Self::flush`]: whoever opens the
+    /// database reads the commits whose rows were still in the log, and those that came later. It
+    /// doesn't stop the commits, and several at once are fine.
+    ///
+    /// # Errors
+    ///
+    /// None of them has any effect on what is committed. After one it may be stored all the same,
+    /// which does no harm; call this again. [`ErrorKind`](crate::ErrorKind):
+    ///
+    /// - `Unconfirmed`: the store kept failing.
+    /// - `Refused`: it turned a request down.
+    /// - `Corrupt`: the log can't be read, by damage, or there is a checkpoint of that position that
+    ///   says something else.
+    /// - `Config`: a newer version of this crate writes to the database.
+    pub async fn checkpoint(&self) -> Result<u64> {
+        self.0.log.checkpoint().await
     }
 
     /// Whether the commit that ended in `unknown` is stored: `true` if it is, for good, and

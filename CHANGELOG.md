@@ -54,8 +54,12 @@
   conditions go on working on them, with a request or two each: `Snapshot::get` can now fail as `Unconfirmed`, `Refused`,
   `Corrupt`, `Config` or `Conflict` (the snapshot is too old), and never says that there is no row because one of those
   objects is damaged or missing. Nothing calls `flush` by itself.
-- **It is not for real data yet.** What isn't flushed stays in memory, opening a database reads its whole log, and
-  nothing merges or deletes what `flush` stores.
+- **`Database::checkpoint` stores what opening a database needs**, under `ckpt/`, and returns the position in the log that
+  it is of. From then on opening reads the newest checkpoint, the commits whose rows weren't flushed by then and the later
+  ones, not the whole log. Call it after `flush`: nothing calls it by itself. A checkpoint that is damaged, or that a
+  listing leaves out, never makes a database look as if it had less: opening takes longer, or fails.
+- **It is not for real data yet.** What isn't flushed stays in memory, and nothing merges or deletes what `flush` and
+  `checkpoint` store.
 - **It doesn't work on the `files` engine**, bare or under any decorator of this crate: it fails with
   `ErrorKind::Config`. Move those buckets to `redb` with `s3db-local-migrate`.
 - **The older tools don't take such a database for leftovers.** Backups don't include it: the

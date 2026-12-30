@@ -67,7 +67,7 @@ async fn a_log_that_grows_while_it_is_opened_is_not_a_damaged_one() {
     assert_eq!(opened.snapshot().lsn(), 4);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_record_that_is_not_the_right_one_is_not_applied() {
     type Forge = fn(Vec<u8>, Vec<u8>) -> Vec<u8>;
     let forgeries: [(&str, ErrorKind, Forge); 5] = [
@@ -82,7 +82,7 @@ async fn a_record_that_is_not_the_right_one_is_not_applied() {
             second
         }),
         ("empty", ErrorKind::Corrupt, |_, _| Vec::new()),
-        ("trimmed", ErrorKind::Config, |_, _| {
+        ("trimmed, and in no checkpoint", ErrorKind::Corrupt, |_, _| {
             b"s3db remnant 1\n\0and more".to_vec()
         }),
     ];

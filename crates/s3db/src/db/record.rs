@@ -39,7 +39,7 @@ pub(super) struct Txn {
     pub(super) data: Option<Data>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub(super) enum IdempotencyKey {
     /// Of this crate's making.
@@ -272,7 +272,7 @@ impl Txn {
 impl Sst {
     /// `to` is the last position that it can have rows of. One that breaks this would be passed over
     /// by reads that need it.
-    fn is_well_formed(&self, to: u64) -> bool {
+    pub(super) fn is_well_formed(&self, to: u64) -> bool {
         self.rows > 0 && self.min <= self.max && self.oldest <= self.newest && self.oldest.0 > 0 && self.newest.0 <= to
     }
 }

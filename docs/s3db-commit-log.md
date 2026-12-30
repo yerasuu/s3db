@@ -283,7 +283,10 @@ guarda, sin las filas que aún están solo en el registro:
 
 **`F` y `n` son distintos, y los dos importan.** Un punto de control en `n` no permite recortar hasta `n`, sino hasta
 `F`; y quien lo carga tiene que leer además los registros `F+1` a `n`. El propio registro del `Tables` que fija `F` va
-después de `F`, así que siempre hay alguno.
+después de `F`, así que siempre hay alguno: `F < n`. Mientras no se vacíe ninguna fila `F` es 0, aunque haya muchos
+registros que solo crean tablas, y abrir los lee todos: el punto de control no ahorra nada ahí.
+
+No hay punto de control en 0: una base sin registros no tiene nada que guardar.
 
 Es función del prefijo del registro y de nada más: dos procesos que calculen el de `n` obtienen el mismo contenido
 (los bytes sellados difieren por el nonce).
@@ -311,7 +314,14 @@ exacta. Un campo opcional ausente se omite. `[a, b]` es una lista de longitud fi
   por nombre. Las claves se comparan byte a byte. Quien lee da `Corrupt` si no se cumple.
 - **Lo que se dice de una SST** cumple `rows ≥ 1`, `min ≤ max`, `oldest ≤ newest`, el LSN de `oldest` no es 0 y el de
   `newest` no pasa del `to` que la añade. Si no, `Corrupt`: las lecturas descartan una SST por esos rangos sin abrirla, y
-  uno mal puesto haría parecer que la fila no existe.
+  uno mal puesto haría parecer que la fila no existe. En un punto de control, el `to` es su `flushed`.
+- **Un punto de control** cumple además lo que da siempre aplicar registros, y si no, `Corrupt`: `applied` es el LSN de su
+  clave; `flushed < applied`; las tablas van de 1 a `next_table − 1`, sin huecos ni nombres repetidos; las opciones son 1 o
+  más; cada `retired` entró en `applied` o antes, y todavía no le toca salir; `keys_since` está entre 1 y `applied`, y a
+  menos de `key_window` de él; las claves son de `keys_since` a `applied`, sin repetir. Quien lo escribe lo comprueba antes de
+  guardarlo: con él se recortan los registros de los que salió.
+- **La última posición que existe es 2⁶⁴ − 2**: siempre hay que poder pedir la siguiente. Un registro o un punto de control
+  más allá es `Corrupt`. Solo se llega con uno falsificado.
 - **«El mismo contenido»** de dos puntos de control (sección 8.2) es que lo que hay dentro del sello, una vez abierto,
   sea igual byte a byte. Por eso importan el orden y que los enteros vayan en su forma más corta, como los escribe
   `rmp-serde`.
@@ -541,7 +551,10 @@ exponente limitado a 6; `cas_backoff` se queda en 1,3 s, poco para un almacén q
 - **El confirmador**, entre intentos sobre la misma posición. El primer `get` tras un `PUT` sin respuesta va sin espera.
   No hay número máximo: lo acota el plazo de quien espera. Al ganar o perder la posición, vuelve a empezar.
 - **Leer una posición o listar `log/`**, al abrir y al seguir la cola: 8 intentos, y `Unconfirmed`.
-- **Leer o crear `FORMAT`** (sección 4.1) y **volver al paso 2 al abrir** (sección 7.1): 8 vueltas cada uno, como mucho.
+- **Leer o crear `FORMAT`** (sección 4.1): 8 vueltas, como mucho.
+- **Volver al paso 2 al abrir** (sección 7.1): 8 listados seguidos sin un punto de control mayor. Con uno mayor no se
+  espera y la cuenta vuelve a empezar: quien recorta más deprisa de lo que otro abre no ha dañado nada.
+- **Guardar un punto de control** (sección 8.2): 8 intentos, y `Unconfirmed`.
 - **Subir una SST o un objeto `data`**: 5 intentos, cada uno **con otro nombre**. Uno sin respuesta puede llegar tarde;
   no lo nombra nadie y es un abandonado más (sección 9). Agotados, `Unavailable`.
 
@@ -709,16 +722,21 @@ Cómo se valida el texto del cliente y se reduce a 16 bytes se fija en F3.
 ### 7.1 Abrir
 
 1. Leer `FORMAT`.
-2. Listar `ckpt/` y tomar el mayor, `C`. Si no hay, `C = 0`, con el estado vacío.
-3. `get ckpt/<C>`. Si ya no está, volver a 2.
+2. Listar `ckpt/` y tomar el mayor, `C`. Si no hay, `C = 0`, con el estado vacío. Lo que no tenga la forma exacta de la
+   sección 2 no es un punto de control.
+3. `get ckpt/<C>`. Si ya no está, volver a 2. Si no abre o no es válido, `Corrupt`, aunque haya otro anterior: el más nuevo
+   puede ser el único que cubra lo recortado.
 4. Leer los registros `flushed+1` a `C`, en paralelo. Un resto entre ellos dice que hay otro punto de control más nuevo:
    volver a 2. Un hueco: `Corrupt`. Comprobar la cadena `previous` hasta `digest`. Hasta 16 lecturas a la vez.
 5. Desde `C+1`, leer y aplicar hasta la primera posición que no está. Un resto: volver a 2.
 6. Listar una clave de `log/` detrás de esa posición. Si hay alguna y la posición sigue vacía, falta un registro:
    `Corrupt`.
 
-Volver a 2 tiene que dar un punto de control mayor que el anterior. Si no lo da en 8 vueltas (sección 5.7), `Corrupt`:
-hay un resto que nada cubre, o el listado esconde claves. Así, una base cuyo listado no enseña nada acaba en un error y
+Volver a 2 tiene que dar un punto de control mayor que el anterior, y **si se vuelve por un resto en `m`, con
+`flushed ≥ m`**: los que no llegan se descartan sin leer sus registros. Si no lo da en 8 vueltas (sección 5.7),
+`Corrupt`: hay un resto que nada cubre, o el listado esconde claves. El estado no cambia hasta tenerlo todo leído y
+comprobado. Si un `C` que ya no está no era necesario para ningún resto, y no hay otro mayor, se sigue desde `C = 0`: si
+faltara algo, lo diría un resto. Así, una base cuyo listado no enseña nada acaba en un error y
 no en una base vacía, porque `log/<1>` es un resto.
 
 Quien acaba de crear la base, con un `Ok` a su `FORMAT`, no lee nada: nadie pudo escribir antes. Si su creación quedó
@@ -731,7 +749,10 @@ Con el estado en `n`, `get log/<n+1>`:
 - No está: `n` es el final.
 - Registro: comprobar `database`, `lsn`, `requires` y `previous`; aplicarlo.
 - Resto: el proceso se quedó atrás. Pasos 2 a 6 de abrir. El estado nuevo tiene que quedar en `n+1` o después: un
-  manejador no retrocede.
+  manejador no retrocede. Se busca solo entre los puntos de control posteriores a `n`. Las instantáneas que ya se tienen
+  no cambian: sus filas siguen en memoria. Si mientras tanto otra llamada del mismo manejador ha llegado más allá de
+  `flushed`, lo leído se descarta y se sigue desde donde esté. **Lo subido y no nombrado se olvida aquí**, no solo en
+  la sección 5.3: también salta quien lee al día o vacía.
 
 **Un resto no es un registro vacío**, y un hueco no es un resto: el primero obliga a volver a un punto de control.
 
@@ -780,8 +801,12 @@ todos: el freno de la [sección 9.1 del roadmap](s3db-fulldb-roadmap.md#91-contr
 
 ### 8.2 Punto de control
 
-Con el estado en `n`: crear `ckpt/<n>` si no existe. Es **almacenado** cuando la respuesta es `200`, o cuando un `get`
-lo devuelve y su contenido es igual al propio. Si es distinto, `Corrupt`, y no se recorta nada.
+Primero se sigue la cola, como al vaciar. Con el estado en `n`: crear `ckpt/<n>` si no existe. Es **almacenado** cuando la
+respuesta es `200`, o cuando un `get` lo devuelve y su contenido es igual al propio. Si es distinto, `Corrupt`, y no se
+recorta nada; `Config` si su `requires` es mayor. Con `n = 0` no se guarda nada.
+
+Ante cualquier otra respuesta se pregunta con `get`, y si no está se repite con los mismos bytes (sección 5.7). No lleva
+plazo: no confirma nada, y se puede soltar a medias. Ningún error suyo dice si quedó almacenado, ni importa.
 
 Uno que llega tarde, cuando ya se borró, no hace daño: quien lo cargue encuentra detrás un resto y busca otro.
 
@@ -853,9 +878,10 @@ que se saca con `downcast_ref`, porque hacen falta sus dos datos; no puede queda
 taparía. Ningún error lleva claves de fila ni valores.
 
 `flush` es también algo que confirma: un error que no sea `Unknown` dice que ninguna fila se ha movido, aunque queden
-objetos subidos que nadie nombra. La tabla es de lo que confirma. En `settle` ningún error dice que no se escribiera: es `Unknown`, `Corrupt` si el
-registro no llega hasta esa posición, o `InvalidInput` si es la 0. Leer al día y abrir dan `Unconfirmed` cuando el
-almacén no contesta, sin `Unknown` dentro: ahí no hay nada escrito que aclarar.
+objetos subidos que nadie nombra. La tabla es de lo que confirma. En `settle` ningún error dice que no se escribiera:
+es `Unknown`, `Corrupt` si el registro no llega hasta esa posición, o `InvalidInput` si es la 0. Leer al día, guardar
+un punto de control y abrir dan `Unconfirmed` cuando el almacén no contesta, sin `Unknown` dentro: ahí no hay nada
+escrito que aclarar.
 
 ## 11. Lo que detecta y lo que no
 
@@ -909,6 +935,7 @@ base. Vuelven a mirar cada página antes de borrarla, porque al borrar un objeto
 | Leer una fila vaciada | 1 `GET` del bloque por cada SST cuyo filtro no la descarta, hasta dar con la última versión. La primera vez, además, 1 `GET` del pie de cada SST que abarca la clave |
 | Commit con condiciones sobre filas vaciadas | Lo mismo que leerlas, y cada bloque una vez para todo el lote |
 | Vaciar | 1 `GET` que contesta «no está», 1 `PUT` por SST y 1 `PUT` |
+| Punto de control | 1 `GET` que contesta «no está» y 1 `PUT`; si ya estaba, 1 `GET` más |
 | Abrir | 3 `GET`, 2 listados y un `GET` por registro desde `flushed` |
 | Recorte | 1 `GET` y 1 `PUT` por registro, en segundo plano |
 
@@ -1073,6 +1100,7 @@ S1 y S2 del [plan](s3db-f2-plan.md).
 | P12 | `reencrypt` se niega en un bucket con una base del motor nuevo, hasta F7 | Saltarse sus objetos dejaría creer que la rotación terminó |
 | P13 | El recorte del registro se adelanta de F4 a F2 | Dejarlo en F4 deja sin probar la parte más delicada |
 | P14 | `flush` devuelve `bool`: `false` si no había filas o se adelantó otro | Un informe con filas y bytes sería otro tipo público |
+| P15 | `checkpoint` no lleva plazo y devuelve el LSN, 0 si no hay registros | Un `Option` distinguiría el 0; un plazo lo pone quien llama con `tokio::time::timeout`, sin dejar nada en duda |
 
 ### Pregunta abierta
 

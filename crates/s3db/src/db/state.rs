@@ -4,8 +4,9 @@
 
 use super::Version;
 use super::bin::{Digest, Id};
+use super::checkpoint::{Checkpoint, Kept, Retired, Table};
 use super::lookup::Ssts;
-use super::record::{At, Edit, IdempotencyKey, Place, Record, Sst, SstName};
+use super::record::{At, Edit, IdempotencyKey, Place, Record, Sst, SstName, VERSION};
 use super::rows::{Rows, Stored};
 use super::sst::{Live, Row};
 use crate::error::{ErrorKind, check, fail};
@@ -16,7 +17,7 @@ use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 /// The state of a handle, shared with its snapshots.
 pub(super) struct Shared(RwLock<State>);
 
-struct State {
+pub(super) struct State {
     applied: u64,
     /// Of the bytes of the record `applied`.
     digest: Digest,
@@ -109,13 +110,13 @@ struct Remembered {
 
 /// Which key it is. One of a client is never one of this crate's, whatever its bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum KeyName {
+pub(super) enum KeyName {
     Own(Id),
     Client(Id),
 }
 
 impl IdempotencyKey {
-    fn name(&self) -> KeyName {
+    pub(super) fn name(&self) -> KeyName {
         match self {
             IdempotencyKey::Own { id, .. } => KeyName::Own(*id),
             IdempotencyKey::Client { id, .. } => KeyName::Client(*id),
@@ -264,6 +265,27 @@ impl Shared {
         self.read().uploads.contains(name)
     }
 
+    /// The state to store, of `database`. `None` if there are no records.
+    pub(super) fn checkpoint(&self, database: Id) -> Option<Checkpoint> {
+        let state = self.read();
+        (state.applied > 0).then(|| state.checkpoint(database))
+    }
+
+    /// Goes on to a later state. One that isn't is fine: others may have followed the log since it
+    /// was asked for, and a handle never goes back.
+    pub(super) fn jump(&self, later: State) {
+        let mut state = self.write();
+        // Nor to one with rows that are here already.
+        if later.rows.flushed() < state.applied || later.applied <= state.applied {
+            return;
+        }
+        let mut rows = std::mem::take(&mut state.rows);
+        rows.go_on_to(later.rows);
+        // What was stored and not named is forgotten with the rest: it may have been announced for
+        // deletion in a record that nobody can read any more.
+        *state = State { rows, ..later };
+    }
+
     pub(super) fn forget_uploads(&self, names: &[SstName]) {
         let uploads = &mut self.write().uploads;
         for name in names {
@@ -273,6 +295,96 @@ impl Shared {
 }
 
 impl State {
+    /// That of `checkpoint`, which is well formed, without the rows that only the log has.
+    pub(super) fn of(checkpoint: Checkpoint) -> Self {
+        let ssts = checkpoint.sst.into_iter().map(|sst| Arc::new(Live::new(sst)));
+        let mut ssts: Vec<_> = ssts.collect();
+        ssts.sort_by_key(|live| std::cmp::Reverse(live.sst.newest));
+        let mut keys = Remembered {
+            since: checkpoint.keys_since,
+            keys: VecDeque::with_capacity(checkpoint.keys.len()),
+            names: HashSet::with_capacity(checkpoint.keys.len()),
+        };
+        for remembered in checkpoint.keys {
+            let (lsn, index) = remembered.at;
+            keys.remember(Version { lsn, index }, remembered.key);
+        }
+        let tables = checkpoint.tables.into_iter().map(|table| (table.name, table.id));
+        State {
+            applied: checkpoint.applied,
+            digest: checkpoint.digest,
+            tables: Arc::new(Tables(tables.collect())),
+            key_window: checkpoint.options.key_window,
+            retention: checkpoint.options.retention,
+            keys,
+            rows: Rows::after(checkpoint.flushed),
+            ssts: Arc::new(ssts),
+            retired: checkpoint
+                .retired
+                .into_iter()
+                .map(|gone| (gone.at, gone.name))
+                .collect(),
+            uploads: HashSet::new(),
+        }
+    }
+
+    fn checkpoint(&self, database: Id) -> Checkpoint {
+        let tables = self.tables.0.iter().map(|(name, id)| Table {
+            id: *id,
+            name: name.clone(),
+        });
+        let mut tables: Vec<_> = tables.collect();
+        tables.sort_unstable_by_key(|table| table.id);
+        let mut sst: Vec<_> = self.ssts.iter().map(|live| live.sst.clone()).collect();
+        sst.sort_unstable_by(|a, b| (a.level, &a.name).cmp(&(b.level, &b.name)));
+        let retired = self.retired.iter().map(|(at, name)| Retired {
+            name: name.clone(),
+            at: *at,
+        });
+        let mut retired: Vec<_> = retired.collect();
+        // Those of one record are in the order of its changes.
+        retired.sort_unstable_by(|a, b| (a.at, &a.name).cmp(&(b.at, &b.name)));
+        Checkpoint {
+            requires: VERSION,
+            database,
+            applied: self.applied,
+            flushed: self.rows.flushed(),
+            digest: self.digest,
+            next_table: tables.last().map_or(1, |table| table.id.saturating_add(1)),
+            tables,
+            sst,
+            retired,
+            options: Kept {
+                key_window: self.key_window,
+                retention: self.retention,
+            },
+            keys_since: self.keys.since,
+            keys: self.keys.keys.iter().cloned().map(Into::into).collect(),
+        }
+    }
+
+    /// Adds the rows of a record that the state counts already, but for them.
+    pub(super) fn restore_rows(&mut self, key: &str, record: Record) -> Result<()> {
+        for (index, txn) in (0..).zip(record.txns) {
+            check!(
+                Config,
+                txn.data.is_none(),
+                "{key} has a transaction with its rows in another object: use a newer version of s3db"
+            );
+            let version = Version { lsn: record.lsn, index };
+            for write in txn.writes {
+                check!(
+                    Corrupt,
+                    self.tables.has(write.table),
+                    "{key} writes to a table that doesn't exist"
+                );
+                let value = write.value.map(|value| value.0);
+                self.rows.write(write.table, write.key.0, Stored { version, value });
+            }
+        }
+        Ok(())
+    }
+
     fn apply(&mut self, key: &str, record: Record, digest: Digest) -> Result<()> {
         let lsn = record.lsn;
         check!(
@@ -280,6 +392,9 @@ impl State {
             self.applied.checked_add(1) == Some(lsn) && record.previous == self.digest,
             "{key} doesn't follow the record before it: one of them was replaced"
         );
+
+        // The next one is always asked for. Only a checkpoint that was forged gets anywhere near.
+        check!(Corrupt, lsn < u64::MAX, "{key} is past the end of any log");
 
         let mut tables = Arc::clone(&self.tables);
         let (mut key_window, mut retention) = (self.key_window, self.retention);

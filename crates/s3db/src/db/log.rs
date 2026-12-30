@@ -20,11 +20,35 @@ pub(super) struct Log {
     pub(super) state: Shared,
 }
 
+/// What was at the next position.
+#[derive(PartialEq, Eq)]
+enum Next {
+    Nothing,
+    Record,
+    /// What is left of a record that was trimmed. The state is that of a later checkpoint by now.
+    Remnant,
+}
+
 impl Log {
-    /// Reads all of it, for a handle that is about to be given out.
+    /// Reads what there is of it, for a handle that is about to be given out.
     pub(super) async fn read_whole(&self) -> Result<()> {
+        self.load_checkpoint(0).await?;
+        self.follow_from(true).await
+    }
+
+    /// [`Self::follow`]. `is_new` is whether the state is of a position whose next ones nobody has
+    /// looked at.
+    async fn follow_from(&self, mut is_new: bool) -> Result<()> {
         loop {
-            self.follow().await?;
+            match self.advance().await? {
+                Next::Record => continue,
+                Next::Remnant => {
+                    is_new = true;
+                    continue;
+                }
+                Next::Nothing if !is_new => return Ok(()),
+                Next::Nothing => {}
+            }
             // The log ends at the first empty position, unless its record was lost: then there
             // are others behind it.
             let next = self.root.log(self.state.applied() + 1);
@@ -36,7 +60,7 @@ impl Log {
             // They may also have been written since, and that one before them.
             check!(
                 Corrupt,
-                self.advance().await?,
+                self.advance().await? != Next::Nothing,
                 "{next} is missing, and there are records after it: restore it from a backup"
             );
         }
@@ -45,13 +69,12 @@ impl Log {
     /// Applies what others have written, up to the first empty position. On return the state
     /// has every commit that was confirmed before the call.
     pub(super) async fn follow(&self) -> Result<()> {
-        while self.advance().await? {}
-        Ok(())
+        self.follow_from(false).await
     }
 
     /// [`Self::follow`], but no further than the position `lsn`.
     pub(super) async fn follow_to(&self, lsn: u64) -> Result<()> {
-        while self.state.applied() < lsn && self.advance().await? {}
+        while self.state.applied() < lsn && self.advance().await? != Next::Nothing {}
         Ok(())
     }
 
@@ -62,38 +85,36 @@ impl Log {
         if etag.is_none() {
             return Ok(None);
         }
-        check_not_trimmed(&key, &stored)?;
+        check!(
+            Config,
+            !is_remnant(&stored),
+            "{key} was trimmed, and this version of s3db can't tell whose record it was: use a newer one"
+        );
         Opened::new(&key, &stored, &self.cipher)?
             .id_at(self.database, lsn)
             .map(Some)
     }
 
     /// Applies the next record, if there is one.
-    async fn advance(&self) -> Result<bool> {
+    async fn advance(&self) -> Result<Next> {
         let lsn = self.state.applied() + 1;
         let key = self.root.log(lsn);
         // A cache may remember that nothing was there.
         let (stored, etag) = insist(&key, || self.backend.get_uncached(&key)).await?;
         if etag.is_none() {
-            return Ok(false);
+            return Ok(Next::Nothing);
         }
-        check_not_trimmed(&key, &stored)?;
+        if is_remnant(&stored) {
+            self.load_checkpoint(lsn).await?;
+            return Ok(Next::Remnant);
+        }
         let opened = Opened::new(&key, &stored, &self.cipher)?;
         self.apply(&key, &opened, lsn, &stored)?;
-        Ok(true)
+        Ok(Next::Record)
     }
 
     pub(super) fn apply(&self, key: &str, opened: &Opened<'_>, lsn: u64, stored: &[u8]) -> Result<()> {
         let record = opened.record(self.database, lsn)?;
         self.state.apply(key, record, Digest::of(stored))
     }
-}
-
-fn check_not_trimmed(key: &str, stored: &[u8]) -> Result<()> {
-    check!(
-        Config,
-        !is_remnant(stored),
-        "{key} was trimmed, and this version of s3db can't start from a checkpoint: use a newer one"
-    );
-    Ok(())
 }

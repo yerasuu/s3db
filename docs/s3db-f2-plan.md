@@ -20,7 +20,7 @@ S0 → S1 → S2 → S3 → S4 → S5 → S6 → S7 ┐
 | S3 ✅ | Los tres resultados | M | S2 |
 | S4 ✅ | Commit en grupo y condiciones | M | S3 |
 | S5 ✅ | Vaciar a SST y leer mezclando | G | S4 |
-| S6 | Puntos de control | M | S5 |
+| S6 ✅ | Puntos de control | M | S5 |
 | S7 | Recorte y el escritor que se queda atrás | M | S6 |
 | S8 | Transacciones grandes en un objeto aparte | M | S5 |
 | G ✅ | `reencrypt` se niega ante el motor nuevo | P | S1 |
@@ -71,7 +71,7 @@ nombres salen del reloj. Se copia su encuadre de bloques y pie (sección 4.7), n
 - *Varios procesos en `redb`*: como `tests/redb_processes.rs`.
 
 **Superficie pública.** Lo marcado con `[PUB]` está pendiente del dueño
-([sección 15](s3db-commit-log.md#15-preguntas-para-el-dueño), P1 a P14). Se puede empezar sin la respuesta; conviene
+([sección 15](s3db-commit-log.md#15-preguntas-para-el-dueño), P1 a P15). Se puede empezar sin la respuesta; conviene
 tenerla antes de integrar S1 y S2.
 
 ## 3. Los pasos
@@ -190,13 +190,17 @@ Hecho: secciones 4.6 a 4.8, 5.6 y 5.7 nuevas, y precisiones en las demás. D10, 
   avanzando; SST dañada en el pie, en un bloque y cambiada por otra, con cifrado y sin él; filas mayores que un bloque;
   lectura de SST que falla al validar; muerte en la subida, en el registro y después.
 
-### S6. Puntos de control
+### S6. Puntos de control ✅
 
 - **Qué**: secciones 4.5, 7.1, 7.2 y 8.2.
-- **Ficheros**: `src/db/{checkpoint,state,mod}.rs`, `tests/db/checkpoint.rs`.
+- **Ficheros**: `src/db/{checkpoint,state,log,rows,mod}.rs`, `tests/db/{checkpoint,checkpoint_faults}.rs`.
 - **Público**: `[PUB] Database::checkpoint() -> u64`, el LSN guardado.
 - **Reglas**: contenido canónico (sección 4.6); almacenado es un `Ok` o un `get` con el mismo contenido; al abrir, el
   más nuevo, los registros desde `flushed` y la cola; ante un resto, volver a un punto de control mayor, y nunca atrás.
+  Salta quien abre, quien lee al día y quien sigue la cola antes de enviar. **Un commit ya enviado a una posición con un
+  resto sigue en `Unknown` hasta S7**, y la siguiente lectura al día pone al manejador en marcha otra vez.
+- **Para S8**: `State::restore_rows` aplica las filas de los registros entre `flushed` y el punto de control. Da `Config`
+  si una transacción lleva `data`: el segundo en integrarse tiene que añadirlo ahí, y a `retired` los objetos.
 - **Pruebas**: abrir desde un punto de control da lo mismo que leer todo; un listado que esconde el más nuevo da error o
   una lectura más larga, nunca una base vacía; un resto que nada cubre: `Corrupt` tras 8 vueltas; dos procesos guardan
   el mismo `n`; contenido distinto en el mismo `n`: `Corrupt`; `requires` mayor: `Config`; muerte en cada paso. Los
