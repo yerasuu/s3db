@@ -11,7 +11,8 @@ use s3db::{
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::Waker;
 use std::time::Duration;
 use tokio::sync::Notify;
 
@@ -386,4 +387,45 @@ async fn a_delete_waits_for_a_write_that_was_given_up() {
     store.release.notify_one();
     delete.await.unwrap().ensure_complete().unwrap();
     assert_eq!(store.value().await, None);
+}
+
+/// How many times it was woken.
+#[derive(Default)]
+struct Wakes(AtomicUsize);
+
+impl std::task::Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// That it was woken long ago and never polled says nothing about now: it may have been gone on with again, and the
+/// one who asks be polled before it is. So each one who waits wakes it, and gives it the time to be polled.
+#[tokio::test]
+async fn each_one_who_waits_gives_a_stopped_write_another_chance() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Slow::new(dir.path());
+    let (ring, old, _) = rotated(&store).await;
+    let backend = spooled(&store, dir.path());
+    let wakes = Arc::new(Wakes::default());
+    let waker = Waker::from(wakes.clone());
+    store.hold_next();
+    let mut write = Box::pin(backend.put_cas(KEY, b"v".to_vec(), None));
+    while store.is_slow.load(Ordering::SeqCst) {
+        assert!(
+            write
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker))
+                .is_pending()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    refusal(forget_key(backend.as_ref(), &ring, &old)).await;
+    let before = wakes.0.load(Ordering::SeqCst);
+    refusal(forget_key(backend.as_ref(), &ring, &old)).await;
+    assert!(wakes.0.load(Ordering::SeqCst) > before);
+
+    store.release.notify_one();
+    assert_eq!(write.await.unwrap(), Cas::Ok);
 }

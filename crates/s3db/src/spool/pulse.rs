@@ -54,26 +54,27 @@ impl Pulse {
     }
 
     /// Whether nobody goes on with it. It takes several calls to tell: one of them wakes it, and a later one sees
-    /// whether that had any effect.
+    /// whether that had any effect. One that counts as stopped is woken again by each call: it may have been long
+    /// since the last, and somebody may go on with it again by now.
     fn has_stopped(&self) -> bool {
-        let waker = {
+        let (waker, is_stopped) = {
             let mut state = self.state();
             if state.futures == 0 || state.is_being_polled {
                 return false;
             }
-            if let Some(asked) = state.asked {
-                return asked.elapsed() >= PATIENCE;
+            match state.asked {
+                Some(asked) if asked.elapsed() < PATIENCE => return false,
+                Some(_) => {}
+                None if state.polled.is_some_and(|polled| polled.elapsed() < LOOK_AGAIN) => return false,
+                None => state.asked = Some(Instant::now()),
             }
-            if state.polled.is_some_and(|polled| polled.elapsed() < LOOK_AGAIN) {
-                return false;
-            }
-            state.asked = Some(Instant::now());
-            state.waker.clone()
+            let is_stopped = state.asked.is_some_and(|asked| asked.elapsed() >= PATIENCE);
+            (state.waker.clone(), is_stopped)
         };
         if let Some(waker) = waker {
             waker.wake();
         }
-        false
+        is_stopped
     }
 }
 
@@ -135,11 +136,18 @@ impl<F: Future> Drop for Watched<F> {
 pub(super) struct Waiting<'a> {
     claims: &'a Claims,
     tick: Option<oneshot::Receiver<()>>,
+    /// The call that seemed to have stopped at the last look, and since when. One look isn't enough: its runtime may
+    /// be driven again, and this one polled before it.
+    doubted: Option<(usize, Instant)>,
 }
 
 impl<'a> Waiting<'a> {
     pub(super) fn new(claims: &'a Claims) -> Self {
-        Waiting { claims, tick: None }
+        Waiting {
+            claims,
+            tick: None,
+            doubted: None,
+        }
     }
 
     /// What wakes [`Self::for_a_while`]. To be enabled before looking at what is held, or a release in between
@@ -154,12 +162,19 @@ impl<'a> Waiting<'a> {
     ///
     /// [`ErrorKind::Conflict`] if nobody goes on with the call of `holder`.
     pub(super) async fn for_a_while(&mut self, holder: &Pulse, released: Pin<&mut Notified<'a>>) -> Result<()> {
-        if holder.has_stopped() {
-            return Err(ErrorKind::Conflict.tag(anyhow::anyhow!(
-                "nothing was done: another call through this spool holds what this one needs, and nobody goes on with \
-                 it. Its future isn't polled any more, or the runtime it was left in isn't driven, and what it sent \
-                 may still get to the store. Go on with it, or drop that runtime, and try again"
-            )));
+        let call = std::ptr::from_ref(holder) as usize;
+        match self.doubted {
+            _ if !holder.has_stopped() => self.doubted = None,
+            Some((doubted, since)) if doubted == call => {
+                if since.elapsed() >= LOOK_AGAIN {
+                    return Err(ErrorKind::Conflict.tag(anyhow::anyhow!(
+                        "nothing was done: another call through this spool holds what this one needs, and nobody goes \
+                         on with it. Its future isn't polled any more, or the runtime it was left in isn't driven, and \
+                         what it sent may still get to the store. Go on with it, or drop that runtime, and try again"
+                    )));
+                }
+            }
+            _ => self.doubted = Some((call, Instant::now())),
         }
         let tick = match &mut self.tick {
             Some(tick) => tick,
