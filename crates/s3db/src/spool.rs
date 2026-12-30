@@ -4,7 +4,11 @@
 //! - [`Backend::put_cas`] through a [`SpooledBackend`] reaches the store or returns an error,
 //!   and **is never applied later**. After an error it looks at the key once: if that holds
 //!   this call's exact body, only the reply was lost, and the caller gets `Ok(Cas::Ok)`. If it
-//!   can't tell, the write may have landed, as with any store, but nothing repeats it.
+//!   can't tell, the write may have landed, as with any store, but nothing repeats it. If the
+//!   caller gives up on it, by dropping its future or with a timeout around it, the write goes on
+//!   to its end in the background, with the retries of the layers below: it was sent, and only its
+//!   answer tells when it can't land any more. While those that were given up take 256 MiB of
+//!   memory, others fail with [`crate::ErrorKind::Overloaded`], and nothing of them is sent.
 //! - [`SpooledBackend::enqueue`] returns once the write is in a local `redb` file, `fsync`ed.
 //!   It is then *accepted*, not *confirmed*: it reaches the store when
 //!   [`SpooledBackend::recover_pending`] delivers it, and is lost if that disk is.
@@ -208,6 +212,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 use tokio::sync::{Notify, OnceCell};
@@ -216,6 +221,7 @@ mod file;
 mod order;
 mod queued;
 mod rejected;
+mod sending;
 
 use file::SpoolFile;
 use order::{Left, Order};
@@ -308,6 +314,8 @@ struct Claims {
     held: Mutex<HashSet<String>>,
     /// Woken whenever a [`Claim`] is released, for [`WriteSpool::claim_waiting`].
     released: Notify,
+    /// What the writes that nobody waits for any more take, see [`sending`].
+    given_up_bytes: AtomicUsize,
 }
 
 /// What the claim of a write that is on its way to the store starts with.
@@ -322,8 +330,8 @@ fn file_claim(path: &Path) -> String {
 /// drop — including when the future holding it is cancelled, which leaves the
 /// intent as a crash would: pending, and replayable by the next sweep.
 ///
-/// A job that changes something under a claim has a share of it, as it goes on after its
-/// future is dropped: it could otherwise undo what somebody else has done with the intent
+/// A job that changes something under a claim, or a write that was sent, has a share of it, as it goes on
+/// after its future is dropped: it could otherwise undo what somebody else has done with the intent
 /// since, such as bring back the file of a write that a person had dealt with.
 struct Claim {
     claims: Arc<Claims>,
@@ -1171,7 +1179,7 @@ impl SpooledBackend {
                 }
                 None => pending.expected_etag.as_deref(),
             };
-            match self.inner.put_cas(key, pending.body.clone(), expected_etag).await {
+            match self.deliver(claim, pending, expected_etag).await {
                 Ok(Cas::Ok) => {
                     self.spool.land(claim, pending).await;
                     return Ok(Redone::Settled);
@@ -1181,6 +1189,17 @@ impl SpooledBackend {
             }
         }
         anyhow::bail!("{key}: others kept writing it")
+    }
+
+    /// Sends a queued write. Its claim is held until that ends, also if the sweep is given up: a delete
+    /// of the key has to wait for it, and a sweep not to take the write for one that nobody sent.
+    async fn deliver(&self, claim: &Arc<Claim>, pending: &PendingWrite, expected_etag: Option<&str>) -> Result<Cas> {
+        let held = (self.spool.mark_writing()?, Arc::clone(claim));
+        let (inner, key, body) = (Arc::clone(&self.inner), pending.key.clone(), pending.body.clone());
+        let expected_etag = expected_etag.map(str::to_string);
+        let len = body.len();
+        let write = async move { inner.put_cas(&key, body, expected_etag.as_deref()).await };
+        self.spool.send(len, held, write)?.await
     }
 
     fn outdated(key: &str) -> Redone {
@@ -1195,15 +1214,6 @@ impl SpooledBackend {
         self.spool
             .ordering_under([claim], move |order| order.leave(&key, [left]))
             .await
-    }
-
-    /// Whether `key` currently stores exactly `body`. A sealed body carries a
-    /// random nonce, so a match means this very write landed; for an
-    /// unsealed one it means the key is already in the state the write
-    /// would have produced.
-    async fn holds(&self, key: &str, body: &[u8]) -> Result<bool> {
-        let (stored, etag) = self.inner.get(key).await?;
-        Ok(etag.is_some() && stored == body)
     }
 
     /// Whether `body` was once stored at `key` and archived when it was replaced or
@@ -1247,7 +1257,7 @@ impl SpooledBackend {
         if is_gone(&outcome) {
             if let Some(number) = number {
                 let claims = held.iter().map(|(_, claim)| claim);
-                self.spool.settle(keys, number, claims).await;
+                self.spool.order.settle_all(keys, number, claims).await;
             }
             for (own, claim) in &held {
                 // Whatever kept it there: the keys are gone, so it can't say that nothing was done.
@@ -1258,6 +1268,15 @@ impl SpooledBackend {
         }
         Ok(outcome)
     }
+}
+
+/// Whether `key` currently stores exactly `body`. A sealed body carries a
+/// random nonce, so a match means this very write landed; for an
+/// unsealed one it means the key is already in the state the write
+/// would have produced.
+async fn holds(store: &dyn Backend, key: &str, body: &[u8]) -> Result<bool> {
+    let (stored, etag) = store.get(key).await?;
+    Ok(etag.is_some() && stored == body)
 }
 
 #[async_trait::async_trait]
@@ -1297,20 +1316,28 @@ impl Backend for SpooledBackend {
     }
 
     /// Reaches `inner` or fails, and is never applied later. On `Err`, reads the key back: a
-    /// write that landed with its reply lost returns `Ok(Cas::Ok)`.
+    /// write that landed with its reply lost returns `Ok(Cas::Ok)`. Once sent it goes on to its end, also
+    /// if this future is dropped: see this module's doc comment.
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
-        // For `writes_ended`.
-        let _claim = self.spool.claim(&format!("{WRITING}{}", random_op_id()?));
+        let mark = self.spool.mark_writing()?;
         let keys = [key.to_string()];
         let number = self.number(&keys).await;
-        let outcome = match self.inner.put_cas(key, body.clone(), expected_etag).await {
-            Err(_) if self.holds(key, &body).await.unwrap_or(false) => Ok(Cas::Ok),
-            outcome => outcome,
+        let (inner, order) = (Arc::clone(&self.inner), self.spool.order.clone());
+        let expected_etag = expected_etag.map(str::to_string);
+        // Twice, as one is kept to compare it with what the store has.
+        let len = body.len().saturating_mul(2);
+        let write = async move {
+            let [key] = &keys;
+            let outcome = match inner.put_cas(key, body.clone(), expected_etag.as_deref()).await {
+                Err(_) if holds(inner.as_ref(), key, &body).await.unwrap_or(false) => Ok(Cas::Ok),
+                outcome => outcome,
+            };
+            if let (Ok(Cas::Ok), Some(number)) = (&outcome, number) {
+                order.settle_all(&keys, number, []).await;
+            }
+            outcome
         };
-        if let (Ok(Cas::Ok), Some(number)) = (&outcome, number) {
-            self.spool.settle(&keys, number, []).await;
-        }
-        outcome
+        self.spool.send(len, mark, write)?.await
     }
 
     /// What was queued for `key` before is dropped once it is deleted — see this module's doc

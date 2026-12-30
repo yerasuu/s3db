@@ -268,6 +268,32 @@ async fn a_write_in_progress_is_waited_for() {
     }
 }
 
+/// A request that was sent arrives all the same, whoever waits for its answer.
+#[tokio::test]
+async fn a_write_that_was_given_up_is_waited_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ring, old, old_cipher) = rotated(dir.path()).await;
+    let backend = Arc::new(SpooledBackend::new(store.clone(), dir.path().join("spool")));
+    store.slow.store(true, Ordering::SeqCst);
+    let (writer, body) = (backend.clone(), sealed(&old_cipher));
+    let write = tokio::spawn(async move { writer.put_cas(KEY, body, None).await });
+    store.entered.notified().await;
+    store.slow.store(false, Ordering::SeqCst);
+    write.abort();
+    assert!(write.await.unwrap_err().is_cancelled());
+
+    let mut forgetting = Box::pin(forget_key(backend.as_ref(), &ring, &old));
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut forgetting).await;
+    assert!(early.is_err(), "{early:?}");
+    store.release.notify_one();
+    let refused = forgetting.await.unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("still encrypted under it"),
+        "{refused:#}"
+    );
+    assert_eq!(old_cipher.open(KEY, &store.get(KEY).await.unwrap().0).unwrap(), b"v");
+}
+
 /// What it holds may need the key, and nobody can tell until its owner lets go of it.
 #[tokio::test]
 async fn a_spool_file_in_use_elsewhere_blocks_forgetting() {

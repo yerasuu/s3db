@@ -540,26 +540,23 @@ fn read_slot(slot: &[u8; SLOT_LEN]) -> Option<u64> {
     (u64::from_le_bytes(complement.try_into().ok()?) == !number).then_some(number)
 }
 
-impl WriteSpool {
-    /// Runs `work` on the `order` directory where it may block.
-    pub(super) async fn ordering<T: Send + 'static>(
-        &self,
-        work: impl FnOnce(&Order) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let order = self.order.clone();
+impl Order {
+    /// Runs `work` where it may block.
+    async fn run<T: Send + 'static>(&self, work: impl FnOnce(&Order) -> Result<T> + Send + 'static) -> Result<T> {
+        let order = self.clone();
         blocking::run(move || work(&order))
             .await
             .context("ordering the writes of a spool panicked")?
     }
 
-    /// [`Self::ordering`] for what is done under `claims`, which are kept until it ends.
-    pub(super) async fn ordering_under<'a, T: Send + 'static>(
+    /// [`Self::run`] for what is done under `claims`, which are kept until it ends.
+    async fn run_under<'a, T: Send + 'static>(
         &self,
         claims: impl IntoIterator<Item = &'a Arc<Claim>>,
         work: impl FnOnce(&Order) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let claims: Vec<Arc<Claim>> = claims.into_iter().cloned().collect();
-        self.ordering(move |order| {
+        self.run(move |order| {
             let done = work(order);
             drop(claims);
             done
@@ -570,23 +567,42 @@ impl WriteSpool {
     /// Records that `keys` are past every write queued before `order`, those of `claims`
     /// among them. A failure is only logged: the store has done what was asked, and has to be
     /// reported so.
-    pub(super) async fn settle<'a>(
+    pub(super) async fn settle_all<'a>(
         &self,
         keys: &[String],
         order: u64,
         claims: impl IntoIterator<Item = &'a Arc<Claim>>,
     ) {
         let owned = keys.to_vec();
-        let settled = self.ordering_under(claims, move |known| {
+        let settled = self.run_under(claims, move |known| {
             owned.iter().try_for_each(|key| known.settle(key, order))
         });
         if let Err(e) = settled.await {
             tracing::warn!(target: "s3db::spool", cause = %crate::redact::cause(e.as_ref()), "couldn't record that a key has moved on, an older queued write may still be tried on it");
         }
     }
+}
+
+impl WriteSpool {
+    /// Runs `work` on the `order` directory where it may block.
+    pub(super) async fn ordering<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Order) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.order.run(work).await
+    }
+
+    /// [`Self::ordering`] for what is done under `claims`, which are kept until it ends.
+    pub(super) async fn ordering_under<'a, T: Send + 'static>(
+        &self,
+        claims: impl IntoIterator<Item = &'a Arc<Claim>>,
+        work: impl FnOnce(&Order) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.order.run_under(claims, work).await
+    }
 
     /// Records that the queued write of `claim` was delivered. A failure is only logged, as in
-    /// [`Self::settle`].
+    /// [`Order::settle_all`].
     pub(super) async fn land(&self, claim: &Arc<Claim>, pending: &PendingWrite) {
         let (op_id, key, order) = (claim.op_id.clone(), pending.key.clone(), pending.order);
         let landed = self.ordering_under([claim], move |known| known.land(&key, &op_id, order));

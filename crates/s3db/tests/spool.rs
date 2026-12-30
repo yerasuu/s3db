@@ -663,3 +663,108 @@ async fn a_file_with_a_write_in_the_hand_of_a_stopped_sweep_is_kept() {
     let last = sweep().await.unwrap();
     assert_eq!((last.set_aside, last.still_pending), (1, 0), "{last:?}");
 }
+
+/// Or it would come back once the delivery arrives.
+#[tokio::test]
+async fn a_delete_waits_for_a_delivery_that_was_given_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local(&dir.path().join("data"));
+    let flaky = Flaky::new(Arc::clone(&store), FirstPut::Hold);
+    let spooled = Arc::new(SpooledBackend::new(flaky.clone(), dir.path().join("spool")));
+    spooled.enqueue("a", b"value".to_vec(), None).await.unwrap();
+    let sweeper = Arc::clone(&spooled);
+    let sweep = tokio::spawn(async move { sweeper.recover_pending().await });
+    flaky.entered.notified().await;
+    sweep.abort();
+    assert!(sweep.await.unwrap_err().is_cancelled());
+
+    let mut delete = Box::pin(spooled.delete("a"));
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut delete).await;
+    assert!(early.is_err(), "{early:?}");
+    flaky.release.notify_one();
+    delete.await.unwrap().ensure_complete().unwrap();
+    assert_eq!(spooled.recover_pending().await.unwrap(), RecoveryReport::default());
+    assert_eq!(store.get("a").await.unwrap().1, None);
+}
+
+/// A store that answers nothing: whoever gives up on each write and goes on with the next would
+/// otherwise fill the memory with them.
+#[tokio::test]
+async fn there_is_a_limit_to_the_writes_given_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let stuck = Arc::new(Stuck {
+        inner: local(&dir.path().join("data")),
+        is_stuck: AtomicBool::new(true),
+        release: Notify::new(),
+    });
+    let spooled = SpooledBackend::new(stuck.clone(), dir.path().join("spool"));
+    let mut given_up = 0;
+    let refused = loop {
+        let key = format!("k{given_up}");
+        let put = spooled.put_cas(&key, vec![1; 32 << 20], None);
+        match tokio::time::timeout(Duration::from_millis(100), put).await {
+            Err(_) => given_up += 1,
+            Ok(answered) => break answered.unwrap_err(),
+        }
+        assert!(given_up < 20);
+    };
+    assert_eq!(
+        s3db::ErrorKind::of(&refused),
+        s3db::ErrorKind::Overloaded,
+        "{refused:#}"
+    );
+    assert!(given_up > 1, "{given_up}");
+
+    stuck.is_stuck.store(false, Ordering::SeqCst);
+    stuck.release.notify_waiters();
+    let mut put = spooled.put_cas("after", b"value".to_vec(), None).await;
+    for _ in 0..500 {
+        if put.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        put = spooled.put_cas("after", b"value".to_vec(), None).await;
+    }
+    assert_eq!(put.unwrap(), Cas::Ok);
+}
+
+/// Its writes wait while it is stuck.
+#[derive(Debug)]
+struct Stuck {
+    inner: Arc<dyn Backend>,
+    is_stuck: AtomicBool,
+    release: Notify,
+}
+
+#[async_trait::async_trait]
+impl Backend for Stuck {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        self.inner.get(key).await
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        if self.is_stuck.load(Ordering::SeqCst) {
+            self.release.notified().await;
+            // What became of it is of no interest here, only that it ended.
+            return Ok(Cas::Conflict);
+        }
+        self.inner.put_cas(key, body, expected_etag).await
+    }
+    async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        self.inner.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        self.inner.delete_many(keys).await
+    }
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        self.inner.delete_cas(key, expected_etag).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.inner.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.inner.get_range(key, offset, len).await
+    }
+}

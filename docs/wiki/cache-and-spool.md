@@ -92,7 +92,9 @@ typed.invalidate("a");
 ## Write spool
 
 A write through the stack reaches the store or returns an error, and **one that returned an error is never applied
-later**. (It may have been applied already, if only the answer was lost.) For a write that is better late than refused
+later**. (It may have been applied already, if only the answer was lost.) One that you give up on, with a timeout around
+it for instance, does go on to its end in the background: it may land, and `forget_key` waits for it. While those take
+256 MiB of memory, others fail with `ErrorKind::Overloaded`. For a write that is better late than refused
 there is a separate call, `enqueue`, with a weaker promise:
 
 ```rust

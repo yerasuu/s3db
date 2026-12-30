@@ -881,7 +881,7 @@ pub(crate) async fn stream_start(backend: &dyn Backend, key: &str) -> Option<Vec
 ///
 /// Of that spool it checks the writes set aside and the queue, whatever key the
 /// queued ones need, once the writes and sweeps in progress through `backend` have
-/// ended; none is held up meanwhile. As in
+/// ended, those that their callers gave up on included; none is held up meanwhile. As in
 /// [`crate::SpooledBackend::recover_pending`], files that another backend has open, or
 /// modified less than a minute ago, can't be looked into. They may hold a write that needs
 /// the key, so it refuses while there are any: stop the other processes that use the

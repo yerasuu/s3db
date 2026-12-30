@@ -482,6 +482,15 @@
   dropped while it set a write aside let another one do the same meanwhile, and the file in `rejected` came back after
   somebody had dealt with it. Likewise a sweep could deliver a write whose `enqueue`, or a delete of its key, had been
   dropped, before its order was on disk. The next sweep now leaves such a write for later, and a delete waits for it.
+- **A write that its caller gives up on goes on to its end.** Dropping the future of a `put_cas` through a
+  `SpooledBackend`, as a timeout does, left whatever had been sent on its way with nothing waiting for it. So
+  `key_rotation::forget_key` could drop a key while a value sealed under it was about to land, and nothing could open that
+  value again. It now waits until such a write has ended, and so does a delete for the delivery of a `recover_pending`
+  that was given up, which could bring back what it deleted.
+  - The retries of the layers below go on too, so a write can land some time after its caller gave up. Until now it
+    could as well, but only if its request had been sent.
+  - While the writes given up take 256 MiB of memory, others fail at once with `ErrorKind::Overloaded`, and nothing of
+    them is sent.
 
 ### Breaking changes
 
