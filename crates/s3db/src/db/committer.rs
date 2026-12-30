@@ -735,15 +735,28 @@ impl Turn {
                 queue.give_back(beaten);
                 return leave_unknown(sent, name, error);
             }
+            let mut done = Vec::with_capacity(sent.len() + beaten.len());
             for (index, ticket) in (0..).zip(sent) {
                 let lsn = name.lsn();
                 ticket.caller.answer(Ok(Done {
                     at: Version { lsn, index },
                     is_written: true,
                 }));
+                done.push(ticket.work);
             }
             for ticket in beaten {
                 ticket.caller.answer(Err(conflict()));
+                done.push(ticket.work);
+            }
+            // Freeing the rows of a large transaction takes up to a millisecond, and there may be many of them.
+            // Not in a thread apart: it would fight for the allocator with this one, and commits would take
+            // several times as long. All have their answer by now, so it doesn't matter if this ends here.
+            for work in done {
+                let is_large = matches!(&work, Work::Write(resolved) if matches!(resolved.writes, Writes::Apart(_)));
+                drop(work);
+                if is_large {
+                    tokio::task::yield_now().await;
+                }
             }
             return;
         }
