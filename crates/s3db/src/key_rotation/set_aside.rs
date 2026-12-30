@@ -23,46 +23,52 @@ pub(super) async fn usage(
     let Some(spool) = backend.as_spool() else {
         return Ok(());
     };
-    for (path, _size) in spool.rejected_files().await? {
-        let file = match spool.read_rejected(&path).await? {
-            Rejected::Nothing => continue,
-            Rejected::Damaged | Rejected::TooLarge => {
-                report.set_aside_unreadable.push(path);
+    let mut files = spool.rejected_files();
+    while let Some(batch) = files.next().await? {
+        for (path, _size) in batch {
+            let file = match spool.read_rejected(&path).await? {
+                Rejected::Nothing => continue,
+                Rejected::Damaged | Rejected::TooLarge => {
+                    report.set_aside_unreadable.push(path);
+                    continue;
+                }
+                Rejected::File(file) => file,
+            };
+            if !file.key().starts_with(prefix) {
                 continue;
             }
-            Rejected::File(file) => file,
-        };
-        if !file.key().starts_with(prefix) {
-            continue;
-        }
-        if let Some(own) = own
-            && stored::needs(own, file.key(), file.body()).await
-        {
-            report.set_aside_under_this_key.push(path);
-        } else if !stored::opens(others, file.key(), file.body()).await {
-            report.set_aside_unreadable.push(path);
+            if let Some(own) = own
+                && stored::needs(own, file.key(), file.body()).await
+            {
+                report.set_aside_under_this_key.push(path);
+            } else if !stored::opens(others, file.key(), file.body()).await {
+                report.set_aside_unreadable.push(path);
+            }
         }
     }
     Ok(())
 }
 
-/// The files with a write in a format this release reads but no longer writes, and those too large to tell.
-pub(crate) async fn in_older_formats(backend: &dyn Backend) -> Result<Vec<PathBuf>> {
-    let mut older = Vec::new();
+/// Gives to `found` each file with a write in a format this release reads but no longer writes, and those too large
+/// to tell.
+pub(crate) async fn in_older_formats(backend: &dyn Backend, mut found: impl FnMut(PathBuf)) -> Result<()> {
     let Some(spool) = backend.as_spool() else {
-        return Ok(older);
+        return Ok(());
     };
-    for (path, _size) in spool.rejected_files().await? {
-        let is_older = match spool.read_rejected(&path).await? {
-            Rejected::File(file) => !stored::in_current_format(file.key(), file.body()),
-            Rejected::TooLarge => true,
-            Rejected::Nothing | Rejected::Damaged => false,
-        };
-        if is_older {
-            older.push(path);
+    let mut files = spool.rejected_files();
+    while let Some(batch) = files.next().await? {
+        for (path, _size) in batch {
+            let is_older = match spool.read_rejected(&path).await? {
+                Rejected::File(file) => !stored::in_current_format(file.key(), file.body()),
+                Rejected::TooLarge => true,
+                Rejected::Nothing | Rejected::Damaged => false,
+            };
+            if is_older {
+                found(path);
+            }
         }
     }
-    Ok(older)
+    Ok(())
 }
 
 /// Seals again, under the key `cipher` seals with, the files that don't meet `target`.
@@ -77,39 +83,42 @@ pub(super) async fn reencrypt(
         return Ok(());
     };
     spool.remove_unfinished_files().await;
-    for (path, size) in spool.rejected_files().await? {
-        if size > max_bytes {
-            report.set_aside_skipped.push((path, SkipReason::TooLarge));
-            continue;
-        }
-        let file = match spool.read_rejected(&path).await? {
-            Rejected::Nothing => continue,
-            Rejected::TooLarge => {
+    let mut files = spool.rejected_files();
+    while let Some(batch) = files.next().await? {
+        for (path, size) in batch {
+            if size > max_bytes {
                 report.set_aside_skipped.push((path, SkipReason::TooLarge));
                 continue;
             }
-            // Nothing says that it is in an older format, as with such an object.
-            Rejected::Damaged if matches!(target, Target::CurrentFormat) => continue,
-            Rejected::Damaged => {
+            let file = match spool.read_rejected(&path).await? {
+                Rejected::Nothing => continue,
+                Rejected::TooLarge => {
+                    report.set_aside_skipped.push((path, SkipReason::TooLarge));
+                    continue;
+                }
+                // Nothing says that it is in an older format, as with such an object.
+                Rejected::Damaged if matches!(target, Target::CurrentFormat) => continue,
+                Rejected::Damaged => {
+                    report.set_aside_unreadable.push(path);
+                    continue;
+                }
+                Rejected::File(file) => file,
+            };
+            if target.met_by(file.key(), file.body()).await {
+                continue;
+            }
+            if !stored::opens(cipher, file.key(), file.body()).await {
                 report.set_aside_unreadable.push(path);
                 continue;
             }
-            Rejected::File(file) => file,
-        };
-        if target.met_by(file.key(), file.body()).await {
-            continue;
-        }
-        if !stored::opens(cipher, file.key(), file.body()).await {
-            report.set_aside_unreadable.push(path);
-            continue;
-        }
-        // Not as a rewrite of its `expected_etag`: stored later, it would be taken
-        // for that version, and a delete still owed to that one would remove it.
-        let resealed = stored::reseal(cipher, file.key(), file.body(), None).await?;
-        if file.replace_body(&resealed).await? {
-            report.set_aside_rewritten += 1;
-        } else {
-            report.set_aside_skipped.push((path, SkipReason::Contended));
+            // Not as a rewrite of its `expected_etag`: stored later, it would be taken
+            // for that version, and a delete still owed to that one would remove it.
+            let resealed = stored::reseal(cipher, file.key(), file.body(), None).await?;
+            if file.replace_body(&resealed).await? {
+                report.set_aside_rewritten += 1;
+            } else {
+                report.set_aside_skipped.push((path, SkipReason::Contended));
+            }
         }
     }
     Ok(())
