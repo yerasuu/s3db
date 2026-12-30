@@ -11,9 +11,6 @@ use super::sst::Row;
 use lru::LruCache;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-/// Of all the blocks of a handle. Some 500 full ones, or fewer if their rows are tiny, and half of
-/// what the queue of a handle may take by default.
-const MAX_BYTES: usize = 32 * 1024 * 1024;
 /// What an allocation takes besides what was asked for, more or less.
 const ALLOCATION_BYTES: usize = 16;
 /// What a block takes besides its rows. Without it, a great many of a row each would go far over the
@@ -36,21 +33,16 @@ pub(super) struct BlockId {
     pub(super) number: usize,
 }
 
-pub(super) struct Blocks(Mutex<Kept>);
+pub(super) struct Blocks {
+    /// What all of them may take.
+    max_bytes: usize,
+    kept: Mutex<Kept>,
+}
 
 struct Kept {
     blocks: LruCache<BlockId, Arc<[Row]>>,
     /// What all of them take.
     bytes: usize,
-}
-
-impl Default for Blocks {
-    fn default() -> Self {
-        Blocks(Mutex::new(Kept {
-            blocks: LruCache::unbounded(),
-            bytes: 0,
-        }))
-    }
 }
 
 /// What the rows of a block take in memory, which for small ones is several times what they take in
@@ -64,8 +56,18 @@ fn weight(rows: &[Row]) -> usize {
 }
 
 impl Blocks {
+    pub(super) fn new(max_bytes: usize) -> Self {
+        Blocks {
+            max_bytes,
+            kept: Mutex::new(Kept {
+                blocks: LruCache::unbounded(),
+                bytes: 0,
+            }),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Kept> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(super) fn get(&self, id: &BlockId) -> Option<Arc<[Row]>> {
@@ -75,8 +77,8 @@ impl Blocks {
     /// Keeps `rows`, which were checked, instead of those that nobody has used for longest.
     pub(super) fn keep(&self, id: BlockId, rows: Arc<[Row]>) {
         let bytes = weight(&rows);
-        // It would leave room for no other. This version writes none that comes near.
-        if bytes > MAX_BYTES {
+        // It would leave room for no other. With a limit of 0, none is kept.
+        if bytes > self.max_bytes {
             return;
         }
         // Before the lock, so that it is freed after it: a block may have thousands of rows.
@@ -88,7 +90,7 @@ impl Blocks {
             kept.bytes = kept.bytes.saturating_sub(weight(&same));
             dropped.push(same);
         }
-        while kept.bytes > MAX_BYTES
+        while kept.bytes > self.max_bytes
             && let Some((_, oldest)) = kept.blocks.pop_lru()
         {
             kept.bytes = kept.bytes.saturating_sub(weight(&oldest));

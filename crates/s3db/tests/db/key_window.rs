@@ -20,7 +20,7 @@ async fn with_window() -> (tempfile::TempDir, Arc<dyn Backend>, Database) {
 }
 
 async fn open(backend: &Arc<dyn Backend>) -> anyhow::Result<Database> {
-    let new = NewDatabase::new(WINDOW, 100);
+    let new = NewDatabase::new(WINDOW).with_retention(100);
     Database::open_or_create(Arc::clone(backend), cipher(), "app/main", new, Options::default()).await
 }
 

@@ -30,6 +30,7 @@ const FIRST_RECORD: &str = "app/main/log/0000000000000000/0001";
 struct Format {
     format: u32,
     database: ByteBuf,
+    root: String,
     key_window: u64,
     retention: u64,
 }
@@ -38,6 +39,7 @@ fn valid() -> Format {
     Format {
         format: 1,
         database: ByteBuf::from([3; 16]),
+        root: "app/main".to_string(),
         key_window: 1,
         retention: 1,
     }
@@ -69,7 +71,7 @@ pub async fn create(backend: Arc<dyn Backend>) -> anyhow::Result<Database> {
 }
 
 async fn create_at(backend: Arc<dyn Backend>, root: &str) -> anyhow::Result<Database> {
-    let new = NewDatabase::new(1000, 100);
+    let new = NewDatabase::new(1000).with_retention(100);
     Database::open_or_create(backend, cipher(), root, new, Options::default()).await
 }
 
@@ -95,7 +97,7 @@ async fn a_database_is_created_once_and_opened_after() {
     let plain = log::opened(FORMAT, &body);
     let format = stored(backend.as_ref()).await;
     assert_eq!((format.format, format.key_window, format.retention), (1, 1000, 100));
-    assert_eq!(format.database.len(), 16);
+    assert_eq!((format.database.len(), format.root.as_str()), (16, "app/main"));
     assert_eq!(
         plain,
         rmp_serde::to_vec_named(&format).unwrap(),
@@ -104,7 +106,7 @@ async fn a_database_is_created_once_and_opened_after() {
 
     let before = objects(backend.as_ref()).await;
     assert_eq!(before.len(), 1);
-    let other = NewDatabase::new(5, 6);
+    let other = NewDatabase::new(5).with_retention(6);
     let again = Database::open_or_create(Arc::clone(&backend), cipher(), "app/main", other, Options::default());
     let again = again.await.unwrap();
     let opened = open(Arc::clone(&backend)).await.unwrap();
@@ -183,7 +185,10 @@ async fn an_invalid_root_is_refused_before_any_request() {
 async fn a_window_of_nothing_is_refused_before_any_request() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::over(&redb(dir.path()));
-    for new in [NewDatabase::new(0, 1), NewDatabase::new(1, 0)] {
+    for new in [
+        NewDatabase::new(0).with_retention(1),
+        NewDatabase::new(1).with_retention(0),
+    ] {
         let opened = Database::open_or_create(store.clone(), cipher(), "app", new, Options::default()).await;
         assert_eq!(kind(opened), ErrorKind::InvalidInput);
     }
@@ -291,7 +296,7 @@ async fn another_key_does_not_open_a_database() {
     let other = Cipher::derive("another passphrase", &[7; SALT_LEN]).unwrap();
     for cipher in [other, Cipher::disabled()] {
         let cipher = Arc::new(cipher);
-        let new = NewDatabase::new(1, 1);
+        let new = NewDatabase::new(1).with_retention(1);
         let opened = Database::open_or_create(
             Arc::clone(&backend),
             Arc::clone(&cipher),
@@ -326,6 +331,7 @@ async fn a_newer_format_is_told_from_a_damaged_one() {
     struct IdAsList {
         format: u32,
         database: [u8; 16],
+        root: String,
         key_window: u64,
         retention: u64,
     }
@@ -349,11 +355,17 @@ async fn a_newer_format_is_told_from_a_damaged_one() {
     let listed = IdAsList {
         format: 1,
         database: [3; 16],
+        root: "app/main".to_string(),
         key_window: 1,
         retention: 1,
     };
     let short_id = Format {
         database: ByteBuf::from([3; 15]),
+        ..valid()
+    };
+    // Sealed here again, as whoever moves a database by hand would.
+    let of_another_root = Format {
+        root: "app/other".to_string(),
         ..valid()
     };
     let no_window = Format {
@@ -390,6 +402,7 @@ async fn a_newer_format_is_told_from_a_damaged_one() {
         ("not a map", sealed(&"FORMAT"), ErrorKind::Corrupt),
         ("bytes left over", trailing, ErrorKind::Corrupt),
         ("copied from another root", elsewhere, ErrorKind::Corrupt),
+        ("of another root", sealed(&of_another_root), ErrorKind::Corrupt),
         ("cut", cut, ErrorKind::Corrupt),
         ("without its digest", without_digest, ErrorKind::Corrupt),
         ("empty", Vec::new(), ErrorKind::Corrupt),

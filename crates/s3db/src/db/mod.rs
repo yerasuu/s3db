@@ -30,7 +30,7 @@
 //! # let path = dir.path().to_string_lossy();
 //! let backend: Arc<dyn Backend> = Arc::new(LocalBackend::new(&LocalParams::new(path, LocalEngine::Redb)));
 //! let cipher = Arc::new(Cipher::derive("a long passphrase", &[7; s3db::cipher::SALT_LEN])?);
-//! let new = NewDatabase::new(1_000_000, 100_000);
+//! let new = NewDatabase::new(1_000_000);
 //! let database = Database::open_or_create(backend, cipher, "app/main", new, Options::default()).await?;
 //!
 //! let timeout = Duration::from_secs(10);
@@ -127,7 +127,7 @@ pub(crate) fn is_sst_key(key: &str) -> bool {
 /// What is decided when a database is created, and stored in it: every process that opens
 /// it has to go by the same values, so they are not [`Options`].
 ///
-/// There is no default, as they can't be guessed. Both count commits, not time.
+/// Both values count commits, not time.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct NewDatabase {
@@ -136,16 +136,29 @@ pub struct NewDatabase {
 }
 
 impl NewDatabase {
+    const DEFAULT_RETENTION: u64 = 1000;
+
     /// `key_window` is for how many commits the idempotency key of a transaction is
     /// remembered: repeating one later may apply it twice. Those of the last `key_window` commits are in the memory
     /// of every process with the database open and in each checkpoint, some 100 bytes each, and never more
-    /// than those. `retention` is for how many the
-    /// data that was replaced is kept, for the reads still using it.
-    ///
-    /// Both have to be 1 at least, which is checked when they are used.
+    /// than those. 1 at least, which is checked when it is used. It has no default, as it can't be guessed.
     #[must_use]
-    pub fn new(key_window: u64, retention: u64) -> Self {
-        NewDatabase { key_window, retention }
+    pub fn new(key_window: u64) -> Self {
+        NewDatabase {
+            key_window,
+            retention: Self::DEFAULT_RETENTION,
+        }
+    }
+
+    /// For how many commits, at least, the data that was replaced is kept, for the reads still using it. 1000 if
+    /// not set, and 1 at least, which is checked when it is used.
+    ///
+    /// It is kept for that many records of the log too, and commits that are asked for at once share one, so a busy
+    /// database keeps it for more commits.
+    #[must_use]
+    pub fn with_retention(mut self, commits: u64) -> Self {
+        self.retention = commits;
+        self
     }
 }
 
@@ -165,6 +178,7 @@ pub struct Options {
     max_queued_bytes: usize,
     max_queued_commits: usize,
     max_unflushed_bytes: usize,
+    max_block_cache_bytes: usize,
 }
 
 impl Default for Options {
@@ -174,6 +188,7 @@ impl Default for Options {
             max_queued_bytes: 64 * 1024 * 1024,
             max_queued_commits: 10_000,
             max_unflushed_bytes: 256 * 1024 * 1024,
+            max_block_cache_bytes: 32 * 1024 * 1024,
         }
     }
 }
@@ -224,6 +239,18 @@ impl Options {
     #[must_use]
     pub fn with_max_unflushed_bytes(mut self, bytes: usize) -> Self {
         self.max_unflushed_bytes = bytes;
+        self
+    }
+
+    /// How much memory a handle and its clones may use to keep what they read last of the rows that were
+    /// [flushed](Database::flush), or are of a batch over 64 KiB, so as not to ask the store for it again. 32 MiB if
+    /// not set, and 0 to keep nothing.
+    ///
+    /// It goes by blocks of some 64 KiB, or as large as a row that has more. One that takes more than all of this
+    /// isn't kept. A read has the block that it needs in memory anyway, whatever the limit.
+    #[must_use]
+    pub fn with_max_block_cache_bytes(mut self, bytes: usize) -> Self {
+        self.max_block_cache_bytes = bytes;
         self
     }
 
@@ -283,7 +310,8 @@ impl Database {
     /// - `Refused`: there is an object at `root` or at a prefix of it (`a` for `a/b`), the
     ///   database there was [destroyed](Self::destroy), or the store turned the request down.
     /// - `Corrupt`: the database can't be read, by damage or with this `cipher`, or has data
-    ///   and lost its `FORMAT` object, or a record of its log. A damaged checkpoint isn't enough
+    ///   and lost its `FORMAT` object, or a record of its log. Also if it is a copy of the database at another
+    ///   root: it only opens at that one, in whatever bucket. A damaged checkpoint isn't enough
     ///   for that: it is passed over, with a warning, for the one before it.
     /// - `Unconfirmed`: the store kept failing. The database may have been created: call this
     ///   again.
@@ -336,7 +364,7 @@ impl Database {
             state: Arc::new(Shared::new(format.key_window, format.retention)),
             past: Past::default(),
             spare: ahead::spare(),
-            blocks: Blocks::default(),
+            blocks: Blocks::new(options.max_block_cache_bytes),
         });
         if creator != Creator::ThisCall {
             log.read_whole().await.map_err(|error| match creator {
@@ -420,8 +448,8 @@ impl Database {
     /// - `NotFound`: there is no database at `root`, or nothing of it is left.
     /// - `Refused`: the store turned a request down, or leaves some of the objects out of its listings
     ///   because there is another one above them. The text says which one to delete.
-    /// - `Corrupt`: `FORMAT` is damaged or sealed under another key, or it is missing and the log doesn't
-    ///   tell which database it was, as for [`Self::id_at`]. Nothing was changed. Or a commit is damaged:
+    /// - `Corrupt`: `FORMAT` is damaged, sealed under another key or copied from another root, or it is missing
+    ///   and the log doesn't tell which database it was, as for [`Self::id_at`]. Nothing was changed. Or a commit is damaged:
     ///   what keeps its position can't be made, and only [`Self::destroy_leaving_nothing`] can go on.
     /// - `Config`: a newer version of this crate made the database, or `backend` is the `files` engine.
     /// - `Unconfirmed`: the store kept failing.

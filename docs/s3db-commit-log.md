@@ -32,7 +32,8 @@ Y el 2026-12-29:
   ([sección 6.3](#63-claves-de-idempotencia)). Repetir una con otro contenido, dentro de la ventana, es un error
   ([sección 6.4](#64-la-huella-de-una-petición-ajena)).
 
-D6, D7, D11 y D12 siguen abiertas. Donde una de ellas haría falta, el texto deja un parámetro sin valor.
+D11: 1 000 commits de retención si no se dice otra cosa al crear la base (sección 9). D6 y D7 siguen abiertas. Donde
+una de ellas haría falta, el texto deja un parámetro sin valor.
 
 ## 2. Claves
 
@@ -153,10 +154,18 @@ registro no puede aplicarlo. La codificación exacta está en la [sección 4.6](
 |---|---|---|
 | `format` | u32 | 1 |
 | `database` | 16 bytes | aleatorio; lo repite todo lo demás |
+| `root` | texto | la raíz en que se creó |
 | `key_window` | u64 | valor inicial: durante cuántas transacciones se recuerda una clave de idempotencia (sección 6.3) |
-| `retention` | u64 | valor inicial de `K`: durante cuántas posiciones se guarda lo sustituido (sección 9) |
+| `retention` | u64 | valor inicial de `K`: durante cuántas transacciones, como mínimo, se guarda lo sustituido (sección 9) |
 
 Los dos últimos son 1 como mínimo.
+
+**`root` tiene que ser la raíz en que se lee**, también en una base borrada; si no, `Corrupt`, y el error dice de cuál es.
+Con cifrado una copia en otra raíz no abre, porque la clave del objeto va en el sello. Sin cifrado abría como si fuera
+la original: dos registros distintos con el mismo `database`, y un `Unknown` de uno aclarado contra el otro. Solo lo
+lleva `FORMAT`, que se lee siempre antes que lo demás. **Lo que impide es usar la copia ahí, no restaurar**: devuelta a
+su raíz, en el mismo bucket o en otro, abre como siempre. Para abrirla en otra raíz hace falta escribirle un `FORMAT` con
+otro `database`, y todavía no hay nada que lo haga (sección 11).
 
 Con `format` 2 dice otra cosa: que la base se está borrando o se borró (sección 9.1).
 
@@ -300,7 +309,7 @@ guarda, sin las filas que aún están solo en el registro:
 | `digest` | SHA-256 de los bytes del registro `n`, para seguir la cadena `previous` |
 | `next_table`, `tables` | siguiente identificador de tabla; las que hay, con el suyo |
 | `sst` | SST vivas con su nivel, tamaño, pie, filas, rango de claves y rango de versiones |
-| `retired` | SST y objetos `data` que ya no hacen falta, con la posición en que dejaron de hacerla |
+| `retired` | SST y objetos `data` que ya no hacen falta, con la posición en que dejaron de hacerla y el `committed` de esa posición |
 | `options` | `key_window` y `retention` vigentes |
 | `committed` | cuántas transacciones hay en los registros 1 a `n`, con clave o sin ella |
 | `keys`, `keys_since` | claves de idempotencia recordadas, con la posición, el índice y el número (`number`) de su transacción y, si son ajenas, su huella; y la posición desde la que están todas (sección 6.3) |
@@ -326,8 +335,8 @@ exacta. Un campo opcional ausente se omite. `[a, b]` es una lista de longitud fi
 
 | Objeto | Campos |
 |---|---|
-| `FORMAT` | `format` u32, `database` bin 16, `key_window` u64, `retention` u64 |
-| `FORMAT` de una base borrada | `format` u32 (2), `database` bin 16, `end` u64 |
+| `FORMAT` | `format` u32, `database` bin 16, `root` texto, `key_window` u64, `retention` u64 |
+| `FORMAT` de una base borrada | `format` u32 (2), `database` bin 16, `root` texto, `end` u64 |
 | Cierre del registro | `requires` u32 (2), `database` bin 16, `lsn` u64, `id` bin 16, `previous` bin 32, todo ceros |
 | Registro | `requires` u32, `database` bin 16, `lsn` u64, `id` bin 16, `previous` bin 32, `txns`, `edits` |
 | Transacción | `key` opcional, `writes`: lista de `[tabla u32, clave bin, valor bin o nil]`, `data` opcional |
@@ -335,7 +344,7 @@ exacta. Un campo opcional ausente se omite. `[a, b]` es una lista de longitud fi
 | `data` | `name` texto, `bytes` u64, `footer` u32, `digest` bin 32, `tables`: lista de `[tabla, menor, mayor, filas u64]` |
 | SST | `name` texto, `level` u8, `bytes` u64, `footer` u32, `digest` bin 32, `rows` u64, `min` y `max` `[tabla, clave]`, `oldest` y `newest` `[LSN, índice u32]` |
 | Cambio | `{tables: {from, to, remove: [nombre], add: [SST]}}`, `{candidates: {names}}`, `{create_table: {name}}`, `{options: {key_window, retention}}` o el texto `noop` |
-| Punto de control | `requires`, `database`, `applied`, `flushed`, `digest` bin 32, `next_table` u32, `tables`: lista de `{id, name}`, `sst`: lista de SST, `retired`: lista de `{name, at u64}`, `options: {key_window, retention}`, `committed` u64, `keys_since` u64, `keys`: lista de `{at: [LSN, índice], number u64, key}` |
+| Punto de control | `requires`, `database`, `applied`, `flushed`, `digest` bin 32, `next_table` u32, `tables`: lista de `{id, name}`, `sst`: lista de SST, `retired`: lista de `{name, at u64, committed u64}`, `options: {key_window, retention}`, `committed` u64, `keys_since` u64, `keys`: lista de `{at: [LSN, índice], number u64, key}` |
 | Resto, parte sellada | `database` bin 16, `lsn` u64, `id` bin 16, `digest` bin 32 |
 
 **Todo objeto que se sella entero acaba con el SHA-256 de lo que va delante, en claro**: `FORMAT`, también el de una base
@@ -364,7 +373,8 @@ escribieron versiones de desarrollo de la 0.9 anteriores a esto no lo llevan, y 
   uno mal puesto haría parecer que la fila no existe. En un punto de control, el `to` es su `flushed`.
 - **Un punto de control** cumple además lo que da siempre aplicar registros, y si no, `Corrupt`: `applied` es el LSN de su
   clave; `flushed < applied`; las tablas van de 1 a `next_table − 1`, sin huecos ni nombres repetidos; las opciones son 1 o
-  más; cada `retired` entró en `applied` o antes, y todavía no le toca salir; `keys_since` está entre 1 y `applied + 1`; las
+  más; cada `retired` entró en `applied` o antes, con un `committed` que no pasa del actual, no baja de uno a otro y es el
+  mismo en la misma posición, y todavía no le toca salir (sección 9); `keys_since` está entre 1 y `applied + 1`; las
   claves son de posiciones de `keys_since − 1` a `applied`, sin repetir, y sus números, mayores que `committed −
   key_window`, no pasan de `committed`, crecen y cuadran con el índice de cada una. Quien lo escribe lo comprueba antes de
   guardarlo: con él se recortan los registros de los que salió.
@@ -773,9 +783,10 @@ Para una transacción con instantánea `s` que iría en la posición `p`:
 Una transacción que solo lee no va al registro. Es serializable, en la posición de su instantánea; para que además vea
 lo último, tiene que empezar con una lectura al día (sección 7.3).
 
-**Para F3 y F4.** Comprobar qué se escribió en `(s, p)` exige que esas versiones sigan ahí. Una transacción con
-instantánea `s < n − K`, siendo `K` la retención vigente, recibe `SnapshotTooOld` al confirmar, y la compactación no
-puede quitar un borrado ni una versión sustituida en una posición mayor que `n − K`. En F2 no hay ni lo uno ni lo otro.
+**Para F3 y F4.** Comprobar qué se escribió en `(s, p)` exige que esas versiones sigan ahí. Una transacción cuya
+instantánea `s` queda fuera de la retención (sección 9) recibe `SnapshotTooOld` al confirmar, y la compactación no
+puede quitar un borrado ni una versión sustituida en una posición que siga dentro. Quien compacta y no sabe cuántas
+transacciones hubo hasta esa posición la cuenta como dentro. En F2 no hay ni lo uno ni lo otro.
 
 ### 6.2 Sesiones ordenadas
 
@@ -1003,7 +1014,8 @@ lectura atrasada que conviene repetir. En F2 no se borra ningún objeto, así qu
 ### 7.4 Bloques en memoria
 
 Un manejador guarda en memoria los últimos bloques que leyó al buscar filas, para `get` y para las condiciones, hasta
-32 MiB entre todos los objetos. Al llenarse sale el que lleva más tiempo sin usarse. Se cuenta lo que ocupan ya
+32 MiB entre todos los objetos si `Options::with_max_block_cache_bytes` no dice otra cosa; con 0 no guarda ninguno. Es
+una opción del proceso, porque no cambia lo que se lee. Al llenarse sale el que lleva más tiempo sin usarse. Se cuenta lo que ocupan ya
 descodificados. Cada manejador tiene los suyos, y sus clones los comparten.
 
 - **Solo entra un bloque ya comprobado** (sección 4.7), y se busca por el nombre del objeto, el `digest` de su pie, la
@@ -1162,8 +1174,14 @@ El estado no guarda los candidatos. Los apunta cada escritor mientras lee regist
 nombrar; quien salta a un punto de control no los ha visto, y por eso las olvida (sección 5.3). **F2 aplica `Candidates`
 y cumple la regla N, pero no escribe ninguno ni borra objetos**: eso es F4.
 
+**La retención `K` se cuenta en transacciones y en posiciones, y tienen que pasar las dos.** Tras aplicar la posición `n`,
+una posición `m` está fuera si `n − m ≥ K` y `committed(n) − committed(m) ≥ K`; si no, dentro. Quien pide mil commits los
+tiene siempre: vaciar, crear tablas y un `Noop` ocupan posición y no son commits, así que contar solo posiciones
+guardaba menos. Contar solo transacciones tampoco basta: un registro lleva hasta 1 000, y uno solo dejaría sin tiempo a
+quien está leyendo. A cambio, con registros llenos se conserva más de lo pedido, hasta `K` posiciones.
+
 - **Retirados.** Un objeto entra en `retired` en la posición `m` en que deja de hacer falta. Sale de la lista al
-  aplicar la posición `m + K`, siendo `K` la retención (D11, abierta), y quien aplica ese registro haciendo
+  aplicar la primera posición para la que `m` queda fuera de la retención, y quien aplica ese registro haciendo
   mantenimiento lo borra. Por la regla N, nadie puede volver a nombrarlo. Si el borrado se pierde, lo recoge el punto
   siguiente.
 - **Abandonados.** Listar `sst/` y `blob/` hasta los nombres con LSN menor que `n − K`. Los que ni están vivos ni en
@@ -1199,7 +1217,7 @@ se quería borrar. Si no coincide, `InvalidInput`, sin tocar nada y sin decir cu
 2. **Cerrar el registro.** Poner un cierre en la primera posición libre, con creación condicional, como cualquier
    commit. A partir de ahí nadie que conozca el registro hasta esa posición puede confirmar nada: pierde la posición,
    lee el cierre y recibe `Refused`. Lo confirmado antes va delante del cierre, y se borra con lo demás.
-3. **Marcar `FORMAT`**, con `If-Match`: `format` 2, `database` y `end`, la posición del cierre. Nadie abre ya la base ni
+3. **Marcar `FORMAT`**, con `If-Match`: `format` 2, `database`, `root` y `end`, la posición del cierre. Nadie abre ya la base ni
    crea otra ahí (`Refused`). Si no estaba, se crea así, con `If-None-Match`: lo que queda no deja de tener dueño en
    ningún momento.
 4. **Borrar** lo que haya en `ckpt/`, `sst/` y `blob/`, solo los nombres con la forma exacta de la sección 2.
@@ -1308,6 +1326,9 @@ escrito que aclarar.
   el siguiente commit ocupa su sitio. Tampoco se detecta devolver el bucket entero a una copia anterior. Quien restaure
   una copia tiene que crear una base nueva con otro `database`, o un proceso que siguiera abierto escribiría detrás de
   un estado que ya no existe.
+- **Una copia en otra raíz del mismo bucket o de otro** se detecta por `FORMAT` (sección 4.1), con cifrado y sin él: no
+  se puede abrir, ni borrar con `destroy`. `s3db-inspect verify` la cuenta como un fallo de su `FORMAT`. Una copia en la
+  misma raíz de otro bucket no se distingue de la original.
 - **Un punto de control dañado o borrado desde fuera** no impide abrir mientras quede el otro de los dos que se conservan
   (secciones 7.1 y 8.3), o el registro esté entero. `s3db-inspect verify` cuenta uno dañado
   y, si el registro está recortado, también que solo quede uno desde el que se pueda abrir, o ninguno, aunque el otro lo
@@ -1533,21 +1554,21 @@ S1 y S2 del [plan](s3db-f2-plan.md).
 | P8 | La cola (64 MiB, 10 000 transacciones) y la espera del lote (5 ms) son opciones del proceso, con esos valores por defecto | Dependen del almacén y del tráfico, y no afectan al formato |
 | P9 | `create_table` de una que ya existe es `Ok` | Repetirlo tras un `Unknown` no da un error falso |
 | P10 | Una condición «no existe» se cumple sobre una fila borrada | Es lo que hace la API de hoy con una entrada borrada |
-| P11 | Al crear una base hay que dar `key_window` y `retention`; no hay valor por defecto | Ver la pregunta siguiente |
+| P11 | Al crear una base hay que dar `key_window`; no hay valor por defecto. **La retención, decidida por el dueño: 1 000 commits si no se da otra**, con `NewDatabase::with_retention` | Ver la pregunta siguiente |
 | P12 | `reencrypt` se niega en un bucket con una base del motor nuevo, hasta F7 | Saltarse sus objetos dejaría creer que la rotación terminó |
 | P13 | El recorte del registro se adelanta de F4 a F2 | Dejarlo en F4 deja sin probar la parte más delicada |
 | P14 | `flush` devuelve `bool`: `false` si no había nada que hacer o se adelantó otro. Sin filas, pero con otros registros que dejar listos para el recorte, es `true` | Un informe con filas y bytes sería otro tipo público |
 | P15 | `checkpoint` no lleva plazo y devuelve el LSN, 0 si no hay registros | Un `Option` distinguiría el 0; un plazo lo pone quien llama con `tokio::time::timeout`, sin dejar nada en duda |
 | P16 | `trim` no lleva plazo y devuelve cuántos registros recortó esta llamada | Devolver hasta dónde está recortado diría más, y no si hizo algo |
-| P17 | Los bloques leídos se guardan en memoria, hasta 32 MiB por manejador, sin opción para cambiarlo (sección 7.4) | La mitad de lo que admite la cola por defecto, y unos 500 bloques. Una opción en `Options` se puede añadir después; quien abra muchas bases en un proceso la querría menor |
+| P17 | Los bloques leídos se guardan en memoria, hasta 32 MiB por manejador (sección 7.4). **Decidido por el dueño: con una opción, `Options::with_max_block_cache_bytes`, y ese valor por defecto** | La mitad de lo que admite la cola por defecto, y unos 500 bloques. Quien abra muchas bases en un proceso lo querrá menor |
 | P18 | Borrar una base (sección 9.1): `Database::destroy` es una función sin manejador, pide el `id`, y deja siempre ocupado el registro. No dejar nada es otra función, `Database::destroy_leaving_nothing`. **Decidido por el dueño: lo más seguro, sin parámetro** | Elegir en cada llamada, como al principio, pone lo peligroso a la misma altura que lo seguro |
 | P19 | Al llegar al límite de filas sin vaciar, 256 MiB por defecto, `commit` espera y da `Overloaded`; nada se vacía solo (sección 5.8) | Que el manejador vacíe por su cuenta evitaría que una base sin mantener deje de escribir, a cambio de memoria y trabajo repetido en cada proceso. Se puede añadir con F4 |
 
 ### Pregunta abierta
 
-**`key_window` y retención (D11).** ¿Qué valores iniciales? El primero cuenta transacciones; el segundo, posiciones. Cuanto mayor `key_window`, más tarde se puede repetir una
+**`key_window`.** ¿Qué valor inicial? Cuenta transacciones. Cuanto mayor `key_window`, más tarde se puede repetir una
 transacción y más grande es el punto de control. Es también toda la protección de una clave de idempotencia ajena. Se
-pueden cambiar después. No bloquea F2 (P11); hace falta antes de publicar.
+puede cambiar después. No bloquea F2 (P11); hace falta antes de publicar.
 
 ### Contestadas
 

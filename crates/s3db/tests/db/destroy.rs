@@ -45,6 +45,7 @@ struct Fence {
 struct Destroyed {
     format: u32,
     database: ByteBuf,
+    root: String,
     end: u64,
 }
 
@@ -117,7 +118,7 @@ pub async fn fenced(backend: &dyn Backend) -> (u64, u64) {
         );
     }
     let gone: Destroyed = decoded(backend, FORMAT).await;
-    assert_eq!(gone.format, 2);
+    assert_eq!((gone.format, gone.root.as_str()), (2, "app/main"));
     assert!(gone.end > remnants && gone.end <= count, "{gone:?}");
     (remnants, count)
 }
@@ -164,7 +165,7 @@ async fn nothing_of_the_rows_is_left_and_the_log_stays_taken() {
 #[tokio::test]
 async fn with_nothing_left_the_root_can_be_used_again() {
     let (_dir, backend, database) = with_checkpoint().await;
-    let inner = NewDatabase::new(10, 10);
+    let inner = NewDatabase::new(10).with_retention(10);
     let inner = Database::open_or_create(Arc::clone(&backend), cipher(), "app/main/in", inner, Options::default());
     let inner = inner.await.unwrap();
     inner.create_table("t", WAIT).await.unwrap();
@@ -525,6 +526,7 @@ async fn a_long_log_is_deleted_whole() {
                 .map(hex)
                 .collect::<Vec<u8>>(),
         ),
+        root: "app/main".to_string(),
         end: 10_050,
     };
     let (_, etag) = backend.get(FORMAT).await.unwrap();

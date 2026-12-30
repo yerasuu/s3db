@@ -469,7 +469,8 @@ Tres consecuencias que condicionan todo el diseño:
 ## 3. Lo que hoy no cumple
 
 Cada punto cita el código de `develop`. Casi todos están documentados como límites conocidos; con los requisitos
-nuevos pasan a ser incumplimientos.
+nuevos pasan a ser incumplimientos. Es una foto de cuando se escribió: lo que se ha arreglado desde entonces lo dice la
+[sección 14](#14-lo-que-no-debería-esperar).
 
 ### 3.1 Contra G1 y G2 (no perder, no callar)
 
@@ -909,20 +910,22 @@ comprueba G1 a G6 como invariantes. La herramienta es la decisión D9.
 
 ## 14. Lo que no debería esperar
 
-Incumplen los requisitos nuevos en el código publicado hoy, y se pueden tratar sin el rediseño. Cada uno necesita su
-tarea en el tablero:
+Incumplían los requisitos nuevos en el código publicado al escribir esto, y se podían tratar sin el rediseño. Los cuatro
+están hechos:
 
-1. **`txn::run` en R2 puede borrar una escritura confirmada** (punto 6 de la sección 3.1). Arreglo posible sin
-   borrado condicional: sustituir la clave por una marca con `PUT` e `If-Match` y borrar después la marca.
-2. **`Table::put` confirma antes de que la fila esté en el bucket** (puntos 1 y 2). Mientras no exista el motor
-   nuevo: una operación que no devuelva hasta que el `flush` publique, y decirlo en la wiki como la forma de escribir
-   cuando la fila no se puede perder.
+1. **`txn::run` en R2 podía borrar una escritura confirmada** (punto 6 de la sección 3.1). Hecho: sin borrado
+   condicional, la clave se sustituye por una marca con `PUT` e `If-Match`, y la marca se queda.
+2. **`Table::put` confirmaba antes de que la fila estuviera en el bucket** (puntos 1 y 2). Hecho en la 0.8.0: al abrir la
+   tabla hay que elegir, sin valor por defecto. Con `Acknowledge::InBucket`, `put`, `put_typed` y `delete` no vuelven
+   hasta que el manifest del bucket nombra la fila, y las escrituras simultáneas comparten el `flush`. Es la forma de
+   escribir cuando la fila no se puede perder, y la [wiki](wiki/lsm-tables.md#where-a-write-is-acknowledged) lo dice. Con
+   `InLocalLog` sigue como estaba.
 3. **El spool puede resucitar una clave borrada y aplicar más tarde lo que devolvió como error** (puntos 5 y 12).
    Hecho en la 0.9.0: una escritura normal nunca se aplica más tarde, y encolar es otra operación,
    `SpooledBackend::enqueue`, con tamaño máximo. Una creación encolada a propósito aún puede resucitar una clave borrada
    desde otra máquina; eso lo arreglaría la cola de la sección 9.4.
-4. **`WriteCoalescer` confirma antes de almacenar** (puntos 4 y 17). Una variante que espere al almacén, o marcarlo
-   como no apto cuando la escritura importa.
+4. **`WriteCoalescer` confirmaba antes de almacenar** (puntos 4 y 17). Hecho en la 0.8.0: `write_confirmed` es la única
+   escritura, vuelve cuando el valor está almacenado y no pisa el de otro proceso (`Cas::Conflict`).
 
 ## 15. Decisiones del dueño
 
@@ -948,7 +951,9 @@ Y el 2026-12-29, sobre preguntas de la especificación:
 - Se aceptan claves de idempotencia de los clientes de la aplicación, con garantía más débil. Repetir una con otro
   contenido, mientras se recuerda, es un error y no se pasa por alto.
 
-Siguen abiertas D6, D7, D11 y D12, y las
+D11: 1 000 commits por defecto, y configurable al crear la base. D12: los cuatro están hechos (sección 14).
+
+Siguen abiertas D6 y D7, y las
 [preguntas de la especificación](s3db-commit-log.md#15-preguntas-para-el-dueño). La tabla conserva las opciones que
 había en cada una:
 

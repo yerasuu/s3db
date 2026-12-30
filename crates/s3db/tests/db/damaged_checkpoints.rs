@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 pub async fn open_unencrypted(backend: &Arc<dyn Backend>) -> Database {
     let (backend, cipher) = (Arc::clone(backend), Arc::new(Cipher::disabled()));
-    let new = NewDatabase::new(1000, 100);
+    let new = NewDatabase::new(1000).with_retention(100);
     let database = Database::open_or_create(backend, cipher, "app/main", new, Options::default()).await;
     database.unwrap()
 }

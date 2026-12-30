@@ -555,7 +555,10 @@ async fn apply_changes_nothing_next_to_a_database_of_the_new_engine() {
     let recovery = [Step::RecoverTransactions, Step::RecoverUpdates];
     let recovered = apply(db, &cipher, &options.clone().with_steps(recovery)).await.unwrap();
     assert!(recovered.is_complete(), "{recovered:?}");
-    let (new, chosen) = (s3db::db::NewDatabase::new(10, 10), s3db::db::Options::default());
+    let (new, chosen) = (
+        s3db::db::NewDatabase::new(10).with_retention(10),
+        s3db::db::Options::default(),
+    );
     let sealing = Arc::new(cipher.clone());
     s3db::db::Database::open_or_create(Arc::clone(&bucket.db), sealing, "app/main", new, chosen)
         .await

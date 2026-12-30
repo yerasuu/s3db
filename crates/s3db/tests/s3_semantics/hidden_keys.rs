@@ -1226,7 +1226,7 @@ async fn a_hidden_database_is_found_by_name_before_sealing_again() {
         let root = "par/main";
         match kept {
             "FORMAT" => {
-                let new = s3db::db::NewDatabase::new(10, 10);
+                let new = s3db::db::NewDatabase::new(10).with_retention(10);
                 let options = s3db::db::Options::default();
                 s3db::db::Database::open_or_create(Arc::clone(&s3), cipher, root, new, options)
                     .await
@@ -1280,7 +1280,10 @@ async fn hidden_database(above: &str) -> (Arc<Fake>, Arc<dyn Backend>, KeyRing, 
 
 async fn create_database(s3: &Arc<dyn Backend>, ring: &KeyRing) {
     let cipher = Arc::new(ring.cipher().unwrap());
-    let (new, options) = (s3db::db::NewDatabase::new(10, 10), s3db::db::Options::default());
+    let (new, options) = (
+        s3db::db::NewDatabase::new(10).with_retention(10),
+        s3db::db::Options::default(),
+    );
     s3db::db::Database::open_or_create(Arc::clone(s3), cipher, "app/main", new, options)
         .await
         .unwrap();

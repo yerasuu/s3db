@@ -53,9 +53,15 @@ impl Bucket {
 
     async fn create_database(&self, root: &str) {
         let (db, cipher) = (Arc::clone(&self.db), Arc::new(self.cipher()));
-        Database::open_or_create(db, cipher, root, NewDatabase::new(10, 10), Options::default())
-            .await
-            .unwrap();
+        Database::open_or_create(
+            db,
+            cipher,
+            root,
+            NewDatabase::new(10).with_retention(10),
+            Options::default(),
+        )
+        .await
+        .unwrap();
     }
 
     async fn rotate(&mut self) {
@@ -288,7 +294,13 @@ async fn a_key_that_a_trimmed_database_never_used_can_be_forgotten() {
             bucket.rotate().await;
         }
         let (db, cipher) = (Arc::clone(&bucket.db), Arc::new(bucket.cipher()));
-        let database = Database::open_or_create(db, cipher, "app/main", NewDatabase::new(10, 10), Options::default());
+        let database = Database::open_or_create(
+            db,
+            cipher,
+            "app/main",
+            NewDatabase::new(10).with_retention(10),
+            Options::default(),
+        );
         let database = database.await.unwrap();
         database.create_table("t", WAIT).await.unwrap();
         let mut batch = s3db::db::Batch::new();

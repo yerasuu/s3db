@@ -341,7 +341,7 @@ async fn an_own_record_that_was_altered_is_not_taken_for_the_one_sent() {
     let backend = redb(dir.path());
     let cipher = Arc::new(Cipher::disabled());
     let store = Store::over(&backend);
-    let new = NewDatabase::new(1000, 100);
+    let new = NewDatabase::new(1000).with_retention(100);
     let database = Database::open_or_create(store.clone(), Arc::clone(&cipher), "app/main", new, Options::default());
     let database = database.await.unwrap();
     database.create_table("t", WAIT).await.unwrap();

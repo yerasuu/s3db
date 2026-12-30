@@ -392,7 +392,7 @@ async fn losing_a_position_of_the_log_sends_no_head() {
     })
     .await;
     let cipher = Arc::new(Cipher::disabled());
-    let new = NewDatabase::new(1, 1);
+    let new = NewDatabase::new(1).with_retention(1);
     let database = Database::open_or_create(Arc::new(backend), cipher, "app", new, Options::default());
     let database = database.await.unwrap();
     database.create_table("t", Duration::from_secs(60)).await.unwrap();
