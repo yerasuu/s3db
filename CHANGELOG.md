@@ -263,8 +263,9 @@
   that expire objects must not cover the root of a database, and `s3db` can't see them.
 - **A database that lost its log doesn't open as an empty one** if `flush` or a large batch had stored any object under
   `sst/`: `Database::open` and `open_or_create` fail with `ErrorKind::Corrupt`, also with `FORMAT` gone, and nothing is
-  created over what is left. `Database::destroy` is the way to delete one, but not with both `FORMAT` and the whole log
-  gone: nothing says then which database it was, and what is left has to be deleted with the tools of the store.
+  created over what is left. `Database::destroy` is the way to delete one, also with both `FORMAT` and the whole log gone,
+  as what a process stores right after its database was deleted: the checkpoints and the objects under `sst/` say which
+  database they are of. All of them have to be readable and say the same, or nothing is changed.
 - **How to use it, and what it can't do yet, is in the wiki**: [databases](docs/wiki/databases.md).
 - **`Database::destroy` deletes a whole database**, for good, and nothing else does. It needs the id of the database
   (`Database::id`, `Database::id_at`, the new type `DatabaseId`), so that a mistyped root isn't taken for it, and works on

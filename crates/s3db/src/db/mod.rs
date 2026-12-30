@@ -386,7 +386,8 @@ impl Database {
     /// for that, or that is being [destroyed](Self::destroy).
     ///
     /// Where `FORMAT` is missing, its log tells, if all that is left of it can be read and is of the same
-    /// database. That reads the whole log.
+    /// database. That reads the whole log. Without any of it, the checkpoints and the objects with rows tell, if
+    /// each of them can be read and all are of the same one.
     ///
     /// # Errors
     ///
@@ -401,7 +402,7 @@ impl Database {
         };
         match place.stored().await? {
             Some((stored, _)) => Ok(DatabaseId(stored.database())),
-            None => place.database_by_log().await.map(DatabaseId),
+            None => place.database_by_leftovers().await.map(DatabaseId),
         }
     }
 
@@ -449,7 +450,7 @@ impl Database {
     /// - `Refused`: the store turned a request down, or leaves some of the objects out of its listings
     ///   because there is another one above them. The text says which one to delete.
     /// - `Corrupt`: `FORMAT` is damaged, sealed under another key or copied from another root, or it is missing
-    ///   and the log doesn't tell which database it was, as for [`Self::id_at`]. Nothing was changed. Or a commit is damaged:
+    ///   and what is left doesn't tell which database it was, as for [`Self::id_at`]. Nothing was changed. Or a commit is damaged:
     ///   what keeps its position can't be made, and only [`Self::destroy_leaving_nothing`] can go on.
     /// - `Config`: a newer version of this crate made the database, or `backend` is the `files` engine.
     /// - `Unconfirmed`: the store kept failing.

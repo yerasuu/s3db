@@ -201,8 +201,9 @@ database at that root. It can be called after `destroy` too, and deletes the res
   database closed for good, and only `destroy_leaving_nothing` goes on. Records that are missing don't matter.
 - If `<root>/FORMAT` is missing, the log tells which database it was. All that is left of it has to be readable and of the
   same id, or both `Database::id_at` and `destroy` end as `Corrupt` and change nothing. With nothing left of the log
-  either, no call can tell: look at what is under `<root>/ckpt/`, `sst/` and `blob/`, and delete it with the tools of the
-  store.
+  either, the objects under `<root>/ckpt/` and `sst/` tell, as those that a process stores just after its database was
+  deleted: then each of them has to be readable and of the same id. The error names the one that isn't. Look at it, and
+  delete it with the tools of the store if it can go.
 - Old versions stay in a bucket that keeps them.
 - From a terminal, `s3db-inspect destroy-database`: see [command line tools](command-line-tools.md).
 

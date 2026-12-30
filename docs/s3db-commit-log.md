@@ -1211,9 +1211,10 @@ se quería borrar. Si no coincide, `InvalidInput`, sin tocar nada y sin decir cu
 
 1. **Leer `FORMAT`.** Si ya dice que la base se borra, seguir en el 4. Si no está, lo que confirma el `id` es el
    registro: se leen todos los objetos de `log/` con nombre de registro (registros, restos y cierres) y los puntos de
-   control. Todos tienen que abrir en su sitio y decir ese mismo `database`; con uno que no, o con `log/` vacío,
-   `Corrupt` sin tocar nada (`NotFound` si no hay nada en absoluto). Una SST no dice de qué base es, y un punto de
-   control solo no basta. `id_at` responde igual.
+   control. Todos tienen que abrir en su sitio y decir ese mismo `database`; con uno que no, `Corrupt` sin tocar nada
+   (`NotFound` si no hay nada en absoluto). Con `log/` vacío lo dicen los puntos de control y las SST, que llevan el
+   mismo campo, estas en su pie: entonces tienen que abrir y coincidir **todos**, porque pueden ser restos de dos bases que
+   estuvieron ahí una tras otra. Un objeto de `blob/` no lo dice, así que ahí es `Corrupt`. `id_at` responde igual.
 2. **Cerrar el registro.** Poner un cierre en la primera posición libre, con creación condicional, como cualquier
    commit. A partir de ahí nadie que conozca el registro hasta esa posición puede confirmar nada: pierde la posición,
    lee el cierre y recibe `Refused`. Lo confirmado antes va delante del cierre, y se borra con lo demás.
@@ -1243,7 +1244,9 @@ registro que no abre puede ser uno dañado con otros perdidos delante, o algo aj
 distinguen. A 1 000 posiciones o menos del último cuenta como registro, y se cierran también los huecos que tenga
 delante. Más lejos no, para no poner un cierre en cada posición hasta él, pero se pone uno justo detrás: si era un
 registro, quien lo leyó tampoco sigue. `destroy_leaving_nothing` lo borra con lo demás; `destroy` lo deja. Un punto de
-control posterior cuenta igual: en su posición hubo un registro, y puede ser lo único que quede para saberlo.
+control posterior cuenta igual: en su posición hubo un registro, y puede ser lo único que quede para saberlo. También
+una SST, por la posición de su nombre: quien la subió había leído hasta ahí. Si se perdieron registros posteriores a todo lo
+que queda, nada dice que los hubo, y un manejador que los leyó no encuentra el cierre.
 
 **Qué ve quien mira a medias.** Hasta el paso 3, la base entera, o un error. Desde el 3, siempre `Refused`. Nunca una
 base vacía ni con menos filas: `FORMAT` es lo último en irse. Repetir la llamada con el mismo `id` sigue donde se quedó,

@@ -403,7 +403,6 @@ async fn what_is_left_without_format_has_to_agree() {
     let id = database.id();
     let mut record = next(backend.as_ref(), vec![], vec![Edit::Noop]).await;
     let mut checkpoint = stored(backend.as_ref(), 7).await;
-    let (kept, format) = (objects(backend.as_ref()).await, backend.get(FORMAT).await.unwrap().0);
     lose(&backend, &[FORMAT.to_string()]).await;
 
     let copied = backend.get(&key(3)).await.unwrap().0;
@@ -446,20 +445,114 @@ async fn what_is_left_without_format_has_to_agree() {
         assert_eq!(objects(backend.as_ref()).await, before, "{what}");
         lose(&backend, &[at]).await;
     }
-    // Nothing else says so well enough.
-    lose(&backend, &(1..=7).map(key).collect::<Vec<_>>()).await;
-    let before = objects(backend.as_ref()).await;
-    assert_eq!(before.len(), kept.len() - 8);
-    assert_eq!(
-        ErrorKind::of(&id_there(&backend).await.unwrap_err()),
-        ErrorKind::Corrupt
-    );
-    for remains in BOTH {
-        let error = destroy(&backend, id, remains).await.unwrap_err();
-        assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+}
+
+/// What a handle that was left open stores after everything was deleted, or what a lifecycle rule left: neither
+/// `FORMAT` nor the log.
+async fn without_log(is_kept: fn(&str) -> bool) -> (tempfile::TempDir, Arc<dyn Backend>, Database) {
+    let (dir, backend, database) = with_checkpoint().await;
+    assert!(database.flush(WAIT).await.unwrap());
+    let all = backend.list_prefix("app/main/").await.unwrap().into_iter();
+    let lost: Vec<String> = all.map(|(key, _)| key).filter(|key| !is_kept(key)).collect();
+    lose(&backend, &lost).await;
+    assert!(!objects(backend.as_ref()).await.is_empty());
+    (dir, backend, database)
+}
+
+/// Checkpoints and SSTs say which database they are of too.
+#[tokio::test]
+async fn a_database_without_format_nor_log_goes_by_what_is_left() {
+    let kinds: [fn(&str) -> bool; 3] = [
+        |key| key.contains("/ckpt/"),
+        |key| key.contains("/sst/"),
+        |key| key.contains("/ckpt/") || key.contains("/sst/"),
+    ];
+    for is_kept in kinds {
+        for remains in BOTH {
+            let (_dir, backend, database) = without_log(is_kept).await;
+            let id = database.id();
+            let before = objects(backend.as_ref()).await;
+            let kept: Vec<_> = before.iter().map(|(key, ..)| key).collect();
+            assert_eq!(
+                ErrorKind::of(&create(Arc::clone(&backend)).await.unwrap_err()),
+                ErrorKind::Corrupt
+            );
+            assert_eq!(id_there(&backend).await.unwrap(), id, "{kept:?}");
+            let other = DatabaseId::from_text("00112233445566778899aabbccddeeff");
+            let wrong = destroy(&backend, other, remains).await.unwrap_err();
+            assert_eq!(ErrorKind::of(&wrong), ErrorKind::InvalidInput, "{wrong:#}");
+            assert_eq!(objects(backend.as_ref()).await, before);
+
+            // The last commit was the flush, after all that is left.
+            let last = database.snapshot().lsn();
+            destroy(&backend, id, remains).await.unwrap();
+            if remains == Remains::Nothing {
+                assert_eq!(objects(backend.as_ref()).await, [], "{kept:?}");
+                create(backend).await.unwrap();
+                continue;
+            }
+            assert_destroyed(open(Arc::clone(&backend)).await);
+            let (remnants, fences) = fenced(backend.as_ref()).await;
+            assert_eq!(remnants, 0);
+            // One right after the last thing that is left, which is where the flush was.
+            assert_eq!(fences, last, "{kept:?}");
+        }
     }
-    assert_eq!(objects(backend.as_ref()).await, before);
-    put(backend.as_ref(), FORMAT, &format).await;
+}
+
+/// Nobody who knew the log up to the last thing that is left can go on.
+#[tokio::test]
+async fn a_handle_does_not_commit_past_the_last_sst_that_is_left() {
+    let (_dir, backend, database) = with_table().await;
+    // A large batch is stored before the record that names it, by whoever knows the log up to there.
+    for value in ["1", "2"] {
+        database.commit(large("k", value), WAIT).await.unwrap();
+    }
+    let behind = open(Arc::clone(&backend)).await.unwrap();
+    database.commit(large("k", "3"), WAIT).await.unwrap();
+    let all = backend.list_prefix("app/main/").await.unwrap().into_iter();
+    let lost = all.map(|(key, _)| key).filter(|key| !key.contains("/sst/"));
+    lose(&backend, &lost.collect::<Vec<_>>()).await;
+    destroy(&backend, database.id(), Remains::Fence).await.unwrap();
+    assert_destroyed(behind.commit(one("t", "k", "late"), WAIT).await);
+}
+
+/// Without a log every one of them has to say so: there may be some of two databases.
+#[tokio::test]
+async fn what_is_left_without_format_nor_log_has_to_agree() {
+    let (_dir, backend, database) = without_log(|key| key.contains("/ckpt/") || key.contains("/sst/")).await;
+    let id = database.id();
+    let mut checkpoint = stored(backend.as_ref(), 7).await;
+    let copied = backend.get(&checkpoint_key(7)).await.unwrap().0;
+    checkpoint.applied = 9;
+    checkpoint.database = ByteBuf::from([3; 16]);
+    let of_another = forged(9, &checkpoint);
+    let name = "00000000000000000009-0123456789abcdef0123456789abcdef";
+    let (sst, blob) = (format!("app/main/sst/{name}.sst"), format!("app/main/blob/{name}"));
+    let healthy = backend.list_prefix("app/main/sst/").await.unwrap().remove(0).0;
+    let healthy = backend.get(&healthy).await.unwrap().0;
+    for (what, at, body) in [
+        ("another", checkpoint_key(9), of_another),
+        ("copied", checkpoint_key(9), copied),
+        ("damaged", checkpoint_key(9), b"x".to_vec()),
+        ("short sst", sst.clone(), b"x".to_vec()),
+        ("damaged sst", sst.clone(), vec![b'x'; 200]),
+        ("empty sst", sst.clone(), vec![0; 200]),
+        ("copied sst", sst, healthy),
+        ("blob", blob, b"x".to_vec()),
+    ] {
+        put(backend.as_ref(), &at, &body).await;
+        let before = objects(backend.as_ref()).await;
+        let error = id_there(&backend).await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{what}: {error:#}");
+        assert!(format!("{error:#}").contains(&at), "{what}: {error:#}");
+        for remains in BOTH {
+            let error = destroy(&backend, id, remains).await.unwrap_err();
+            assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{what}: {error:#}");
+        }
+        assert_eq!(objects(backend.as_ref()).await, before, "{what}");
+        lose(&backend, &[at]).await;
+    }
     destroy(&backend, id, Remains::Nothing).await.unwrap();
     assert_eq!(objects(backend.as_ref()).await, []);
 }

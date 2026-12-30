@@ -11,13 +11,14 @@ use super::batch::MAX_VALUE_LEN;
 use super::bin::{Bin, Digest, Id};
 use super::blocks::BlockId;
 use super::format::decode;
-use super::forms::SST_TAIL_BYTES;
+use super::forms::{SST_TAIL_BYTES, before_digest};
 use super::log::Log;
 use super::patience::insist;
 use super::record::{At, Data, Place, Sst, SstName, at};
 use super::relay::Relay;
 use super::rows::Gathered;
 use super::thread::computed;
+use crate::backend::Backend;
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::error::{ErrorKind, check, fail};
 use crate::lsm::bloom::Bloom;
@@ -430,24 +431,11 @@ impl Live {
         let sealed = self.read(log, &key, blocks_end, u64::from(*footer)).await?;
         check_digest(&key, &sealed, self.sst.digest)?;
         let plain = open(log, &key, &footer_aad(&key), &sealed)?;
-        let Some((bloom, index)) = plain.split_first_chunk::<4>().and_then(|(len, rest)| {
-            let len = usize::try_from(u32::from_le_bytes(*len)).ok()?;
-            rest.split_at_checked(len)
-        }) else {
-            fail!(Corrupt, "the footer of {key} is cut short");
-        };
-        // Before the strict decoding, which would take a field of a newer version for damage.
-        let Header { format } = decode(&key, index)?;
-        check!(
-            Config,
-            format <= VERSION,
-            "{key} has format {format}, and this version of s3db knows up to {VERSION}: use a newer one"
-        );
+        let (bloom, index) = parts_of_footer(&key, &plain)?;
         // Without a mark it could be of another hash, and rule out rows that are there.
         let Some(bloom) = Bloom::from_bytes(bloom).with_context(|| format!("reading {key}"))? else {
             fail!(Corrupt, "{key} has a filter of no known kind");
         };
-        let index: Index = decode(&key, index)?;
         check!(
             Corrupt,
             index.format == VERSION && index.database == log.database && self.is_index(&index, blocks_end),
@@ -599,6 +587,45 @@ impl Live {
             _ => error,
         })
     }
+}
+
+/// The filter in the open footer `plain` of the SST at `key`, and its index.
+fn parts_of_footer<'a>(key: &str, plain: &'a [u8]) -> Result<(&'a [u8], Index)> {
+    let Some((bloom, index)) = plain.split_first_chunk::<4>().and_then(|(len, rest)| {
+        let len = usize::try_from(u32::from_le_bytes(*len)).ok()?;
+        rest.split_at_checked(len)
+    }) else {
+        fail!(Corrupt, "the footer of {key} is cut short");
+    };
+    // Before the strict decoding, which would take a field of a newer version for damage.
+    let Header { format } = decode(key, index)?;
+    check!(
+        Config,
+        format <= VERSION,
+        "{key} has format {format}, and this version of s3db knows up to {VERSION}: use a newer one"
+    );
+    Ok((bloom, decode(key, index)?))
+}
+
+/// The database that the SST of `len` bytes at `key` says that it is of, for when nothing is left that names it. It
+/// goes by the footer alone. Asks once for each part: whoever needs it insists.
+pub(super) async fn database_of_sst(backend: &dyn Backend, cipher: &Cipher, key: &str, len: u64) -> Result<Id> {
+    let cut_short = || ErrorKind::Corrupt.tag(anyhow::anyhow!("{key} is cut short"));
+    let tail = SST_TAIL_BYTES as u64;
+    let footer_end = len.checked_sub(tail).ok_or_else(cut_short)?;
+    let tail = backend.get_range(key, footer_end, tail).await?;
+    let (footer_len, _) = tail.split_first_chunk::<8>().ok_or_else(cut_short)?;
+    let footer_len = u64::from_le_bytes(*footer_len);
+    let footer_start = footer_end
+        .checked_sub(footer_len)
+        .filter(|_| footer_len <= u64::from(MAX_FOOTER_BYTES))
+        .ok_or_else(cut_short)?;
+    let stored = backend.get_range(key, footer_start, len - footer_start).await?;
+    let Some(sealed) = before_digest(&stored).and_then(|footer| footer.split_last_chunk::<8>()) else {
+        fail!(Corrupt, "{key} isn't what was stored there: it is damaged");
+    };
+    let plain = open_as(cipher, key, &footer_aad(key), sealed.0)?;
+    Ok(parts_of_footer(key, &plain)?.1.database)
 }
 
 /// Some blocks one right after another, as they are stored.
