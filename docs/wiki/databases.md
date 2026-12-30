@@ -124,30 +124,31 @@ database.trim().await?;                         // drops the commits that nobody
 `MultiIndex::clear` and `s3db-inspect rm` refuse its objects.
 
 ```rust
-use s3db::db::{Database, DatabaseId, Remains};
+use s3db::db::{Database, DatabaseId};
 
 let id: DatabaseId = "00112233445566778899aabbccddeeff".parse()?; // as `Database::id` said when it was created
-Database::destroy(backend, cipher, "app/main", id, Remains::Fence).await?;
+Database::destroy(backend, cipher, "app/main", id).await?;
 ```
 
 - **The id is the confirmation.** Keep it, or have whoever decides type it. Reading it right before with
   `Database::id_at` confirms nothing.
 - If it fails or the process dies, call it again with the same id. Meanwhile the database is as it was, or can't be
   opened. It never opens empty or with fewer rows.
-- What to leave there has to be chosen:
+- It leaves what keeps every process from writing to it again. `Database::destroy_leaving_nothing` is a call of its own:
 
-| | `Remains::Fence` | `Remains::Nothing` |
+| | `destroy` | `destroy_leaving_nothing` |
 |---|---|---|
 | Stays in the bucket | some 200 bytes for each commit there was, without any data | nothing (on R2 and MinIO, 20 bytes at `FORMAT`) |
 | A process that still has the database open | every commit fails with `Refused` | **may get an `Ok` for a commit that is lost** |
 | A new database at the same root | never | yes, once the call has ended |
 
-Use `Fence` unless you are sure that every process has closed the database. With `Nothing`, one that was left open and is
-behind can also damage a new database at that root. After a `Fence`, calling it with `Nothing` deletes the rest.
+**Use `destroy_leaving_nothing` only if you are sure that every process has closed the database**, and don't create
+another one there until it has ended. Nothing can check that: one that was left open and is behind can also damage a new
+database at that root. It can be called after `destroy` too, and deletes the rest.
 
 - Commits that others make meanwhile are stored before the end and destroyed with the rest, or fail with `Refused`.
-- A damaged database can be destroyed too. If a record of its log can't be read, `Fence` ends as `Corrupt`, with the
-  database closed for good, and `Nothing` goes on. Records that are missing don't matter.
+- A damaged database can be destroyed too. If a record of its log can't be read, `destroy` ends as `Corrupt`, with the
+  database closed for good, and only `destroy_leaving_nothing` goes on. Records that are missing don't matter.
 - If `<root>/FORMAT` is missing, the log tells which database it was. All that is left of it has to be readable and of the
   same id, or both `Database::id_at` and `destroy` end as `Corrupt` and change nothing. With nothing left of the log
   either, no call can tell: look at what is under `<root>/ckpt/`, `sst/` and `blob/`, and delete it with the tools of the

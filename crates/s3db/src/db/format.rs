@@ -31,8 +31,8 @@ pub(super) struct Format {
     pub(super) retention: u64,
 }
 
-/// What takes the place of [`Format`] once the database is being destroyed, and stays with
-/// [`Remains::Fence`](super::Remains::Fence).
+/// What takes the place of [`Format`] once the database is being destroyed, and stays unless nothing is to be
+/// left.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Destroyed {

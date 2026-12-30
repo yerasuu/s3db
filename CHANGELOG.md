@@ -97,12 +97,14 @@
 - **How to use it, and what it can't do yet, is in the wiki**: [databases](docs/wiki/databases.md).
 - **`Database::destroy` deletes a whole database**, for good, and nothing else does. It needs the id of the database
   (`Database::id`, `Database::id_at`, the new type `DatabaseId`), so that a mistyped root isn't taken for it, and works on
-  a damaged one too. If its `FORMAT` is missing, everything left in its log has to be readable and of that same id. First it ends the log, so that no handle that is up to date commits any more (`ErrorKind::Refused`),
-  then the database can't be opened, and only then is anything deleted: cut short at any point it never opens empty, and
-  another call goes on. With `Remains::Fence` an object of some 200 bytes stays for each commit, and no handle can ever
-  commit to it. With `Remains::Nothing` nothing stays, and the root can be used again: only for when no process has the
-  database open, as one that is behind could get an `Ok` for a commit that is lost.
-- **`s3db-inspect destroy-database <root> --id <id>`** does the same. Without `--id` it prints the id and changes nothing.
+  a damaged one too. If its `FORMAT` is missing, everything left in its log has to be readable and of that same id. First
+  it ends the log, so that no handle that is up to date commits any more (`ErrorKind::Refused`), then the database can't
+  be opened, and only then is anything deleted: cut short at any point it never opens empty, and another call goes on. An
+  object of some 200 bytes stays for each commit, and no handle can ever commit to it.
+- **`Database::destroy_leaving_nothing` deletes those objects too**, and the root can be used again. Only for when no
+  process has the database open, as one that is behind could get an `Ok` for a commit that is lost.
+- **`s3db-inspect destroy-database <root> --id <id>`** does the same, and with `--leave-nothing` the second. Without
+  `--id` it prints the id and changes nothing.
 - **It is not for real data yet.** What isn't flushed stays in memory, and nothing merges or deletes the objects that
   `flush` stores.
 - **It doesn't work on the `files` engine**, bare or under any decorator of this crate: it fails with

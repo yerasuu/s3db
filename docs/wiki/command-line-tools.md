@@ -38,9 +38,9 @@ tell an entry named `FORMAT` from the object that every such database has, it op
 
 `destroy-database` is [`Database::destroy`](databases.md#delete-a-database). Without `--id` it changes nothing and prints
 the id of the database, which has to be given to delete it. If `<root>/FORMAT` is missing, it goes by what is left of the
-log. It leaves what keeps a process that still has the database open
-from writing to it; `--leave-nothing` deletes that too, and is only for when no process has it open. If it is cut
-short, run it again.
+log. It leaves what keeps a process that still has the database open from writing to it; `--leave-nothing`
+(`Database::destroy_leaving_nothing`) deletes that too, and is only for when no process has it open. If it is cut short,
+run it again.
 
 `rebind` refuses the objects of such a database too, by the key they are at or the one given with `--from`: sealing a
 record again breaks the log for good. If its objects were moved, move all of them back to the keys they had.

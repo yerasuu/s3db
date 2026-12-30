@@ -984,83 +984,86 @@ subida larga. En una base parada no avanza, y lo abandonado espera.
 
 ### 9.1 Borrar una base entera
 
-`Database::destroy(backend, cipher, raíz, id, Remains)`. Es la única llamada que borra una base. El `id` es el campo
-`database` de `FORMAT` y tiene que darlo quien llama: así ni una raíz mal escrita ni otra base que esté ahora en ese sitio
-se toman por la que se quería borrar. Si no coincide, `InvalidInput`, sin tocar nada y sin decir cuál es el bueno.
+`Database::destroy(backend, cipher, raíz, id)` cierra el registro para siempre, y `destroy_leaving_nothing`, con los
+mismos parámetros, no deja nada. Son las únicas llamadas que borran una base. El `id` es el campo `database` de `FORMAT`
+y tiene que darlo quien llama: así ni una raíz mal escrita ni otra base que esté ahora en ese sitio se toman por la que
+se quería borrar. Si no coincide, `InvalidInput`, sin tocar nada y sin decir cuál es el bueno.
 
 **El orden es lo que da las garantías.** Nada se borra hasta el paso 4.
 
 1. **Leer `FORMAT`.** Si ya dice que la base se borra, seguir en el 4. Si no está, lo que confirma el `id` es el
    registro: se leen todos los objetos de `log/` con nombre de registro (registros, restos y cierres) y los puntos de
-   control. Todos tienen que abrir en su sitio y decir ese mismo `database`; con uno que no, o con `log/` vacío, `Corrupt`
-   sin tocar nada (`NotFound` si no hay nada en absoluto). Una SST no dice de qué base es, y un punto de control solo no
-   basta. `id_at` responde igual.
-2. **Cerrar el registro.** Poner un cierre en la primera posición libre, con creación condicional, como cualquier commit.
-   A partir de ahí nadie que conozca el registro hasta esa posición puede confirmar nada: pierde la posición, lee el
-   cierre y recibe `Refused`. Lo confirmado antes va delante del cierre, y se borra con lo demás.
+   control. Todos tienen que abrir en su sitio y decir ese mismo `database`; con uno que no, o con `log/` vacío,
+   `Corrupt` sin tocar nada (`NotFound` si no hay nada en absoluto). Una SST no dice de qué base es, y un punto de
+   control solo no basta. `id_at` responde igual.
+2. **Cerrar el registro.** Poner un cierre en la primera posición libre, con creación condicional, como cualquier
+   commit. A partir de ahí nadie que conozca el registro hasta esa posición puede confirmar nada: pierde la posición,
+   lee el cierre y recibe `Refused`. Lo confirmado antes va delante del cierre, y se borra con lo demás.
 3. **Marcar `FORMAT`**, con `If-Match`: `format` 2, `database` y `end`, la posición del cierre. Nadie abre ya la base ni
    crea otra ahí (`Refused`). Si no estaba, se crea así, con `If-None-Match`: lo que queda no deja de tener dueño en
    ningún momento.
 4. **Borrar** lo que haya en `ckpt/`, `sst/` y `blob/`, solo los nombres con la forma exacta de la sección 2.
-5. Según `Remains`:
-   - `Fence`: poner un cierre en cada posición que esté libre hasta `end`, sustituir cada registro por su resto, como en la
-     sección 8.3, y volver a mirar que no falte ninguna antes de contestar `Ok`. Los cierres y `FORMAT` se quedan para
-     siempre.
-   - `Nothing`: borrar el registro de menor a mayor, **por su nombre** y no por un listado;
+5. Según la llamada:
+   - `destroy`: poner un cierre en cada posición que esté libre hasta `end`, sustituir cada registro por su resto, como
+     en la sección 8.3, y volver a mirar que no falte ninguna antes de contestar `Ok`. Los cierres y `FORMAT` se quedan
+     para siempre.
+   - `destroy_leaving_nothing`: borrar el registro de menor a mayor, **por su nombre** y no por un listado;
      volver a listar los cuatro directorios por si algo llegó tarde; y borrar `FORMAT`, lo último, con condición.
 
-**El cierre** es un objeto de `log/` con los campos comunes a todo registro y ninguno más, y `requires` 2. Una versión que
-no lo conozca se para en él con `Config`, así que tampoco escribe detrás. Su `previous` es siempre ceros y no se
+**El cierre** es un objeto de `log/` con los campos comunes a todo registro y ninguno más, y `requires` 2. Una versión
+que no lo conozca se para en él con `Config`, así que tampoco escribe detrás. Su `previous` es siempre ceros y no se
 comprueba: leer antes el registro anterior haría que quien escribe sin parar ganara siempre la carrera.
 
 **Al perder la posición no se prueba la siguiente**: se salta 1, 2, 4… posiciones por delante, y luego se ponen cierres
-hacia atrás en las que sigan libres, hasta dar con un registro. Quien escribe llega como mucho hasta el primer cierre. Si se
-muere entre medias queda un hueco delante de un cierre: abrir da `Corrupt` (paso 6 de la sección 7.1), y otra llamada lo
-cierra. No importa que haya varios cierres, ni que dos llamadas pongan el suyo.
+hacia atrás en las que sigan libres, hasta dar con un registro. Quien escribe llega como mucho hasta el primer cierre.
+Si se muere entre medias queda un hueco delante de un cierre: abrir da `Corrupt` (paso 6 de la sección 7.1), y otra
+llamada lo cierra. No importa que haya varios cierres, ni que dos llamadas pongan el suyo.
 
-**Dónde acaba el registro** lo dicen los registros y restos que abren como suyos en su posición: primero por su nombre, y
-luego el listado de lo que haya detrás. Un cierre no cuenta, porque nadie sigue desde él. Un objeto con nombre de registro
-que no abre puede ser uno dañado con otros perdidos delante, o algo ajeno en cualquier posición, y no se distinguen. A 1 000
-posiciones o menos del último cuenta como registro, y se cierran también los huecos que tenga delante. Más lejos no, para
-no poner un cierre en cada posición hasta él, pero se pone uno justo detrás: si era un registro, quien lo leyó tampoco sigue.
-`Nothing` lo borra con lo demás; `Fence` lo deja. Un punto de control posterior cuenta igual: en su posición hubo un
-registro, y puede ser lo único que quede para saberlo.
+**Dónde acaba el registro** lo dicen los registros y restos que abren como suyos en su posición: primero por su nombre,
+y luego el listado de lo que haya detrás. Un cierre no cuenta, porque nadie sigue desde él. Un objeto con nombre de
+registro que no abre puede ser uno dañado con otros perdidos delante, o algo ajeno en cualquier posición, y no se
+distinguen. A 1 000 posiciones o menos del último cuenta como registro, y se cierran también los huecos que tenga
+delante. Más lejos no, para no poner un cierre en cada posición hasta él, pero se pone uno justo detrás: si era un
+registro, quien lo leyó tampoco sigue. `destroy_leaving_nothing` lo borra con lo demás; `destroy` lo deja. Un punto de
+control posterior cuenta igual: en su posición hubo un registro, y puede ser lo único que quede para saberlo.
 
-**Qué ve quien mira a medias.** Hasta el paso 3, la base entera, o un error. Desde el 3, siempre `Refused`. Nunca una base
-vacía ni con menos filas: `FORMAT` es lo último en irse. Repetir la llamada con el mismo `id` sigue donde se quedó,
+**Qué ve quien mira a medias.** Hasta el paso 3, la base entera, o un error. Desde el 3, siempre `Refused`. Nunca una
+base vacía ni con menos filas: `FORMAT` es lo último en irse. Repetir la llamada con el mismo `id` sigue donde se quedó,
 también si la anterior fue de otro proceso. Varias a la vez no se estorban: la que ha puesto cierres y encuentra que
-`FORMAT` ya no es el de la base, porque otra acabó antes, los quita, también si iba a terminar con un error. Si no, quedarían
-en una raíz sin `FORMAT`.
+`FORMAT` ya no es el de la base, porque otra acabó antes, los quita, también si iba a terminar con un error. Si no,
+quedarían en una raíz sin `FORMAT`.
 
 **Quien tiene la base abierta.**
 
-| | `Fence` | `Nothing` |
+| | `destroy` | `destroy_leaving_nothing` |
 |---|---|---|
 | Conoce el registro hasta el final | `Refused` siempre | `Refused` hasta que se borra el cierre, el último registro en irse |
 | Se quedó atrás | `Refused`: encuentra un registro, un resto o un cierre en cualquier posición | **Puede recibir `Ok` en una posición ya borrada, y ese commit se pierde** |
 | `Unknown` pendiente | `settle` contesta bien: su posición tiene su resto, o el de otro, o un cierre | Puede no saberse |
 
-Por eso `Nothing` es solo para cuando ningún proceso tiene ya la base abierta, y no se puede crear otra en esa raíz hasta
-que haya terminado: un `Ok` atrasado de la vieja dejaría en el registro de la nueva algo que no es suyo, y la dañaría. No
-hay forma de evitarlo sin dejar ocupadas las posiciones (D8) o sin una petición más en cada commit. Antes de poner cada
-cierre y de cada tanda de 1 000 borrados, **también cada vez que se repite la petición**, se comprueba que `FORMAT` siga
-siendo el de la base borrada, para que una llamada que se quedó atrás no toque una nueva; entre esa lectura y la petición
-queda un margen.
+Por eso `destroy_leaving_nothing` es solo para cuando ningún proceso tiene ya la base abierta, y no se puede crear otra
+en esa raíz hasta que haya terminado: un `Ok` atrasado de la vieja dejaría en el registro de la nueva algo que no es
+suyo, y la dañaría. No hay forma de evitarlo sin dejar ocupadas las posiciones (D8) o sin una petición más en cada
+commit. Antes de poner cada cierre y de cada tanda de 1 000 borrados, **también cada vez que se repite la petición**, se
+comprueba que `FORMAT` siga siendo el de la base borrada, para que una llamada que se quedó atrás no toque una nueva;
+entre esa lectura y la petición queda un margen.
 
-- **Un resto sin punto de control** no siempre es daño: tras no encontrar ninguno la primera vez se lee `FORMAT`, y si está
-  marcado es `Refused` y no `Corrupt`.
+- **Un resto sin punto de control** no siempre es daño: tras no encontrar ninguno la primera vez se lee `FORMAT`, y si
+  está marcado es `Refused` y no `Corrupt`.
 - **Lo que se estaba subiendo** puede llegar después del paso 4: una SST o un punto de control que nadie nombra. Con
-  `Fence`, repetir la llamada lo borra.
+  `destroy`, repetir la llamada lo borra.
 - **Una base dañada** se puede borrar: no se aplica ningún registro. Pero dejar un resto exige abrir el registro para
-  sacar su `id`, así que con uno dañado `Fence` acaba en `Corrupt`, con la base ya cerrada, y solo `Nothing` termina.
-- **Una posición libre** en medio (un registro perdido, un resto borrado desde fuera, o una llamada con `Nothing` que
-  empezó a borrar el registro) recibe un cierre con `Fence`. Las libres se ven en un listado de `log/`, y cada una se
-  comprueba por su nombre al ocuparla. Si la que falta es la del cierre, el registro se vuelve a cerrar como en el paso
-  2. No basta con mirar algunas, como hace el recorte para saber por dónde seguir. Un registro que alguien atrasado
-  escribió ahí después de terminar una llamada puede quedarse sin recortar en la siguiente; `Nothing` lo borra siempre.
-- **Lo que el almacén no lista** (MinIO, un objeto en `<raíz>/sst`, o la marca de uno borrado). Antes del paso 2, y en cada
-  listado, se pone un objeto al final del directorio y se mira que salga. Si no sale, `Refused`, nombrando lo que lo
-  tapa.
+  sacar su `id`, así que con uno dañado `destroy` acaba en `Corrupt`, con la base ya cerrada, y solo
+  `destroy_leaving_nothing` termina.
+- **Una posición libre** en medio (un registro perdido, un resto borrado desde fuera, o una llamada con
+  `destroy_leaving_nothing` que empezó a borrar el registro) recibe un cierre con `destroy`. Las libres se ven en un
+  listado de `log/`, y cada una se comprueba por su nombre al ocuparla. Si la que falta es la del cierre, el registro se
+  vuelve a cerrar igual que al principio. No basta con mirar algunas, como hace el recorte para saber por dónde seguir.
+  Un registro que alguien atrasado escribió ahí después de terminar una llamada puede quedarse sin recortar en la
+  siguiente; `destroy_leaving_nothing` lo borra siempre.
+- **Lo que el almacén no lista** (MinIO, un objeto en `<raíz>/sst`, o la marca de uno borrado). Antes del paso 2, y en
+  cada listado, se pone un objeto al final del directorio y se mira que salga. Si no sale, `Refused`, nombrando lo que
+  lo tapa.
 - **Sin borrado condicional** (R2, MinIO), en el lugar de `FORMAT` queda la marca de 20 bytes de `s3/marker.rs`, que se
   lee como ausente. Ahí no hace daño: no impide crear otra base. En `log/` nunca se deja una.
 - En un bucket con versiones, las antiguas siguen hasta que el almacén las quite.
@@ -1139,7 +1142,7 @@ Lo que el almacén esconde no se busca por su nombre: estas operaciones van por 
 entero antes de borrar nada. No tienen clave para abrir un `FORMAT` cifrado, así que lo toman siempre por el de una
 base. Vuelven a mirar cada página antes de borrarla, porque al borrar un objeto aparece lo que el almacén escondía debajo.
 `s3db-inspect rm` se niega con un objeto de una base. Una base entera solo la borra `Database::destroy`, y
-`s3db-inspect destroy-database`, que la llama (sección 9.1). Lo que deja `Remains::Fence` cuenta como una base para todo lo
+`s3db-inspect destroy-database`, que la llama (sección 9.1). Lo que deja `destroy` cuenta como una base para todo lo
 anterior.
 
 ## 12. Coste
@@ -1157,7 +1160,7 @@ anterior.
 | Punto de control | 1 `GET` que contesta «no está» y 1 `PUT`; si ya estaba, 1 `GET` más |
 | Abrir | 4 `GET`, 2 listados y un `GET` por registro desde `flushed`. Sin ningún registro, 1 listado más |
 | Recorte | 1 `GET` y 1 `PUT` por registro. Además, 1 `GET` del punto de control, 1 listado, 1 borrado si hay anteriores, y como mucho unos 20 `GET` para encontrar dónde seguir y 32 de restos |
-| Borrar la base | Unos `2·log2(n)` `GET` para encontrar el final, 2 `GET` y 2 `PUT` para el cierre y `FORMAT`, y, por directorio listado, 1 `PUT` y 1 borrado de más. Con `Fence`, 1 `GET` y 1 `PUT` por registro sin recortar, y dos listados de `log/`. Con `Nothing`, 1 `GET` y 1 borrado por cada 1 000 posiciones |
+| Borrar la base | Unos `2·log2(n)` `GET` para encontrar el final, 2 `GET` y 2 `PUT` para el cierre y `FORMAT`, y, por directorio listado, 1 `PUT` y 1 borrado de más. Con `destroy`, 1 `GET` y 1 `PUT` por registro sin recortar, y dos listados de `log/`. Con `destroy_leaving_nothing`, 1 `GET` y 1 borrado por cada 1 000 posiciones |
 
 Un resto pesa del orden de 100 a 200 bytes con su sello, más lo que cueste su clave (cálculo, no medida).
 
@@ -1324,7 +1327,7 @@ S1 y S2 del [plan](s3db-f2-plan.md).
 | P15 | `checkpoint` no lleva plazo y devuelve el LSN, 0 si no hay registros | Un `Option` distinguiría el 0; un plazo lo pone quien llama con `tokio::time::timeout`, sin dejar nada en duda |
 | P16 | `trim` no lleva plazo y devuelve cuántos registros recortó esta llamada | Devolver hasta dónde está recortado diría más, y no si hizo algo |
 | P17 | Los bloques leídos se guardan en memoria, hasta 32 MiB por manejador, sin opción para cambiarlo (sección 7.4) | La mitad de lo que admite la cola por defecto, y unos 500 bloques. Una opción en `Options` se puede añadir después; quien abra muchas bases en un proceso la querría menor |
-| P18 | Borrar una base (sección 9.1): `Database::destroy` es una función sin manejador, pide el `id`, y obliga a elegir entre `Remains::Fence` y `Remains::Nothing` | Con un valor por defecto, o se quedan para siempre restos que quien llama no espera, o se pierden commits de quien siga abierto |
+| P18 | Borrar una base (sección 9.1): `Database::destroy` es una función sin manejador, pide el `id`, y deja siempre ocupado el registro. No dejar nada es otra función, `Database::destroy_leaving_nothing`. **Decidido por el dueño: lo más seguro, sin parámetro** | Elegir en cada llamada, como al principio, pone lo peligroso a la misma altura que lo seguro |
 
 ### Pregunta abierta
 

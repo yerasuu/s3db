@@ -9,13 +9,21 @@ use crate::open::{create, id, open};
 use crate::outcomes::assert_not_stored;
 use crate::store::{Store, cipher, objects, put, redb};
 use s3db::cipher::SALT_LEN;
-use s3db::db::{Database, DatabaseId, NewDatabase, Options, Remains};
+use s3db::db::{Database, DatabaseId, NewDatabase, Options};
 use s3db::{Backend, Cipher, ErrorKind, delete_prefix};
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 use std::sync::Arc;
 
 const FORMAT: &str = "app/main/FORMAT";
+
+/// What each of the two calls leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Remains {
+    Fence,
+    Nothing,
+}
+
 pub const BOTH: [Remains; 2] = [Remains::Fence, Remains::Nothing];
 
 /// What section 9.1 of the document says that ends a log.
@@ -39,7 +47,21 @@ struct Destroyed {
 }
 
 pub async fn destroy(backend: &Arc<dyn Backend>, id: DatabaseId, remains: Remains) -> anyhow::Result<()> {
-    Database::destroy(Arc::clone(backend), cipher(), "app/main", id, remains).await
+    destroy_at(backend, cipher(), "app/main", id, remains).await
+}
+
+async fn destroy_at(
+    backend: &Arc<dyn Backend>,
+    cipher: Arc<Cipher>,
+    root: &str,
+    id: DatabaseId,
+    remains: Remains,
+) -> anyhow::Result<()> {
+    let backend = Arc::clone(backend);
+    match remains {
+        Remains::Fence => Database::destroy(backend, cipher, root, id).await,
+        Remains::Nothing => Database::destroy_leaving_nothing(backend, cipher, root, id).await,
+    }
 }
 
 #[track_caller]
@@ -185,14 +207,14 @@ async fn nothing_changes_without_the_right_id_root_and_key() {
             ("app/other", id, ErrorKind::Corrupt),
             ("app/lost", id, ErrorKind::Corrupt),
         ] {
-            let error = Database::destroy(Arc::clone(&through), cipher(), root, id, remains).await;
+            let error = destroy_at(&through, cipher(), root, id, remains).await;
             let error = error.unwrap_err();
             assert_eq!(ErrorKind::of(&error), kind, "{root}: {error:#}");
             // Whoever has the wrong one isn't handed the right one.
             assert!(!format!("{error:#}").contains(&database.id().to_string()), "{error:#}");
         }
         let another = Arc::new(Cipher::derive("another passphrase", &[7; SALT_LEN]).unwrap());
-        let error = Database::destroy(Arc::clone(&through), another, "app/main", id, remains).await;
+        let error = destroy_at(&through, another, "app/main", id, remains).await;
         assert_eq!(ErrorKind::of(&error.unwrap_err()), ErrorKind::Corrupt);
     }
     assert_eq!(objects(backend.as_ref()).await, before);
@@ -446,7 +468,10 @@ async fn a_damaged_database_can_only_go_whole() {
     put(backend.as_ref(), &key(3), b"not a record").await;
     let error = destroy(&backend, id, Remains::Fence).await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
-    assert!(format!("{error:#}").contains("Remains::Nothing"), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("Database::destroy_leaving_nothing"),
+        "{error:#}"
+    );
     assert_destroyed(open(Arc::clone(&backend)).await);
     assert_destroyed(database.commit(one("t", "k", "v"), WAIT).await);
     destroy(&backend, id, Remains::Nothing).await.unwrap();

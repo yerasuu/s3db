@@ -75,21 +75,11 @@ impl FromStr for DatabaseId {
     }
 }
 
-/// What [`Database::destroy`](super::Database::destroy) leaves where the database was. No rows either
-/// way.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Remains {
-    /// An object of some 200 bytes for each commit there was, and `FORMAT`, for good. They keep every
-    /// position of the log taken, so **no handle anywhere can ever commit to it again**, however long
-    /// it was stopped. No other database can be created at that root.
+/// What is left where the database was. No rows either way.
+#[derive(Clone, Copy)]
+pub(super) enum Remains {
+    /// Every position of the log stays taken, and `FORMAT` says why.
     Fence,
-    /// Nothing, and the root can be used again. **Only for when no process has the database open any
-    /// more, nor will create another one there until this has ended.** A handle that was left open
-    /// can take a position that is free by then: its commit ends as `Ok` and is lost, and a
-    /// new database at the same root would be damaged by it.
-    ///
-    /// Where the store has no conditional deletes, as R2 and MinIO, a marker of 20 bytes stays at
-    /// `FORMAT`, which this crate takes for no object.
     Nothing,
 }
 
@@ -552,8 +542,10 @@ impl Demolition {
         // Trimming stops at a position that is free.
         self.fill(end).await?;
         self.log.trim_to(end).await.map_err(|error| match is_corrupt(&error) {
-            true => error
-                .context("a record can't be read, to keep what identifies it: only `Remains::Nothing` can end this"),
+            true => error.context(
+                "a record can't be read, to keep what identifies it: only `Database::destroy_leaving_nothing` can end \
+                 this",
+            ),
             false => error,
         })?;
         // It goes by a look at some of the positions if they were trimmed before, and others may be free by now.

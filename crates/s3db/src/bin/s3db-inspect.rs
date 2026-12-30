@@ -39,7 +39,7 @@ mod verify_log;
 mod verify_sst;
 
 use anyhow::{Context, Result, anyhow, bail};
-use s3db::db::{Database, DatabaseId, Remains};
+use s3db::db::{Database, DatabaseId};
 use s3db::{
     Backend, BackendConfig, Cipher, CipherAlgorithm, Collection, EncryptionMode, ErrorKind, LocalBackend, build_backend,
 };
@@ -743,12 +743,12 @@ async fn rm(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[Stri
 /// run would confirm nothing.
 async fn destroy_database(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[String]) -> Result<()> {
     let root = operand(operands, 0, "<root>")?;
-    let (mut id, mut remains) = (None, Remains::Fence);
+    let (mut id, mut leaves_nothing) = (None, false);
     let mut flags = operands[1..].iter();
     while let Some(flag) = flags.next() {
         match flag.as_str() {
             "--id" => id = Some(flags.next().context("--id needs a value")?.parse::<DatabaseId>()?),
-            "--leave-nothing" => remains = Remains::Nothing,
+            "--leave-nothing" => leaves_nothing = true,
             other => bail!("destroy-database doesn't take {other:?}\n{USAGE}"),
         }
     }
@@ -761,15 +761,19 @@ async fn destroy_database(backend: &Arc<dyn Backend>, encryption: Encryption, op
         );
         return Ok(());
     };
-    Database::destroy(Arc::clone(backend), Arc::new(cipher), root, id, remains)
-        .await
-        .with_context(|| format!("destroying the database at {root:?}"))?;
-    match remains {
-        Remains::Fence => {
-            println!("database {id} at {root:?} destroyed: what is left keeps anybody from writing to it")
-        }
-        Remains::Nothing => println!("database {id} at {root:?} destroyed: nothing of it is left"),
-    }
+    let (backend, cipher) = (Arc::clone(backend), Arc::new(cipher));
+    let (destroyed, left) = match leaves_nothing {
+        true => (
+            Database::destroy_leaving_nothing(backend, cipher, root, id).await,
+            "nothing of it is left",
+        ),
+        false => (
+            Database::destroy(backend, cipher, root, id).await,
+            "what is left keeps anybody from writing to it",
+        ),
+    };
+    destroyed.with_context(|| format!("destroying the database at {root:?}"))?;
+    println!("database {id} at {root:?} destroyed: {left}");
     Ok(())
 }
 

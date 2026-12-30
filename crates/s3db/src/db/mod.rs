@@ -74,7 +74,7 @@ mod trim;
 mod upload;
 
 pub use batch::Batch;
-pub use destroy::{DatabaseId, Remains};
+pub use destroy::DatabaseId;
 pub use error::Unknown;
 pub use snapshot::{Row, Snapshot, Version};
 
@@ -85,7 +85,7 @@ use anyhow::Result;
 use batch::MAX_BATCH_BYTES;
 use blocks::Blocks;
 use committer::Committer;
-use destroy::Demolition;
+use destroy::{Demolition, Remains};
 use format::{Creator, Place, creation_in_doubt, is_refusal};
 use keys::Root;
 use log::Log;
@@ -330,32 +330,34 @@ impl Database {
 
     /// **Deletes the database at `root` with all that it has, for good.** `id` has to be its
     /// [`Self::id`], so that a mistyped root, or one where there is another database by now, isn't taken
-    /// for it. What is below `root` and isn't of the database stays. `remains` is what to leave there:
-    /// [`Remains::Fence`] if any process may still have it open.
+    /// for it. What is below `root` and isn't of the database stays.
     ///
-    /// It can be damaged, or open anywhere. The first thing it does is to end the log: from then on every
-    /// [`Self::commit`] of a handle that knows the log up to there fails with `Refused`, and what was
-    /// confirmed before is destroyed with the rest. With [`Remains::Fence`] that goes for any
-    /// handle. Then the database can't be opened any more, and only then is anything deleted. A
-    /// [`Snapshot`] still has the rows in memory, and reading any other one fails.
+    /// **From then on no handle anywhere can commit to it**, however long it was stopped: every
+    /// [`Self::commit`] fails with `Refused`. For that an object of some 200 bytes stays for each commit there
+    /// was, without any data, and `FORMAT`, and no other database can be created at `root`.
+    /// [`Self::destroy_leaving_nothing`] deletes those as well, now or later.
+    ///
+    /// The database can be damaged, or open anywhere. The first thing this does is to end the log. What was
+    /// confirmed before is destroyed with the rest. Then the database can't be opened any more, and only
+    /// then is anything deleted. A [`Snapshot`] still has the rows in memory, and reading any other one fails.
     ///
     /// Dropping it or dying halfway is fine, and so are several calls at once: call it again with the
     /// same `id` until it ends as `Ok`. Meanwhile the database is as before or can't be opened, and it
-    /// never looks empty. It takes as long as the log is: with [`Remains::Fence`], two requests for
-    /// each commit that wasn't trimmed.
+    /// never looks empty. It takes as long as the log is: two requests for each commit that wasn't trimmed.
     ///
     /// A handle that was storing rows or a checkpoint meanwhile may leave an object that nobody goes by.
-    /// With [`Remains::Fence`], calling this again deletes it.
+    /// Calling this again deletes it. An object with the name of a commit far behind the last one, which
+    /// can't be read as one, stays.
     ///
     /// On a store that keeps old versions of its objects, those stay until the store drops them.
     ///
     /// ```
     /// # async fn retire(backend: std::sync::Arc<dyn s3db::Backend>, cipher: std::sync::Arc<s3db::Cipher>) -> anyhow::Result<()> {
-    /// use s3db::db::{Database, Remains};
+    /// use s3db::db::Database;
     ///
     /// // As the application keeps it, or as an operator typed it: asking for it here would confirm nothing.
     /// let id = "00112233445566778899aabbccddeeff".parse()?;
-    /// Database::destroy(backend, cipher, "app/main", id, Remains::Fence).await?;
+    /// Database::destroy(backend, cipher, "app/main", id).await?;
     /// # Ok(())
     /// # }
     /// ```
@@ -370,19 +372,38 @@ impl Database {
     /// - `Refused`: the store turned a request down, or leaves some of the objects out of its listings
     ///   because there is another one above them. The text says which one to delete.
     /// - `Corrupt`: `FORMAT` is damaged or sealed under another key, or it is missing and the log doesn't
-    ///   tell which database it was, as for [`Self::id_at`]. Nothing was changed. Or
-    ///   a record is damaged, and only [`Remains::Nothing`] can go on.
+    ///   tell which database it was, as for [`Self::id_at`]. Nothing was changed. Or a commit is damaged:
+    ///   what keeps its position can't be made, and only [`Self::destroy_leaving_nothing`] can go on.
     /// - `Config`: a newer version of this crate made the database, or `backend` is the `files` engine.
     /// - `Unconfirmed`: the store kept failing.
-    pub async fn destroy(
+    pub async fn destroy(backend: Arc<dyn Backend>, cipher: Arc<Cipher>, root: &str, id: DatabaseId) -> Result<()> {
+        Demolition::new(backend, cipher, Root::new(root)?, id)
+            .run(Remains::Fence)
+            .await
+    }
+
+    /// [`Self::destroy`], but leaves nothing at `root`, where another database can be created then. Also of
+    /// one that was destroyed before.
+    ///
+    /// **Only for when no process has the database open any more, nor will create another one there until this
+    /// has ended.** Nothing can check that. A handle that was left open can take a position of the log
+    /// that is free by then: its commit ends as `Ok` and is lost, and a new database at the same root would be
+    /// damaged by it. If in doubt, use [`Self::destroy`].
+    ///
+    /// Where the store has no conditional deletes, as R2 and MinIO, a marker of 20 bytes stays at `FORMAT`,
+    /// which this crate takes for no object.
+    ///
+    /// # Errors
+    ///
+    /// As in [`Self::destroy`], but a damaged commit is none.
+    pub async fn destroy_leaving_nothing(
         backend: Arc<dyn Backend>,
         cipher: Arc<Cipher>,
         root: &str,
         id: DatabaseId,
-        remains: Remains,
     ) -> Result<()> {
         Demolition::new(backend, cipher, Root::new(root)?, id)
-            .run(remains)
+            .run(Remains::Nothing)
             .await
     }
 

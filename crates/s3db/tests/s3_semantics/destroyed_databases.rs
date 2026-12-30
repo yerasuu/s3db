@@ -2,7 +2,7 @@
 //! on a condition.
 
 use super::*;
-use s3db::db::{Batch, Database, NewDatabase, Options, Remains};
+use s3db::db::{Batch, Database, NewDatabase, Options};
 use s3db::delete_object;
 use std::time::Duration;
 
@@ -50,9 +50,13 @@ async fn a_database_with_hidden_objects_is_not_destroyed_by_halves() {
                 assert_eq!(s3.get(above).await.unwrap().1, Some(etag));
             }
             let before = of_the_database(&fake);
-            for remains in [Remains::Fence, Remains::Nothing] {
-                let refused = Database::destroy(Arc::clone(&s3), cipher().into(), ROOT, database.id(), remains);
-                let error = refused.await.unwrap_err();
+            for leaves_nothing in [false, true] {
+                let (s3, id) = (Arc::clone(&s3), database.id());
+                let refused = match leaves_nothing {
+                    false => Database::destroy(s3, cipher().into(), ROOT, id).await,
+                    true => Database::destroy_leaving_nothing(s3, cipher().into(), ROOT, id).await,
+                };
+                let error = refused.unwrap_err();
                 assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
                 assert!(format!("{error:#}").contains(&format!("{above:?}")), "{error:#}");
             }
@@ -64,7 +68,7 @@ async fn a_database_with_hidden_objects_is_not_destroyed_by_halves() {
                 .unwrap()
                 .ensure_complete()
                 .unwrap();
-            Database::destroy(Arc::clone(&s3), cipher().into(), ROOT, database.id(), Remains::Nothing)
+            Database::destroy_leaving_nothing(Arc::clone(&s3), cipher().into(), ROOT, database.id())
                 .await
                 .unwrap();
             assert_eq!(of_the_database(&fake), MARKER);
@@ -79,7 +83,7 @@ async fn a_database_below_an_object_is_destroyed() {
     let database = with_rows(&s3).await;
     fake.store("app/main", b"of the application");
     assert_eq!(s3.list_prefix("app").await.unwrap().len(), 1);
-    Database::destroy(Arc::clone(&s3), cipher().into(), ROOT, database.id(), Remains::Nothing)
+    Database::destroy_leaving_nothing(Arc::clone(&s3), cipher().into(), ROOT, database.id())
         .await
         .unwrap();
     assert_eq!(of_the_database(&fake), MARKER);
@@ -92,7 +96,7 @@ async fn only_a_marker_stays_without_conditional_deletes() {
     for endpoint in [Endpoint::DeletesAnyway, Endpoint::RefusesConditionalDelete] {
         let (fake, s3) = Fake::start(endpoint).await;
         let id = with_rows(&s3).await.id();
-        Database::destroy(Arc::clone(&s3), cipher().into(), ROOT, id, Remains::Nothing)
+        Database::destroy_leaving_nothing(Arc::clone(&s3), cipher().into(), ROOT, id)
             .await
             .unwrap();
         assert_eq!(of_the_database(&fake), MARKER);

@@ -3,12 +3,12 @@
 
 use crate::checkpoint::{has_all, key as checkpoint_key, put_row, with_checkpoint_in_memory};
 use crate::commit::{WAIT, one, read, with_table};
-use crate::destroy::{BOTH, assert_destroyed, destroy, fenced, id_there, is_fence};
+use crate::destroy::{BOTH, Remains, assert_destroyed, destroy, fenced, id_there, is_fence};
 use crate::log::{HEADER, key};
 use crate::open::{create, open};
 use crate::outcomes::unknown;
 use crate::store::{Dying, Fault, Op, Store, objects, put};
-use s3db::db::{Database, Remains};
+use s3db::db::Database;
 use s3db::{Backend, Cas, ErrorKind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -123,7 +123,7 @@ async fn what_began_to_leave_nothing_can_end_with_a_fence() {
     let error = destroy(&through, database.id(), Remains::Nothing).await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");
     assert_eq!(backend.list_prefix("").await.unwrap().len(), 1);
-    // That is what `Remains::Nothing` can't keep from happening.
+    // That is what a call that leaves nothing can't keep from happening.
     for value in ["lost", "as well"] {
         put_row(&database, "k", value).await;
     }
