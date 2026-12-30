@@ -99,6 +99,10 @@
 //! documentation has. As that goes before the body, [`Backend::put_stream`] reads the file twice
 //! there.
 //!
+//! No more than 8 MiB of a page of a listing or of the answer to a batch delete is read into memory, and 1 MiB of any
+//! other answer that isn't an object, errors included, which is more than S3 has to say. A longer page of a listing is
+//! a permanent error. After any other request it is one that leaves in doubt whether it was carried out.
+//!
 //! An upload is a single `PutObject`, so [`Backend::put_stream`] stops at
 //! 5 GiB. Each attempt has a minute plus the time the file takes at 16 KiB/s,
 //! and once the file has been handed to the connection the answer has to come
@@ -128,6 +132,7 @@
 //! refuses to create an entry with such a name, and [`crate::key_rotation::forget_key`]
 //! refuses too. [`Backend::put_cas`] doesn't look: don't write such keys with it.
 
+mod answer_limit;
 mod attempts;
 mod body;
 mod clients;
@@ -380,7 +385,9 @@ impl S3Backend {
             req = Self::leave_retries_above(req);
         }
         req.send().await.or_else(|err| {
-            let permanent = status_is_permanent(&err);
+            // Not so for a request that changes something, which was carried out if it was answered like that.
+            let is_too_long = raw_status(&err).is_some_and(|status| status < 300) && answer_limit::is_exceeded(&err);
+            let permanent = is_too_long || status_is_permanent(&err);
             tag_if(
                 permanent,
                 Err(err).with_context(|| format!("listing {prefix} in {}", self.bucket)),
@@ -437,7 +444,8 @@ impl S3Backend {
             .credentials_provider(creds)
             .force_path_style(path_style)
             .retry_config(RetryConfig::standard().with_max_attempts(MAX_RETRY_ATTEMPTS))
-            .timeout_config(call_timeouts(0, MAX_RETRY_ATTEMPTS));
+            .timeout_config(call_timeouts(0, MAX_RETRY_ATTEMPTS))
+            .interceptor(answer_limit::AnswerLimit);
 
         if let Some(endpoint) = endpoint_url {
             builder = builder.endpoint_url(endpoint);
@@ -1283,7 +1291,7 @@ fn past_the_end(err: anyhow::Error) -> anyhow::Error {
 /// nothing about any key: taken for this, a mistyped bucket name would read as
 /// an empty database.
 pub fn is_not_found<E: ProvideErrorMetadata>(err: &SdkError<E, HttpResponse>) -> bool {
-    raw_status(err) == Some(404) && err.code() != Some("NoSuchBucket")
+    raw_status(err) == Some(404) && err.code() != Some("NoSuchBucket") && !is_unread(err)
 }
 
 /// CAS precondition failure. AWS returns 412, and 409 when conditional
@@ -1295,6 +1303,7 @@ pub fn is_not_found<E: ProvideErrorMetadata>(err: &SdkError<E, HttpResponse>) ->
 pub fn is_precondition_failed<E: ProvideErrorMetadata>(err: &SdkError<E, HttpResponse>) -> bool {
     match raw_status(err) {
         Some(412) => true,
+        Some(409) if is_unread(err) => false,
         Some(409) => matches!(
             err.code(),
             None | Some("ConditionalRequestConflict" | "PreconditionFailed")
@@ -1310,7 +1319,15 @@ pub fn is_precondition_failed<E: ProvideErrorMetadata>(err: &SdkError<E, HttpRes
 fn status_is_permanent<E: ProvideErrorMetadata>(err: &SdkError<E, HttpResponse>) -> bool {
     // Each a 400, but about how the request arrived, too slowly or damaged, not what it said.
     !matches!(err.code(), Some("RequestTimeout" | BAD_DIGEST))
+        // Nor is it known what wasn't found.
+        && !(raw_status(err) == Some(404) && is_unread(err))
         && raw_status(err).is_some_and(crate::backend::is_permanent_status)
+}
+
+/// Whether the answer broke off, or was longer than [`answer_limit`] allows, before it could be told what it says.
+/// The status alone doesn't tell a missing key from a missing bucket, nor a lost race from other conflicts.
+fn is_unread<E>(err: &SdkError<E, HttpResponse>) -> bool {
+    matches!(err, SdkError::ResponseError(_))
 }
 
 /// Tags `result`'s error as [`crate::backend::permanent`] when `permanent`

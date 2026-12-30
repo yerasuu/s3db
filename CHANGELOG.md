@@ -35,6 +35,14 @@
 - **A write that a store turns down as damaged on its way (`BadDigest`) is sent again**, by `RetryBackend` and by
   `put_stream`, on S3 as well as on R2. It was taken for a request that can never succeed.
 
+### Memory
+
+- **The `s3` and `r2` drivers no longer read an answer of any length that isn't an object.** Listings, the answers to
+  batch deletes and the text of errors were read whole, so a broken or hostile endpoint could use up the memory of the
+  process. Now it is 8 MiB at most for a page of a listing and a batch delete, and 1 MiB for anything else.
+- **A 404 whose text can't be read is an error.** It was taken for a missing key, though it could be the bucket that is
+  missing. Nor is such a 409 taken for a conflict.
+
 ### Several runtimes
 
 - **An S3 or R2 backend used from several tokio runtimes no longer waits on the connections of one that nobody drives.**

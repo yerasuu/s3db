@@ -59,6 +59,11 @@ let r2 = R2Params::new("b", "account", "k", "s".to_string().into());
   with that error, so raise it for them.
 - The `local` engines have no such limit.
 
+Answers of `s3` and `r2` that aren't objects have a limit of their own, which can't be changed and is above anything that
+S3 sends: 8 MiB for a page of a listing or the answer to a batch delete, 1 MiB for the rest, errors included. A longer
+page fails with `ErrorKind::Refused`; after a longer answer to a write or a delete it isn't known whether it was carried
+out.
+
 Every upload carries a checksum of its body, so the store turns down one that was damaged on its way (`BadDigest`),
 nothing is stored, and it can be sent again: `RetryBackend` does so, and `put_stream` by itself. With `s3` it is the
 CRC32 of the AWS SDK. With `r2` it is a `Content-MD5`, the one that
