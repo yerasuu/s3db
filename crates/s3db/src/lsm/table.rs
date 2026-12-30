@@ -17,13 +17,14 @@ use super::value::{Schema, Value};
 use super::wal::{RecoveredWal, SalvagedLog, Wal, WalLock};
 use super::{LsmKey, query, sstable, typed_block};
 use crate::backend::{Backend, Cas};
+use crate::blocking::{self, Reach};
 use crate::cipher::Cipher;
 use crate::error::ErrorKind;
 use crate::naming::validate_table_root;
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::ops::Bound;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{Mutex, RwLock};
@@ -327,6 +328,8 @@ impl Table {
     /// A lease given to an `open` that fails isn't released, so other holders have
     /// to wait until it expires; its own can acquire it again at once.
     pub async fn open(config: TableConfig, access: WriterAccess, acknowledge: Acknowledge) -> Result<Self> {
+        // First: also when this call fails, the log may hold rows that are nowhere else.
+        keep_log_out(&config);
         // Here and not at the first flush, which would fail with rows already
         // acknowledged.
         crate::error::check!(
@@ -447,6 +450,7 @@ impl Table {
     /// A damaged end is not an error: look at [`LogContents::unreadable_bytes`] and
     /// [`LogContents::missing_records`].
     pub async fn read_log(config: &TableConfig) -> Result<LogContents> {
+        keep_log_out(config);
         super::wal::read_log(&config.wal_path, &config.cipher, &super::wal::wal_aad(&config.root))
             .await
             .with_context(|| format!("{}: reading the log {}", config.root, config.wal_path.display()))
@@ -474,6 +478,7 @@ impl Table {
     /// [`ErrorKind::Corrupt`] if nothing in it can be
     /// read, as with one from another [`TableConfig::root`] or key.
     pub async fn salvage_log(config: &TableConfig) -> Result<SalvagedLog> {
+        keep_log_out(config);
         super::wal::salvage_log(&config.wal_path, &config.cipher, &super::wal::wal_aad(&config.root))
             .await
             .with_context(|| format!("{}: salvaging the log {}", config.root, config.wal_path.display()))
@@ -1446,6 +1451,16 @@ async fn settle_generation(
     // told otherwise.
     log.follows.push(mark);
     Ok(mark)
+}
+
+/// Keeps downloads away from the log of `config` and what goes with it: its lock, a rotation,
+/// damaged copies. Only those, as the directory is the caller's and may hold anything else.
+fn keep_log_out(config: &TableConfig) {
+    let Some(name) = config.wal_path.file_name() else {
+        return;
+    };
+    let dir = config.wal_path.parent().unwrap_or(Path::new(""));
+    blocking::keep_out(dir, Reach::Named(name.to_os_string()));
 }
 
 fn ensure_current(log: &RecoveredWal, published: &Generation, lease: &WriterLease) -> Result<()> {

@@ -14,13 +14,13 @@
 //!
 //! What the body is read from is never the destination, whatever name leads to it: writing
 //! it would destroy what is being read, or the only copy of it. Nor is anything inside a
-//! directory that the caller keeps out, see [`Tree`].
+//! directory that the process keeps data in, see [`keep_out`](super::keep_out).
 //!
 //! The body is synced before it takes its name, and the directory after: a name that outlived
 //! a power cut would otherwise lead to an empty file.
 
 use super::files::create;
-use super::tree::Tree;
+use super::tree::Trees;
 use super::{on_path, run_io};
 use std::fs::{File, Metadata, Permissions};
 use std::io::{self, ErrorKind};
@@ -84,47 +84,33 @@ impl Replacement {
     /// `source` is the file the body comes from, if it comes from one: a `dest` that leads
     /// to it is an [`ErrorKind::InvalidInput`], with nothing written.
     ///
+    /// Nor may `dest` be inside a directory of [`keep_out`](super::keep_out), by any name that
+    /// leads there: an [`ErrorKind::InvalidInput`], with nothing written.
+    ///
     /// A file system that can't sync the directory of `dest` is an [`ErrorKind::Unsupported`].
     pub async fn begin(dest: &Path, permissions: Option<Permissions>, source: Option<FileId>) -> io::Result<Self> {
-        Self::open(dest, permissions, source, None).await
-    }
-
-    /// [`Self::begin`] for a `dest` that must not be inside the directory `root` either, by any
-    /// name that leads there: an [`ErrorKind::InvalidInput`], with nothing written.
-    pub async fn begin_outside(
-        dest: &Path,
-        permissions: Option<Permissions>,
-        source: Option<FileId>,
-        root: &Path,
-    ) -> io::Result<Self> {
-        let tree = on_path(root, |root| Tree::of(&root)).await?;
-        Self::open(dest, permissions, source, Some(Arc::new(tree))).await
-    }
-
-    async fn open(
-        dest: &Path,
-        permissions: Option<Permissions>,
-        source: Option<FileId>,
-        tree: Option<Arc<Tree>>,
-    ) -> io::Result<Self> {
-        let (wanted, kept) = (permissions.clone(), tree.clone());
+        let trees = run_io(Trees::current).await?.map(Arc::new);
+        let (wanted, kept) = (permissions.clone(), trees.clone());
         match on_path(dest, move |dest| Self::staged(&dest, wanted, source, kept.as_deref())).await? {
             Some(staged) => Ok(staged),
-            None => Self::straight_to(dest, permissions, source, tree).await,
+            None => Self::straight_to(dest, permissions, source, trees).await,
         }
     }
 
     /// [`Self::begin`] for what must not be found in part at `dest`: where only writing to
     /// `dest` itself would do, it is an [`ErrorKind::InvalidInput`] and nothing is written.
     pub async fn begin_whole(dest: &Path, source: FileId) -> io::Result<Self> {
-        on_path(dest, move |dest| Self::staged(&dest, None, Some(source), None))
-            .await?
-            .ok_or_else(|| {
-                io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "can't be replaced as a whole: not a regular file, an open descriptor by name or a mount point",
-                )
-            })
+        let trees = run_io(Trees::current).await?;
+        on_path(dest, move |dest| {
+            Self::staged(&dest, None, Some(source), trees.as_ref())
+        })
+        .await?
+        .ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::InvalidInput,
+                "can't be replaced as a whole: not a regular file, an open descriptor by name or a mount point",
+            )
+        })
     }
 
     /// `None` if `dest` can only be written to itself. Blocks.
@@ -132,21 +118,21 @@ impl Replacement {
         dest: &Path,
         permissions: Option<Permissions>,
         source: Option<FileId>,
-        tree: Option<&Tree>,
+        trees: Option<&Trees>,
     ) -> io::Result<Option<Self>> {
-        if let Some(tree) = tree {
-            tree.keep_name_out(dest)?;
+        if let Some(trees) = trees {
+            trees.keep_name_out(dest)?;
         }
         let Some(target) = follow_links(dest) else {
             return Ok(None);
         };
         // Also before what is written in place: a mount point in the directory shows as an
         // object of it, wherever it is mounted from.
-        let kept_out = match tree {
-            Some(tree) => {
-                tree.keep_name_out(&target)?;
+        let kept_out = match trees {
+            Some(trees) => {
+                trees.keep_name_out(&target)?;
                 let dir = File::open(directory_of(&target))?;
-                tree.keep_dir_out(&dir)?;
+                trees.keep_dir_out(&dir, target.file_name())?;
                 Some(dir)
             }
             None => None,
@@ -186,7 +172,7 @@ impl Replacement {
         // Now, while there is nothing to undo: nothing could be confirmed where this fails.
         sync_dir(&dir)?;
         // The directory that was looked at, whatever its path leads to by now.
-        let within = through(&dir, directory_of(&target), tree.is_some())?;
+        let within = through(&dir, directory_of(&target), trees.is_some())?;
         let target = within.join(name);
         let mut builder = tempfile::Builder::new();
         builder.prefix(PREFIX);
@@ -218,13 +204,13 @@ impl Replacement {
         dest: &Path,
         permissions: Option<Permissions>,
         source: Option<FileId>,
-        tree: Option<Arc<Tree>>,
+        trees: Option<Arc<Trees>>,
     ) -> io::Result<Self> {
         // Emptied only once it is known not to be the source: by what was opened, as the
         // name may lead elsewhere by now.
         let file = create(dest, move |file, found| {
             source.map_or(Ok(()), |source| source.keep_from(found))?;
-            tree.as_ref().map_or(Ok(()), |tree| tree.keep_file_out(file, found))
+            trees.as_ref().map_or(Ok(()), |trees| trees.keep_file_out(file, found))
         })
         .await?;
         // Before the body is in it. Those of a pipe or a device aren't the object's to set.

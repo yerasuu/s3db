@@ -820,9 +820,10 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// still running, in this process, another one or another machine sharing
     /// the directory. Delete them when nothing is downloading there.
     ///
-    /// The `local` driver fails with [`ErrorKind::InvalidInput`] for a `dest`
-    /// inside its bucket, by whatever name leads there, and for one written in
-    /// place that has several hard links.
+    /// The drivers of this crate fail with [`ErrorKind::InvalidInput`] for a `dest`
+    /// inside a directory that the process keeps data in (the bucket of a `local`
+    /// backend, a spool, a disk cache) or for the files of an LSM log, by whatever name
+    /// leads there, and for one written in place that has several hard links.
     async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
         let _ = dest;
         Err(no_streaming(key, "get_stream"))

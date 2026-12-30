@@ -94,8 +94,8 @@ It copies one object at a time in a single write transaction: every key lands, o
 of keys and the size of the largest object, not with the size of the bucket. It reads each file twice, and needs disk
 space for `s3db.redb` beside the old files. A run that is interrupted before the commit loads nothing: run it again.
 
-It refuses to migrate, naming each, if the directory lists names that no object can be read under: a symbolic link to
-nothing or to a directory. Repair, rename or remove them. A link to a directory holds files that are not copied: move them
-into the bucket in its place. A file name that isn't UTF-8 also stops it, at the first one: rename the file or move it out.
+It refuses to migrate, naming each, if the directory lists names that no object can be read under. It also stops at the
+first symbolic link below the root, which the `files` engine follows none of (put what it leads to in its place), and at
+the first file name that isn't UTF-8 (rename the file or move it out).
 
 Going back to `files` loses what was written through `redb`.

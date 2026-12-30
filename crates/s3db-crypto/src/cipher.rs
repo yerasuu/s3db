@@ -601,7 +601,9 @@ impl Cipher {
     /// new files. A pipe, a device, an open descriptor by name such as
     /// `/dev/stdout` and a file that is a mount point are refused with nothing
     /// written. So is one that is `plaintext_path` itself, by that name, another
-    /// one or a link.
+    /// one or a link, and one inside a directory where `s3db`, used by the same
+    /// process, keeps data: a local bucket, a spool, a disk cache, or over
+    /// the files of a log.
     pub async fn seal_stream(&self, aad: &str, plaintext_path: &Path, sealed_path: &Path) -> Result<()> {
         stream::seal_stream(self, aad, plaintext_path, sealed_path).await
     }
@@ -616,7 +618,8 @@ impl Cipher {
     /// process that is killed can leave the `.s3db-download-*` file, with part of
     /// the plaintext. Both paths have to be of regular files: for a pipe there is
     /// [`Self::open_stream_to`]. A `plaintext_path` that is the file at
-    /// `sealed_path`, by any name, is refused.
+    /// `sealed_path`, by any name, is refused, as is one where `s3db` keeps data
+    /// (see [`Self::seal_stream`]).
     pub async fn open_stream(&self, aad: &str, sealed_path: &Path, plaintext_path: &Path) -> Result<()> {
         stream::open_stream(self, aad, sealed_path, plaintext_path).await
     }

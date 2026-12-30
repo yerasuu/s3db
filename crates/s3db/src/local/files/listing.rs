@@ -6,8 +6,8 @@
 //! names, and a listing whole no more than its limit.
 
 use super::{
-    DB_FILENAME, FilesBackend, LOCK_SUFFIX, REV_SUFFIX, in_one_step, is_absent, is_reserved_name, locks, validate_key,
-    with_suffix,
+    DB_FILENAME, FilesBackend, LOCK_SUFFIX, REV_SUFFIX, in_one_step, is_absent, is_reserved_name, link_in_bucket,
+    locks, refuse_links_below, validate_key, with_suffix,
 };
 use crate::backend::permanent;
 use crate::gathered::{Gathered, taken_by};
@@ -51,6 +51,8 @@ struct Pass {
     names: Vec<Vec<u8>>,
     /// Whether there are others after them.
     has_more: bool,
+    /// A symbolic link among what is wanted, which fails the listing.
+    link: Option<PathBuf>,
 }
 
 impl FilesBackend {
@@ -102,6 +104,11 @@ impl FilesBackend {
             gathered,
             waiting: 0,
         };
+        // The walk refuses the links it comes to, but it starts below those of the prefix.
+        let (root, start) = (self.root.clone(), self.root.join(dir));
+        blocking::run(move || refuse_links_below(&root, &start))
+            .await
+            .context("symbolic link check task panicked")??;
         walk.go_into(dir.as_bytes().to_vec()).await?;
         Ok(walk.listed)
     }
@@ -131,8 +138,11 @@ impl Walk {
                 let (scan, room) = (Arc::clone(&self.scan), self.room());
                 let below = dir.clone();
                 let pass = blocking::run_io(move || scan.pass(&below, last.as_deref(), room)).await;
-                let Pass { names, has_more } =
+                let Pass { names, has_more, link } =
                     pass.with_context(|| format!("listing {}", self.scan.path(&dir).display()))?;
+                if let Some(link) = link {
+                    return Err(link_in_bucket(&link));
+                }
                 last = names.last().filter(|_| has_more).cloned();
                 self.waiting += names.iter().map(|name| taken_by(name)).sum::<u64>();
                 for name in names {
@@ -206,6 +216,7 @@ impl Scan {
         use io::ErrorKind::{NotADirectory, NotFound};
         let mut names = BinaryHeap::new();
         let mut has_more = false;
+        let mut link = None;
         let mut taken = 0;
         let mut keep = |name: Vec<u8>| {
             if last.is_some_and(|last| *name <= *last) {
@@ -226,7 +237,14 @@ impl Scan {
         for entry in entries.into_iter().flatten() {
             let entry = entry?;
             let mut name = [dir, entry.file_name().as_bytes()].concat();
-            if entry.file_type()?.is_dir() {
+            let file_type = entry.file_type()?;
+            // Whether it leads to a directory can't be told where its target is away, so it
+            // counts as one too.
+            if file_type.is_symlink() && (self.wants_key(&name) || self.wants_dir(&[&name[..], b"/"].concat())) {
+                link = Some(entry.path());
+                continue;
+            }
+            if file_type.is_dir() {
                 // A directory sorts by its path and a `/`, the start of every key in
                 // it: that puts `a.json` before what is in `a/`, as in a flat namespace.
                 name.push(b'/');
@@ -250,6 +268,7 @@ impl Scan {
         Ok(Pass {
             names: names.into_sorted_vec(),
             has_more,
+            link,
         })
     }
 }

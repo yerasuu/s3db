@@ -54,6 +54,11 @@
 //! a key stays readable and conditionally writable: see [`refuse_reserved`]
 //! and [`refuse_alias`].
 //!
+//! No symbolic link below the root is followed: a call that comes to one fails. What it leads to
+//! would be reached by another name too, which nothing that keeps downloads out of the bucket
+//! knows of, and a listing that passed a linked directory by would leave its keys out without a
+//! sign. The root itself may be a link.
+//!
 //! A path is a file or a directory, never both, so `a` and `a/b` can't both be
 //! objects. Between a [`crate::run_update`] committing and writing its keys, a
 //! directory holds the place of `a/b`, and the transaction's lock that of `a`,
@@ -75,7 +80,7 @@ use crate::backend::{
 };
 #[cfg(feature = "streaming")]
 use crate::backend::{download_refused, open_upload, upload_changed};
-use crate::blocking;
+use crate::blocking::{self, Reach};
 #[cfg(feature = "streaming")]
 use crate::blocking::{FileId, Replacement};
 use crate::bootstrap::ENCRYPTION_META_KEY;
@@ -142,7 +147,7 @@ pub(super) fn holds_data(root: &Path) -> Result<bool> {
         return Ok(true);
     }
     let database = root.join(DB_FILENAME);
-    let found = visit_files(root, |path| {
+    let found = visit_files(root, Links::Visited, |path| {
         let name = path.to_str();
         let counted = name.and_then(|name| name.strip_suffix(REV_SUFFIX));
         // Not the database itself, which without a counter is no object.
@@ -160,7 +165,7 @@ pub(super) fn holds_data(root: &Path) -> Result<bool> {
 /// can't be read says nothing.
 fn highest_counter(root: &Path) -> Result<u64> {
     let mut highest = 0;
-    let _ = visit_files(root, |path| {
+    let _ = visit_files(root, Links::Refused, |path| {
         if path.to_str().is_some_and(|path| path.ends_with(REV_SUFFIX))
             && let Ok(counter) = read_counter(path)
             && let Ok(version) = counter.trim().parse::<u64>()
@@ -177,7 +182,7 @@ fn highest_counter(root: &Path) -> Result<u64> {
 /// one above [`MAX_VERSION`], had from the clock, `0` if there are none.
 fn highest_lost(root: &Path) -> Result<u64> {
     let mut highest = 0;
-    let _ = visit_files(root, |path| {
+    let _ = visit_files(root, Links::Refused, |path| {
         if !path.file_name().and_then(|name| name.to_str()).is_some_and(is_reserved)
             && lost_its_version(path)
             && let Ok(found) = std::fs::metadata(path)
@@ -211,12 +216,21 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// What [`visit_files`] does with a symbolic link.
+#[derive(Clone, Copy, PartialEq)]
+enum Links {
+    /// An error: whoever needs all that the bucket holds must not pass by what is behind it.
+    Refused,
+    /// Visited as a file, for who only asks what kind of bucket this is.
+    Visited,
+}
+
 /// Calls `visit` with every file under `root`, in no order, until it breaks.
 ///
 /// A directory stays open while the ones in it are gone over, rather than have those still to do
 /// in a list: there may be any number of them side by side, but the length of a path bounds how
 /// deep they go. One deeper than the process has file descriptors for is an error.
-fn visit_files(root: &Path, mut visit: impl FnMut(&Path) -> ControlFlow<()>) -> Result<ControlFlow<()>> {
+fn visit_files(root: &Path, links: Links, mut visit: impl FnMut(&Path) -> ControlFlow<()>) -> Result<ControlFlow<()>> {
     let open = |dir: PathBuf| match std::fs::read_dir(&dir) {
         Ok(entries) => Ok(Some((dir, entries))),
         // `lost+found` on a bucket that is a mount point, say.
@@ -234,6 +248,9 @@ fn visit_files(root: &Path, mut visit: impl FnMut(&Path) -> ControlFlow<()>) -> 
         let file_type = entry
             .file_type()
             .with_context(|| format!("checking type of {}", entry.path().display()))?;
+        if file_type.is_symlink() && links == Links::Refused {
+            return Err(link_in_bucket(&entry.path()));
+        }
         if file_type.is_dir() {
             under_way.extend(open(entry.path())?);
         } else if visit(&entry.path()).is_break() {
@@ -241,6 +258,30 @@ fn visit_files(root: &Path, mut visit: impl FnMut(&Path) -> ControlFlow<()>) -> 
         }
     }
     Ok(ControlFlow::Continue(()))
+}
+
+fn link_in_bucket(path: &Path) -> anyhow::Error {
+    // Not `refused`, as in `refuse_redb_data`: mending the directory lets what is queued through.
+    ErrorKind::Config.tag(permanent(anyhow::anyhow!(
+        "{path:?} is a symbolic link, and the `files` engine follows none inside its bucket. Put what it leads to \
+         in its place (a directory on another disk can be bind mounted there)"
+    )))
+}
+
+/// Fails if anything on the way from `root` down to `path`, which is below it, is a symbolic
+/// link, `path` included. What isn't there, or can't be looked at, is left for the call itself.
+fn refuse_links_below(root: &Path, path: &Path) -> Result<()> {
+    let below = path.strip_prefix(root).unwrap_or(path);
+    let mut at = root.to_path_buf();
+    for part in below.components().filter(|part| matches!(part, Component::Normal(_))) {
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            Ok(found) if found.is_symlink() => return Err(link_in_bucket(&at)),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    Ok(())
 }
 
 /// Refuses `root` if the `redb` engine has stored anything there: its objects
@@ -303,6 +344,7 @@ impl FilesBackend {
              sidecars per key) -- migrate with `s3db-local-migrate` to `redb` (a single file, \
              real ACID CAS)"
         );
+        blocking::keep_out(Path::new(&cfg.bucket), Reach::Below);
         FilesBackend {
             root: PathBuf::from(&cfg.bucket),
             durable_dirs: DurableDirs::default(),
@@ -328,6 +370,7 @@ impl FilesBackend {
         let root = self.root.clone();
         let data_path = self.data_path(key);
         let syncing = self.syncing.clone();
+        self.refuse_links(key).await?;
         blocking::run(move || {
             refuse_redb_data(&root)?;
             // The root for the floor. A directory below it can be on another file system.
@@ -336,6 +379,15 @@ impl FilesBackend {
         })
         .await
         .context("directory check task panicked")?
+    }
+
+    /// [`refuse_links_below`] for all the files of `key`, which has been validated.
+    async fn refuse_links(&self, key: &str) -> Result<()> {
+        let root = self.root.clone();
+        let paths = [self.data_path(key), self.rev_path(key), self.lock_path(key)];
+        blocking::run(move || paths.iter().try_for_each(|path| refuse_links_below(&root, path)))
+            .await
+            .context("symbolic link check task panicked")?
     }
 
     fn data_path(&self, key: &str) -> PathBuf {
@@ -600,6 +652,11 @@ impl FilesBackend {
     }
 
     async fn create_lock(&self, lock_path: &Path, turn: Turn) -> Result<KeyLock> {
+        // Before anything is created, which a link would let happen outside the bucket.
+        let (root, checked) = (self.root.clone(), lock_path.to_path_buf());
+        blocking::run(move || refuse_links_below(&root, &checked))
+            .await
+            .context("symbolic link check task panicked")??;
         if let Some(dir) = lock_path.parent() {
             let dir = dir.to_path_buf();
             let durable_dirs = self.durable_dirs.clone();
@@ -620,6 +677,9 @@ impl FilesBackend {
     /// so creating them here would let anyone probing for names grow the
     /// bucket, and would make reading need write access.
     async fn lock_existing(&self, key: &str, mode: Mode) -> Result<Option<KeyLock>> {
+        // Also where the answer would be that nothing is there, as behind a link to a disk
+        // that isn't mounted.
+        self.refuse_links(key).await?;
         if self.is_internal(key).await? {
             return Ok(None);
         }
@@ -1374,10 +1434,9 @@ impl Backend for FilesBackend {
         let found = source
             .metadata()
             .with_context(|| format!("reading the permissions of {}", data_path.display()))?;
-        let download =
-            Replacement::begin_outside(dest, Some(found.permissions()), Some(FileId::of(&found)), &self.root)
-                .await
-                .map_err(failed)?;
+        let download = Replacement::begin(dest, Some(found.permissions()), Some(FileId::of(&found)))
+            .await
+            .map_err(failed)?;
         let mut file = download.file().map_err(failed)?;
         if download.is_staged() {
             in_one_step(move || std::io::copy(&mut source, &mut file).context("copying the body"))

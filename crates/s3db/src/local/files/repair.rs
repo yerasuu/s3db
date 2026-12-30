@@ -2,7 +2,7 @@
 //! nothing in the bucket tells whether damage is one bad file or a disk that is failing.
 
 use super::{
-    DB_FILENAME, FILE_TIME_STEP, FLOOR_KEY, FilesBackend, REV_SUFFIX, clock_version, holds_object, in_one_step,
+    DB_FILENAME, FILE_TIME_STEP, FLOOR_KEY, FilesBackend, Links, REV_SUFFIX, clock_version, holds_object, in_one_step,
     is_reserved, locks, read_counter, read_rev, replace_file, visit_files, with_suffix,
 };
 use crate::blocking;
@@ -178,7 +178,7 @@ fn find(root: &Path, gathered: Gathered) -> Result<Found> {
         highest: 0,
     };
     let mut looked = Ok(());
-    let _ = visit_files(root, |path| {
+    let _ = visit_files(root, Links::Refused, |path| {
         // No key has a name that isn't UTF-8.
         if path.to_str().is_some() {
             looked = look_at(&relative_key(path, root), path, &mut found);

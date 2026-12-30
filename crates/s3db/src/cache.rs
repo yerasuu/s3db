@@ -43,7 +43,7 @@
 //! [`Backend::get_uncached`].
 
 use crate::backend::{Backend, Cas, DeleteOutcome};
-use crate::blocking;
+use crate::blocking::{self, Reach};
 use crate::redb_file::{self, Handle, Lease, SIDE_FILE_CACHE_BYTES, Unsynced};
 use anyhow::{Context, Result};
 use redb::{ConcurrencyMode, Database, ReadableDatabase, ReadableTable, TableDefinition};
@@ -679,6 +679,7 @@ enum Store {
 impl Store {
     fn new(config: &CacheConfig) -> Self {
         let instance = |dir: &Path| {
+            blocking::keep_out(dir, Reach::Below);
             InstanceDir::create(dir)
                 .inspect_err(|e| {
                     tracing::warn!(target: "s3db::cache", dir = %dir.display(), error = %e, "failed to create the cache dir, caching nothing");
