@@ -5,8 +5,8 @@ mod forged_log;
 
 use anyhow::Result;
 use s3db::{
-    Acknowledge, Backend, Cipher, CompressionStrategy, ErrorKind, LocalBackend, LocalEngine, LocalParams, LogGap,
-    MemValue, SalvagedLog, Table, TableConfig, WriterAccess,
+    Acknowledge, Backend, Cipher, CipherAlgorithm, CompressionStrategy, ErrorKind, LocalBackend, LocalEngine,
+    LocalParams, LogGap, MemValue, SalvagedLog, Table, TableConfig, WriterAccess,
 };
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -421,4 +421,70 @@ async fn a_damaged_log_without_encryption_is_salvaged() {
                 .is_err()
         );
     }
+}
+
+/// Only the start of what looks like a frame is looked at before it is read whole. None that is one may be turned
+/// down by that, whatever sealed it and however far its lengths are.
+#[tokio::test]
+async fn every_kind_of_record_is_found_after_damage() {
+    let long = [b'k'; 3000];
+    let aes = Cipher::from_key(&[7; 32], CipherAlgorithm::Aes256Gcm);
+    // What sealed the log is no longer the key that seals.
+    let rotated = Cipher::from_key(&[9; 32], Default::default())
+        .with_retired_keys([&cipher()])
+        .unwrap();
+    let writers_and_readers = [
+        (cipher(), cipher()),
+        (aes.clone(), aes),
+        (cipher(), rotated),
+        (Cipher::disabled(), Cipher::disabled()),
+    ];
+    for (writer, reader) in writers_and_readers {
+        let dir = tempfile::tempdir().unwrap();
+        let with = |cipher: &Cipher| {
+            let mut config = config(dir.path());
+            config.cipher = cipher.clone();
+            config
+        };
+        let table = Table::open(with(&writer), WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+            .await
+            .unwrap();
+        put(&table, "a", "1").await;
+        table.put(long.to_vec(), vec![5; 700]).await.unwrap();
+        table.delete(long[..2000].to_vec()).await.unwrap();
+        drop(table);
+        let log = std::fs::read(dir.path().join("t.wal")).unwrap();
+        let ends = ends(&log);
+        let config = with(&reader);
+        // Header, mark, a, the long row, the delete.
+        for damaged in [2, 3] {
+            let mut log = log.clone();
+            // Where the record starts, after the length, the nonce and the header.
+            log[ends[damaged - 1] + 4 + 25] ^= 0xFF;
+            std::fs::write(dir.path().join("t.wal"), log).unwrap();
+            let salvaged = Table::salvage_log(&config).await.unwrap();
+            assert_eq!(salvaged.rows.len(), 2, "{:?}, {damaged}", reader.mode());
+            assert!(salvaged.rows.contains_key(&long[..2000]));
+        }
+    }
+}
+
+/// A large row used to be passed over if the frame after it was damaged too, as well as the one before.
+#[tokio::test]
+async fn a_large_row_between_two_damaged_frames_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = open(dir.path()).await;
+    put(&table, "a", "1").await;
+    table.put(b"large".to_vec(), vec![5; 2 << 20]).await.unwrap();
+    put(&table, "b", "2").await;
+    drop(table);
+    let mut log = std::fs::read(dir.path().join("t.wal")).unwrap();
+    let ends = ends(&log);
+    log[ends[2] - 1] ^= 1;
+    // Its length and its header.
+    log[ends[3] + 3] = 0xFF;
+    log[ends[3] + 4 + 24] = 0xFF;
+    std::fs::write(dir.path().join("t.wal"), log).unwrap();
+    let salvaged = Table::salvage_log(&config(dir.path())).await.unwrap();
+    assert_eq!(salvaged.rows.keys().collect::<Vec<_>>(), [b"large".as_slice()]);
 }

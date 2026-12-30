@@ -1150,6 +1150,8 @@ fn has_unwritten_part(frame: &[u8], offset: u64) -> bool {
 /// Where a sealed record has its header byte, right after the nonce. Both are
 /// part of the stored format, so neither can move.
 const SEALED_HEADER_AT: usize = 24;
+/// The length of the tag that sealing adds, part of the stored format too.
+const SEAL_TAG_LEN: usize = 16;
 
 /// Whether `sealed` can be what [`Wal::append_put`] or [`Wal::append_delete`]
 /// sealed: they never compress, which the header's low half says.
@@ -1170,38 +1172,23 @@ fn has_encrypted_header(sealed: &[u8]) -> bool {
             .is_some_and(|header| header >> 4 != UNENCRYPTED_SEALER)
 }
 
-/// Frames up to this size are cheap enough to try wherever they seem to start.
-const ALWAYS_TRIED_FRAME_LEN: usize = 1024 * 1024;
-
-/// Whether `rest`, what follows a frame, is the end of the log or looks like
-/// another frame. One of the two signs is enough, so that damage to the length
-/// or to the header doesn't hide the frame before it.
-fn can_follow_a_frame(rest: &[u8]) -> bool {
-    let Some(prefix) = rest.first_chunk::<4>() else {
-        return true;
-    };
-    u32::from_le_bytes(*prefix) as usize <= MAX_FRAME_LEN || has_record_header(&rest[4..])
-}
-
-/// How many of the bytes after a frame [`can_follow_a_frame`] looks at.
-const FOLLOWING_LEN: usize = 4 + SEALED_HEADER_AT + 1;
 /// How many places are looked at before asking for more of the log.
 const SEARCHED_AT_ONCE: usize = 64 * 1024;
+/// How much of what looks like a frame is looked into before it is read whole: the lengths of a record, after a key
+/// of up to some hundred bytes.
+const PEEKED_LEN: usize = 512;
 
 /// Where the first whole frame of this log starts after `from`.
 ///
-/// Sealed data read as a length is a possible one every few hundred bytes, and
-/// authenticating what each claims to cover adds up to the cube of the tail's
-/// size: minutes for the largest record. So a frame has to look like one before
-/// it is authenticated, and a large one also has to have a neighbour that does.
-/// What that gives up is a row over [`ALWAYS_TRIED_FRAME_LEN`] with damage
-/// right before it and, right after it, damage to both signs of the next frame.
+/// Sealed data read as a length is a possible one every few hundred bytes, and reading and authenticating what each
+/// claims to cover adds up to the cube of the tail's size, and takes the memory of the largest record. So a frame
+/// is only read whole if the start of what is in it is that of a record of its length, see [`may_be_frame`].
 fn next_intact_frame(log: &mut LogReader, from: u64, cipher: &Cipher, aad: &str) -> Result<Option<u64>> {
     let mut from = from + 1;
     while from < log.len() {
         let left = log.len() - from;
         // With enough after the last place to tell what is there.
-        let part = log.get(from, SEARCHED_AT_ONCE + FOLLOWING_LEN)?;
+        let part = log.get(from, SEARCHED_AT_ONCE + 4 + SEALED_HEADER_AT + 1)?;
         let places = part.len().min(SEARCHED_AT_ONCE);
         let candidate = (0..places).find_map(|at| {
             let len = frame_len(&part[at..])?;
@@ -1223,15 +1210,56 @@ fn next_intact_frame(log: &mut LogReader, from: u64, cipher: &Cipher, aad: &str)
 /// Whether what looks like a frame of `len` bytes at `at` is one.
 fn is_intact_frame(log: &mut LogReader, at: u64, len: usize, cipher: &Cipher, aad: &str) -> Result<bool> {
     // The header may be a byte of what comes after a shorter frame.
-    if len <= SEALED_HEADER_AT {
-        return Ok(false);
-    }
-    if len > ALWAYS_TRIED_FRAME_LEN && !can_follow_a_frame(&log.peek(at + 4 + len as u64)?) {
+    if len <= SEALED_HEADER_AT || !may_be_frame(&log.peek(at + 4, len.min(PEEKED_LEN))?, len, cipher) {
         return Ok(false);
     }
     // From its first byte on, as the search goes on from the next one.
     let opened = cipher.open(aad, &log.get(at, 4 + len)?[4..]);
-    Ok(opened.is_ok_and(|record| parse_whole_record(&record).is_some()))
+    // Without copying the record, which may be large.
+    Ok(opened.is_ok_and(|record| is_whole_record(&record, record.len())))
+}
+
+/// Whether the sealed frame of `len` bytes that starts with `start` can hold a record. It never says no to one that
+/// does: it goes by the length that sealing gives, and by the start of the record, read without authenticating it.
+fn may_be_frame(start: &[u8], len: usize, cipher: &Cipher) -> bool {
+    let tag_len = match cipher.mode() {
+        EncryptionMode::Disabled => 0,
+        _ => SEAL_TAG_LEN,
+    };
+    let Some(record_len) = len.checked_sub(SEALED_HEADER_AT + 1 + tag_len) else {
+        return false;
+    };
+    cipher.unauthenticated_start(start).iter().any(|record| {
+        // What follows the record in the frame isn't part of it.
+        let record = record.get(..record_len).unwrap_or(record);
+        is_whole_record(record, record_len)
+    })
+}
+
+/// Whether the opened frame of `len` bytes that starts with `start` is all one record, as [`parse_whole_record`]
+/// tells with all of it. Lengths that are past `start` count as right.
+fn is_whole_record(start: &[u8], len: usize) -> bool {
+    let (number, record) = split_number(start);
+    let len = len - if number.is_some() { NUMBER_LEN } else { 0 };
+    let u32_at = |at: usize| {
+        let bytes = record.get(at..)?.first_chunk::<4>()?;
+        Some(u32::from_le_bytes(*bytes) as usize)
+    };
+    match record.first() {
+        Some(&TAG_MARK) => len == MARK_LEN,
+        Some(&TAG_HEADER) => len == HEADER_LEN,
+        Some(&TAG_DELETE) => u32_at(1).and_then(|key| key.checked_add(5)) == Some(len),
+        Some(&TAG_PUT) => {
+            let Some(before_value) = u32_at(1).and_then(|key| key.checked_add(9)) else {
+                return false;
+            };
+            match u32_at(before_value - 4) {
+                Some(value) => before_value.checked_add(value) == Some(len),
+                None => before_value <= len,
+            }
+        }
+        _ => false,
+    }
 }
 
 /// One complete frame.

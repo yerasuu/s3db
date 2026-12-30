@@ -179,6 +179,11 @@
   a `flush` after one that failed took both files of the log whole, the first and the last of them twice over. Now a log
   of any size takes the memory of the rows left in it, and that of its largest record. No limit applies to the log
   itself, as it holds accepted writes.
+- **Searching a damaged log of an LSM table for the rows after the damage no longer reads and decrypts what only looks
+  like a large record** (CWE-770). With large rows there were thousands of such places, each up to 64 MiB: it took many
+  times as long as reading the log, and memory for records that aren't there. The start of each is now looked at first.
+  So `Table::salvage_log` and `Table::open` also find a row over 1 MiB with damage both right before it and in the
+  length and header after it, which they passed over.
 
 ### Disk cache
 
