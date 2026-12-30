@@ -120,6 +120,7 @@ database.trim().await?;                         // drops the commits that nobody
 - **The last two checkpoints are kept, and `trim` only drops what the older one of them covers.** If one is damaged or
   lost, the database still opens from the other one and the log, with every row, and a warning is logged. So the commits
   of a flush are dropped the next time around: the first `trim` of a database drops nothing.
+- One `trim` deletes at most some 1000 old checkpoints. After a long time without any, call it again for the rest.
 - A damaged checkpoint doesn't count as one of the two, and goes away once there are two later ones. `s3db-inspect verify`
   tells of it, and also of a trimmed database that has one left alone. Calling `checkpoint` is
   enough to have two again: it stores a damaged one of the last commit again, and if it is the older one that is damaged or

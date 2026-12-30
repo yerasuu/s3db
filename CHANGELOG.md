@@ -338,6 +338,10 @@
   `reencrypt`, which refuses such a bucket.
 - **`s3db-inspect rebind` refuses the objects of such a database**, also without `--apply`. Each record has the digest of
   the one before, so sealing the moved ones again broke the log for good. Move them back to the keys they had instead.
+- A trim takes no more than the last 1000 checkpoints before the one that it goes by, so a database with more of them
+  deletes the rest over the next ones.
+- `s3db-inspect verify` remembers no more than the databases that the key at hand is below and the last losses that it
+  told, 1000 of them: past that a loss may be told twice, and none is left out.
 
 ### Retries
 

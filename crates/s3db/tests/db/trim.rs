@@ -181,6 +181,29 @@ async fn only_the_checkpoints_before_the_two_that_it_goes_by_are_deleted() {
     has_all(&open(backend).await.unwrap()).await;
 }
 
+/// Whoever writes to the bucket decides how many there are, so a trim takes no more than the last 1000 before the one
+/// that it goes by, and the next one those before them.
+#[tokio::test]
+async fn a_trim_holds_a_bounded_number_of_checkpoints_and_the_next_one_goes_on() {
+    let (_dir, backend, database) = with_table().await;
+    for number in 0..1100 {
+        put_row(&database, "k", &number.to_string()).await;
+    }
+    assert!(database.flush(WAIT).await.unwrap());
+    let older = database.checkpoint().await.unwrap();
+    let newer = another_checkpoint(&database).await;
+    for lsn in 1..=1050 {
+        put(backend.as_ref(), &checkpoint_key(lsn), b"of nobody").await;
+    }
+    assert!(database.trim().await.unwrap() > 0);
+    let left: Vec<u64> = (1..=51).chain([older, newer]).collect();
+    assert_eq!(listed(backend.as_ref()).await, left);
+    database.trim().await.unwrap();
+    assert_eq!(listed(backend.as_ref()).await, [older, newer]);
+    let latest = open(backend).await.unwrap().latest().await.unwrap();
+    assert_eq!(read(&latest, "t", "k").await.unwrap(), "1099");
+}
+
 #[tokio::test]
 async fn an_older_checkpoint_is_found_behind_a_page_of_other_keys() {
     let (_dir, backend, database) = with_table().await;

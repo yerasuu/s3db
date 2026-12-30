@@ -17,12 +17,15 @@ use crate::error::{ErrorKind, check, fail, is_corrupt};
 use anyhow::{Context, Result};
 use futures::future::try_join_all;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// How many records are trimmed at once. No later one is until all of these are, so whoever goes on
 /// from where another one died finds what is left within as many positions.
 const MAX_TRIMS: u64 = 16;
+/// How many positions of checkpoints [`Log::checkpoints_before`] gives at most. There is one for each that was ever
+/// stored and not deleted, and whoever writes to the bucket can make up more.
+const MAX_LISTED_CHECKPOINTS: usize = PAGE_KEYS;
 /// How many footers of SSTs are read at once.
 const MAX_FOOTERS: usize = 16;
 /// How many SSTs are read whole at once, each a part at a time.
@@ -413,19 +416,25 @@ impl Log {
         Ok(digested([REMNANT.as_slice(), &sealed].concat()))
     }
 
-    /// The positions of the checkpoints listed before the one at `lsn`, in order.
+    /// The positions of the checkpoints listed before the one at `lsn`, in order. Only the last
+    /// [`MAX_LISTED_CHECKPOINTS`] of them: those are the ones to go by, and a trim that deletes them leaves the earlier
+    /// ones for the next.
     pub(super) async fn checkpoints_before(&self, lsn: u64) -> Result<Vec<u64>> {
         let (prefix, end) = (self.root.checkpoints(), self.root.checkpoint(lsn));
-        let mut found = Vec::new();
+        let mut found = BTreeSet::new();
         let mut from = Some(prefix.clone());
         while let Some(after) = from.filter(|after| *after < end) {
             let page = insist(&prefix, || self.backend.list_page(&prefix, Some(&after), PAGE_KEYS)).await?;
             let listed = page.entries.iter().filter_map(|(key, _)| self.root.checkpoint_of(key));
-            found.extend(listed.filter(|found| *found < lsn));
+            for listed in listed.filter(|found| *found < lsn) {
+                found.insert(listed);
+                if found.len() > MAX_LISTED_CHECKPOINTS {
+                    found.pop_first();
+                }
+            }
             from = page.next_after;
         }
-        found.sort_unstable();
-        Ok(found)
+        Ok(found.into_iter().collect())
     }
 
     async fn delete_checkpoints(&self, positions: &[u64]) -> Result<()> {

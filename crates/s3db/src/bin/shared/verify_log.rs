@@ -7,7 +7,31 @@ use crate::msgpack;
 use anyhow::{Context, Result};
 use s3db::Backend;
 use serde::de::IgnoredAny;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+
+/// How many of the records reported as missing are remembered. Whoever writes to the bucket decides how many there are.
+const MAX_TOLD: usize = 1000;
+
+/// The databases that something was done for, once each, while the keys of a listing are gone over in its order.
+///
+/// Those that the listing has left behind are forgotten: all the keys of a database follow each other. So it holds only
+/// the ones that the key at hand is below, however many there are in the bucket.
+#[derive(Default)]
+pub(crate) struct Roots(BTreeSet<String>);
+
+impl Roots {
+    /// Whether this is the first time for `root`, which `key` is below.
+    pub(crate) fn first_time(&mut self, root: &str, key: &str) -> bool {
+        self.0.retain(|root| !is_behind(root, key));
+        self.0.insert(root.to_string())
+    }
+}
+
+/// Whether every key below `root` sorts before `key`.
+fn is_behind(root: &str, key: &str) -> bool {
+    let below = format!("{root}/");
+    key > below.as_str() && !key.starts_with(&below)
+}
 
 /// The holes in the logs among the keys of a listing, which have to be given in its order.
 pub(crate) struct Holes<'a> {
@@ -16,11 +40,12 @@ pub(crate) struct Holes<'a> {
     log: Option<(String, u64)>,
     /// The roots whose `FORMAT` was asked for. Not only the last one: a database below another
     /// is listed between the checkpoints and the log of the one above.
-    asked: HashSet<String>,
+    asked: Roots,
     /// The roots with a checkpoint or an SST whose log was looked for.
-    looked: HashSet<String>,
+    looked: Roots,
     /// The records reported as missing. What a checkpoint or an SST says of a record and what the listing of the log
-    /// shows may be the same loss, in either order.
+    /// shows may be the same loss, in either order. No more than [`MAX_TOLD`]: one past them may be told twice, which
+    /// is better than to leave one out.
     told: HashSet<String>,
 }
 
@@ -29,8 +54,8 @@ impl<'a> Holes<'a> {
         Holes {
             prefix,
             log: None,
-            asked: HashSet::new(),
-            looked: HashSet::new(),
+            asked: Roots::default(),
+            looked: Roots::default(),
             told: HashSet::new(),
         }
     }
@@ -43,7 +68,7 @@ impl<'a> Holes<'a> {
         let Some(root) = record.or_else(|| checkpoint_root(key)).or_else(|| sst_root(key)) else {
             return Ok(None);
         };
-        if !self.asked.insert(root.to_string()) {
+        if !self.asked.first_time(root, key) {
             return Ok(None);
         }
         // By its name, since the prefix being verified may well leave it out.
@@ -62,7 +87,7 @@ impl<'a> Holes<'a> {
         let Some(root) = checkpoint_root(key).or_else(|| sst_root(key)) else {
             return Ok(None);
         };
-        if !self.looked.insert(root.to_string()) {
+        if !self.looked.first_time(root, key) {
             return Ok(None);
         }
         let first = forms::log_key(root, 1);
@@ -82,7 +107,7 @@ impl<'a> Holes<'a> {
         let lost = format!(
             "{first}: missing{rest}, and there are objects that were stored after it ({key}): restore it from a backup"
         );
-        self.told.insert(first);
+        self.tell(first);
         Ok(Some(lost))
     }
 
@@ -107,8 +132,19 @@ impl<'a> Holes<'a> {
             return Ok(None);
         }
         let lost = format!("{record}: missing, and a checkpoint was made from it ({key}): restore it from a backup");
-        self.told.insert(record);
+        self.tell(record);
         Ok(Some(lost))
+    }
+
+    /// Remembers that the loss of `record` is told. `false` if it is known to have been already.
+    fn tell(&mut self, record: String) -> bool {
+        if self.told.contains(&record) {
+            return false;
+        }
+        if self.told.len() < MAX_TOLD {
+            self.told.insert(record);
+        }
+        true
     }
 
     /// What is missing before `key`, to be reported. Nothing is ever deleted from a log, and a
@@ -135,7 +171,7 @@ impl<'a> Holes<'a> {
                     "{missing_key}: missing, and there are records after it ({key} is the next one listed): restore it \
                      from a backup"
                 );
-                return Ok(self.told.insert(missing_key).then_some(lost));
+                return Ok(self.tell(missing_key).then_some(lost));
             }
         }
         Ok(None)
