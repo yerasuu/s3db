@@ -548,6 +548,16 @@
     could as well, but only if its request had been sent.
   - While the writes given up take 256 MiB of memory, others fail at once with `ErrorKind::Overloaded`, and nothing of
     them is sent.
+- **So does every other change through a `SpooledBackend`**: a `put_stream`, a batch and a delete. `forget_key` didn't
+  wait for the first two at all, nor for an `enqueue` that hadn't ended, and could drop the key of the value they were
+  about to store. A delete that was given up could take effect with the writes queued for its key still in the queue,
+  and the next `recover_pending` brought the key back.
+  - A `put_stream`, a delete or a batch with one has no condition, so it could land over a later change. Until one that was
+    given up ends, other changes of its keys through the same backend wait, and `recover_pending` leaves the writes
+    queued for them in `still_pending`. Give a call that must not wait a timeout.
+  - A `put_stream` that was given up goes on reading its file. If that is gone it fails, and stores nothing.
+- **A batch or a `put_stream` counts as a change of its keys for what is queued.** After a transaction that deleted a key,
+  `recover_pending` could create it again from a write that had been queued earlier.
 
 ### Breaking changes
 

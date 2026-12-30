@@ -1,0 +1,292 @@
+//! Changes through a [`SpooledBackend`] whose caller gives up on them, by dropping the future or never polling it
+//! again. The store may still apply them, so whatever depends on their end has to wait for it, or say that it can't.
+
+use anyhow::{Context, Result};
+use s3db::atomic::{AtomicBackend, BatchOp, BatchOutcome};
+use s3db::key_rotation::{KeyRing, forget_key, get_or_create_keyring, rotate};
+use s3db::{
+    Backend, Cas, Cipher, CompressionStrategy, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, RecoveryReport,
+    SpooledBackend,
+};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::sync::Notify;
+
+const KEY: &str = "notes/a.json";
+
+/// A store that takes its time: while `is_slow`, each change waits for `release` before it is applied.
+#[derive(Debug)]
+struct Slow {
+    inner: Arc<dyn Backend>,
+    is_slow: AtomicBool,
+    entered: Notify,
+    release: Notify,
+}
+
+impl Slow {
+    fn new(dir: &Path) -> Arc<Self> {
+        let params = LocalParams::new(dir.join("data").to_string_lossy().into_owned(), LocalEngine::Redb);
+        Arc::new(Slow {
+            inner: Arc::new(LocalBackend::new(&params)),
+            is_slow: AtomicBool::new(false),
+            entered: Notify::new(),
+            release: Notify::new(),
+        })
+    }
+
+    /// The next change waits, and those after it don't.
+    fn hold_next(&self) {
+        self.is_slow.store(true, Ordering::SeqCst);
+    }
+
+    async fn pass(&self) {
+        if self.is_slow.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+    }
+
+    async fn value(&self) -> Option<Vec<u8>> {
+        let (body, etag) = self.inner.get(KEY).await.unwrap();
+        etag.map(|_| body)
+    }
+}
+
+#[async_trait::async_trait]
+impl Backend for Slow {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_atomic(&self) -> Option<&dyn AtomicBackend> {
+        Some(self)
+    }
+    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        self.inner.get(key).await
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        self.pass().await;
+        self.inner.put_cas(key, body, expected_etag).await
+    }
+    async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        self.pass().await;
+        self.inner.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        self.pass().await;
+        self.inner.delete_many(keys).await
+    }
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        self.pass().await;
+        self.inner.delete_cas(key, expected_etag).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.inner.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.inner.get_range(key, offset, len).await
+    }
+    #[cfg(feature = "streaming")]
+    async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
+        self.pass().await;
+        self.inner.put_stream(key, source).await
+    }
+}
+
+#[async_trait::async_trait]
+impl AtomicBackend for Slow {
+    async fn commit_batch(&self, ops: Vec<BatchOp>) -> Result<BatchOutcome> {
+        self.pass().await;
+        let inner = self.inner.as_atomic().context("redb has transactions")?;
+        inner.commit_batch(ops).await
+    }
+}
+
+fn spooled(store: &Arc<Slow>, dir: &Path) -> Arc<SpooledBackend> {
+    Arc::new(SpooledBackend::new(store.clone(), dir.join("spool")))
+}
+
+/// The ways to write a value.
+#[derive(Debug, Clone, Copy)]
+enum Write {
+    Batch,
+    #[cfg(feature = "streaming")]
+    Stream,
+}
+
+const WRITES: &[Write] = &[
+    Write::Batch,
+    #[cfg(feature = "streaming")]
+    Write::Stream,
+];
+
+impl Write {
+    async fn run(self, backend: &dyn Backend, body: Vec<u8>, _dir: &Path) -> Result<()> {
+        match self {
+            Write::Batch => {
+                let atomic = backend.as_atomic().context("no transactions")?;
+                let put = BatchOp::put(KEY.to_string(), body, None);
+                assert_eq!(atomic.commit_batch(vec![put]).await?, BatchOutcome::Applied);
+                Ok(())
+            }
+            #[cfg(feature = "streaming")]
+            Write::Stream => {
+                let source = _dir.join("source");
+                std::fs::write(&source, body)?;
+                backend.put_stream(KEY, &source).await
+            }
+        }
+    }
+}
+
+/// A ring whose key was rotated, the id of the retired one, and its cipher.
+async fn rotated(store: &Slow) -> (KeyRing, String, Cipher) {
+    let mut ring = get_or_create_keyring(store, "p1", &HashMap::new()).await.unwrap();
+    let old = ring.active_key_id().to_string();
+    let old_cipher = ring.active_only().clone();
+    rotate(store, &mut ring, "p2").await.unwrap();
+    (ring, old, old_cipher)
+}
+
+/// Begins `change` and gives up on it once it got to the store.
+async fn give_up<T: Send + 'static>(store: &Slow, change: impl Future<Output = T> + Send + 'static) {
+    store.hold_next();
+    let change = tokio::spawn(change);
+    store.entered.notified().await;
+    change.abort();
+    assert!(change.await.is_err_and(|e| e.is_cancelled()));
+}
+
+async fn is_waiting(call: impl Future) -> bool {
+    tokio::time::timeout(Duration::from_millis(200), call).await.is_err()
+}
+
+/// Until it ends, nobody can tell whether the store has a value that needs the key.
+#[tokio::test]
+async fn a_key_is_not_forgotten_while_a_stream_or_a_batch_is_on_its_way() {
+    for &write in WRITES {
+        for is_given_up in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Slow::new(dir.path());
+            let (ring, old, old_cipher) = rotated(&store).await;
+            let backend = spooled(&store, dir.path());
+            let body = old_cipher.seal(KEY, b"v", CompressionStrategy::None).unwrap();
+            let (writer, root) = (backend.clone(), dir.path().to_path_buf());
+            let begun = async move { write.run(writer.as_ref(), body, &root).await };
+            if is_given_up {
+                give_up(&store, begun).await;
+            } else {
+                store.hold_next();
+                tokio::spawn(begun);
+                store.entered.notified().await;
+            }
+
+            let mut forgetting = Box::pin(forget_key(backend.as_ref(), &ring, &old));
+            assert!(is_waiting(&mut forgetting).await, "{write:?} {is_given_up}");
+            store.release.notify_one();
+            let refused = forgetting.await.unwrap_err();
+            assert!(
+                format!("{refused:#}").contains("still encrypted under it"),
+                "{refused:#}"
+            );
+        }
+    }
+}
+
+/// Its body is sealed already, and it isn't in the queue yet.
+#[tokio::test]
+async fn a_key_is_not_forgotten_while_a_write_is_being_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Slow::new(dir.path());
+    let (ring, old, old_cipher) = rotated(&store).await;
+    let backend = spooled(&store, dir.path());
+    backend.enqueue("other", b"v".to_vec(), None).await.unwrap();
+    assert_eq!(backend.recover_pending().await.unwrap().resolved, 1);
+
+    // As another process that shares the directory has it for a moment.
+    let counter = std::fs::File::open(dir.path().join("spool/order/counter")).unwrap();
+    counter.lock().unwrap();
+    let body = old_cipher.seal(KEY, b"v", CompressionStrategy::None).unwrap();
+    let writer = backend.clone();
+    let queueing = tokio::spawn(async move { writer.enqueue(KEY, body, None).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut forgetting = Box::pin(forget_key(backend.as_ref(), &ring, &old));
+    assert!(is_waiting(&mut forgetting).await);
+    counter.unlock().unwrap();
+    queueing.await.unwrap().unwrap();
+    let refused = forgetting.await.unwrap_err();
+    assert!(format!("{refused:#}").contains("still queued"), "{refused:#}");
+}
+
+/// A batch changes its keys as any other call does.
+#[tokio::test]
+async fn a_batch_makes_what_was_queued_for_its_keys_too_old() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Slow::new(dir.path());
+    let backend = spooled(&store, dir.path());
+    backend.enqueue(KEY, b"queued".to_vec(), None).await.unwrap();
+    let batch = vec![BatchOp::delete(KEY.to_string())];
+    let done = backend.as_atomic().unwrap().commit_batch(batch).await.unwrap();
+    assert_eq!(done, BatchOutcome::Applied);
+    assert_eq!(backend.recover_pending().await.unwrap(), RecoveryReport::default());
+    assert_eq!(store.value().await, None);
+}
+
+/// Or the next sweep would bring back what was deleted.
+#[tokio::test]
+async fn a_delete_that_was_given_up_takes_what_was_queued_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Slow::new(dir.path());
+    let backend = spooled(&store, dir.path());
+    backend.enqueue(KEY, b"queued".to_vec(), None).await.unwrap();
+    let deleter = backend.clone();
+    give_up(&store, async move { deleter.delete(KEY).await }).await;
+
+    // Nobody can tell yet whether it is to be delivered.
+    let _ = backend.recover_pending().await.unwrap();
+    assert_eq!(store.value().await, None);
+    store.release.notify_one();
+    // It waits for the first one.
+    backend.delete(KEY).await.unwrap().ensure_complete().unwrap();
+    assert_eq!(backend.recover_pending().await.unwrap(), RecoveryReport::default());
+    assert_eq!(store.value().await, None);
+}
+
+/// It has no condition, so it would land over whatever came after it.
+#[tokio::test]
+async fn a_change_without_a_condition_that_was_given_up_undoes_nothing_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Slow::new(dir.path());
+    let backend = spooled(&store, dir.path());
+    let deleter = backend.clone();
+    give_up(&store, async move { deleter.delete(KEY).await }).await;
+
+    let mut put = backend.put_cas(KEY, b"later".to_vec(), None);
+    assert!(is_waiting(&mut put).await);
+    backend.enqueue(KEY, b"queued".to_vec(), None).await.unwrap();
+    let report = backend.recover_pending().await.unwrap();
+    assert_eq!((report.resolved, report.still_pending), (0, 1), "{report:?}");
+    // Those of other keys go on.
+    assert_eq!(backend.put_cas("other", b"v".to_vec(), None).await.unwrap(), Cas::Ok);
+
+    store.release.notify_one();
+    assert_eq!(put.await.unwrap(), Cas::Ok);
+    assert_eq!(store.value().await.as_deref(), Some(b"later".as_slice()));
+}
+
+/// Whoever deletes a key after giving up on creating it wants it gone.
+#[tokio::test]
+async fn a_delete_waits_for_a_write_that_was_given_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Slow::new(dir.path());
+    let backend = spooled(&store, dir.path());
+    let writer = backend.clone();
+    give_up(&store, async move { writer.put_cas(KEY, b"v".to_vec(), None).await }).await;
+    let mut delete = backend.delete(KEY);
+    assert!(is_waiting(&mut delete).await);
+    store.release.notify_one();
+    delete.await.unwrap().ensure_complete().unwrap();
+    assert_eq!(store.value().await, None);
+}
