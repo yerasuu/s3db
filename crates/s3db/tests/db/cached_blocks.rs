@@ -1,10 +1,12 @@
 //! The blocks of SSTs that a handle keeps in memory: what they save, and what they must not hide. The
 //! clock is paused.
 
+use crate::checkpoint::{key as checkpoint_key, put_row, stored};
 use crate::commit::{WAIT, one, read};
 use crate::commit_faults::through_store;
 use crate::flush::{insert, overwrite, replace};
 use crate::large::{data, large};
+use crate::log::sealed;
 use crate::open::open;
 use crate::outcomes::assert_not_stored;
 use crate::sst::{key as sst_key, named};
@@ -181,6 +183,49 @@ async fn an_object_lost_after_reading_a_block_only_gives_that_block() {
         is_corrupt(&open(Arc::clone(&backend)).await.unwrap(), "a").await;
         assert_not_stored(database.commit(insert("a", "x"), WAIT).await, ErrorKind::Corrupt);
         assert_not_stored(database.commit(insert("b", "x"), WAIT).await, ErrorKind::Conflict);
+    }
+}
+
+/// What a block was checked against is what the log said then. A checkpoint that gives the same object
+/// other versions makes it damage, also for the handle that read it before.
+#[tokio::test(start_paused = true)]
+async fn a_block_is_not_taken_for_one_of_other_versions() {
+    type Forge = fn(&mut (u64, u32), &mut (u64, u32));
+    // The SST has `a` of the position 2 and `b` of 3.
+    let forgeries: [(&str, Forge); 3] = [
+        ("the same", |_, _| {}),
+        ("without the newest", |_, newest| *newest = (2, 0)),
+        ("without the oldest", |oldest, _| *oldest = (3, 0)),
+    ];
+    for (number, (what, forge)) in forgeries.into_iter().enumerate() {
+        let (_dir, backend, store, behind) = through_store().await;
+        put_row(&behind, "a", "1").await;
+        put_row(&behind, "b", "2").await;
+        assert!(behind.flush(WAIT).await.unwrap());
+        let name = named(backend.as_ref()).await.pop().unwrap().name;
+        assert_eq!(cost(&store, &behind, "a").await, (some("1"), 2), "{what}");
+
+        let other = open(Arc::clone(&backend)).await.unwrap();
+        put_row(&other, "z", "3").await;
+        assert!(other.flush(WAIT).await.unwrap());
+        let at = other.checkpoint().await.unwrap();
+        assert!(other.trim().await.unwrap() > 0);
+        let mut forged = stored(backend.as_ref(), at).await;
+        let sst = forged.sst.iter_mut().find(|sst| sst.name == name).unwrap();
+        assert_eq!((sst.oldest, sst.newest), ((2, 0), (3, 0)));
+        forge(&mut sst.oldest, &mut sst.newest);
+        let key = checkpoint_key(at);
+        overwrite(backend.as_ref(), &key, sealed(&key, &forged)).await;
+
+        assert_eq!(behind.latest().await.unwrap().lsn(), at, "{what}");
+        let new = open(Arc::clone(&backend)).await.unwrap();
+        for database in [&new, &behind] {
+            if number == 0 {
+                assert_eq!(cost(&store, database, "a").await.0, some("1"));
+            } else {
+                is_corrupt(database, "a").await;
+            }
+        }
     }
 }
 

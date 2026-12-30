@@ -29,6 +29,10 @@ pub(super) struct BlockId {
     pub(super) footer: Digest,
     /// The version that its rows were given, if they are those of a transaction.
     pub(super) written: Option<Version>,
+    /// The versions that its rows were checked to be between. They come from the log and not from the
+    /// object, so a checkpoint that breaks the rules could give the same one others.
+    pub(super) oldest: (u64, u32),
+    pub(super) newest: (u64, u32),
     pub(super) number: usize,
 }
 

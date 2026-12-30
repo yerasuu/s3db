@@ -837,8 +837,9 @@ Un manejador guarda en memoria los últimos bloques que leyó al buscar filas, p
 descodificados. Cada manejador tiene los suyos, y sus clones los comparten.
 
 - **Solo entra un bloque ya comprobado** (sección 4.7), y se busca por el nombre del objeto, el `digest` de su pie, la
-  versión que se da a sus filas si es un `data`, y su número. Un objeto no cambia bajo su nombre, así que un bloque
-  guardado no caduca. Lo que falla no se guarda: se vuelve a pedir cada vez.
+  versión que se da a sus filas si es un `data`, su `oldest` y su `newest`, y su número. Esos dos no los dice el objeto:
+  si un punto de control le da otros, el bloque se vuelve a comprobar. Un objeto no cambia bajo su nombre, así que un
+  bloque guardado no caduca. Lo que falla no se guarda: se vuelve a pedir cada vez.
 - **Qué filas valen lo sigue diciendo el estado**, que decide en qué objetos se mira. Un bloque de un objeto que el estado
   ya no nombra solo lo puede leer una instantánea que aún lo nombra.
 - **Una lectura puede acertar aunque el objeto ya no esté, o esté dañado.** Se admite: lo que da es lo que el registro

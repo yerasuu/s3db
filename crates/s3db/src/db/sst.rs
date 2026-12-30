@@ -389,6 +389,8 @@ impl Live {
             name: self.sst.name.clone(),
             footer: self.sst.digest,
             written: self.written,
+            oldest: self.sst.oldest,
+            newest: self.sst.newest,
             number,
         };
         if let Some(rows) = log.blocks.get(&id) {
