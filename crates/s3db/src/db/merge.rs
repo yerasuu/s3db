@@ -1,0 +1,169 @@
+//! The rows of a view that no SST has, in order, wherever they are: in memory, or in the objects
+//! of large transactions. Sections 4.7 and 8.1 of `docs/s3db-commit-log.md`.
+
+use super::Version;
+use super::log::Log;
+use super::lookup::MAX_READS;
+use super::patience::insist;
+use super::record::Place;
+use super::sst::{Live, MAX_BLOCK_BYTES, Row};
+use super::state::View;
+use crate::error::check;
+use anyhow::Result;
+use futures::future::try_join_all;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+/// How much is read ahead of the objects, all of them together. A block of each is read at least.
+const READ_AHEAD_BYTES: usize = 64 * 1024 * 1024;
+/// How much is copied without letting others write to the state.
+const COPIED_AT_ONCE: usize = 1024 * 1024;
+
+/// Goes over the last version of each row, deletions too.
+pub(super) struct Merge<'a> {
+    log: &'a Log,
+    view: &'a View,
+    sources: Vec<Source<'a>>,
+    /// Where the next row of each source is, the lowest one first, and its newest version before
+    /// the others.
+    heads: BinaryHeap<Reverse<(Place, Reverse<Version>, usize)>>,
+    /// The last row that was returned.
+    last: Option<Place>,
+}
+
+struct Source<'a> {
+    origin: Origin<'a>,
+    next: Option<Row>,
+    /// Behind the next one.
+    rows: std::vec::IntoIter<Row>,
+}
+
+enum Origin<'a> {
+    /// The rows behind this one.
+    Memory(Option<Place>),
+    Object {
+        live: &'a Live,
+        /// The first block that wasn't read.
+        block: usize,
+        /// How many are read at once.
+        run: usize,
+        /// How many rows were read.
+        rows: u64,
+    },
+}
+
+impl<'a> Merge<'a> {
+    pub(super) async fn new(log: &'a Log, view: &'a View) -> Result<Self> {
+        let data = &view.objects.data;
+        let run = READ_AHEAD_BYTES / MAX_BLOCK_BYTES / data.len().max(1);
+        let objects = data.iter().map(|live| Origin::Object {
+            live,
+            block: 0,
+            run: run.max(1),
+            rows: 0,
+        });
+        let origins: Vec<Origin<'a>> = std::iter::once(Origin::Memory(None)).chain(objects).collect();
+        // One after another they would take long: each has a request or two to make.
+        let mut sources = Vec::with_capacity(data.len() + 1);
+        let mut origins = origins.into_iter();
+        while sources.len() <= data.len() {
+            let some = origins.by_ref().take(MAX_READS);
+            sources.extend(try_join_all(some.map(|origin| Source::open(origin, log, view))).await?);
+        }
+        let heads = sources.iter().enumerate().filter_map(|(number, source)| {
+            let next = source.next.as_ref()?;
+            Some(Reverse((next.place(), Reverse(next.version), number)))
+        });
+        Ok(Merge {
+            log,
+            view,
+            heads: heads.collect(),
+            sources,
+            last: None,
+        })
+    }
+
+    /// The next rows. It stops once they take [`COPIED_AT_ONCE`], and there are none only at the
+    /// end.
+    pub(super) async fn next(&mut self) -> Result<Vec<Row>> {
+        let mut found = Vec::new();
+        let mut taken = 0;
+        while taken < COPIED_AT_ONCE
+            && let Some(Reverse((place, _, number))) = self.heads.pop()
+        {
+            let source = &mut self.sources[number];
+            let row = source.next.take();
+            source.advance(self.log, self.view).await?;
+            if let Some(next) = &source.next {
+                self.heads.push(Reverse((next.place(), Reverse(next.version), number)));
+            }
+            // An older version of the row before.
+            if self.last.as_ref() == Some(&place) {
+                continue;
+            }
+            self.last = Some(place);
+            if let Some(row) = row {
+                taken += row.size();
+                found.push(row);
+            }
+        }
+        Ok(found)
+    }
+}
+
+impl<'a> Source<'a> {
+    async fn open(origin: Origin<'a>, log: &Log, view: &View) -> Result<Self> {
+        let mut source = Source {
+            origin,
+            next: None,
+            rows: Vec::new().into_iter(),
+        };
+        source.advance(log, view).await?;
+        Ok(source)
+    }
+
+    /// Goes on to the next row, reading more if it has to.
+    async fn advance(&mut self, log: &Log, view: &View) -> Result<()> {
+        self.next = self.rows.next();
+        if self.next.is_none() {
+            self.rows = self.origin.read(log, view).await?.into_iter();
+            self.next = self.rows.next();
+        }
+        Ok(())
+    }
+}
+
+impl Origin<'_> {
+    /// More rows, or none at the end.
+    async fn read(&mut self, log: &Log, view: &View) -> Result<Vec<Row>> {
+        match self {
+            Origin::Memory(after) => {
+                let rows = log.state.rows_behind(view, after.as_ref(), COPIED_AT_ONCE);
+                if let Some(last) = rows.last() {
+                    *after = Some(last.place());
+                }
+                tokio::task::yield_now().await;
+                Ok(rows)
+            }
+            Origin::Object { live, block, run, rows } => {
+                let name = live.sst.name.as_str();
+                let footer = insist(name, || live.footer(log)).await?;
+                let numbers = footer.run(*block, *run, (*run * MAX_BLOCK_BYTES) as u64);
+                if numbers.is_empty() {
+                    // What it lacks would be lost once it isn't needed any more.
+                    check!(
+                        Corrupt,
+                        *rows == live.sst.rows,
+                        "{name} has {rows} rows, and the log says that it has {}",
+                        live.sst.rows
+                    );
+                    return Ok(Vec::new());
+                }
+                let more = insist(name, || live.blocks(log, footer, numbers.clone())).await?;
+                *block = numbers.end;
+                *rows += more.len() as u64;
+                Ok(more)
+            }
+        }
+    }
+}

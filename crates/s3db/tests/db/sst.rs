@@ -20,7 +20,7 @@ const NAME: &str = "00000000000000000002-0123456789abcdef0123456789abcdef.sst";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Index {
+pub struct Index {
     format: u32,
     database: ByteBuf,
     rows: u64,
@@ -108,15 +108,15 @@ pub async fn blocks(backend: &dyn Backend, sst: &Sst) -> Vec<Vec<Row>> {
 
 /// What is wrong with an SST that is authentic all the same.
 #[derive(Default)]
-struct Wrong {
-    index: Option<fn(&mut Index)>,
+pub struct Wrong {
+    pub index: Option<fn(&mut Index)>,
     /// Of the filter and the index, before sealing them.
-    footer: Option<fn(&mut Vec<u8>)>,
-    sst: Option<fn(&mut Sst)>,
+    pub footer: Option<fn(&mut Vec<u8>)>,
+    pub sst: Option<fn(&mut Sst)>,
 }
 
 /// An SST with `blocks` and a filter that lets every key through.
-async fn forged(backend: &dyn Backend, name: &str, blocks: &[Vec<Row>], wrong: &Wrong) -> (Vec<u8>, Sst) {
+pub async fn forged(backend: &dyn Backend, name: &str, blocks: &[Vec<Row>], wrong: &Wrong) -> (Vec<u8>, Sst) {
     let id = stored_id(backend).await;
     let id: Vec<u8> = (0..16)
         .map(|at| u8::from_str_radix(&id[2 * at..2 * at + 2], 16).unwrap())

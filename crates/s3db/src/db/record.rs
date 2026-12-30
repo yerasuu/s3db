@@ -1,5 +1,4 @@
-//! A record of the log, sections 4.2, 4.4 and 4.6 of `docs/s3db-commit-log.md`: all of the
-//! format, also what this version can't apply yet, so that it is told from damage.
+//! A record of the log, sections 4.2, 4.4 and 4.6 of `docs/s3db-commit-log.md`.
 
 use super::bin::{Bin, Digest, Id};
 use super::format::decode;
@@ -68,16 +67,17 @@ impl<'de> Deserialize<'de> for Write {
     }
 }
 
-/// An object with the rows of one transaction.
-#[derive(Serialize, Deserialize)]
+/// An object with the rows of one transaction, in the format of an SST. It is stored before anybody
+/// knows its position, so its rows have the version 0 and theirs is that of the transaction.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Data {
-    name: SstName,
-    bytes: u64,
-    footer: u32,
-    digest: Digest,
+    pub(super) name: SstName,
+    pub(super) bytes: u64,
+    pub(super) footer: u32,
+    pub(super) digest: Digest,
     /// Of each table, its lowest and highest key and how many rows it has.
-    tables: Vec<(u32, Bin, Bin, u64)>,
+    pub(super) tables: Vec<(u32, Bin, Bin, u64)>,
 }
 
 /// What a record says of an SST, which is all that anybody goes by to read it.
@@ -265,7 +265,16 @@ impl Txn {
             && self
                 .data
                 .as_ref()
-                .is_none_or(|data| self.writes.is_empty() && data.tables.is_sorted_by(|(a, ..), (b, ..)| a < b))
+                .is_none_or(|data| self.writes.is_empty() && data.is_well_formed())
+    }
+}
+
+impl Data {
+    /// As for [`Sst::is_well_formed`].
+    fn is_well_formed(&self) -> bool {
+        !self.tables.is_empty()
+            && self.tables.is_sorted_by(|(a, ..), (b, ..)| a < b)
+            && self.tables.iter().all(|(_, min, max, rows)| *rows > 0 && min <= max)
     }
 }
 

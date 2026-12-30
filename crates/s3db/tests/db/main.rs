@@ -12,6 +12,7 @@ mod flush;
 mod flush_faults;
 mod format_bytes;
 mod group_commit;
+mod large;
 mod log;
 mod open;
 mod open_faults;

@@ -1,4 +1,4 @@
-//! The rows that are only in the log, kept in memory: sections 7.3 and 8.1 of
+//! The rows that are in the records of the log and in no object, kept in memory: sections 7.3 and 8.1 of
 //! `docs/s3db-commit-log.md`.
 
 use super::Version;
@@ -72,7 +72,7 @@ impl Rows {
     pub(super) fn find(&self, (table, key): At<'_>, flushed: u64, lsn: u64) -> Option<&Stored> {
         let versions = self.tables.get(&table)?.get(key)?;
         let last = versions.iter().rev().find(|stored| stored.version.lsn <= lsn)?;
-        // An older one may be here for an older snapshot, and one after it only in an SST.
+        // An older one may be here for an older snapshot, and one after it only in an SST or an object of its own.
         (last.version.lsn > flushed).then_some(last)
     }
 
@@ -103,19 +103,27 @@ impl Rows {
     }
 
     /// Whether moving the rows up to `to` out of here, into the SSTs `add`, would lose any for sure.
-    /// Those up to `from` are out already.
-    pub(super) fn would_lose(&self, from: u64, to: u64, add: &[Sst]) -> bool {
+    /// Those up to `from` are out already. `is_replaced` is whether a row may have a later version
+    /// than the one given that isn't here.
+    pub(super) fn would_lose(
+        &self,
+        from: u64,
+        to: u64,
+        add: &[Sst],
+        is_replaced: impl Fn(At<'_>, Version) -> bool,
+    ) -> bool {
         self.tables.iter().any(|(table, rows)| {
             rows.iter().any(|(key, versions)| {
                 // Not one that was replaced later: only some processes still have it, and all of them
                 // have to say the same.
                 versions.last().is_some_and(|last| {
-                    let Version { lsn, index } = last.version;
-                    let is_in = |sst: &Sst| {
-                        sst.covers((*table, key.as_slice())) && (sst.oldest..=sst.newest).contains(&(lsn, index))
-                    };
+                    let (row, version) = ((*table, key.as_slice()), last.version);
                     // There may be nothing left that a deletion hides.
-                    lsn > from && lsn <= to && last.value.is_some() && !add.iter().any(is_in)
+                    version.lsn > from
+                        && version.lsn <= to
+                        && last.value.is_some()
+                        && !add.iter().any(|sst| sst.may_have(row, version))
+                        && !is_replaced(row, version)
                 })
             })
         })

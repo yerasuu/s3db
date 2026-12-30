@@ -1547,8 +1547,8 @@ fn redb(root: &std::path::Path) -> std::sync::Arc<dyn Backend> {
     )))
 }
 
-/// A database with rows enough for several blocks, flushed to one SST whose key is returned. The
-/// backend is closed on return, so that the binary can open the directory.
+/// A database with rows enough for several blocks, flushed to one SST whose key is returned. It also
+/// has the object that they were in before, as those of any commit over 64 KiB. The backend is closed on return, so that the binary can open the directory.
 async fn flushed_database(root: &std::path::Path, cipher: s3db::Cipher) -> String {
     use s3db::db::{Batch, Database, NewDatabase, Options};
     let backend = redb(root);
@@ -1566,8 +1566,9 @@ async fn flushed_database(root: &std::path::Path, cipher: s3db::Cipher) -> Strin
     database.commit(batch, wait).await.unwrap();
     assert!(database.flush(wait).await.unwrap());
     let page = backend.list_page("app/main/sst/", None, 10).await.unwrap();
-    assert_eq!(page.entries.len(), 1);
-    page.entries[0].0.clone()
+    // By the position that each was stored after.
+    assert_eq!(page.entries.len(), 2);
+    page.entries[1].0.clone()
 }
 
 async fn stored(root: &std::path::Path, key: &str) -> Vec<u8> {
@@ -1614,11 +1615,11 @@ async fn verify_checks_the_objects_of_a_database() {
 
     let clean = run(dir.path(), Some(PASSPHRASE), &["verify", ""]);
     assert!(clean.success, "{}{}", clean.stdout, clean.stderr);
-    // FORMAT, the records of the table, the rows and the flush, and the SST.
+    // FORMAT, the records of the table, the rows and the flush, the object of the rows, and the SST.
     assert!(
         clean
             .stdout
-            .contains("checked 5 object(s), 0 failed to decrypt, 0 skipped"),
+            .contains("checked 6 object(s), 0 failed to decrypt, 0 skipped"),
         "{}",
         clean.stdout
     );

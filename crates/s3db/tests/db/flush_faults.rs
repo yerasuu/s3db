@@ -17,14 +17,24 @@ use std::time::Duration;
 
 const SHORT: Duration = Duration::from_secs(5);
 
+/// What becomes of a write under `sst/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Upload {
+    Dropped,
+    /// Stored all the same.
+    LostReply,
+    Refused,
+    /// There is never an answer.
+    Hangs,
+}
+
 /// A store whose first writes under `sst/` fail, which no other name can tell.
-struct Uploads {
+pub struct Uploads {
     inner: Arc<dyn Backend>,
     failures: Mutex<usize>,
-    /// Whether they are stored all the same.
-    land: bool,
+    how: Upload,
     /// Those that got no answer.
-    unanswered: Mutex<Vec<String>>,
+    pub unanswered: Mutex<Vec<String>>,
 }
 
 impl std::fmt::Debug for Uploads {
@@ -34,11 +44,11 @@ impl std::fmt::Debug for Uploads {
 }
 
 impl Uploads {
-    fn over(inner: &Arc<dyn Backend>, failures: usize, land: bool) -> Arc<Self> {
+    pub fn over(inner: &Arc<dyn Backend>, failures: usize, how: Upload) -> Arc<Self> {
         Arc::new(Uploads {
             inner: Arc::clone(inner),
             failures: Mutex::new(failures),
-            land,
+            how,
             unanswered: Mutex::default(),
         })
     }
@@ -64,10 +74,15 @@ impl Backend for Uploads {
         if !fails {
             return self.inner.put_cas(key, body, expected_etag).await;
         }
-        if self.land {
-            let _ = self.inner.put_cas(key, body, expected_etag).await?;
-        }
         self.unanswered.lock().unwrap().push(key.to_string());
+        match self.how {
+            Upload::Dropped => {}
+            Upload::LostReply => {
+                let _ = self.inner.put_cas(key, body, expected_etag).await?;
+            }
+            Upload::Refused => return Err(s3db::backend::permanent(anyhow::anyhow!("injected refusal"))),
+            Upload::Hangs => std::future::pending().await,
+        }
         anyhow::bail!("injected lost reply")
     }
 
@@ -95,11 +110,11 @@ impl Backend for Uploads {
 /// It may arrive later, so a record that named it could be sent before it is there.
 #[tokio::test(start_paused = true)]
 async fn an_upload_without_an_answer_is_never_named() {
-    for land in [false, true] {
+    for how in [Upload::Dropped, Upload::LostReply] {
         for (failures, is_flushed) in [(1, true), (4, true), (5, false)] {
             let (_dir, backend, database) = with_table().await;
             database.commit(one("t", "k", "v"), WAIT).await.unwrap();
-            let store = Uploads::over(&backend, failures, land);
+            let store = Uploads::over(&backend, failures, how);
             let database = open(store.clone()).await.unwrap();
             match database.flush(WAIT).await {
                 Ok(done) => assert!(done && is_flushed),

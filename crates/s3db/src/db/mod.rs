@@ -2,7 +2,8 @@
 //! it.
 //!
 //! **Under construction, not for real data yet.** Rows are written and read by key. A handle
-//! keeps those that are only in the log in memory, until [`Database::flush`] moves them out of it.
+//! keeps those that are only in the log in memory, until [`Database::flush`] moves them out of it. A
+//! [`Batch`] over 64 KiB has its rows in an object of its own from the start.
 //! Opening a database reads every commit since the last [`Database::checkpoint`], and those whose rows
 //! weren't flushed by then. The protocol is `docs/s3db-commit-log.md` in the repository.
 //!
@@ -51,6 +52,7 @@ mod forms;
 mod keys;
 mod log;
 mod lookup;
+mod merge;
 mod patience;
 mod presence;
 mod queue;
@@ -60,6 +62,7 @@ mod snapshot;
 mod sst;
 mod state;
 mod ticket;
+mod upload;
 
 pub use batch::Batch;
 pub use error::Unknown;
@@ -147,7 +150,7 @@ impl Options {
     }
 
     /// How many bytes of keys and values the commits of a handle and its clones may hold while
-    /// they wait or are on their way. 64 MiB if not set, and 16 MiB at least, which is what a
+    /// they wait or are on their way, not counting the copies that are being sent. 64 MiB if not set, and 16 MiB at least, which is what a
     /// [`Batch`] can have. A commit for which there is no room waits for it.
     #[must_use]
     pub fn with_max_queued_bytes(mut self, bytes: usize) -> Self {
@@ -336,7 +339,8 @@ impl Database {
     /// stop the commits, and what is committed meanwhile is left for the next one. Two at once are
     /// fine, but one of them works in vain.
     ///
-    /// It needs memory for 128 MiB more than the rows, and `timeout` is also for storing them all.
+    /// It needs memory for 192 MiB more than the rows, or more after thousands of batches over 64 KiB,
+    /// as it reads some of each at once. `timeout` is also for storing them all.
     ///
     /// # Errors
     ///

@@ -5,8 +5,8 @@
 use super::Version;
 use super::bin::{Digest, Id};
 use super::checkpoint::{Checkpoint, Kept, Retired, Table};
-use super::lookup::Ssts;
-use super::record::{At, Edit, IdempotencyKey, Place, Record, Sst, SstName, VERSION};
+use super::lookup::{Objects, Ssts};
+use super::record::{At, Data, Edit, IdempotencyKey, Place, Record, Sst, SstName, VERSION, at};
 use super::rows::{Rows, Stored};
 use super::sst::{Live, Row};
 use crate::error::{ErrorKind, check, fail};
@@ -28,8 +28,10 @@ pub(super) struct State {
     /// Those of the records that no SST has.
     rows: Rows,
     ssts: Ssts,
-    /// The SSTs that aren't needed any more, and since which position, in its order. Nobody deletes
-    /// one while it is here.
+    /// See [`Objects::data`].
+    data: Ssts,
+    /// The SSTs and the objects of transactions that aren't needed any more, and since which
+    /// position, in its order. Nobody deletes one while it is here.
     retired: VecDeque<(u64, SstName)>,
     /// What this process has stored, or is about to, and no record names. One that is announced for
     /// deletion leaves this, and can't be named any more.
@@ -50,23 +52,27 @@ pub(super) struct View {
     pub(super) lsn: u64,
     pub(super) flushed: u64,
     pub(super) tables: Arc<Tables>,
-    pub(super) ssts: Ssts,
+    pub(super) objects: Objects,
 }
 
-/// What the SSTs have of a row, for as long as the rows of the same records are in them.
+/// What the objects of a state have of a row, for as long as the SSTs have the rows of the same
+/// records.
 #[derive(Clone, Copy)]
 pub(super) struct Flushed {
+    /// The SSTs had the rows of the records up to this one.
     pub(super) up_to: u64,
-    /// `None` if it isn't there, also if it was deleted.
-    pub(super) version: Option<Version>,
+    /// The state was the one after this record.
+    pub(super) applied: u64,
+    /// The last version, and whether the row is there with it: it may have been deleted.
+    pub(super) found: Option<(Version, bool)>,
 }
 
 /// The version of a row after the last position known.
 pub(super) enum Current {
     /// `None` if it isn't there, also if it was deleted.
     Known(Option<Version>),
-    /// The SSTs have to be read.
-    InSsts,
+    /// The objects that may have it have to be read, for a version after this one.
+    Unread(Option<Version>),
 }
 
 /// The tables by name. Their identifiers go from 1 up without gaps, since none can be
@@ -154,6 +160,7 @@ impl Shared {
             },
             rows: Rows::default(),
             ssts: Arc::default(),
+            data: Arc::default(),
             retired: VecDeque::new(),
             uploads: HashSet::new(),
         }))
@@ -196,31 +203,41 @@ impl Shared {
         }
     }
 
-    /// The version of the row after the last position known. `flushed` is what the SSTs said of it,
-    /// if they were asked.
+    /// The version of the row after the last position known. `flushed` is what the objects said of
+    /// it, if they were read.
     pub(super) fn version(&self, row: At<'_>, flushed: Option<Flushed>) -> Current {
         let state = self.read();
         let up_to = state.rows.flushed();
-        if let Some(last) = state.rows.find(row, up_to, u64::MAX) {
-            return Current::Known(last.value.is_some().then_some(last.version));
-        }
-        match flushed {
-            Some(flushed) if flushed.up_to == up_to => Current::Known(flushed.version),
-            _ if state.ssts.iter().any(|live| live.sst.covers(row)) => Current::InSsts,
-            _ => Current::Known(None),
+        let last = state.rows.find(row, up_to, u64::MAX);
+        let held = last.map(|last| (last.version, last.value.is_some()));
+        let flushed = flushed.filter(|flushed| flushed.up_to == up_to);
+        // Whichever is newer: the deletion of a large transaction, too, hides an older row.
+        let last = held.max(flushed.and_then(|flushed| flushed.found));
+        let read = flushed.map_or(0, |flushed| flushed.applied);
+        let is_later =
+            |live: &Live| live.sst.newest.0 > read && last.is_none_or(|(version, _)| version < live.newest());
+        let is_unread = state.data.iter().any(|live| is_later(live) && live.covers(row))
+            || (flushed.is_none() && last.is_none() && state.ssts.iter().any(|live| live.covers(row)));
+        match is_unread {
+            true => Current::Unread(held.map(|(version, _)| version)),
+            false => Current::Known(last.and_then(|(version, is_there)| is_there.then_some(version))),
         }
     }
 
-    /// The SSTs with the rows of the records up to the first of the two.
-    pub(super) fn ssts(&self) -> (u64, Ssts) {
+    /// The objects with rows, and which they are of, without anything found in them yet.
+    pub(super) fn objects(&self) -> (Flushed, Objects) {
         let state = self.read();
-        (state.rows.flushed(), Arc::clone(&state.ssts))
+        let flushed = Flushed {
+            up_to: state.rows.flushed(),
+            applied: state.applied,
+            found: None,
+        };
+        (flushed, state.objects())
     }
 
-    /// Whether the SST is still needed, or was until not long ago.
+    /// Whether the object is still needed, or was until not long ago.
     pub(super) fn may_not_be_deleted(&self, name: &SstName) -> bool {
-        let state = self.read();
-        state.ssts.iter().any(|live| live.sst.name == *name) || state.retired.iter().any(|(_, retired)| retired == name)
+        self.read().is_known(name)
     }
 
     /// Keeps what the last position known has until [`Self::release`]d.
@@ -232,7 +249,7 @@ impl Shared {
             lsn,
             flushed: state.rows.flushed(),
             tables: Arc::clone(&state.tables),
-            ssts: Arc::clone(&state.ssts),
+            objects: state.objects(),
         }
     }
 
@@ -241,7 +258,7 @@ impl Shared {
     }
 
     /// The row as `view` has it, which is held: its version, and its value if it wasn't deleted.
-    /// `None` if the SSTs have to tell.
+    /// `None` if it isn't in memory. Only the objects tell whether there is a newer one.
     pub(super) fn row(&self, view: &View, row: At<'_>) -> Option<(Version, Option<Vec<u8>>)> {
         let state = self.read();
         let last = state.rows.find(row, view.flushed, view.lsn)?;
@@ -253,7 +270,7 @@ impl Shared {
         self.read().rows.behind(after, view.flushed, view.lsn, bytes)
     }
 
-    /// An SST with this name is about to be stored. To be called before that, so that no record
+    /// An object with this name is about to be stored. To be called before that, so that no record
     /// that announces it for deletion is missed.
     pub(super) fn uploads(&self, name: &SstName) {
         self.write().uploads.insert(name.clone());
@@ -294,6 +311,11 @@ impl Shared {
     }
 }
 
+/// Whether one of the transactions with `data` may have written `row` after that `version`.
+fn replaces(data: &[Arc<Live>], row: At<'_>, version: Version) -> bool {
+    data.iter().any(|live| live.newest() > version && live.covers(row))
+}
+
 impl State {
     /// That of `checkpoint`, which is well formed, without the rows that only the log has.
     pub(super) fn of(checkpoint: Checkpoint) -> Self {
@@ -319,6 +341,7 @@ impl State {
             keys,
             rows: Rows::after(checkpoint.flushed),
             ssts: Arc::new(ssts),
+            data: Arc::default(),
             retired: checkpoint
                 .retired
                 .into_iter()
@@ -363,15 +386,15 @@ impl State {
         }
     }
 
-    /// Adds the rows of a record that the state counts already, but for them.
+    /// Adds the rows of a record that the state counts already, but for them. Those that it has in an
+    /// object of its own aren't read.
     pub(super) fn restore_rows(&mut self, key: &str, record: Record) -> Result<()> {
         for (index, txn) in (0..).zip(record.txns) {
-            check!(
-                Config,
-                txn.data.is_none(),
-                "{key} has a transaction with its rows in another object: use a newer version of s3db"
-            );
             let version = Version { lsn: record.lsn, index };
+            if let Some(named) = txn.data {
+                let live = self.data_of(key, named, version, &self.tables)?;
+                Arc::make_mut(&mut self.data).push(Arc::new(live));
+            }
             for write in txn.writes {
                 check!(
                     Corrupt,
@@ -385,7 +408,66 @@ impl State {
         Ok(())
     }
 
-    fn apply(&mut self, key: &str, record: Record, digest: Digest) -> Result<()> {
+    fn objects(&self) -> Objects {
+        Objects {
+            ssts: Arc::clone(&self.ssts),
+            data: Arc::clone(&self.data),
+        }
+    }
+
+    fn is_live(&self, name: &SstName) -> bool {
+        self.ssts
+            .iter()
+            .chain(self.data.iter())
+            .any(|live| live.sst.name == *name)
+    }
+
+    /// Whether an object is live, or was until not long ago.
+    fn is_known(&self, name: &SstName) -> bool {
+        self.is_live(name) || self.retired.iter().any(|(_, retired)| retired == name)
+    }
+
+    /// The object `named` by the transaction `version` of the record at `key`, when there are these
+    /// `tables`. Passing over one that breaks the rules, as over a change, would lose the transaction.
+    fn data_of(&self, key: &str, named: Data, version: Version, tables: &Tables) -> Result<Live> {
+        let Some(live) = Live::of_txn(named, version) else {
+            fail!(Corrupt, "{key} names an object that can't have rows");
+        };
+        check!(
+            Corrupt,
+            !self.is_known(&live.sst.name),
+            "{key} has a transaction whose rows are those of another one"
+        );
+        check!(
+            Corrupt,
+            live.ranges().iter().all(|((table, _), _)| tables.has(*table)),
+            "{key} writes to a table that doesn't exist"
+        );
+        Ok(live)
+    }
+
+    /// The objects of the transactions of the records after `from` up to `to`.
+    fn data_between(&self, from: u64, to: u64) -> impl Iterator<Item = &Arc<Live>> {
+        self.data
+            .iter()
+            .filter(move |live| (from + 1..=to).contains(&live.sst.newest.0))
+    }
+
+    /// As [`Rows::would_lose`], of the rows that large transactions have in objects of their own.
+    /// Without reading them only the first and the last one of each table are known to be there.
+    fn would_lose_data(&self, from: u64, to: u64, add: &[Sst]) -> bool {
+        self.data_between(from, to).any(|live| {
+            let version = live.newest();
+            let ends = live.ranges().iter().flat_map(|(min, max)| [at(min), at(max)]);
+            let mut lost = ends.filter(|end| !add.iter().any(|sst| sst.may_have(*end, version)));
+            lost.any(|end| {
+                let held = self.rows.find(end, from, u64::MAX);
+                !held.is_some_and(|last| last.version > version) && !replaces(&self.data, end, version)
+            })
+        })
+    }
+
+    fn apply(&mut self, key: &str, mut record: Record, digest: Digest) -> Result<()> {
         let lsn = record.lsn;
         check!(
             Corrupt,
@@ -429,20 +511,23 @@ impl State {
                     holds
                 }
                 Edit::Tables { from, to, remove, add } => {
-                    let is_live = |name: &SstName| ssts.iter().any(|live| live.sst.name == *name);
+                    let is_sst = |name: &SstName| ssts.iter().any(|live| live.sst.name == *name);
                     let was_retired = |name: &SstName| {
                         let mut all = self.retired.iter().map(|(_, name)| name).chain(&retired);
                         all.any(|retired| retired == name)
                     };
-                    let is_new = |sst: &Sst| !is_live(&sst.name) && !was_retired(&sst.name);
+                    let is_new = |sst: &Sst| !is_sst(&sst.name) && !self.is_live(&sst.name) && !was_retired(&sst.name);
                     let holds = from == flushed
                         && (from..lsn).contains(&to)
-                        && remove.iter().all(is_live)
+                        && remove.iter().all(is_sst)
                         && add.iter().all(is_new);
                     if holds {
                         check!(
                             Corrupt,
-                            !self.rows.would_lose(from, to, &add),
+                            !self
+                                .rows
+                                .would_lose(from, to, &add, |row, version| replaces(&self.data, row, version))
+                                && !self.would_lose_data(from, to, &add),
                             "{key} moves rows out of the log, and names no SST that has them"
                         );
                         flushed = to;
@@ -451,6 +536,7 @@ impl State {
                         ssts.extend(add.into_iter().map(|sst| Arc::new(Live::new(sst))));
                         ssts.sort_by_key(|live| std::cmp::Reverse(live.sst.newest));
                         retired.extend(remove);
+                        retired.extend(self.data_between(from, to).map(|live| live.sst.name.clone()));
                     }
                     holds
                 }
@@ -461,17 +547,24 @@ impl State {
         }
 
         let mut used = HashSet::new();
-        for txn in &record.txns {
+        let mut data: Vec<Arc<Live>> = Vec::new();
+        for (index, txn) in (0..).zip(&mut record.txns) {
             check!(
                 Corrupt,
                 txn.writes.iter().all(|write| tables.has(write.table)),
                 "{key} writes to a table that doesn't exist"
             );
-            check!(
-                Config,
-                txn.data.is_none(),
-                "{key} has a transaction with its rows in another object: use a newer version of s3db"
-            );
+            if let Some(named) = txn.data.take() {
+                let live = self.data_of(key, named, Version { lsn, index }, &tables)?;
+                let name = &live.sst.name;
+                // Nor one that this same record names or retires.
+                check!(
+                    Corrupt,
+                    !ssts.iter().chain(&data).any(|known| known.sst.name == *name) && !retired.contains(name),
+                    "{key} has a transaction whose rows are those of another one"
+                );
+                data.push(Arc::new(live));
+            }
             if let Some(name) = txn.key.as_ref().map(IdempotencyKey::name) {
                 check!(
                     Corrupt,
@@ -499,6 +592,14 @@ impl State {
         self.key_window = key_window;
         self.retention = retention;
         self.ssts = ssts;
+        if flushed > self.rows.flushed() {
+            Arc::make_mut(&mut self.data).retain(|live| live.sst.newest.0 > flushed);
+        }
+        if !data.is_empty() {
+            Arc::make_mut(&mut self.data).extend(data);
+        }
+        // In the order that a checkpoint has them in.
+        retired.sort_unstable();
         self.retired.extend(retired.into_iter().map(|name| (lsn, name)));
         while self
             .retired

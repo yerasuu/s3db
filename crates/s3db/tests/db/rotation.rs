@@ -2,7 +2,7 @@
 
 use crate::store::{Fault, Op, Store, objects, put, redb};
 use s3db::compat::{ApplyOptions, CheckOptions, Issue, Severity, Step, StepOutcome, apply, check};
-use s3db::db::{Database, NewDatabase, Options};
+use s3db::db::{Batch, Database, NewDatabase, Options};
 use s3db::key_rotation::{KeyRing, forget_key, get_or_create_keyring, reencrypt, rotate};
 use s3db::{Backend, Cas, Cipher, Collection, CompressionStrategy, ErrorKind};
 use std::collections::HashMap;
@@ -218,6 +218,35 @@ async fn a_key_that_a_database_needs_is_not_forgotten() {
         delete_under(db, record).await;
         forget_key(db, &bucket.ring, &bucket.first_key).await.unwrap();
     }
+}
+
+/// The object of a large transaction is made of parts, and any of them may need the key.
+#[tokio::test]
+async fn nor_is_one_that_only_a_large_transaction_needs() {
+    let timeout = std::time::Duration::from_secs(60);
+    let mut bucket = Bucket::new().await;
+    bucket.create_database("app/main").await;
+    let cipher = Arc::new(bucket.cipher());
+    let opened = Database::open(Arc::clone(&bucket.db), cipher, "app/main", Options::default()).await;
+    let database = opened.unwrap();
+    database.create_table("t", timeout).await.unwrap();
+    let mut batch = Batch::new();
+    for key in ["a", "b", "c"] {
+        batch.put("t", key, vec![7; 64 * 1024]);
+    }
+    database.commit(batch, timeout).await.unwrap();
+    bucket.assert_left_alone("app/main").await;
+
+    let db = bucket.db.as_ref();
+    for prefix in ["a-notes/", "app/main/FORMAT", "app/main/log/"] {
+        delete_under(db, prefix).await;
+    }
+    assert_eq!(db.list_prefix("app/").await.unwrap().len(), 1);
+    let error = forget_key(db, &bucket.ring, &bucket.first_key).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Conflict, "{error:#}");
+    assert!(format!("{error:#}").contains("\"app/main\""), "{error:#}");
+    delete_under(db, "app/main/sst/").await;
+    forget_key(db, &bucket.ring, &bucket.first_key).await.unwrap();
 }
 
 /// Each counts once, however many objects it has.

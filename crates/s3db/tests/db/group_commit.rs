@@ -73,8 +73,9 @@ async fn what_does_not_fit_in_a_record_goes_in_the_next_one_in_order() {
     let options = Options::default().with_batch_wait(minute);
     let database = open_with(Arc::clone(&backend), options).await.unwrap();
     let start = Instant::now();
-    // The third would fit in the first record, but it doesn't overtake the second.
-    let lens = [600 * 1024, 600 * 1024, 10, MIB, 10];
+    // The last one would fit in the first record, but it doesn't overtake the one before.
+    // Of 17, and none of them is large enough to go in an object of its own.
+    let lens: Vec<usize> = [60 * 1024; 18].into_iter().chain([10]).collect();
     let commits = lens.iter().enumerate().map(|(number, len)| {
         let mut batch = Batch::new();
         batch.put("t", number.to_string(), vec![0; *len]);
@@ -83,14 +84,15 @@ async fn what_does_not_fit_in_a_record_goes_in_the_next_one_in_order() {
     });
     let ended = join_all(commits).await;
     let places: Vec<_> = ended.iter().map(|(version, _)| place(*version)).collect();
-    assert_eq!(places, [(2, 0), (3, 0), (3, 1), (4, 0), (5, 0)]);
+    let expected: Vec<_> = (0..17).map(|index| (2, index)).chain([(3, 0), (3, 1)]).collect();
+    assert_eq!(places, expected);
     // One that is full doesn't wait for more.
-    assert!(ended[3].1 < minute && ended[4].1 >= minute, "{ended:?}");
+    assert!(ended[16].1 < minute && ended[17].1 >= minute, "{ended:?}");
 
     let start = Instant::now();
     let commits = (0..1001).map(|_| database.commit(one("t", "k", "v"), WAIT));
     let places: Vec<_> = join_all(commits).await.into_iter().map(Result::unwrap).collect();
-    assert_eq!((place(places[999]), place(places[1000])), ((6, 999), (7, 0)));
+    assert_eq!((place(places[999]), place(places[1000])), ((4, 999), (5, 0)));
     assert!(start.elapsed() >= minute);
 }
 

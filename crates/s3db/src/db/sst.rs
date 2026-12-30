@@ -3,23 +3,28 @@
 //!
 //! The record that names one has the digest of its footer, and the footer those of the blocks. So
 //! whatever was done to the object shows, also without encryption.
+//!
+//! The rows of a large transaction are stored in the same format, as [`Data`].
 
 use super::Version;
 use super::bin::{Bin, Digest, Id};
 use super::format::decode;
 use super::log::Log;
-use super::record::{At, Place, Sst, SstName, at};
+use super::record::{At, Data, Place, Sst, SstName, at};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::error::{ErrorKind, check, fail};
 use crate::lsm::bloom::Bloom;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
+use std::ops::Range;
 use tokio::sync::OnceCell;
 
 const VERSION: u32 = 1;
+/// The version of every row of a [`Data`].
+pub(super) const NO_VERSION: Version = Version { lsn: 0, index: 0 };
 /// A block is closed before it goes over this, unless it has a single row.
-const MAX_BLOCK_BYTES: usize = 64 * 1024;
+pub(super) const MAX_BLOCK_BYTES: usize = 64 * 1024;
 const COMPRESSION: CompressionStrategy = CompressionStrategy::auto(4096);
 /// What a row takes up besides its key and its value, at most. Without it, many small rows would
 /// make a block, a footer or a whole object far larger than the limits say.
@@ -191,9 +196,29 @@ pub(super) fn build(rows: &[Row], name: SstName, key: &str, database: Id, cipher
     Ok((object, sst))
 }
 
-/// An SST that has rows of the state. Its footer is read once and stays in memory.
+/// How a record names the object with `rows` that [`build`] made.
+pub(super) fn as_data(sst: Sst, rows: &[Row]) -> Data {
+    let tables = rows.chunk_by(|a, b| a.table == b.table).filter_map(|rows| {
+        let (first, last) = (rows.first()?, rows.last()?);
+        Some((first.table, first.key.clone(), last.key.clone(), rows.len() as u64))
+    });
+    Data {
+        name: sst.name,
+        bytes: sst.bytes,
+        footer: sst.footer,
+        digest: sst.digest,
+        tables: tables.collect(),
+    }
+}
+
+/// An SST, or a [`Data`], that has rows of the state. Its footer is read once and stays in memory.
 pub(super) struct Live {
     pub(super) sst: Sst,
+    /// The lowest and the highest key that it has: one pair for an SST, and one for each table of a
+    /// [`Data`], in order.
+    ranges: Vec<(Place, Place)>,
+    /// Of all the rows of a [`Data`], which don't say it.
+    written: Option<Version>,
     footer: OnceCell<Footer>,
 }
 
@@ -202,13 +227,13 @@ pub(super) struct Footer {
     blocks: Vec<Block>,
 }
 
-/// An SST that isn't in the store. What it means depends on the end of the log.
+/// An SST or a [`Data`] that isn't in the store. What it means depends on the end of the log.
 #[derive(Debug)]
 pub(super) struct Missing(pub(super) SstName);
 
 impl fmt::Display for Missing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the SST {} is missing", self.0.as_str())
+        write!(f, "the object {} is missing", self.0.as_str())
     }
 }
 
@@ -218,14 +243,73 @@ impl Sst {
     pub(super) fn covers(&self, row: At<'_>) -> bool {
         (at(&self.min)..=at(&self.max)).contains(&row)
     }
+
+    /// Whether it may have this version of `row`.
+    pub(super) fn may_have(&self, row: At<'_>, version: Version) -> bool {
+        self.covers(row) && (self.oldest..=self.newest).contains(&(version.lsn, version.index))
+    }
 }
 
 impl Live {
     pub(super) fn new(sst: Sst) -> Self {
         Live {
+            ranges: vec![(sst.min.clone(), sst.max.clone())],
             sst,
+            written: None,
             footer: OnceCell::new(),
         }
+    }
+
+    /// The rows of the transaction `written`. `None` if `data` says that it has none.
+    pub(super) fn of_txn(data: Data, written: Version) -> Option<Self> {
+        let Data {
+            name,
+            bytes,
+            footer,
+            digest,
+            tables,
+        } = data;
+        let rows = tables
+            .iter()
+            .try_fold(0_u64, |sum, (.., rows)| sum.checked_add(*rows))?;
+        let ranges = tables
+            .into_iter()
+            .map(|(table, min, max, _)| ((table, min), (table, max)));
+        let ranges: Vec<_> = ranges.collect();
+        let version = (written.lsn, written.index);
+        let sst = Sst {
+            name,
+            level: 0,
+            bytes,
+            footer,
+            digest,
+            rows,
+            min: ranges.first()?.0.clone(),
+            max: ranges.last()?.1.clone(),
+            oldest: version,
+            newest: version,
+        };
+        Some(Live {
+            sst,
+            ranges,
+            written: Some(written),
+            footer: OnceCell::new(),
+        })
+    }
+
+    /// Every row that it has is as new as this at most.
+    pub(super) fn newest(&self) -> Version {
+        let (lsn, index) = self.sst.newest;
+        Version { lsn, index }
+    }
+
+    pub(super) fn ranges(&self) -> &[(Place, Place)] {
+        &self.ranges
+    }
+
+    pub(super) fn covers(&self, row: At<'_>) -> bool {
+        let place = self.ranges.partition_point(|(_, max)| at(max) < row);
+        self.ranges.get(place).is_some_and(|(min, _)| at(min) <= row)
     }
 
     /// Asks once: whoever needs it insists.
@@ -244,7 +328,8 @@ impl Live {
         let Some(blocks_end) = blocks_end else {
             fail!(Corrupt, "the log gives {key} a footer that it can't have");
         };
-        let sealed = self.read(log, &key, blocks_end, *footer, self.sst.digest).await?;
+        let sealed = self.read(log, &key, blocks_end, u64::from(*footer)).await?;
+        check_digest(&key, &sealed, self.sst.digest)?;
         let plain = open(log, &key, &footer_aad(&key), &sealed)?;
         let Some((bloom, index)) = plain.split_first_chunk::<4>().and_then(|(len, rest)| {
             let len = usize::try_from(u32::from_le_bytes(*len)).ok()?;
@@ -267,7 +352,7 @@ impl Live {
         check!(
             Corrupt,
             index.format == VERSION && index.database == log.database && self.is_index(&index, blocks_end),
-            "the footer of {key} isn't that of the SST that the log names"
+            "the footer of {key} isn't that of the object that the log names"
         );
         Ok(Footer {
             bloom,
@@ -291,51 +376,76 @@ impl Live {
             && *rows == self.sst.rows
             && blocks.first().is_some_and(|block| block.first == self.sst.min)
             && blocks.last().is_some_and(|block| block.last == self.sst.max)
-            // The versions of a row may go on in the next block.
-            && blocks.is_sorted_by(|a, b| a.last <= b.first)
+            // The versions of a row may go on in the next block, and a transaction has one of each.
+            && blocks.is_sorted_by(|a, b| a.last < b.first || (a.last == b.first && self.written.is_none()))
     }
 
-    /// The rows of the block number `number` of `footer`, which is that of this SST.
-    pub(super) async fn block(&self, log: &Log, footer: &Footer, number: usize) -> Result<Vec<Row>> {
+    /// The rows of the blocks with these `numbers` of `footer`, which is that of this SST. It takes
+    /// one request.
+    pub(super) async fn blocks(&self, log: &Log, footer: &Footer, numbers: Range<usize>) -> Result<Vec<Row>> {
         let key = log.root.sst(&self.sst.name);
-        let block = footer
-            .blocks
-            .get(number)
-            .filter(|block| block.len <= MAX_SEALED_BLOCK_BYTES);
-        let Some(block) = block else {
-            fail!(Corrupt, "{key} has a block that it can't have");
+        let blocks = footer.blocks.get(numbers.clone()).unwrap_or_default();
+        let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else {
+            anyhow::bail!("{key} has no blocks {numbers:?}");
         };
-        let sealed = self.read(log, &key, block.offset, block.len, block.digest).await?;
-        let rows: Vec<Row> = decode(&key, &open(log, &key, &block_aad(&key, number), &sealed)?)?;
-        let ends = (rows.first().map(Row::at), rows.last().map(Row::at));
         check!(
             Corrupt,
-            ends == (Some(at(&block.first)), Some(at(&block.last)))
-                && rows.is_sorted_by(|a, b| (a.at(), b.version) < (b.at(), a.version))
-                && rows
-                    .iter()
-                    .all(|row| (self.sst.oldest..=self.sst.newest).contains(&row.written())),
-            "a block of {key} doesn't have the rows that its footer says"
+            blocks.iter().all(|block| block.len <= MAX_SEALED_BLOCK_BYTES),
+            "{key} has a block that it can't have"
         );
-        Ok(rows)
+        // One goes right after another, which was checked with the footer.
+        let len = last.offset + u64::from(last.len) - first.offset;
+        let stored = self.read(log, &key, first.offset, len).await?;
+        let mut rest = stored.as_slice();
+        let mut found = Vec::new();
+        for (number, block) in numbers.zip(blocks) {
+            let sealed;
+            (sealed, rest) = rest.split_at_checked(block.len as usize).unwrap_or_default();
+            check_digest(&key, sealed, block.digest)?;
+            rest = rest.get(LENGTH_BYTES as usize..).unwrap_or_default();
+            let rows: Vec<Row> = decode(&key, &open(log, &key, &block_aad(&key, number), sealed)?)?;
+            let ends = (rows.first().map(Row::at), rows.last().map(Row::at));
+            check!(
+                Corrupt,
+                ends == (Some(at(&block.first)), Some(at(&block.last)))
+                    && rows.is_sorted_by(|a, b| (a.at(), b.version) < (b.at(), a.version))
+                    && rows.iter().all(|row| self.may_be_its_own(row)),
+                "a block of {key} doesn't have the rows that its footer says"
+            );
+            found.extend(rows.into_iter().map(|row| Row {
+                version: self.written.unwrap_or(row.version),
+                ..row
+            }));
+        }
+        Ok(found)
     }
 
-    /// `len` bytes from `offset` on, which have this `digest`.
-    async fn read(&self, log: &Log, key: &str, offset: u64, len: u32, digest: Digest) -> Result<Vec<u8>> {
-        let stored = log.backend.get_range(key, offset, len.into()).await;
-        let stored = stored.map_err(|error| match ErrorKind::of(&error) {
+    fn may_be_its_own(&self, row: &Row) -> bool {
+        match self.written {
+            Some(_) => row.version == NO_VERSION && self.covers(row.at()),
+            None => (self.sst.oldest..=self.sst.newest).contains(&row.written()),
+        }
+    }
+
+    /// `len` bytes from `offset` on.
+    async fn read(&self, log: &Log, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        let stored = log.backend.get_range(key, offset, len).await;
+        stored.map_err(|error| match ErrorKind::of(&error) {
             ErrorKind::NotFound => ErrorKind::NotFound.tag(anyhow::Error::new(Missing(self.sst.name.clone()))),
             // The range is right for the object that the log names, so this is a shorter one.
             ErrorKind::InvalidInput => ErrorKind::Corrupt.context(error, format!("{key} is cut short")),
             _ => error,
-        })?;
-        check!(
-            Corrupt,
-            Digest::of(&stored) == digest,
-            "{key} isn't what was stored there: it is damaged, or it was replaced"
-        );
-        Ok(stored)
+        })
     }
+}
+
+fn check_digest(key: &str, stored: &[u8], digest: Digest) -> Result<()> {
+    check!(
+        Corrupt,
+        Digest::of(stored) == digest,
+        "{key} isn't what was stored there: it is damaged, or it was replaced"
+    );
+    Ok(())
 }
 
 pub(super) fn open(log: &Log, key: &str, aad: &str, sealed: &[u8]) -> Result<Vec<u8>> {
@@ -346,6 +456,18 @@ pub(super) fn open(log: &Log, key: &str, aad: &str, sealed: &[u8]) -> Result<Vec
 }
 
 impl Footer {
+    /// The blocks from the number `first` on that are read at once: as many as `blocks`, while they
+    /// take `bytes` at most, but one at least. Empty behind the last one.
+    pub(super) fn run(&self, first: usize, blocks: usize, bytes: u64) -> Range<usize> {
+        let mut taken = 0_u64;
+        let rest = self.blocks.get(first..).unwrap_or_default();
+        let fit = rest.iter().take(blocks).take_while(|block| {
+            taken = taken.saturating_add(block.len.into());
+            taken <= bytes
+        });
+        first..first + fit.count().max(1).min(rest.len())
+    }
+
     /// The number of the block that has the last version of `row`, if any of them does.
     pub(super) fn block_of(&self, row: At<'_>) -> Option<usize> {
         if !self.bloom.contains(&filtered(row)) {

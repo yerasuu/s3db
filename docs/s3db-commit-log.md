@@ -207,15 +207,21 @@ Con `data`, los datos se suben antes que el registro, con respuesta `Ok`, y el r
 claves menor y mayor existe porque los demás escritores necesitan saber qué tocó la transacción para validar las suyas:
 si el rango no se cruza con lo que leyeron, siguen; si se cruza, leen el objeto o dan `Conflict`.
 
+Tras aplicar el registro, sus filas no están en memoria: el estado guarda lo que el registro dice del objeto, y quien
+las necesita lo lee, como una SST más (sección 7.3).
+
+**Un objeto es de una sola transacción.** Si el nombre ya está vivo, en `retired` o en otra transacción del mismo
+registro, el registro es `Corrupt`: no se puede pasar por alto como un cambio, porque sería perder la transacción.
+
 **El SHA-256 es el del pie, no el del objeto.** Una lectura por rangos no puede comprobar un resumen del objeto entero.
 El pie lleva el de cada bloque (sección 4.7), así que el registro responde de todo sin descargarlo.
 
-**Cuánto cabe.** Una transacción cuyos `writes` codificados pasan de 64 KiB va en `data`. Un registro se cierra al
-llegar a 1 MiB o a 1 000 transacciones: la que no cabe, y las que van detrás, esperan al siguiente, sin adelantarse. La
-primera entra siempre. Tampoco se mezclan con un cambio (sección 4.4), que también cierra el registro. El tamaño se
-cuenta por arriba: claves y valores, 16 bytes por escritura y 16 por transacción. El resumen de `data` cuenta para él.
-Son parámetros de quien escribe, no del formato: quien lee admite cualquiera. Un registro no está sujeto a
-`MAX_OBJECT_BYTES`.
+**Cuánto cabe.** Una transacción cuyos `writes` pasan de 64 KiB, contados como se dice abajo, va en `data`. Un registro
+se cierra al llegar a 1 MiB o a 1 000 transacciones: la que no cabe, y las que van detrás, esperan al siguiente, sin
+adelantarse. La primera entra siempre. Tampoco se mezclan con un cambio (sección 4.4), que también cierra el registro.
+El tamaño se cuenta por arriba: claves y valores, 16 bytes por escritura y 16 por transacción. De una con `data` cuenta
+el resumen: las dos claves de cada tabla y 32 bytes más, y 256 por el resto. Son parámetros de quien escribe, no del
+formato: quien lee admite cualquiera. Un registro no está sujeto a `MAX_OBJECT_BYTES`.
 
 Las escrituras de una tabla que no existe hacen el registro `Corrupt`: pasarlas por alto sería perderlas en silencio.
 También una clave de idempotencia que ya está en `keys`, o dos veces en el registro: quien valida (sección 6.3) nunca la
@@ -238,7 +244,7 @@ sustituye.
 
 | Cambio | Campos | Vale si | Efecto |
 |---|---|---|---|
-| `Tables` | `from`, `to`, `remove`, `add` | `from` es el `flushed` actual, `from ≤ to <` su propia posición, todo `remove` está vivo y ningún `add` está vivo ni en `retired` | Las SST `add` entran. Las `remove`, y los objetos `data` de los registros `from+1` a `to`, pasan a retirados en esta posición. `flushed = to`. Una compactación tiene `from = to` |
+| `Tables` | `from`, `to`, `remove`, `add` | `from` es el `flushed` actual, `from ≤ to <` su propia posición, todo `remove` es una SST viva y ningún `add` está vivo, tampoco como `data`, ni en `retired` | Las SST `add` entran. Las `remove`, y los objetos `data` de los registros `from+1` a `to`, pasan a retirados en esta posición. `flushed = to`. Una compactación tiene `from = to` |
 | `Candidates` | nombres | siempre | De cada nombre **que nada nombra en esta posición**, nadie lo podrá nombrar después |
 | `CreateTable` | `name` | el nombre está libre | La tabla recibe el identificador `next_table`, que sube en uno |
 | `Options` | `key_window`, `retention` | los dos son 1 o más | Los valores nuevos rigen desde esta posición |
@@ -263,7 +269,13 @@ aplica uno así lo pasa por alto, igual en todos los procesos, y avisa en el log
 es de un registro entre `from+1` y `to`, y ninguna SST de `add` la abarca con su rango de claves y su rango de versiones.
 Aplicarlo la sacaría de la memoria sin que nada más la nombre. Solo se mira la última versión que hay antes de esa
 posición: una sustituida la conservan unos procesos y otros no, y todos tienen que decidir lo mismo. Una fila borrada no
-cuenta, porque puede no quedar nada que tapar.
+cuenta, porque puede no quedar nada que tapar. Tampoco una que un `data` posterior abarca: pudo escribirla otra vez, y
+entonces el vaciado solo tiene la nueva.
+
+**De un `data` se miran los dos extremos de cada tabla**, que son las únicas filas suyas que se conocen sin leerlo. Si
+un registro entre `from+1` y `to` lo nombra, cada extremo tiene que estar abarcado, con su versión, por alguna SST de
+`add`, salvo que haya una versión posterior en memoria o que otro `data` posterior lo abarque. Sin leerlo no se sabe si
+el extremo es un borrado, así que un vaciado tiene que copiar también los borrados.
 
 ### 4.5 Estado y punto de control
 
@@ -322,6 +334,8 @@ exacta. Un campo opcional ausente se omite. `[a, b]` es una lista de longitud fi
   guardarlo: con él se recortan los registros de los que salió.
 - **La última posición que existe es 2⁶⁴ − 2**: siempre hay que poder pedir la siguiente. Un registro o un punto de control
   más allá es `Corrupt`. Solo se llega con uno falsificado.
+- **Lo que se dice de un `data`** cumple que hay alguna tabla, que todas existen, y en cada una `filas ≥ 1` y
+  `menor ≤ mayor`; la suma de filas cabe en un u64. Si no, `Corrupt`, por lo mismo.
 - **«El mismo contenido»** de dos puntos de control (sección 8.2) es que lo que hay dentro del sello, una vez abierto,
   sea igual byte a byte. Por eso importan el orden y que los enteros vayan en su forma más corta, como los escribe
   `rmp-serde`.
@@ -369,12 +383,18 @@ final      longitud del pie sellado (u64, little endian), 8 bytes
     principio hasta el pie, y en orden. Un `format` mayor es `Config`, y se mira antes de descodificar el resto.
   - En el bloque: el orden, que empiece y acabe donde dice el índice, y versiones entre `oldest` y `newest`.
   - Un rango que se sale del objeto (`InvalidInput` de `get_range`) también es `Corrupt`: el objeto está cortado.
-- **Qué SST se miran**: las que abarcan la clave, de mayor a menor `newest`. Se para al encontrar una versión que no sea
-  menor que el `newest` de la siguiente. No importa el nivel.
+- **Qué objetos se miran**: los `data` de los registros sin vaciar y las SST que abarcan la clave, de mayor a menor
+  `newest`, que en un `data` es la versión de su transacción. Si la fila está también en memoria, solo los más nuevos.
+  Se para al encontrar una versión que no sea menor que el `newest` de la siguiente. No importa el nivel.
 - Los ocho bytes del final no los usa nadie que lea a partir de un registro, y no se comprueban.
 - **Objetos `data`**: el objeto se sube antes de saber su posición, así que LSN e índice van a 0 en todas sus filas, y
   valen los de la transacción que lo nombra. Una SST con un LSN 0 es `Corrupt`, y un `data` con otro que 0, también. No
-  entra entero en memoria: se lee como una SST más, y el vaciado copia sus filas ya con su versión.
+  entra entero en memoria: se lee como una SST más, y el vaciado copia sus filas ya con su versión. Se comprueba lo mismo
+  que en una SST, con estas diferencias:
+  - `rows`, `min` y `max` son la suma de filas, la menor de la primera tabla y la mayor de la última.
+  - Ninguna clave se repite, tampoco de un bloque al siguiente, y todas están en el rango de su tabla.
+  - El vaciado cuenta las filas que lee. Si no son las que dice el registro, `Corrupt`: las que faltan se perderían al
+    retirar el objeto.
 - **Niveles**: un vaciado añade en el 0, donde los rangos se pueden solapar. Los demás son de F4.
 
 ### 4.8 Límites
@@ -431,6 +451,11 @@ con las transacciones de la cola, hasta llenar un lote o agotar la espera (5 ms,
 - **El `id` de R con otros bytes no es un `Ok`.** Alguien cambió lo guardado, y el valor puede no ser el que se pidió;
   sin cifrado, nada más lo delata. La posición queda resuelta y el siguiente encadena con los bytes guardados. No se
   mira si dice lo mismo. `settle` solo conoce el `id`, así que contesta `true`.
+- **Las filas de un `data` se suben entre el paso 1 y el 2.** La primera transacción que aún no las tiene subidas detiene
+  el lote, como la que espera una lectura: las que van delante se envían antes, y las de detrás esperan con ella. Las
+  subidas de las que esperan van a la vez, hasta 16, y siguen mientras se envían otros registros. Si una falla, solo falla
+  su transacción. Quien se va cancela la suya. Al perder una posición no se repite: vale mientras no salga en un
+  `Candidates` (sección 9), y se comprueba antes de cada intento.
 - **El lote se valida contra sí mismo.** Dos transacciones del mismo registro que leyeron la misma fila y la
   escriben chocan igual que si fueran de procesos distintos.
 - **A la que choca solo con otra del lote no se le contesta hasta que R está escrito.** La otra puede acabar rechazada, o
@@ -573,7 +598,9 @@ que leerlo de las SST, y la lectura puede tardar y fallar.
 - Se hace antes de construir `R`, nunca con `R` en vuelo. La cola es estricta, así que las de detrás esperan.
 - Lo leído vale para `n`; al aplicar cada registro posterior se corrige con sus escrituras. Revalidar no lee otra vez,
   **salvo si `flushed` ha cambiado**: las filas de los registros que se vaciaron entre medias ya no están en memoria, y
-  lo leído antes no las tenía. Darlo por bueno pasaría por alto un commit confirmado. Una compactación no obliga a leer.
+  lo leído antes no las tenía. Darlo por bueno pasaría por alto un commit confirmado. **También si desde entonces se ha
+  aplicado un `data` que abarca la clave**: puede haberla escrito, y sus filas no están en memoria. Una compactación no
+  obliga a leer.
 - Las que van delante de la primera que tiene que leer se envían antes, como en la sección 6.1. Se lee para todas las
   que esperan en el lote de una vez, y cada bloque una sola vez. Si algo falla, solo se insiste con lo que necesita la
   primera: el error de otra le llegará cuando sea su turno.
@@ -728,6 +755,7 @@ Cómo se valida el texto del cliente y se reduce a 16 bytes se fija en F3.
    puede ser el único que cubra lo recortado.
 4. Leer los registros `flushed+1` a `C`, en paralelo. Un resto entre ellos dice que hay otro punto de control más nuevo:
    volver a 2. Un hueco: `Corrupt`. Comprobar la cadena `previous` hasta `digest`. Hasta 16 lecturas a la vez.
+   Los `data` que nombran entran en el estado sin leerlos, con las mismas comprobaciones que al aplicar (sección 4.2).
 5. Desde `C+1`, leer y aplicar hasta la primera posición que no está. Un resto: volver a 2.
 6. Listar una clave de `log/` detrás de esa posición. Si hay alguna y la posición sigue vacía, falta un registro:
    `Corrupt`.
@@ -766,8 +794,9 @@ con el mantenimiento o al aclarar un `Unknown`. Un seguimiento continuo llegará
   petición. Contiene todo commit confirmado antes de empezar. Si otros escriben más deprisa de lo que se lee, no acaba, y
   tampoco abrir (sección 7.1): propuesta en la [sección 15](#15-preguntas-para-el-dueño).
 
-Una instantánea es una copia del estado: nombra sus SST y tiene en memoria las filas de los registros `flushed+1` a
-`n`. Se lee mezclando las dos cosas, y de cada clave vale la versión mayor.
+Una instantánea es una copia del estado: nombra sus SST y los `data` de los registros `flushed+1` a `n`, y tiene en
+memoria las demás filas de esos registros. Se lee mezclándolo todo, y de cada clave vale la versión mayor: una fila en
+memoria no basta si un `data` posterior la abarca.
 
 **Un objeto que falta es un error**, nunca una SST vacía. Para saber cuál, se sigue la cola **después** de ver que
 falta, y se mira el estado nuevo:
@@ -794,6 +823,10 @@ el objeto subido es candidato (sección 9), se abandona.
 Se sube fuera del confirmador, que solo recibe el cambio ya preparado y comprueba si vale antes de cada intento. Sin
 filas que vaciar no escribe, aunque haya registros de otra clase: `flushed` no pasa de ellos hasta el siguiente vaciado
 con filas. De cada fila sube la última versión hasta `to`, borrados incluidos: pueden tapar una fila de otra SST.
+
+Las filas en memoria y las de los `data` se recorren a la vez, en orden, y de cada clave vale la versión mayor. De cada
+`data` se tiene en memoria un bloque como poco, y más mientras entre todos no pasen de 64 MiB. Si falta uno que el estado
+al día ya no nombra, otro proceso lo vació hace mucho: se abandona, como cuando `flushed` cambió.
 
 El nombre se apunta **antes** de enviar la subida, para no perderse un `Candidates` que se aplique mientras tanto. El
 plazo de quien llama cubre las dos cosas, subir y confirmar. Mientras nadie vacíe, las filas de los registros se acumulan en memoria y abrir los lee
@@ -929,12 +962,13 @@ base. Vuelven a mirar cada página antes de borrarla, porque al borrar un objeto
 | Operación | Peticiones |
 |---|---|
 | Commit sin disputa | 1 `PUT` |
+| Commit de más de 64 KiB | 1 `PUT` más, antes, que no se repite al perder |
 | Commit que pierde `k` veces | `k+1` `PUT` y `k` `GET` |
 | Commit con una condición rota | 1 `GET` que contesta «no está», salvo que choque con otra de su registro |
 | Lectura al día | 1 `GET` que contesta «no está» |
-| Leer una fila vaciada | 1 `GET` del bloque por cada SST cuyo filtro no la descarta, hasta dar con la última versión. La primera vez, además, 1 `GET` del pie de cada SST que abarca la clave |
+| Leer una fila vaciada, o de un commit de más de 64 KiB | 1 `GET` del bloque por cada objeto cuyo filtro no la descarta, hasta dar con la última versión. La primera vez, además, 1 `GET` del pie de cada uno que abarca la clave |
 | Commit con condiciones sobre filas vaciadas | Lo mismo que leerlas, y cada bloque una vez para todo el lote |
-| Vaciar | 1 `GET` que contesta «no está», 1 `PUT` por SST y 1 `PUT` |
+| Vaciar | 1 `GET` que contesta «no está», 1 `PUT` por SST y 1 `PUT`. Por cada `data`, además, 1 `GET` del pie y los de sus bloques, varios por petición |
 | Punto de control | 1 `GET` que contesta «no está» y 1 `PUT`; si ya estaba, 1 `GET` más |
 | Abrir | 3 `GET`, 2 listados y un `GET` por registro desde `flushed` |
 | Recorte | 1 `GET` y 1 `PUT` por registro, en segundo plano |

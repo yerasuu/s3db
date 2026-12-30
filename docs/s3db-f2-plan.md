@@ -22,7 +22,7 @@ S0 → S1 → S2 → S3 → S4 → S5 → S6 → S7 ┐
 | S5 ✅ | Vaciar a SST y leer mezclando | G | S4 |
 | S6 ✅ | Puntos de control | M | S5 |
 | S7 | Recorte y el escritor que se queda atrás | M | S6 |
-| S8 | Transacciones grandes en un objeto aparte | M | S5 |
+| S8 ✅ | Transacciones grandes en un objeto aparte | M | S5 |
 | G ✅ | `reencrypt` se niega ante el motor nuevo | P | S1 |
 | S9 | Batería de aceptación | M | S7 y S8 |
 
@@ -199,8 +199,8 @@ Hecho: secciones 4.6 a 4.8, 5.6 y 5.7 nuevas, y precisiones en las demás. D10, 
   más nuevo, los registros desde `flushed` y la cola; ante un resto, volver a un punto de control mayor, y nunca atrás.
   Salta quien abre, quien lee al día y quien sigue la cola antes de enviar. **Un commit ya enviado a una posición con un
   resto sigue en `Unknown` hasta S7**, y la siguiente lectura al día pone al manejador en marcha otra vez.
-- **Para S8**: `State::restore_rows` aplica las filas de los registros entre `flushed` y el punto de control. Da `Config`
-  si una transacción lleva `data`: el segundo en integrarse tiene que añadirlo ahí, y a `retired` los objetos.
+- **Con S8**: `State::restore_rows` aplica las filas de los registros entre `flushed` y el punto de control, y pone en
+  el estado los `data` que nombran, sin leerlos y con las mismas comprobaciones que al aplicar.
 - **Pruebas**: abrir desde un punto de control da lo mismo que leer todo; un listado que esconde el más nuevo da error o
   una lectura más larga, nunca una base vacía; un resto que nada cubre: `Corrupt` tras 8 vueltas; dos procesos guardan
   el mismo `n`; contenido distinto en el mismo `n`: `Corrupt`; `requires` mayor: `Config`; muerte en cada paso. Los
@@ -220,12 +220,19 @@ Hecho: secciones 4.6 a 4.8, 5.6 y 5.7 nuevas, y precisiones en las demás. D10, 
   una petición de recorte que llega tarde; muerte entre dos peticiones; lector atrasado que se recupera; `settle` sobre
   un resto.
 
-### S8. Transacciones grandes en un objeto aparte
+### S8. Transacciones grandes en un objeto aparte ✅
 
 - **Qué**: por encima de 64 KiB, las filas se suben antes y el registro nombra el objeto. Secciones 4.2, 4.7 y 9 (regla
   N).
-- **Ficheros**: `src/db/{committer,sst,state,flush}.rs`, `tests/db/large.rs`.
-- **Público**: nada.
+- **Ficheros**: `src/db/{committer,batch,sst,state,flush,lookup,rows,snapshot,record}.rs`, `src/db/upload.rs` (subir antes
+  de nombrar), `src/db/merge.rs` (memoria y `data` en orden, para vaciar), `tests/db/{large,rotation}.rs`.
+- **Público**: nada. Cambia que `Snapshot::get` puede pedir al almacén una fila sin vaciar.
+- **Reglas**:
+  - Una fila en memoria no es la última si un `data` posterior la abarca: vale al leer, al validar, al vaciar y al
+    comprobar que un `Tables` no pierde nada.
+  - Los objetos `data` van en `sst/`. `blob/` sigue reservado para las partes de un valor grande, que F2 no escribe.
+- **Falta con S7**: olvidar lo subido al quedarse atrás cuando el commit ya se envió a una posición recortada. Saltar a
+  un punto de control ya olvida todo lo subido, y se sube otra vez con otro nombre.
 - **Pruebas**: justo por debajo y por encima del umbral, leer antes y después de vaciar; perder la posición no vuelve a
   subir; respuesta perdida en la subida: ese nombre no aparece nunca en un registro; un nombre que sale en un
   `Candidates` fabricado se sube con otro; pie que no cuadra con `digest`, y LSN distinto de 0 dentro: `Corrupt`; otra

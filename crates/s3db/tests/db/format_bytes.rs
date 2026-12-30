@@ -190,20 +190,6 @@ async fn a_record_of_another_writer_is_applied_whole() {
 }
 
 #[tokio::test]
-async fn what_this_version_cannot_apply_is_an_error() {
-    let with_data = Txn {
-        data: Some(data()),
-        ..Txn::default()
-    };
-    let (_dir, backend, database) = with_table().await;
-    append(backend.as_ref(), vec![with_data], Vec::new()).await;
-    let error = database.latest().await.unwrap_err();
-    assert_eq!(ErrorKind::of(&error), ErrorKind::Config, "{error:#}");
-    assert_eq!(ErrorKind::of(&open(backend).await.unwrap_err()), ErrorKind::Config);
-    assert_eq!(database.snapshot().lsn(), 1);
-}
-
-#[tokio::test]
 async fn a_record_that_breaks_the_rules_is_damage() {
     type Forge = fn(&mut Record);
     type Alter = fn(&mut Sst);
@@ -327,6 +313,33 @@ async fn a_record_that_breaks_the_rules_is_damage() {
     for (what, alter) in descriptions {
         let mut record = sound.clone();
         adds(alter)(&mut record);
+        refused(&backend, &database, what, sealed(&key(2), &record), ErrorKind::Corrupt).await;
+    }
+    // The same for the object of a transaction.
+    type AlterData = fn(&mut Data);
+    let descriptions: [(&str, AlterData); 7] = [
+        ("rows of no table", |data| data.tables.clear()),
+        ("a table without rows", |data| data.tables[0].3 = 0),
+        ("a table with its keys the other way round", |data| {
+            let (_, min, max, _) = &mut data.tables[0];
+            std::mem::swap(min, max);
+        }),
+        ("more rows than can be counted", |data| {
+            data.tables[0].3 = u64::MAX;
+            data.tables.push((2, ByteBuf::from("a"), ByteBuf::from("a"), 1));
+        }),
+        ("rows of a table that doesn't exist", |data| data.tables[0].0 = 2),
+        ("a part for the rows", |data| data.name = PART.to_string()),
+        ("a path for the rows", |data| data.name = format!("../{SST}")),
+    ];
+    for (what, alter) in descriptions {
+        let mut data = data();
+        alter(&mut data);
+        let mut record = sound.clone();
+        record.txns = vec![Txn {
+            data: Some(data),
+            ..Txn::default()
+        }];
         refused(&backend, &database, what, sealed(&key(2), &record), ErrorKind::Corrupt).await;
     }
     refused(&backend, &database, "unknown field", extended(1), ErrorKind::Corrupt).await;

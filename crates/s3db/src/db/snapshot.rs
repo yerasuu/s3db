@@ -1,7 +1,7 @@
 //! Reads as of one position of the log, section 7.3 of `docs/s3db-commit-log.md`.
 
 use super::log::Log;
-use super::lookup::Failure;
+use super::lookup::{Failure, Wanted};
 use super::state::{View, no_table};
 use crate::error::ErrorKind;
 use anyhow::Result;
@@ -82,7 +82,8 @@ impl Snapshot {
     /// The row of `key`, or `None` if there is none.
     ///
     /// A row that [`Database::flush`](super::Database::flush) moved out of the log is read from the
-    /// store, and any other from memory. If the store fails, it goes on trying for some seconds.
+    /// store, and so is one of a [`Batch`](super::Batch) over 64 KiB. Any other is in memory. If the
+    /// store fails, it goes on trying for some seconds.
     ///
     /// # Errors
     ///
@@ -99,22 +100,25 @@ impl Snapshot {
         let Some(id) = self.view.tables.id(table) else {
             return Err(no_table(table));
         };
-        let rows = [(id, key.as_ref())];
-        let row = match self.log.state.row(&self.view, rows[0]) {
-            Some(row) => Some(row),
-            None => {
-                let found = self.log.look_up(&self.view.ssts, &rows, |row| row.value.take());
-                let found = found.await.map_err(|failure| match failure {
-                    Failure::Other(error) => error,
-                    Failure::TooOld => ErrorKind::Conflict.tag(anyhow::anyhow!(
-                        "the snapshot of position {} is too old: an object that it needs was deleted",
-                        self.view.lsn
-                    )),
-                })?;
-                let row = found.into_iter().next().flatten();
-                row.map(|(version, value)| (version, value.map(|value| value.0)))
-            }
-        };
+        let at = (id, key.as_ref());
+        let held = self.log.state.row(&self.view, at);
+        // A large transaction may have written it since. Without one this asks for nothing.
+        let rows = [Wanted {
+            at,
+            after: held.as_ref().map(|(version, _)| *version),
+        }];
+        let found = self.log.look_up(&self.view.objects, &rows, |row| row.value.take());
+        let found = found.await.map_err(|failure| match failure {
+            Failure::Other(error) => error,
+            Failure::TooOld => ErrorKind::Conflict.tag(anyhow::anyhow!(
+                "the snapshot of position {} is too old: an object that it needs was deleted",
+                self.view.lsn
+            )),
+        })?;
+        let found = found.into_iter().next().flatten();
+        let row = found
+            .map(|(version, value)| (version, value.map(|value| value.0)))
+            .or(held);
         Ok(row.and_then(|(version, value)| value.map(|value| Row { value, version })))
     }
 }

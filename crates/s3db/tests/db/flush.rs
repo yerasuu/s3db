@@ -36,7 +36,7 @@ fn delete(key: &str) -> Batch {
 }
 
 /// Reads `rows` with this handle and with a new one.
-async fn has(database: &Database, backend: &Arc<dyn Backend>, rows: &[(&str, Option<&str>)]) {
+pub async fn has(database: &Database, backend: &Arc<dyn Backend>, rows: &[(&str, Option<&str>)]) {
     let opened = open(Arc::clone(backend)).await.unwrap();
     for snapshot in [database.latest().await.unwrap(), opened.snapshot()] {
         for (key, value) in rows {
@@ -384,7 +384,8 @@ async fn what_does_not_fit_in_an_sst_goes_in_the_next_one() {
         database.commit(batch, WAIT).await.unwrap();
     }
     assert!(database.flush(WAIT).await.unwrap());
-    assert_eq!(backend.list_prefix("app/main/sst/").await.unwrap().len(), 2);
+    // Next to the object that each of the commits has.
+    assert_eq!(backend.list_prefix("app/main/sst/").await.unwrap().len(), 7 + 2);
     let database = Database::open(backend, cipher, "app/main", Options::default()).await;
     let snapshot = database.unwrap().snapshot();
     for number in [0, 62, 63, 64, 69] {
@@ -393,7 +394,7 @@ async fn what_does_not_fit_in_an_sst_goes_in_the_next_one() {
     assert_eq!(snapshot.get("t", [70]).await.unwrap(), None);
 }
 
-async fn overwrite(backend: &dyn Backend, key: &str, body: Vec<u8>) {
+pub async fn overwrite(backend: &dyn Backend, key: &str, body: Vec<u8>) {
     let (_, etag) = backend.get(key).await.unwrap();
     assert_eq!(backend.put_cas(key, body, etag.as_deref()).await.unwrap(), Cas::Ok);
 }

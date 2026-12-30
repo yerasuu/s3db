@@ -387,6 +387,11 @@ async fn opening_from_a_checkpoint_is_like_reading_the_whole_log() {
                 };
                 append(backend.as_ref(), Vec::new(), vec![change]).await;
             }
+            9 => {
+                let mut large = one("t", &row, &round.to_string());
+                large.put("t", "~padding", vec![b'x'; 64 * 1024]);
+                database.commit(large, WAIT).await.unwrap();
+            }
             _ => put_row(&database, &row, &round.to_string()).await,
         }
         // Some start further behind, with records on top of the checkpoint.

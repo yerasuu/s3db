@@ -3,8 +3,10 @@
 use super::Version;
 use super::bin::Bin;
 use super::queue::Size;
-use super::record::{At, Write};
-use super::state::{Flushed, Tables, no_table};
+use super::record::{At, Txn, Write};
+use super::sst::{NO_VERSION, Row};
+use super::state::{Flushed, Shared, Tables, no_table};
+use super::upload::Apart;
 use crate::error::check;
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,6 +20,13 @@ const MAX_OPERATIONS: usize = 10_000;
 /// What the encoding of a write, and of a transaction, adds to its keys and values, at most.
 const WRITE_OVERHEAD: usize = 16;
 const TXN_OVERHEAD: usize = 16;
+/// A larger transaction has its rows in an object of their own, so that nobody has to download
+/// them to follow the log.
+const MAX_INLINE_BYTES: usize = 64 * 1024;
+/// What naming that object adds to a record, at most, and what each of its tables does besides two
+/// keys.
+const DATA_OVERHEAD: usize = 256;
+const DATA_TABLE_OVERHEAD: usize = 32;
 
 /// Writes that are committed together, all of them or none.
 ///
@@ -26,6 +35,9 @@ const TXN_OVERHEAD: usize = 16;
 /// It can have conditions on what is stored, of the rows that it writes or of any other. If one
 /// of them doesn't hold right before the batch, nothing of it is written, and the commit ends
 /// with [`crate::ErrorKind::Conflict`]. The writes of the batch itself don't count.
+///
+/// One with more than 64 KiB, some bytes for each write included, takes two requests to the store
+/// instead of one, and its rows are read from there until they are written again.
 ///
 /// Its limits are checked when it is committed: a key has 1 to 1024 bytes, a value 1 MiB at
 /// most, and a batch at least one write, and 10 000 writes and conditions with 16 MiB of keys
@@ -80,8 +92,56 @@ type Required = (Vec<u8>, Option<Version>);
 
 /// A [`Batch`] with its tables by identifier.
 pub(super) struct Resolved {
-    pub(super) writes: Vec<Write>,
+    pub(super) writes: Writes,
     pub(super) conditions: Vec<Condition>,
+}
+
+pub(super) enum Writes {
+    /// They go in the record.
+    Inline(Vec<Write>),
+    Apart(Apart),
+}
+
+impl Writes {
+    /// The rows it writes, and whether each is there afterwards.
+    pub(super) fn written(&self) -> impl Iterator<Item = (At<'_>, bool)> {
+        let (inline, apart) = match self {
+            Writes::Inline(writes) => (Some(writes), None),
+            Writes::Apart(apart) => (None, Some(apart)),
+        };
+        let inline = inline.into_iter().flatten();
+        inline
+            .map(|write| ((write.table, write.key.0.as_slice()), write.value.is_some()))
+            .chain(apart.into_iter().flat_map(Apart::written))
+    }
+
+    /// Whether everything that goes before the record is stored.
+    pub(super) fn is_ready(&self, state: &Shared) -> bool {
+        match self {
+            Writes::Inline(_) => true,
+            Writes::Apart(apart) => apart.is_ready(state),
+        }
+    }
+
+    /// What a record has of them, once [`Self::is_ready`]. Those that go in it are moved there.
+    pub(super) fn txn(&mut self) -> Txn {
+        let (writes, data) = match self {
+            Writes::Inline(writes) => (std::mem::take(writes), None),
+            Writes::Apart(apart) => (Vec::new(), apart.data().cloned()),
+        };
+        Txn {
+            key: None,
+            writes,
+            data,
+        }
+    }
+
+    /// The record with `txn` was not stored.
+    pub(super) fn take_back(&mut self, txn: Txn) {
+        if let Writes::Inline(writes) = self {
+            *writes = txn.writes;
+        }
+    }
 }
 
 pub(super) struct Condition {
@@ -89,7 +149,7 @@ pub(super) struct Condition {
     pub(super) key: Vec<u8>,
     /// `None` if there has to be no row.
     pub(super) version: Option<Version>,
-    /// What the SSTs say of the row, once they were read.
+    /// What the objects say of the row, once they were read.
     pub(super) flushed: Option<Flushed>,
 }
 
@@ -211,16 +271,37 @@ impl Batch {
         written.chain(required).map(Vec::as_slice)
     }
 
-    pub(super) fn size(&self) -> Size {
+    fn written_bytes(&self) -> usize {
         let rows = self.writes.values().flatten();
-        let written: usize = rows
-            .map(|(key, value)| key.len() + value.as_ref().map_or(0, Vec::len))
-            .sum();
+        rows.map(|(key, value)| key.len() + value.as_ref().map_or(0, Vec::len))
+            .sum()
+    }
+
+    pub(super) fn size(&self) -> Size {
+        let written = self.written_bytes();
         let required = self.conditions.values().flatten().map(|(key, _)| key.len());
+        let inline = self.inline_bytes();
         Size {
             held: written + required.sum::<usize>(),
-            stored: TXN_OVERHEAD + written + WRITE_OVERHEAD * self.len(),
+            stored: match inline > MAX_INLINE_BYTES {
+                true => TXN_OVERHEAD + DATA_OVERHEAD + self.ranges_bytes(),
+                false => inline,
+            },
         }
+    }
+
+    /// How much it takes up in a record that has its rows, at most.
+    fn inline_bytes(&self) -> usize {
+        TXN_OVERHEAD + self.written_bytes() + WRITE_OVERHEAD * self.len()
+    }
+
+    /// The same for what a record says of the rows that aren't in it.
+    fn ranges_bytes(&self) -> usize {
+        let tables = self.writes.values().filter_map(|rows| {
+            let ((first, _), (last, _)) = (rows.first_key_value()?, rows.last_key_value()?);
+            Some(first.len() + last.len() + DATA_TABLE_OVERHEAD)
+        });
+        tables.sum()
     }
 
     pub(super) fn has_its_tables_in(&self, tables: &Tables) -> bool {
@@ -234,6 +315,7 @@ impl Batch {
     /// [`crate::ErrorKind::NotFound`] if a table isn't in `tables`.
     pub(super) fn resolve(self, tables: &Tables) -> Result<Resolved> {
         let id = |name: &str| tables.id(name).ok_or_else(|| no_table(name));
+        let is_large = self.inline_bytes() > MAX_INLINE_BYTES;
         let mut conditions = Vec::with_capacity(self.count_conditions());
         for (name, required) in self.conditions {
             let table = id(&name)?;
@@ -246,17 +328,23 @@ impl Batch {
         }
         let by_id = self.writes.into_iter().map(|(name, rows)| Ok((id(&name)?, rows)));
         let by_id: BTreeMap<_, _> = by_id.collect::<Result<_>>()?;
-        let writes = by_id.into_iter().flat_map(|(table, rows)| {
-            rows.into_iter().map(move |(key, value)| Write {
-                table,
-                key: Bin(key),
-                value: value.map(Bin),
-            })
+        let rows = by_id.into_iter().flat_map(|(table, rows)| {
+            rows.into_iter()
+                .map(move |(key, value)| (table, Bin(key), value.map(Bin)))
         });
-        Ok(Resolved {
-            writes: writes.collect(),
-            conditions,
-        })
+        let writes = match is_large {
+            true => Writes::Apart(Apart::new(
+                rows.map(|(table, key, value)| Row {
+                    table,
+                    key,
+                    version: NO_VERSION,
+                    value,
+                })
+                .collect(),
+            )),
+            false => Writes::Inline(rows.map(|(table, key, value)| Write { table, key, value }).collect()),
+        };
+        Ok(Resolved { writes, conditions })
     }
 }
 

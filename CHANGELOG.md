@@ -61,6 +61,9 @@
   conditions go on working on them, with a request or two each: `Snapshot::get` can now fail as `Unconfirmed`, `Refused`,
   `Corrupt`, `Config` or `Conflict` (the snapshot is too old), and never says that there is no row because one of those
   objects is damaged or missing. Nothing calls `flush` by itself.
+- **A batch over 64 KiB has its rows in an object of its own**, also under `sst/`, which is stored before the record that
+  names it. Those who follow the log don't download them: they are read when they are needed, and the next `flush` moves
+  them along with the others. Such a commit takes two requests, and the commits asked for after it wait for both.
 - **`Database::checkpoint` stores what opening a database needs**, under `ckpt/`, and returns the position in the log that
   it is of. From then on opening reads the newest checkpoint, the commits whose rows weren't flushed by then and the later
   ones, not the whole log. Call it after `flush`: nothing calls it by itself. A checkpoint that is damaged, or that a
