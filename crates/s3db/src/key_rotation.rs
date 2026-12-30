@@ -919,7 +919,7 @@ pub(crate) async fn stream_start(backend: &dyn Backend, key: &str) -> Option<Vec
 /// [`reencrypt()`] refuses such a bucket: keep its passphrase. Both errors name one
 /// that is in the bucket.
 ///
-/// [`ErrorKind::Conflict`], changing nothing, for 16 minutes after a runtime was shut down with a write of `backend` on
+/// [`ErrorKind::Conflict`], changing nothing, for 31 minutes after a runtime was shut down with a write of `backend` on
 /// its way: the store may still apply it.
 ///
 /// Any other error is of the store. The removal isn't queued in the spool, so the key doesn't

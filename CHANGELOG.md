@@ -259,10 +259,10 @@
 - **`forget_key` no longer misses a write that the store applies after its runtime was shut down** (CWE-367). The request
   was sent, and with its runtime gone nobody waited for its answer, so the key could be dropped right before a value sealed
   under it landed: that value would never open again. Now `forget_key`, `reencrypt`, `scan_key_usage` and what else looks
-  at the queue of a spool fail with `ErrorKind::Conflict` for 16 minutes after that, through the same backend.
+  at the queue of a spool fail with `ErrorKind::Conflict` for 31 minutes after that, through the same backend.
 - **Nor does such a change undo what was written after it** (CWE-367). A `delete`, a `put_stream` or a batch that a shutdown
   cut off could still land over a later write of the key, which was lost after its writer was told that it was stored, or
-  bring back a key that was deleted since. For those 16 minutes the changes that it could undo now fail with
+  bring back a key that was deleted since. For those 31 minutes the changes that it could undo now fail with
   `ErrorKind::Conflict` through the same `SpooledBackend`, with nothing sent, and `recover_pending` leaves the queued
   writes of the key for later. Repeating a `delete` that was cut off works, and so do conditional writes after another one.
   Other processes, and other backends for the same bucket, aren't kept from writing: **let writes end before shutting

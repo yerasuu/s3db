@@ -164,7 +164,7 @@ async fn a_spool_file_still_held_open_is_left_alone() {
     );
 }
 
-/// Here, as nothing public makes those 16 minutes pass.
+/// Here, as nothing public makes those 31 minutes pass.
 #[tokio::test]
 async fn a_change_that_was_cut_off_long_ago_keeps_nobody_from_its_keys() {
     let dir = tempfile::tempdir().unwrap();
@@ -178,9 +178,9 @@ async fn a_change_that_was_cut_off_long_ago_keeps_nobody_from_its_keys() {
         let mut cut_offs = spooled.spool.claims.cut_off.lock().unwrap();
         cut_offs.note(&[key.to_string()], Kind::Unconditional, at);
     };
-    note("old", minutes_ago(17));
+    note("old", minutes_ago(32));
     assert!(spooled.spool.ensure_none_cut_off().is_ok());
-    note("new", minutes_ago(15));
+    note("new", minutes_ago(30));
     assert!(spooled.spool.ensure_none_cut_off().is_err());
     assert_eq!(spooled.put_cas("old", b"v".to_vec(), None).await.unwrap(), Cas::Ok);
     let refused = spooled.put_cas("new", b"v".to_vec(), None).await.unwrap_err();

@@ -105,7 +105,7 @@ on ends, other changes of its keys through the same backend wait for it. Whoever
 `ErrorKind::Conflict` after some 5 seconds if nobody goes on with the call: its future isn't polled any more, or its
 runtime isn't driven, as one of a single thread once its `block_on` returns.
 
-**Shutting a runtime down cuts off the writes on their way in it, and the store may still apply them**, for up to 16
+**Shutting a runtime down cuts off the writes on their way in it, and the store may still apply them**, for up to 31
 minutes. Until then these fail with `ErrorKind::Conflict` through that backend, with nothing sent:
 
 - `forget_key`: one of them may be sealed under the key.
@@ -117,7 +117,7 @@ minutes. Until then these fail with `ErrorKind::Conflict` through that backend, 
 
 Reads and other keys go on as always. Another process, or another backend object for the same bucket (one made after a
 restart too), doesn't know of them and isn't kept from writing. So wait for the writes to end before shutting down, or
-for those 16 minutes before you change the same keys or forget a key from there.
+for those 31 minutes before you change the same keys or forget a key from there.
 
 For a write that is better late than refused there is a separate call, `enqueue`, with a weaker promise:
 

@@ -18,7 +18,7 @@
 //!   [`crate::ErrorKind::Conflict`] after some 5 seconds if nobody goes on with that one: its future
 //!   isn't polled any more, or its runtime isn't driven.
 //! - A runtime that is shut down takes the changes on their way in it along, also those that were given up, and the
-//!   store may still apply what it got of them. For 16 minutes after that, longer than S3 and R2 take a signed request
+//!   store may still apply what it got of them. For 31 minutes after that, longer than S3 and R2 take a signed request
 //!   for, what they could undo or be needed by fails with [`crate::ErrorKind::Conflict`] through the same backend:
 //!   [`crate::key_rotation::forget_key`], as a value sealed under the key could be about to land, and the changes of
 //!   their keys, as with those that were given up. Only two go on: a `put_cas` or `delete_cas` after others of these,

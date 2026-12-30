@@ -29,9 +29,10 @@ use tokio::runtime::Handle;
 const MAX_GIVEN_UP_BYTES: usize = 256 * 1024 * 1024;
 /// What a change takes besides its bodies and keys, by far.
 const CHANGE_OVERHEAD: usize = 16 * 1024;
-/// How long after its runtime was shut down a change may still be applied. S3 and R2 refuse a request 15 minutes after it
-/// was signed, which was before, and one that got there in time doesn't take as long as the minute on top.
-const MAY_STILL_LAND: Duration = Duration::from_secs(16 * 60);
+/// How long after its runtime was shut down a change may still be applied. S3 and R2 take a request until their clock is
+/// 15 minutes past the time it was signed with, which was before. That time is of this machine's clock, which may be as
+/// much ahead as they allow, another 15 minutes. One that got there in time doesn't take as long as the minute on top.
+const MAY_STILL_LAND: Duration = Duration::from_secs(31 * 60);
 
 /// What is known of a change to the store before it is sent.
 pub(super) struct Change {
