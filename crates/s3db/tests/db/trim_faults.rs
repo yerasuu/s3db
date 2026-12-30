@@ -20,7 +20,7 @@ type Decorate = fn(Arc<dyn Backend>) -> Arc<dyn Backend>;
 #[tokio::test(start_paused = true)]
 async fn a_record_is_trimmed_once_whatever_happens_to_its_requests() {
     type Faults = fn() -> Vec<(Op, String, Fault)>;
-    let cases: [(&str, Faults); 9] = [
+    let cases: [(&str, Faults); 11] = [
         ("lost before", || vec![(Op::Put, key(2), Fault::Fail)]),
         ("lost after", || vec![(Op::Put, key(2), Fault::LandThenFail)]),
         ("repeated by a proxy", || vec![(Op::Put, key(2), Fault::Twice)]),
@@ -33,6 +33,12 @@ async fn a_record_is_trimmed_once_whatever_happens_to_its_requests() {
         }),
         ("lost twice", || {
             vec![(Op::Put, key(2), Fault::Fail), (Op::Put, key(2), Fault::Fail)]
+        }),
+        ("turned down by another one under way", || {
+            vec![(Op::Put, key(2), Fault::Conflict), (Op::Put, key(2), Fault::Conflict)]
+        }),
+        ("dropped, and then turned down", || {
+            vec![(Op::Put, key(2), Fault::Fail), (Op::Put, key(2), Fault::Conflict)]
         }),
         ("held back", || vec![(Op::Put, key(2), Fault::Strand)]),
         ("the checkpoint is not read", || {
@@ -83,6 +89,23 @@ async fn a_record_is_trimmed_once_whatever_happens_to_its_requests() {
             }
         }
     }
+}
+
+/// It says that the record changed and it is the same, so nothing was replaced.
+#[tokio::test(start_paused = true)]
+async fn a_store_that_only_answers_conflict_is_given_up_on() {
+    let (_dir, backend, _) = with_checkpoint().await;
+    let store = Store::over(&backend);
+    let database = open(store.clone()).await.unwrap();
+    for _ in 0..8 {
+        store.next(Op::Put, &key(2), Fault::Conflict);
+    }
+    let error = database.trim().await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");
+    assert!(!store.has_faults());
+    database.trim().await.unwrap();
+    assert_eq!(trimmed(backend.as_ref()).await, 4);
+    has_all(&open(backend).await.unwrap()).await;
 }
 
 /// It arrives with nobody waiting for it, and the record is still as needless as it was.

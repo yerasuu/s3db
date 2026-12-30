@@ -590,7 +590,7 @@ exponente limitado a 6; `cas_backoff` se queda en 1,3 s, poco para un almacén q
 - **Leer o crear `FORMAT`** (sección 4.1): 8 vueltas, como mucho.
 - **Volver al paso 2 al abrir** (sección 7.1): 8 listados seguidos sin un punto de control mayor. Con uno mayor no se
   espera y la cuenta vuelve a empezar: quien recorta más deprisa de lo que otro abre no ha dañado nada.
-- **Guardar un punto de control** (sección 8.2): 8 intentos, y `Unconfirmed`.
+- **Guardar un punto de control** (sección 8.2) **o recortar un registro** (sección 8.3): 8 intentos, y `Unconfirmed`.
 - **Subir una SST o un objeto `data`**: 5 intentos, cada uno **con otro nombre**. Uno sin respuesta puede llegar tarde;
   no lo nombra nadie y es un abandonado más (sección 9). Agotados, `Unavailable`.
 
@@ -870,7 +870,8 @@ ningún registro.
    no coincide, se vuelve a leer: tiene que ser ya un resto. Si es un registro o no hay nada, `Corrupt`, y se para.
    Antes de sustituirlo hay que abrirlo, para sacar su `id`: uno que no abre, o que es de otro sitio, también para.
    Sin respuesta, se lee: si sigue la misma versión se repite con los mismos bytes (sección 5.7), y si es otra,
-   `Corrupt`.
+   `Corrupt`. Un «no coincide» con la misma versión delante es también una sin respuesta: S3 contesta así (`409
+   ConditionalRequestConflict`) a dos peticiones que se solapan, de dos que recortan o de una repetida.
 2. Borrar los puntos de control anteriores a `C`. **El más nuevo no se borra nunca.**
 
 El orden entre los `m` da igual para la corrección. Se recorta de menor a mayor, en tandas de 16 a la vez, sin empezar

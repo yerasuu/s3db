@@ -38,6 +38,9 @@ pub enum Fault {
     After(BoxFuture<'static, ()>),
     /// The request goes through, and its reply comes once this has run.
     ReplyAfter(BoxFuture<'static, ()>),
+    /// Nothing is applied and the reply is a conflict: S3 answers so to a request that overlaps
+    /// with another one for the same key. Of a write only.
+    Conflict,
 }
 
 /// What happens to the requests of a process that dies, or whose store does.
@@ -181,7 +184,7 @@ impl Store {
                 other.await;
                 reply
             }
-            Some(Fault::AlterThenFail(_) | Fault::Twice | Fault::Strand) => {
+            Some(Fault::AlterThenFail(_) | Fault::Twice | Fault::Strand | Fault::Conflict) => {
                 panic!("{op:?} is no write")
             }
         }
@@ -213,6 +216,7 @@ impl Backend for Store {
                 self.state.lock().unwrap().stranded = Some((key.to_string(), body, expected_etag.map(str::to_string)));
                 bail!("injected write on its way to {key}")
             }
+            Some(Fault::Conflict) => Ok(Cas::Conflict),
             Some(Fault::Twice) => {
                 let _ = self.inner.put_cas(key, body.clone(), expected_etag).await?;
                 self.inner.put_cas(key, body, expected_etag).await

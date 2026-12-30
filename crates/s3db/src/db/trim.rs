@@ -165,9 +165,8 @@ impl Log {
     /// Leaves a remnant at the position `lsn`. `false` if there was one already.
     async fn trim_record(&self, lsn: u64) -> Result<bool> {
         let key = self.root.log(lsn);
-        // The remnant, and the version of the record that it takes the place of.
-        let mut sent: Option<(Vec<u8>, String)> = None;
-        let mut is_replaced = false;
+        // The remnant, the version of the record that it takes the place of, and what came of it.
+        let mut sent: Option<(Vec<u8>, String, anyhow::Error)> = None;
         let mut turn = 0;
         loop {
             let (stored, etag) = insist(&key, || self.backend.get_uncached(&key)).await?;
@@ -175,34 +174,34 @@ impl Log {
                 return Err(missing(&key));
             };
             if is_remnant(&stored) {
-                return Ok(sent.is_some_and(|(remnant, _)| remnant == stored));
+                return Ok(sent.is_some_and(|(remnant, ..)| remnant == stored));
             }
             let (remnant, version) = match sent.take() {
-                Some(sent) => sent,
-                None => (self.remnant_of(&key, &stored, lsn)?, etag.clone()),
+                None => (self.remnant_of(&key, &stored, lsn)?, etag),
+                Some((remnant, version, error)) => {
+                    check!(
+                        Corrupt,
+                        version == etag,
+                        "{key} changed, and not to what a trimmed record leaves: it was replaced"
+                    );
+                    turn += 1;
+                    if turn == MAX_TURNS {
+                        return Err(gave_up(error, &key));
+                    }
+                    pause(turn - 1).await;
+                    (remnant, version)
+                }
             };
-            check!(
-                Corrupt,
-                !is_replaced && version == etag,
-                "{key} changed, and not to what a trimmed record leaves: it was replaced"
-            );
             let replace = self.backend.put_cas(&key, remnant.clone(), Some(&version));
             let error = match answered(replace, remnant.len()).await {
                 Ok(Cas::Ok) => return Ok(true),
-                Ok(Cas::Conflict) => None,
+                // S3 also answers so to a request that overlaps with another one, of whoever trims too or
+                // of this call. What is there tells which it was.
+                Ok(Cas::Conflict) => anyhow::anyhow!("the store says that {key} changed, and it is the same"),
                 Err(error) if is_definitive(&error) => return Err(error),
-                Err(error) => Some(error),
+                Err(error) => error,
             };
-            sent = Some((remnant, version));
-            let Some(error) = error else {
-                is_replaced = true;
-                continue;
-            };
-            turn += 1;
-            if turn == MAX_TURNS {
-                return Err(gave_up(error, &key));
-            }
-            pause(turn - 1).await;
+            sent = Some((remnant, version, error));
         }
     }
 
