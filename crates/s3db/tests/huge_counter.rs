@@ -11,7 +11,7 @@ use std::process::Command;
 
 static NOTES: Collection = Collection::new("notes");
 const ROWS: TableDefinition<&str, (u64, &[u8])> = TableDefinition::new("s3db");
-const FLOOR_ROW: TableDefinition<(), u64> = TableDefinition::new("s3db_etag_floor");
+const FLOOR_ROW: TableDefinition<&str, u64> = TableDefinition::new("s3db_etag_floor");
 const FLOOR_FILE: &str = ".s3db-etag-floor.s3dbrev";
 const HIGHEST: u64 = 1 << 62;
 const ENGINES: [LocalEngine; 2] = [LocalEngine::Files, LocalEngine::Redb];
@@ -45,7 +45,9 @@ fn raise_floor(dir: &Path, engine: LocalEngine, version: u64) {
     }
     let db = Database::open(dir.join("s3db.redb")).unwrap();
     let write = db.begin_write().unwrap();
-    write.open_table(FLOOR_ROW).unwrap().insert((), version).unwrap();
+    let mut floor = write.open_table(FLOOR_ROW).unwrap();
+    floor.insert("highest_deleted", version).unwrap();
+    drop(floor);
     write.commit().unwrap();
 }
 

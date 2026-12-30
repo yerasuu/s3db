@@ -886,7 +886,10 @@ impl SecondaryIndex {
         }
         let mut entries = range.range(&lower, &upper).await?;
         let limit = range.max_range_bytes();
-        let mut taken: u64 = entries.iter().map(|(key, sealed)| taken_by(key, sealed)).sum();
+        let mut taken: u64 = entries
+            .iter()
+            .map(|(key, sealed)| taken_by(key, sealed.len() as u64))
+            .sum();
 
         // A proper prefix of `end_raw` is below it, but its key, `{prefix}.json`,
         // sorts at or past the upper bound when `end_raw` goes on with a byte
@@ -904,7 +907,7 @@ impl SecondaryIndex {
             if etag.is_none() {
                 continue;
             }
-            taken += taken_by(&key, &sealed);
+            taken += taken_by(&key, sealed.len() as u64);
             // As in the scan, one that `get` returns is returned here as well, whatever its key adds.
             if taken > limit && !entries.is_empty() {
                 return Err(self.range_too_large(limit));
@@ -925,7 +928,7 @@ impl SecondaryIndex {
                 continue;
             }
             let plain = cipher.open(&key, &sealed).map_err(|e| ErrorKind::Corrupt.tag(e))?;
-            opened += taken_by(&key, &plain);
+            opened += taken_by(&key, plain.len() as u64);
             if opened > limit && !out.is_empty() {
                 return Err(self.range_too_large(limit));
             }

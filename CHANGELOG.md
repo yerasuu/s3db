@@ -4,6 +4,13 @@
 
 ### Breaking changes
 
+- **The first write to a `redb` bucket of an older release reads the whole database once, and from then on 0.7.x and 0.8.x
+  can't write to it.** It records the length of every object in a table of its own (see [Memory](#memory)), and they would
+  leave the wrong one for what they replace. They fail with an error about the type of `s3db_etag_floor`, and can still
+  read. **Stop them before upgrading**, git hooks and sweeps included, and allow for that write to take as long as a
+  listing of the bucket did. Nothing else has to be done: until then the bucket is read as it is. Don't let 0.6.3 or older
+  write to it: nothing stops those. [More in the
+  wiki](docs/wiki/configuration-and-backends.md#a-redb-bucket-of-an-older-release).
 - **The `files` engine follows no symbolic link inside its bucket.** A subdirectory that linked elsewhere was read and
   written through, its keys were left out of a listing of the whole bucket (and so of backups and migrations) without a
   sign, and a download could write over its files under the name they have outside. Now every call on a key that comes
@@ -273,6 +280,12 @@
   `get_stream_to`, as on R2. It was `ErrorKind::Other`.
 
 ### Memory
+
+- **The `redb` engine refuses an object over `max_get_bytes` without reading it** (CWE-770). `redb` only tells how long an
+  object is once it has all of it in memory, so one of any size was taken there first, and so was every object that a
+  listing or a `range` came to. The lengths are now apart, and `list_prefix` and `list_page` read no object: they take as
+  long as there are keys, whatever is stored at them. Nor does reading a small object take a large one into memory that is
+  next to it, unless an older release wrote it. Replacing or deleting an object, and `get_range`, still read it whole.
 
 - **The log that a spool keeps for a key in its `order` directory no longer grows with every write ever queued**
   (CWE-770). It was only removed once no other process had a queue file in the directory, so next to a long-running one

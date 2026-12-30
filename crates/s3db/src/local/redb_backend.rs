@@ -12,8 +12,9 @@
 //!
 //! A second table holds one number: the highest version any delete has
 //! removed, committed with the delete itself. A key created later starts
-//! above it, so an etag never comes back (see [`super::next_version`]). An
-//! older version opens the same file and simply doesn't look at that table.
+//! above it, so an etag never comes back (see [`super::next_version`]). A third
+//! has the length of every body, for listings and limits not to read them (see
+//! [`rows`], also for what an older version can do with the file).
 //!
 //! `redb::Database` is safe to share across threads but its own operations
 //! are synchronous — every method here runs its actual redb call inside
@@ -39,9 +40,10 @@
 //! [`crate::index::SecondaryIndex::resolve_range`] uses.
 
 mod migration;
+mod rows;
 
 use super::shared_database::SharedDatabase;
-use super::{DB_FILENAME, MAX_VERSION, clock_version, files, next_version};
+use super::{DB_FILENAME, files};
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome};
 use crate::backend::{Backend, Cas, DeleteOutcome, at_second_key, get_limit, over_the_limit, permanent, second_key_of};
 #[cfg(feature = "streaming")]
@@ -54,18 +56,17 @@ use crate::durable_dir;
 use crate::error::ErrorKind;
 use crate::gathered::Gathered;
 use crate::range::{RangeBackend, taken_by};
-use crate::redb_file::{Handle, Lease, SameFile, begin_write, commit};
+use crate::redb_file::{Handle, Lease, SameFile, commit};
 use anyhow::{Context, Result};
-use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Table, TableDefinition};
+use redb::Database;
+pub(super) use rows::has_table;
+use rows::{Rows, Stored, begin};
 #[cfg(feature = "streaming")]
 use std::io::Read;
 use std::ops::Deref;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-
-const TABLE: TableDefinition<&str, (u64, &[u8])> = TableDefinition::new("s3db");
-const FLOOR_TABLE: TableDefinition<(), u64> = TableDefinition::new("s3db_etag_floor");
 
 /// The page cache of a database if the config has none. `redb`'s own default is 1 GiB for each
 /// one that is open, which one that is read or filled whole does take.
@@ -85,62 +86,6 @@ fn refusal(root: &std::path::Path) -> anyhow::Error {
          bucket. Migrate it with s3db-local-migrate, or set engine = \"files\"",
         root.display()
     )))
-}
-
-/// The version the next write of `key` gets. A row can have one above [`MAX_VERSION`] from
-/// a damaged counter of the `files` engine: the version before the damage was one of the
-/// clock's, or of the floor's.
-fn version_after(table: &Table<&str, (u64, &[u8])>, floor: &Table<(), u64>, key: &str) -> Result<u64> {
-    let current = table.get(key).context("reading from redb")?.map(|row| row.value().0);
-    match current.filter(|version| *version <= MAX_VERSION) {
-        Some(version) => next_version(version),
-        None => next_version(read_floor(floor)?),
-    }
-}
-
-/// The clock stands in for a floor above [`MAX_VERSION`], as the delete of a row with such a
-/// version left it: nothing could be created any more.
-fn read_floor(floor: &Table<(), u64>) -> Result<u64> {
-    let recorded = recorded_floor(floor)?;
-    Ok(if recorded <= MAX_VERSION {
-        recorded
-    } else {
-        clock_version()
-    })
-}
-
-fn recorded_floor(floor: &Table<(), u64>) -> Result<u64> {
-    Ok(floor
-        .get(())
-        .context("reading the redb etag floor")?
-        .map_or(0, |row| row.value()))
-}
-
-fn raise_floor(floor: &mut Table<(), u64>, version: u64) -> Result<()> {
-    // What the version was before the damage can't be told, only that the clock is above it.
-    let version = if version <= MAX_VERSION {
-        version
-    } else {
-        clock_version()
-    };
-    let raised = version.max(read_floor(floor)?);
-    if raised != recorded_floor(floor)? {
-        floor.insert((), raised).context("writing the redb etag floor")?;
-    }
-    Ok(())
-}
-
-/// Every removal goes through here, so none can skip the floor. A missing
-/// key isn't an error: "this key is gone" is the outcome either way.
-fn remove_row(table: &mut Table<&str, (u64, &[u8])>, floor: &mut Table<(), u64>, key: &str) -> Result<()> {
-    let removed = table
-        .remove(key)
-        .context("removing from redb")?
-        .map(|row| row.value().0);
-    match removed {
-        Some(version) => raise_floor(floor, version),
-        None => Ok(()),
-    }
 }
 
 /// Creates `dir` for good, owner-only — same reasoning as
@@ -165,16 +110,6 @@ fn restrict_to_owner(path: &std::path::Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(())
-}
-
-/// Whether anything was ever committed to `db`'s object table.
-pub(super) fn has_table(db: &impl ReadableDatabase) -> Result<bool> {
-    let read_txn = db.begin_read().context("beginning redb read transaction")?;
-    match read_txn.open_table(TABLE) {
-        Ok(_) => Ok(true),
-        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
-        Err(e) => Err(e).context("opening redb table"),
-    }
 }
 
 /// One database, opened by the first call that needs it.
@@ -265,35 +200,25 @@ impl RedbBackend {
         }
     }
 
-    /// What [`Backend::get`] returns. An object of more than `limit` bytes is an error.
-    ///
-    /// By then `redb` has it in memory once, as it reads a value whole and only then tells how
-    /// long it is, but it lets go of it at once.
+    /// What [`Backend::get`] returns. An object of more than `limit` bytes is an error, and isn't
+    /// read unless the database is one that no version with [`rows`] has written to.
     async fn read(&self, key: &str, limit: u64) -> Result<(Vec<u8>, Option<String>)> {
         let db = self.database().await?;
         let key = key.to_string();
         let second = second_key_of(&key);
         db.run(move |db| {
-            let read_txn = db.begin_read().context("beginning redb read transaction")?;
-            let table = match read_txn.open_table(TABLE) {
-                Ok(table) => table,
-                // No write has ever happened yet -- an empty bucket, not an
-                // error; every other driver's `get` on a missing key
-                // returns the same (empty bytes, no etag).
-                Err(redb::TableError::TableDoesNotExist(_)) => return Ok((Vec::new(), None)),
-                Err(e) => return Err(e).context("opening redb table"),
-            };
-            match table.get(key.as_str()).context("reading from redb")? {
-                Some(guard) => {
-                    let (version, body) = guard.value();
-                    ensure_within(limit, &key, body)?;
-                    Ok((body.to_vec(), Some(version.to_string())))
-                }
-                None => {
-                    refuse_at_second_key(&table, &key, second.as_deref())?;
-                    Ok((Vec::new(), None))
-                }
+            let stored = Stored::read(db)?;
+            let found = stored.with_row(
+                &key,
+                |length| ensure_within(limit, &key, length),
+                |version, body| Ok((body.to_vec(), Some(version.to_string()))),
+            )?;
+            if let Some(found) = found {
+                return Ok(found);
             }
+            refuse_at_second_key(&key, second.as_deref(), |second| stored.holds(second))?;
+            // Every other driver's `get` on a missing key returns the same.
+            Ok((Vec::new(), None))
         })
         .await
     }
@@ -376,11 +301,11 @@ fn load(
     etag_floor: u64,
     entries: impl Iterator<Item = Result<(String, Vec<u8>, Option<String>)>>,
 ) -> Result<usize> {
-    let write_txn = begin_write(db)?;
+    let write_txn = begin(db)?;
     let mut inserted = 0;
     {
-        let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
-        let existing = table.len().context("reading redb table size")?;
+        let mut rows = Rows::open(&write_txn)?;
+        let existing = rows.len()?;
         if existing > 0 {
             crate::error::fail!(
                 Conflict,
@@ -389,19 +314,19 @@ fn load(
                  to be overwritten before deleting it yourself"
             );
         }
-        let mut floor = write_txn.open_table(FLOOR_TABLE).context("opening redb floor table")?;
-        raise_floor(&mut floor, etag_floor)?;
+        rows.raise_floor(etag_floor)?;
         for entry in entries {
             let (key, body, etag) = entry?;
-            let version = match etag {
-                Some(etag) => etag
-                    .parse()
-                    .with_context(|| format!("{key}: etag {etag:?} is not a version number"))?,
-                None => version_after(&table, &floor, &key)?,
-            };
-            table
-                .insert(key.as_str(), (version, body.as_slice()))
-                .with_context(|| format!("writing {key}"))?;
+            match etag {
+                Some(etag) => {
+                    let version = etag
+                        .parse()
+                        .with_context(|| format!("{key}: etag {etag:?} is not a version number"))?;
+                    rows.insert(&key, version, &body)
+                }
+                None => rows.put(&key, &body),
+            }
+            .with_context(|| format!("writing {key}"))?;
             inserted += 1;
         }
     }
@@ -409,8 +334,8 @@ fn load(
     Ok(inserted)
 }
 
-fn ensure_within(limit: u64, key: &str, body: &[u8]) -> Result<()> {
-    if body.len() as u64 > limit {
+fn ensure_within(limit: u64, key: &str, length: u64) -> Result<()> {
+    if length > limit {
         return Err(over_the_limit(key, limit, "read it by ranges"));
     }
     Ok(())
@@ -419,13 +344,9 @@ fn ensure_within(limit: u64, key: &str, body: &[u8]) -> Result<()> {
 /// Fails if what `key`, which has nothing, is for is at `second`, see
 /// [`crate::backend::or_at_second_key`]. Every key fits here, but a bucket that was in the
 /// `files` engine has them where that one put them.
-fn refuse_at_second_key(
-    table: &impl ReadableTable<&'static str, (u64, &'static [u8])>,
-    key: &str,
-    second: Option<&str>,
-) -> Result<()> {
+fn refuse_at_second_key(key: &str, second: Option<&str>, holds: impl FnOnce(&str) -> Result<bool>) -> Result<()> {
     if let Some(second) = second
-        && table.get(second).context("reading from redb")?.is_some()
+        && holds(second)?
     {
         return Err(at_second_key(key, second));
     }
@@ -463,27 +384,24 @@ impl Backend for RedbBackend {
         let db = self.database().await?;
         let key = key.to_string();
         db.run(move |db| {
-            let read_txn = db.begin_read().context("beginning redb read transaction")?;
-            let table = match read_txn.open_table(TABLE) {
-                Ok(table) => table,
-                Err(redb::TableError::TableDoesNotExist(_)) => crate::error::fail!(NotFound, "{key} doesn't exist"),
-                Err(e) => return Err(e).context("opening redb table"),
-            };
-            let Some(guard) = table.get(key.as_str()).context("reading from redb")? else {
-                crate::error::fail!(NotFound, "{key} doesn't exist");
-            };
-            let (_, body) = guard.value();
             // Compared as `u64`: the range comes from a stored manifest or block index, and cast to `usize` first a
             // 32-bit target keeps only the low half, then answers with the wrong bytes or panics on the slice.
-            let Some(end) = offset.checked_add(len).filter(|end| *end <= body.len() as u64) else {
-                crate::error::fail!(
+            let ensure_inside = |length: u64| {
+                crate::error::check!(
                     InvalidInput,
-                    "{key}: {len} bytes at offset {offset} are past the end of its {} bytes",
-                    body.len()
+                    offset.checked_add(len).is_some_and(|end| end <= length),
+                    "{key}: {len} bytes at offset {offset} are past the end of its {length} bytes"
                 );
+                Ok(())
             };
             // Both are at most `body.len()` here, so neither cast drops anything.
-            Ok(body[offset as usize..end as usize].to_vec())
+            let found = Stored::read(db)?.with_row(&key, ensure_inside, |_, body| {
+                Ok(body[offset as usize..(offset + len) as usize].to_vec())
+            })?;
+            match found {
+                Some(range) => Ok(range),
+                None => crate::error::fail!(NotFound, "{key} doesn't exist"),
+            }
         })
         .await
     }
@@ -494,23 +412,15 @@ impl Backend for RedbBackend {
         let expected_etag = expected_etag.map(str::to_string);
         let second = second_key_of(&key).filter(|_| expected_etag.is_none());
         db.run(move |db| {
-            let write_txn = begin_write(db)?;
+            let write_txn = begin(db)?;
             let outcome = {
-                let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
-                let floor = write_txn.open_table(FLOOR_TABLE).context("opening redb floor table")?;
-                let current_etag = table
-                    .get(key.as_str())
-                    .context("reading from redb")?
-                    .map(|g| g.value().0.to_string());
-                if expected_etag.as_deref() != current_etag.as_deref() {
-                    Cas::Conflict
-                } else {
-                    refuse_at_second_key(&table, &key, second.as_deref())?;
-                    let next = version_after(&table, &floor, &key)?;
-                    table
-                        .insert(key.as_str(), (next, body.as_slice()))
-                        .context("writing to redb")?;
+                let mut rows = Rows::open(&write_txn)?;
+                if rows.has_etag(&key, expected_etag.as_deref())? {
+                    refuse_at_second_key(&key, second.as_deref(), |second| rows.holds(second))?;
+                    rows.put(&key, &body)?;
                     Cas::Ok
+                } else {
+                    Cas::Conflict
                 }
             };
             // A conflict must not commit the transaction at all -- `abort`
@@ -532,12 +442,8 @@ impl Backend for RedbBackend {
         let key_for_log = key.clone();
         let result = db
             .run(move |db| -> Result<()> {
-                let write_txn = begin_write(db)?;
-                {
-                    let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
-                    let mut floor = write_txn.open_table(FLOOR_TABLE).context("opening redb floor table")?;
-                    remove_row(&mut table, &mut floor, &key)?;
-                }
+                let write_txn = begin(db)?;
+                Rows::open(&write_txn)?.remove(&key)?;
                 commit(write_txn, "committing redb delete")?;
                 Ok(())
             })
@@ -562,16 +468,11 @@ impl Backend for RedbBackend {
         let key = key.to_string();
         let expected_etag = expected_etag.to_string();
         db.run(move |db| {
-            let write_txn = begin_write(db)?;
+            let write_txn = begin(db)?;
             let outcome = {
-                let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
-                let current_version = table
-                    .get(key.as_str())
-                    .context("reading from redb")?
-                    .map(|g| g.value().0);
-                if current_version.map(|v| v.to_string()).as_deref() == Some(expected_etag.as_str()) {
-                    let mut floor = write_txn.open_table(FLOOR_TABLE).context("opening redb floor table")?;
-                    remove_row(&mut table, &mut floor, &key)?;
+                let mut rows = Rows::open(&write_txn)?;
+                if rows.has_etag(&key, Some(&expected_etag))? {
+                    rows.remove(&key)?;
                     Cas::Ok
                 } else {
                     Cas::Conflict
@@ -600,13 +501,12 @@ impl Backend for RedbBackend {
         // "best-effort, per-key" contract this method documents elsewhere.
         let result = db
             .run(move |db| -> Result<usize> {
-                let write_txn = begin_write(db)?;
+                let write_txn = begin(db)?;
                 let mut confirmed = 0;
                 {
-                    let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
-                    let mut floor = write_txn.open_table(FLOOR_TABLE).context("opening redb floor table")?;
+                    let mut rows = Rows::open(&write_txn)?;
                     for key in &keys {
-                        remove_row(&mut table, &mut floor, key)?;
+                        rows.remove(key)?;
                         confirmed += 1;
                     }
                 }
@@ -634,12 +534,6 @@ impl Backend for RedbBackend {
         let prefix = prefix.to_string();
         let after = after.map(str::to_string);
         db.run(move |db| {
-            let read_txn = db.begin_read().context("beginning redb read transaction")?;
-            let table = match read_txn.open_table(TABLE) {
-                Ok(table) => table,
-                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(crate::backend::ListPage::default()),
-                Err(e) => return Err(e).context("opening redb table"),
-            };
             // Start at whichever is later: the prefix itself, or just past
             // the cursor. `after` is exclusive, and redb's range start is
             // inclusive, so the cursor key is skipped explicitly below
@@ -650,24 +544,22 @@ impl Backend for RedbBackend {
             };
             let mut entries = Vec::new();
             let mut next_after = None;
-            for entry in table.range(start..).context("scanning redb")? {
-                let (key, value) = entry.context("reading redb range entry")?;
-                let key = key.value();
+            Stored::read(db)?.visit_from(start, |key, length| {
                 if !key.starts_with(prefix.as_str()) {
-                    break;
+                    return Ok(false);
                 }
                 if after.as_deref().is_some_and(|after| key <= after) {
-                    continue;
+                    return Ok(true);
                 }
                 if entries.len() == limit {
                     // One entry past the page: proof that more remain,
                     // without fetching another page to find out.
                     next_after = entries.last().map(|(key, _): &(String, u64)| key.clone());
-                    break;
+                    return Ok(false);
                 }
-                let (_, body) = value.value();
-                entries.push((key.to_string(), body.len() as u64));
-            }
+                entries.push((key.to_string(), length));
+                Ok(true)
+            })?;
             Ok(crate::backend::ListPage { entries, next_after })
         })
         .await
@@ -678,12 +570,6 @@ impl Backend for RedbBackend {
         let prefix = prefix.to_string();
         let mut gathered = Gathered::up_to(self.max_list_bytes, "the keys of a listing");
         db.run(move |db| {
-            let read_txn = db.begin_read().context("beginning redb read transaction")?;
-            let table = match read_txn.open_table(TABLE) {
-                Ok(table) => table,
-                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-                Err(e) => return Err(e).context("opening redb table"),
-            };
             let mut out = Vec::new();
             // Every key sharing `prefix` forms one contiguous run in
             // lexicographic order (the first byte where two keys differ
@@ -691,16 +577,14 @@ impl Backend for RedbBackend {
             // entirely, or falls after it) -- so `range(prefix..)` plus
             // "stop at the first non-matching key" visits exactly the
             // matching keys and nothing past them, no full-table scan.
-            for entry in table.range(prefix.as_str()..).context("scanning redb")? {
-                let (key, value) = entry.context("reading redb range entry")?;
-                let key = key.value();
+            Stored::read(db)?.visit_from(&prefix, |key, length| {
                 if !key.starts_with(prefix.as_str()) {
-                    break;
+                    return Ok(false);
                 }
                 gathered.take(key)?;
-                let (_, body) = value.value();
-                out.push((key.to_string(), body.len() as u64));
-            }
+                out.push((key.to_string(), length));
+                Ok(true)
+            })?;
             Ok(out)
         })
         .await
@@ -738,18 +622,11 @@ impl Backend for RedbBackend {
         let db = self.writable_database().await?;
         let key = key.to_string();
         db.run(move |db| -> Result<()> {
-            let write_txn = begin_write(db)?;
-            {
-                let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
-                // `put_stream` has no CAS variant (see the trait doc) --
-                // same unconditional bump-and-overwrite the files backend
-                // does for it.
-                let floor = write_txn.open_table(FLOOR_TABLE).context("opening redb floor table")?;
-                let next = version_after(&table, &floor, &key)?;
-                table
-                    .insert(key.as_str(), (next, body.as_slice()))
-                    .context("writing to redb")?;
-            }
+            let write_txn = begin(db)?;
+            // `put_stream` has no CAS variant (see the trait doc) --
+            // same unconditional bump-and-overwrite the files backend
+            // does for it.
+            Rows::open(&write_txn)?.put(&key, &body)?;
             commit(write_txn, "committing redb write")?;
             Ok(())
         })
@@ -816,43 +693,30 @@ impl AtomicBackend for RedbBackend {
     async fn commit_batch(&self, ops: Vec<BatchOp>) -> Result<BatchOutcome> {
         let db = self.writable_database().await?;
         db.run(move |db| -> Result<BatchOutcome> {
-            let write_txn = begin_write(db)?;
+            let write_txn = begin(db)?;
             let outcome = {
-                let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
+                let mut rows = Rows::open(&write_txn)?;
                 let mut conflict = false;
                 for op in &ops {
-                    if let BatchOp::Put { key, expected_etag, .. } = op {
-                        let current_etag = table
-                            .get(key.as_str())
-                            .context("reading from redb")?
-                            .map(|g| g.value().0.to_string());
-                        if expected_etag.as_deref() != current_etag.as_deref() {
-                            conflict = true;
-                            break;
-                        }
+                    if let BatchOp::Put { key, expected_etag, .. } = op
+                        && !rows.has_etag(key, expected_etag.as_deref())?
+                    {
+                        conflict = true;
+                        break;
                     }
                 }
                 if conflict {
                     BatchOutcome::Conflict
                 } else {
-                    let mut floor = write_txn.open_table(FLOOR_TABLE).context("opening redb floor table")?;
                     for op in &ops {
                         match op {
                             BatchOp::Put { key, body, .. } => {
-                                // Re-reading the version here (rather than
-                                // reusing the check above) is what makes a
-                                // `Put` a real read-modify-write and not
-                                // just a validated blind write -- the two
-                                // happen in the same transaction either
-                                // way, so there's no window for it to have
-                                // changed between them.
-                                let next = version_after(&table, &floor, key)?;
-                                table
-                                    .insert(key.as_str(), (next, body.as_slice()))
-                                    .with_context(|| format!("writing {key}"))?;
+                                // This reads the version again: in the same transaction,
+                                // so it is the one that was checked above.
+                                rows.put(key, body).with_context(|| format!("writing {key}"))?;
                             }
                             BatchOp::Delete { key } => {
-                                remove_row(&mut table, &mut floor, key).with_context(|| format!("removing {key}"))?;
+                                rows.remove(key).with_context(|| format!("removing {key}"))?;
                             }
                         }
                     }
@@ -869,6 +733,42 @@ impl AtomicBackend for RedbBackend {
     }
 }
 
+/// What is left of the limit for what one range scan returns.
+struct RangeRoom<'a> {
+    limit: u64,
+    taken: u64,
+    is_first: bool,
+    start: &'a str,
+    end: &'a str,
+}
+
+impl<'a> RangeRoom<'a> {
+    fn new(limit: u64, start: &'a str, end: &'a str) -> Self {
+        RangeRoom {
+            limit,
+            taken: 0,
+            is_first: true,
+            start,
+            end,
+        }
+    }
+
+    fn take(&mut self, key: &str, length: u64) -> Result<()> {
+        let RangeRoom { limit, start, end, .. } = *self;
+        ensure_within(limit, key, length)?;
+        self.taken = self.taken.saturating_add(taken_by(key, length));
+        // One object that `get` returns is returned here as well, whatever its key adds.
+        if self.taken > limit && !self.is_first {
+            return Err(permanent(anyhow::anyhow!(
+                "the objects from {start} to {end} have more than {limit} bytes with their keys, the most that \
+                 is read into memory: raise max_get_bytes, or ask for a shorter range"
+            )));
+        }
+        self.is_first = false;
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 impl RangeBackend for RedbBackend {
     /// `[start_key, end_key)` maps directly onto redb's own
@@ -882,28 +782,25 @@ impl RangeBackend for RedbBackend {
         let (start, end) = (start_key.to_string(), end_key.to_string());
         let limit = self.max_get_bytes;
         db.run(move |db| {
-            let read_txn = db.begin_read().context("beginning redb read transaction")?;
-            let table = match read_txn.open_table(TABLE) {
-                Ok(table) => table,
-                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-                Err(e) => return Err(e).context("opening redb table"),
-            };
-            let mut out = Vec::new();
-            let mut taken = 0;
-            for entry in table.range(start.as_str()..end.as_str()).context("scanning redb")? {
-                let (key, value) = entry.context("reading redb range entry")?;
-                let (_, body) = value.value();
-                ensure_within(limit, key.value(), body)?;
-                taken += taken_by(key.value(), body);
-                // One object that `get` returns is returned here as well, whatever its key adds.
-                if taken > limit && !out.is_empty() {
-                    return Err(permanent(anyhow::anyhow!(
-                        "the objects from {start} to {end} have more than {limit} bytes with their keys, the most that \
-                         is read into memory: raise max_get_bytes, or ask for a shorter range"
-                    )));
-                }
-                out.push((key.value().to_string(), body.to_vec()));
+            let stored = Stored::read(db)?;
+            if stored.has_lengths() {
+                // Before reading any of them.
+                let mut room = RangeRoom::new(limit, &start, &end);
+                stored.visit_from(&start, |key, length| {
+                    let is_inside = key < end.as_str();
+                    if is_inside {
+                        room.take(key, length)?;
+                    }
+                    Ok(is_inside)
+                })?;
             }
+            let mut out = Vec::new();
+            let mut room = RangeRoom::new(limit, &start, &end);
+            stored.visit_rows(&start, &end, |key, body| {
+                room.take(key, body.len() as u64)?;
+                out.push((key.to_string(), body.to_vec()));
+                Ok(())
+            })?;
             Ok(out)
         })
         .await

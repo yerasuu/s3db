@@ -137,9 +137,10 @@ not set, 32 MiB at least, `ErrorKind::Refused` for a larger one. Versions up to 
 
 - `files` streams an object without holding it in memory, so `put_stream`, `get_stream` and `get_stream_to` have no
   limit there.
-- `redb` can't: it holds the whole object in memory, so there the limit is for those three as well. It also reads an
-  object whole before it tells how long it is, and with it the memory of one is taken for a moment even if it is refused.
-  And the limit is for all the objects of one [range scan](queries-and-indexes.md#range-queries) together.
+- `redb` can't: it holds the whole object in memory, so there the limit is for those three as well. And it is for all
+  the objects of one [range scan](queries-and-indexes.md#range-queries) together. An object over it is refused without
+  being read, and a listing reads none.
+- With `redb`, `get_range`, and replacing or deleting an object, still read all of it, whatever its size.
 - `s3db-local-migrate` moves objects of any size. Raise the limit to read those over it afterwards.
 
 `max_list_bytes` limits how much memory the keys of one listing may take, as for [`s3`](#s3-parameters) and with the same
@@ -147,6 +148,22 @@ exceptions: 1 GiB if not set, 32 MiB at least, `ErrorKind::Refused` for a longer
 `s3db-inspect` list a directory given by its path whatever it takes. Versions up to 0.8.1 refuse a config that has it.
 
 Neither engine is for a directory shared between machines (NFS and the like).
+
+#### A `redb` bucket of an older release
+
+`redb` only tells how long an object is once it has read it whole, so since 0.9.0 the lengths are also in a table of
+their own. A bucket of an older release opens as it is, and the first write to it records them all:
+
+- **That write takes as long as reading the whole database once**, as each listing did until then, and the writes of
+  other processes wait for it. It holds one object in memory at a time. Killed halfway, the next write begins again.
+- **From then on 0.7.x and 0.8.x can read the bucket but not write to it**: they fail with an error that says
+  `s3db_etag_floor` is of another type. They would leave the wrong length of what they replace. So stop them all first, git
+  hooks and sweeps included. To go back, copy the objects with the older release into a new directory.
+- Don't let 0.6.3 or older write to it at all: nothing stops them, and the lengths can then be wrong. They
+  are recorded again if there are more or fewer objects than lengths, and not if one was only replaced.
+- Until that first write, listings read every object, and one over `max_get_bytes` is read whole before it is refused.
+- An object of 1 MiB or more that an older release wrote may share its page with small ones, and is read along with them
+  until it is written again.
 
 #### File systems
 

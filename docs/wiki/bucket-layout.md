@@ -89,7 +89,11 @@ Your own collections may live under `.conf/` as long as they avoid those prefixe
 
 ## Local directories
 
-The `redb` engine keeps everything in `s3db.redb`. The `files` engine uses one file per key, with `<key>.s3dbrev`
+The `redb` engine keeps everything in `s3db.redb`. Since 0.9.0 that includes a table with the length of each object, for
+listings and `max_get_bytes`, and
+[older releases can read the file but not write to it](configuration-and-backends.md#a-redb-bucket-of-an-older-release).
+
+The `files` engine uses one file per key, with `<key>.s3dbrev`
 (version) and `<key>.s3dblock` (lock). The lock file is empty, except for one zero byte
 while a write is under way, or after one that may not be on disk yet.
 
