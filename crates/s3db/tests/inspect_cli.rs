@@ -1998,6 +1998,42 @@ async fn verify_reports_a_database_whose_whole_log_is_gone() {
     }
 }
 
+/// Section 7.1 of the commit log spec: a checkpoint is made from the log, also where no row was ever flushed to an SST.
+#[tokio::test]
+async fn verify_reports_a_checkpoint_without_its_log() {
+    use s3db::db::{Database, NewDatabase, Options};
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        let cipher = s3db::Cipher::disabled().into();
+        Database::open(redb(dir.path()), cipher, "app/main", Options::default())
+    };
+    {
+        let cipher = s3db::Cipher::disabled().into();
+        let new = NewDatabase::new(100, 100);
+        let database = Database::open_or_create(redb(dir.path()), cipher, "app/main", new, Options::default())
+            .await
+            .unwrap();
+        let wait = std::time::Duration::from_secs(60);
+        database.create_table("users", wait).await.unwrap();
+        database.checkpoint().await.unwrap();
+    }
+    // Part of a database, with all of it there, says nothing against it.
+    let clean = run(dir.path(), None, &["--unencrypted", "verify", "app/main/ckpt/"]);
+    assert!(clean.success, "{}{}", clean.stdout, clean.stderr);
+
+    assert!(delete_all(dir.path(), "app/main/log/").await > 0);
+    let refused = open().await.err().map(|error| s3db::ErrorKind::of(&error));
+    assert_eq!(refused, Some(s3db::ErrorKind::Corrupt));
+    for prefix in ["", "app/main/", "app/main/ckpt/"] {
+        let out = run(dir.path(), None, &["--unencrypted", "verify", prefix]);
+        assert!(!out.success, "{prefix}: {}", out.stdout);
+        let first = "FAIL app/main/log/0000000000000000/0001: missing";
+        assert_eq!(out.stdout.matches(first).count(), 1, "{prefix}: {}", out.stdout);
+        assert!(out.stdout.contains("0 failed"), "{prefix}: {}", out.stdout);
+        assert!(out.stdout.contains("1 hole(s)"), "{prefix}: {}", out.stdout);
+    }
+}
+
 /// How many objects there were under `prefix`, none of which is left.
 async fn delete_all(root: &std::path::Path, prefix: &str) -> usize {
     let backend = redb(root);

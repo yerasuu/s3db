@@ -981,8 +981,9 @@ escrito que aclarar.
 - **Un registro borrado desde fuera** en medio se detecta: por la comprobación del paso 6 al abrir, o por la cadena
   `previous` en el primer registro que quede detrás.
 - **El registro entero borrado desde fuera**, con los puntos de control o sin ellos, se detecta si queda algún objeto en
-  `sst/` (paso 7 al abrir). Si nunca se subió ninguno, la base se abre vacía. `s3db-inspect verify` lo cuenta como un
-  hueco, y como `FORMAT` perdido si falta también. `blob/` no se mira: aún no se escribe nada ahí.
+  `sst/` (paso 7 al abrir) o algún punto de control, que necesita registros suyos (paso 4). Sin unos ni otros, la base se
+  abre vacía. `s3db-inspect verify` lo cuenta como un hueco, y como `FORMAT` perdido si falta también. `blob/` no se
+  mira: aún no se escribe nada ahí.
 - **El último registro borrado desde fuera no se detecta.** La base parece terminar antes, y el siguiente commit ocupa
   su sitio. Tampoco se detecta devolver el bucket entero a una copia anterior. Quien restaure una copia tiene que
   crear una base nueva con otro `database`, o un proceso que siguiera abierto escribiría detrás de un estado que ya no

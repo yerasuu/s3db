@@ -16,7 +16,7 @@ pub(crate) struct Holes<'a> {
     /// The roots whose `FORMAT` was asked for. Not only the last one: a database below another
     /// is listed between the checkpoints and the log of the one above.
     asked: HashSet<String>,
-    /// The roots with an SST whose log was looked for.
+    /// The roots with a checkpoint or an SST whose log was looked for.
     looked: HashSet<String>,
 }
 
@@ -49,11 +49,12 @@ impl<'a> Holes<'a> {
             .then(|| format!("{format}: missing, and its database has data ({key}): restore it from a backup")))
     }
 
-    /// The first record of the database that `key` is an SST of, if its whole log is gone, to be
-    /// reported. An SST is only stored for a table, and creating that was a record (section 7.1 of
-    /// `docs/s3db-commit-log.md`). Looked for once for each database.
+    /// The first record of the database that `key` is a checkpoint or an SST of, if its whole log is
+    /// gone, to be reported. A checkpoint is made from the records, and an SST is only stored for a
+    /// table, whose creation was one (sections 7.1 and 8.2 of `docs/s3db-commit-log.md`). Looked for
+    /// once for each database.
     pub(crate) async fn lost_log(&mut self, backend: &dyn Backend, key: &str) -> Result<Option<String>> {
-        let Some(root) = sst_root(key) else {
+        let Some(root) = checkpoint_root(key).or_else(|| sst_root(key)) else {
             return Ok(None);
         };
         if !self.looked.insert(root.to_string()) {
