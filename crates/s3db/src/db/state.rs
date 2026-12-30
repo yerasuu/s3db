@@ -375,9 +375,13 @@ impl Shared {
             }
         }
         // Most of the time there are few, which isn't worth a thread.
-        let next = self.sweep_some(Sweep::new());
-        if next.is_none() && self.ends_sweeping() {
-            return;
+        let mut next = self.sweep_some(Sweep::new());
+        if next.is_none() {
+            if self.ends_sweeping() {
+                return;
+            }
+            // The request made meanwhile has just been taken: the thread must not look for it again.
+            next = Some(Sweep::new());
         }
         let state = Arc::downgrade(self);
         let thread = std::thread::Builder::new().name("s3db-sweep".to_string());
