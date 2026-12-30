@@ -95,7 +95,10 @@
 //!   expects and the SHA-256 of its body, as nobody can look into the queue of a running
 //!   process. A sweep goes by it to tell what an earlier write left from what anybody else
 //!   stored, over which nothing queued ever goes. The files of keys with nothing queued go
-//!   with the first sweep that finds no other queue in the directory.
+//!   with the first sweep that finds no other queue in the directory. Until then each is compacted as it grows: what is
+//!   left out is of writes that are out of their queue, and no queued one needs. An update queued later that expects a
+//!   version from further back than any queued one did may then be set aside instead of going over the later ones, as
+//!   once the files have gone.
 //! - A write or a delete of a key that the store confirms, through any backend that shares the
 //!   directory, is recorded there too, and what was queued for the key before it is too old
 //!   from then on. One that returns an error changes nothing: what is queued is still owed.
@@ -538,20 +541,36 @@ impl WriteSpool {
 
     /// Takes a write out of `file`, this instance's or one it has adopted.
     async fn clear_intent(&self, file: &SpoolFile, claim: &Arc<Claim>) -> Result<()> {
-        let claim = Arc::clone(claim);
-        file.run(move |db| -> Result<()> {
-            let write_txn = redb_file::begin_write(db)?;
-            let size = {
-                let mut table = write_txn.open_table(TABLE).context("opening spool table")?;
-                let removed = table.remove(claim.op_id.as_str()).context("clearing pending write")?;
-                removed.map_or(0, |write| write.value().len() as u64)
-            };
-            redb_file::commit(write_txn, "clearing a queued write")?;
-            let mut queued = db.queued_bytes();
-            *queued = queued.saturating_sub(size);
-            Ok(())
-        })
-        .await
+        let held = Arc::clone(claim);
+        let key = file
+            .run(move |db| -> Result<Option<String>> {
+                let claim = held;
+                let write_txn = redb_file::begin_write(db)?;
+                let (size, key) = {
+                    let mut table = write_txn.open_table(TABLE).context("opening spool table")?;
+                    let removed = table.remove(claim.op_id.as_str()).context("clearing pending write")?;
+                    removed.map_or((0, None), |write| {
+                        let write = write.value();
+                        let pending = crate::msgpack::from_slice::<PendingWrite>(write).ok();
+                        (write.len() as u64, pending.map(|pending| pending.key))
+                    })
+                };
+                redb_file::commit(write_txn, "clearing a queued write")?;
+                let mut queued = db.queued_bytes();
+                *queued = queued.saturating_sub(size);
+                Ok(key)
+            })
+            .await?;
+        // Only once it is gone for good. Without this line the log of the key just keeps more than it has to.
+        if let Some(key) = key {
+            let op_id = claim.op_id.clone();
+            let logged = crate::redact::key(&key);
+            let cleared = self.ordering_under([claim], move |order| order.cleared(&key, &op_id));
+            if let Err(e) = cleared.await {
+                tracing::warn!(target: "s3db::spool", key = %logged, cause = %crate::redact::cause(e.as_ref()), "couldn't record that a write left its queue");
+            }
+        }
+        Ok(())
     }
 
     /// Sibling spool files under `root` old enough to be adopted — see

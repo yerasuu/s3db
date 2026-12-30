@@ -65,11 +65,11 @@ impl LogReader {
         Ok(&self.window[from..from + (end - at) as usize])
     }
 
-    /// The few bytes from `at` on, or as many as there are, without giving up what is in memory: `at` may be far
+    /// A few bytes from `at` on, `len` or as many as there are, without giving up what is in memory: `at` may be far
     /// from what is read next.
-    pub(super) fn peek(&self, at: u64) -> Result<Vec<u8>> {
+    pub(super) fn peek(&self, at: u64, len: usize) -> Result<Vec<u8>> {
         let left = self.len.saturating_sub(at);
-        let mut few = vec![0; left.min(super::FOLLOWING_LEN as u64) as usize];
+        let mut few = vec![0; left.min(len as u64) as usize];
         self.file
             .read_exact_at(&mut few, at)
             .with_context(|| format!("reading WAL {}", self.path.display()))?;

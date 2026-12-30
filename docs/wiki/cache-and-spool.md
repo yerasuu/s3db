@@ -159,7 +159,9 @@ More on the queue:
 
 - Of several updates queued for one key, the last one accepted stays, also between processes that share the directory
   and after a restart. Of several creations, the first one delivered stays and the rest are set aside. The `order`
-  directory in the spool keeps track: don't delete it while anything is queued.
+  directory in the spool keeps track: don't delete it while anything is queued. It has a log for each key with queued
+  writes, which is compacted as it grows. A write queued with the etag of a version that no queued write expected, long
+  replaced by others, may then be set aside instead of going over them, as it would be once the queues had been empty.
 - What is queued for a key is dropped when the key is deleted through any backend that shares the directory. If the
   delete fails, it stays queued.
 - The report has `resolved`, `still_pending`, `set_aside` and `skipped_files` (files another process holds, or younger

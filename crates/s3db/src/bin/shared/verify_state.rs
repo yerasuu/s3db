@@ -67,6 +67,18 @@ pub(crate) fn newer_format(plain: &[u8]) -> Option<u32> {
         .filter(|format| *format > NEWEST_FORMAT)
 }
 
+/// What `plain`, an open record or checkpoint, requires, if only a newer version reads it. Those from before the
+/// last flush are only opened as objects, so without this they would pass for checked.
+pub(crate) fn newer_requirement(key: &str, plain: &[u8]) -> Option<u32> {
+    if forms::root_of_format(key).is_some() {
+        return None;
+    }
+    let Header { requires } = msgpack::from_slice(plain).ok()?;
+    // A record may require what destroying a database does, which this reads.
+    let is_fence = verify_log::is_record(key) && requires == DESTROYED;
+    (requires > VERSION && !is_fence).then_some(requires)
+}
+
 /// `stored` without the digest that every object of a database ends with, which has to be right.
 pub(crate) fn unaltered(stored: &[u8]) -> Result<&[u8]> {
     forms::before_digest(stored).context("not what was stored: it is damaged")
@@ -78,6 +90,8 @@ pub(crate) enum Finding {
     LostRows(String),
     /// There aren't two checkpoints to open from, as trimming always leaves.
     FewCheckpoints(String),
+    /// A record that was trimmed although no flush had taken its rows out.
+    Trimmed(String),
     /// Something wasn't looked at.
     Unchecked(String),
 }
@@ -159,7 +173,11 @@ async fn look_into(backend: &dyn Backend, cipher: &Cipher, root: &str, read: &mu
             return Ok(found);
         }
     }
-    bail!("the checkpoints of the database at {root:?} changed each time that they were looked at: run it again")
+    // The rest of the bucket is still to be looked at.
+    Ok(vec![Finding::Unchecked(format!(
+        "{root}: its checkpoints changed each time that they were looked at, so it isn't known whether it lacks \
+         anything: run it again"
+    ))])
 }
 
 /// The positions of the newest checkpoints below `before`, the newest one first: [`CHECKPOINTS_AT_ONCE`] at most,
@@ -219,8 +237,8 @@ enum Followed {
     ToItsEnd,
     /// There is more, which may have removed objects that are named up to here.
     CutShort,
-    /// Somebody trimmed it meanwhile.
-    Trimmed,
+    /// What is left of a trimmed record is at this position.
+    Trimmed(u64),
 }
 
 /// What is at a position of the log.
@@ -275,32 +293,35 @@ impl State<'_> {
             None => {}
         }
         *read = named.flushed + 1..named.flushed + 1;
-        let mut followed = self.follow(&mut named, read, &mut found).await?;
-        let mut missing = Vec::new();
-        if !matches!(followed, Followed::Trimmed) {
-            missing = self.look_for(&named, &mut found).await?;
-        }
+        let followed = self.follow(&mut named, read, &mut found).await?;
+        let Some(mut followed) = self.unless_trimming(followed, checkpoints, &mut found).await? else {
+            return Ok(None);
+        };
+        let mut missing = self.look_for(&named, &mut found).await?;
         // What isn't there may have been dropped by a commit and deleted since the log was read, so the rest of
         // it is read before anything is called lost.
         if !missing.is_empty() && matches!(followed, Followed::ToItsEnd) {
-            followed = self.follow(&mut named, read, &mut found).await?;
+            let again = self.follow(&mut named, read, &mut found).await?;
+            let Some(again) = self.unless_trimming(again, checkpoints, &mut found).await? else {
+                return Ok(None);
+            };
+            followed = again;
             let still: HashSet<&str> = named.names().collect();
             missing.retain(|(_, name)| still.contains(name.as_str()));
         }
-        if named.omitted > 0 && !matches!(followed, Followed::Trimmed) {
+        if named.omitted > 0 {
             found.push(Finding::Unchecked(format!(
                 "{}: more than {MAX_NAMED} objects with rows are named, and {} of the names weren't looked for",
                 self.root, named.omitted
             )));
         }
         match followed {
-            Followed::Trimmed => return Ok(None),
             Followed::ToItsEnd => found.extend(missing.into_iter().map(|(key, _)| {
                 Finding::LostRows(format!(
                     "{key}: missing, and the database has rows there: restore it from a backup"
                 ))
             })),
-            Followed::CutShort => found.extend(missing.into_iter().map(|(key, _)| {
+            Followed::CutShort | Followed::Trimmed(_) => found.extend(missing.into_iter().map(|(key, _)| {
                 Finding::Unchecked(format!(
                     "{key}: not there, and the log couldn't be read to its end, so it isn't known whether the \
                      database still has rows there"
@@ -308,6 +329,29 @@ impl State<'_> {
             })),
         }
         Ok(Some(found))
+    }
+
+    /// `None` if `followed` stopped at what a trim that runs now left. A trim only takes records that a checkpoint
+    /// has flushed, so without another checkpoint than `checkpoints` nobody is trimming them: it is damage, which
+    /// is reported, and the log ends there for this.
+    async fn unless_trimming(
+        self,
+        followed: Followed,
+        checkpoints: &[u64],
+        found: &mut Vec<Finding>,
+    ) -> Result<Option<Followed>> {
+        let Followed::Trimmed(lsn) = followed else {
+            return Ok(Some(followed));
+        };
+        if self::checkpoints(self.backend, self.root, u64::MAX).await? != checkpoints {
+            return Ok(None);
+        }
+        found.push(Finding::Trimmed(format!(
+            "{}: trimmed, but no flush took its rows out, so they are lost with it and the database can't be read \
+             past it: restore it from a backup",
+            forms::log_key(self.root, lsn)
+        )));
+        Ok(Some(Followed::CutShort))
     }
 
     fn key_of(self, checkpoint: u64) -> String {
@@ -404,7 +448,7 @@ impl State<'_> {
                     }
                     break;
                 }
-                At::Remnant => return Ok(Followed::Trimmed),
+                At::Remnant => return Ok(Followed::Trimmed(lsn)),
                 At::Record(stored) => stored,
             };
             let key = forms::log_key(self.root, lsn);

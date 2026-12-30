@@ -480,6 +480,46 @@ impl Cipher {
         compression::decompress_up_to(compression_code, payload, max_decompressed_bytes)
     }
 
+    /// What a [`Self::seal`] object may start with, given only its first bytes: one answer for each key that this
+    /// cipher opens with, for the bytes that follow the header. Empty if [`Self::open`] would refuse the header.
+    ///
+    /// **Nothing here is authenticated**: neither the key, nor the `aad`, nor whether this is a sealed object at all
+    /// has been checked, so an answer may be noise, or whatever whoever wrote the bytes wanted it to be. It serves
+    /// to rule out cheaply what can't be what is looked for, and everything else has to go through [`Self::open`].
+    /// Never act on it otherwise, or show it. Of a compressed object these are the compressed bytes.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn unauthenticated_start(&self, sealed_start: &[u8]) -> Vec<Vec<u8>> {
+        let Some((nonce_field, rest)) = sealed_start.split_first_chunk::<NONCE_LEN>() else {
+            return Vec::new();
+        };
+        let Some((&header, body)) = rest.split_first() else {
+            return Vec::new();
+        };
+        let (code, _) = algorithm::unpack_header(header);
+        let Ok(sealer) = Sealer::from_code(code) else {
+            return Vec::new();
+        };
+        if self.accept(sealer).is_err() {
+            return Vec::new();
+        }
+        let (Inner::Encrypting { keys, retired, .. }, Sealer::Aead(scheme)) = (&self.0, sealer) else {
+            return vec![body.to_vec()];
+        };
+        // Both algorithms add a stream to the plaintext, which what they make of zeros is. The tag after it goes.
+        let zeros = vec![0; body.len()];
+        std::iter::once(keys)
+            .chain(retired)
+            .map(|keys| {
+                let stream = keys.aeads[scheme.algorithm().index()].encrypt(nonce_field, &zeros, &[]);
+                body.iter()
+                    .zip(stream)
+                    .map(|(sealed, stream)| sealed ^ stream)
+                    .collect()
+            })
+            .collect()
+    }
+
     /// Whether this cipher holds the key that sealed `sealed` under `aad`.
     ///
     /// Not the same as [`Self::open`] succeeding: that one also decompresses,

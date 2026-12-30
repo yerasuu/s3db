@@ -80,6 +80,13 @@ fn assert_not_called_lost(text: &str, sst: &str) {
     assert!(!text.contains("restore it"), "{text}");
 }
 
+/// Nothing failed, and not everything was verified, which isn't a success either.
+#[track_caller]
+fn assert_incomplete(text: &str, is_ok: bool) {
+    assert!(!is_ok && text.contains("INCOMPLETE: "), "{text}");
+    assert!(!text.contains("FAIL "), "{text}");
+}
+
 /// A commit of a newer version may have dropped what isn't there.
 #[tokio::test]
 async fn nothing_is_called_lost_behind_a_record_of_a_newer_format() {
@@ -91,7 +98,7 @@ async fn nothing_is_called_lost_behind_a_record_of_a_newer_format() {
     let newer = seeded.next_record();
     seeded.forge(&newer, &serde_json::json!({ "requires": 99, "new": true }));
     let (text, is_ok) = verify(&seeded.fake, "").await;
-    assert!(is_ok, "{text}");
+    assert_incomplete(&text, is_ok);
     assert!(text.contains(&format!("SKIP {newer}: of a newer format")), "{text}");
     assert_not_called_lost(&text, &sst);
 }
@@ -115,7 +122,7 @@ async fn a_database_of_a_newer_format_is_not_judged() {
     let format = "app/main/FORMAT";
     seeded.forge(format, &serde_json::json!({ "format": 9 }));
     let (text, is_ok) = verify(&seeded.fake, "").await;
-    assert!(is_ok, "{text}");
+    assert_incomplete(&text, is_ok);
     assert!(
         text.contains(&format!("SKIP {format}: a database of format 9")),
         "{text}"
