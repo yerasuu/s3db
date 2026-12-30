@@ -15,6 +15,7 @@ use super::queue::{Queue, Size, Step};
 use super::record::{Edit, Opened, Record, Txn, VERSION, is_remnant};
 use super::state::{Current, Flushed, Tail};
 use super::ticket::{Done, Flush, Ticket, Waiter, Work};
+use super::trim::missing;
 use super::{Options, Version};
 use crate::backend::{Cas, is_permanent, is_unsent, never_deleted};
 use crate::error::{ErrorKind, check, fail};
@@ -145,6 +146,7 @@ impl Committer {
         let (log, lsn) = (&self.log, unknown.lsn());
         loop {
             let followed = log.follow_to(lsn).await;
+            let applied = log.state.applied();
             // Also if that failed: whose record it is can be told without being able to apply it.
             if let Some(id) = log.id_at(lsn).await? {
                 if followed.is_ok() && log.state.applied() < lsn {
@@ -154,7 +156,15 @@ impl Committer {
                 return Ok(Some(id == unknown.id()));
             }
             followed?;
-            if log.state.applied().checked_add(1) != Some(lsn) {
+            if applied >= lsn {
+                return Err(missing(&log.root.log(lsn)));
+            }
+            let applied = log.state.applied();
+            if applied >= lsn {
+                // The committer of this handle has just got it there.
+                continue;
+            }
+            if applied + 1 < lsn {
                 return Ok(None);
             }
             // It may still arrive, unless something else takes the position.

@@ -521,11 +521,12 @@ cerrarlo confirma un `Noop`: al ocupar la posición, la pregunta queda contestad
 
 Eso es `settle`: `true` o `false`, para siempre. Para ocupar la posición, el proceso que pregunta tiene que haber
 llegado a `lsn − 1`. Si la cola termina antes, `Corrupt`: quien lo
-intentó había leído hasta ahí. Un resto que no se puede abrir deja la respuesta en `Unknown`. `lsn` y `record` tienen
+intentó había leído hasta ahí. No es ese caso que el confirmador del propio manejador ocupe `lsn` mientras se pregunta:
+entonces se vuelve a mirar. Un resto que no se puede abrir deja la respuesta en `Unknown`. `lsn` y `record` tienen
 que poder guardarse y volver a construirse, o no se podría preguntar desde otro proceso.
 
 **Todo lo demás que impida contestar es otra vez el mismo `Unknown`**, con la causa en el texto: el plazo, un almacén que
-falla o que rechaza la lectura, un objeto dañado, un registro de una versión más nueva por delante. `Refused` o
+falla o que rechaza la lectura, un objeto dañado, un registro de una versión más nueva por delante, un registro que se tenía y ya no está. `Refused` o
 `Unavailable` serían de la pregunta, y quien los recibiera los leería como «no se escribió» (sección 10). De quién es el
 registro de `lsn` se puede decir aunque no se pueda aplicar: basta con abrirlo.
 
@@ -767,7 +768,8 @@ Cómo se valida el texto del cliente y se reduce a 16 bytes se fija en F3.
    Los `data` que nombran entran en el estado sin leerlos, con las mismas comprobaciones que al aplicar (sección 4.2).
 5. Desde `C+1`, leer y aplicar hasta la primera posición que no está. Un resto: volver a 2.
 6. Listar una clave de `log/` detrás de esa posición. Si hay alguna y la posición sigue vacía, falta un registro:
-   `Corrupt`.
+   `Corrupt`. «Esa posición» es la que se vio vacía: mientras se lista, el confirmador del mismo manejador puede ocuparla
+   y seguir, y entonces no falta nada.
 
 Volver a 2 tiene que dar un punto de control mayor que el anterior, y **si se vuelve por un resto en `m`, con
 `flushed ≥ m`**: los que no llegan se descartan sin leer sus registros. Si no lo da en 8 vueltas (sección 5.7),
@@ -788,7 +790,8 @@ Con el estado en `n`, `get log/<n+1>`:
 - Resto: el proceso se quedó atrás. Pasos 2 a 6 de abrir. El estado nuevo tiene que quedar en `n+1` o después: un
   manejador no retrocede. Se busca solo entre los puntos de control posteriores a `n`. Las instantáneas que ya se tienen
   no cambian: sus filas siguen en memoria. Si mientras tanto otra llamada del mismo manejador ha llegado más allá de
-  `flushed`, lo leído se descarta y se sigue desde donde esté. **Lo subido y no nombrado se olvida aquí**, no solo en
+  `flushed`, lo leído se descarta y se sigue desde donde esté. Y si ya ha pasado de `n+1`, no se busca ningún punto de
+  control: puede no haber otro posterior, y no hace falta. **Lo subido y no nombrado se olvida aquí**, no solo en
   la sección 5.3: también salta quien lee al día o vacía.
 
 **Un resto no es un registro vacío**, y un hueco no es un resto: el primero obliga a volver a un punto de control.

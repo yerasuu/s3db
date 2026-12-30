@@ -243,11 +243,16 @@ impl Log {
 
     /// Goes on to the newest checkpoint, if there is any after the position `after`. If `trimmed`
     /// isn't 0, there has to be one that covers that position, as its record was trimmed, or nothing
-    /// else would have it.
+    /// else would have it. If another call takes the state past `trimmed` meanwhile, none is needed.
     pub(super) async fn load_checkpoint(&self, after: u64, mut trimmed: u64) -> Result<()> {
         let mut tried = after;
         let mut turn = 0;
+        // Whoever trims looks for one with the state past it from the start, and does need it.
+        let is_behind = self.state.applied() < trimmed;
         loop {
+            if is_behind && self.state.applied() >= trimmed {
+                return Ok(());
+            }
             if let Some(lsn) = self.newest_checkpoint(tried).await? {
                 // One more each time, so this ends: it only has to insist with a listing that
                 // doesn't show what there is.

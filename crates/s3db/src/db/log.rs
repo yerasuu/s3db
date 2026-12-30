@@ -25,9 +25,10 @@ pub(super) struct Log {
 /// What was at the next position.
 #[derive(PartialEq, Eq)]
 enum Next {
-    Nothing,
+    /// At this one, when it was looked at. The committer of this handle may have gone past it since.
+    Nothing(u64),
     Record,
-    /// What is left of a record that was trimmed. The state is that of a later checkpoint by now.
+    /// What is left of a record that was trimmed. The state is of a later position by now.
     Remnant,
 }
 
@@ -42,27 +43,28 @@ impl Log {
     /// looked at.
     async fn follow_from(&self, mut is_new: bool) -> Result<()> {
         loop {
-            match self.advance().await? {
+            let empty = match self.advance().await? {
                 Next::Record => continue,
                 Next::Remnant => {
                     is_new = true;
                     continue;
                 }
-                Next::Nothing if !is_new => return Ok(()),
-                Next::Nothing => {}
-            }
+                Next::Nothing(_) if !is_new => return Ok(()),
+                Next::Nothing(lsn) => lsn,
+            };
             // The log ends at the first empty position, unless its record was lost: then there
             // are others behind it.
-            let next = self.root.log(self.state.applied() + 1);
+            let next = self.root.log(empty);
             let records = self.root.records();
             let behind = insist(&records, || self.backend.list_page(&records, Some(&next), 1)).await?;
             if behind.entries.is_empty() {
                 return Ok(());
             }
-            // They may also have been written since, and that one before them.
+            // They may also have been written since, and that one before them: by others, or by this
+            // handle, which then is past it.
             check!(
                 Corrupt,
-                self.advance().await? != Next::Nothing,
+                self.advance().await? != Next::Nothing(empty),
                 "{next} is missing, and there are records after it: restore it from a backup"
             );
         }
@@ -76,7 +78,7 @@ impl Log {
 
     /// [`Self::follow`], but no further than the position `lsn`.
     pub(super) async fn follow_to(&self, lsn: u64) -> Result<()> {
-        while self.state.applied() < lsn && self.advance().await? != Next::Nothing {}
+        while self.state.applied() < lsn && !matches!(self.advance().await?, Next::Nothing(_)) {}
         Ok(())
     }
 
@@ -103,10 +105,15 @@ impl Log {
         // A cache may remember that nothing was there.
         let (stored, etag) = insist(&key, || self.backend.get_uncached(&key)).await?;
         if etag.is_none() {
-            return Ok(Next::Nothing);
+            return Ok(Next::Nothing(lsn));
         }
         if is_remnant(&stored) {
-            self.load_checkpoint(self.state.applied(), lsn).await?;
+            let applied = self.state.applied();
+            // Another call may have gone past it meanwhile, to the newest checkpoint: then there is
+            // none after it.
+            if applied < lsn {
+                self.load_checkpoint(applied, lsn).await?;
+            }
             return Ok(Next::Remnant);
         }
         let opened = Opened::new(&key, &stored, &self.cipher)?;

@@ -77,7 +77,7 @@ impl Past {
     }
 }
 
-fn missing(key: &str) -> anyhow::Error {
+pub(super) fn missing(key: &str) -> anyhow::Error {
     crate::error::ErrorKind::Corrupt.tag(anyhow::anyhow!(
         "{key} is missing, and nothing of a log is ever deleted: restore it from a backup"
     ))

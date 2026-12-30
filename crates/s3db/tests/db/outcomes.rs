@@ -469,6 +469,39 @@ async fn what_can_not_be_told_stays_unknown() {
     }
 }
 
+/// Its own record arrives between the look at the position and the reply that nothing was there.
+#[tokio::test(start_paused = true)]
+async fn an_unknown_commit_that_its_handle_confirms_meanwhile_is_found() {
+    let (_dir, _backend, store, database) = through_store().await;
+    let (release, held) = hold();
+    store.next(Op::Put, &key(2), held);
+    let error = unknown(&database.commit(one("t", "k", "v"), SHORT).await.unwrap_err());
+    // The first look is the one that follows the log.
+    store.next(Op::Get, &key(2), Fault::After(Box::pin(std::future::ready(()))));
+    let same = database.clone();
+    let confirm = async move {
+        release.send(()).unwrap();
+        while same.snapshot().lsn() < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    store.next(Op::Get, &key(2), Fault::ReplyAfter(Box::pin(confirm)));
+    assert!(database.settle(&error, WAIT).await.unwrap());
+    assert!(!store.has_faults());
+}
+
+/// The handle is past it, so it was there, and nothing tells any more whose it was.
+#[tokio::test]
+async fn a_commit_whose_record_was_lost_since_stays_unknown() {
+    let (_dir, backend, _store, database) = through_store().await;
+    database.commit(one("t", "k", "v"), WAIT).await.unwrap();
+    let _ = backend.delete(&key(2)).await.unwrap();
+    let gone = Unknown::new(2, [7; 16]);
+    let still = database.settle(&gone, SHORT).await.unwrap_err();
+    assert_eq!(unknown(&still), gone);
+    assert!(format!("{still:#}").contains(&key(2)), "{still:#}");
+}
+
 /// A handle from before position 2 was written, on a log that can't be opened any more.
 async fn open_before(backend: &Arc<dyn Backend>) -> Database {
     let store = Store::over(backend);

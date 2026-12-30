@@ -628,6 +628,91 @@ async fn a_checkpoint_that_is_loaded_late_does_not_take_the_handle_back() {
     assert_eq!(read(&behind.snapshot(), "t", "k").await.unwrap(), "x");
 }
 
+/// One call finds the remnant once another one of the same handle is past all the checkpoints.
+#[tokio::test(start_paused = true)]
+async fn a_remnant_that_is_read_late_needs_no_checkpoint() {
+    let (_dir, backend, database) = with_table().await;
+    let store = Store::over(&backend);
+    let behind = open(store.clone()).await.unwrap();
+    put_row(&database, "k", "v").await;
+    assert!(database.flush(WAIT).await.unwrap());
+    assert_eq!(database.checkpoint().await.unwrap(), 3);
+    trim(backend.as_ref(), 1..=2).await;
+    put_row(&database, "k", "w").await;
+
+    let (release, held) = hold();
+    store.next(Op::Get, &log_key(2), held);
+    let slow = tokio::spawn({
+        let behind = behind.clone();
+        async move { behind.latest().await.map(|snapshot| snapshot.lsn()) }
+    });
+    while store.has_faults() {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(behind.latest().await.unwrap().lsn(), 4);
+    release.send(()).unwrap();
+    assert_eq!(slow.await.unwrap().unwrap(), 4);
+}
+
+/// The one it had found is gone, and by then another call of the handle is past what it needed.
+#[tokio::test(start_paused = true)]
+async fn a_checkpoint_is_not_looked_for_once_the_handle_is_past_it() {
+    let (_dir, backend, database) = with_table().await;
+    let store = Store::over(&backend);
+    let behind = open(store.clone()).await.unwrap();
+    put_row(&database, "k", "v").await;
+    assert!(database.flush(WAIT).await.unwrap());
+    assert_eq!(database.checkpoint().await.unwrap(), 3);
+    assert_eq!(database.trim().await.unwrap(), 2);
+
+    let (release, held) = hold();
+    store.next(Op::Get, &key(3), held);
+    let slow = tokio::spawn({
+        let behind = behind.clone();
+        async move { behind.latest().await.map(|snapshot| snapshot.lsn()) }
+    });
+    while store.has_faults() {
+        tokio::task::yield_now().await;
+    }
+    put_row(&database, "k", "w").await;
+    assert!(database.flush(WAIT).await.unwrap());
+    assert_eq!(database.checkpoint().await.unwrap(), 5);
+    assert!(database.trim().await.unwrap() > 0);
+    assert_eq!(listed(backend.as_ref()).await, [5]);
+    assert_eq!(behind.latest().await.unwrap().lsn(), 5);
+    store.next(Op::List, PREFIX, Fault::Refuse);
+    release.send(()).unwrap();
+    assert_eq!(slow.await.unwrap().unwrap(), 5);
+    assert!(store.has_faults());
+}
+
+/// What the handle itself writes behind the position that was found empty isn't a hole.
+#[tokio::test(start_paused = true)]
+async fn commits_of_the_same_handle_while_the_end_is_looked_for_are_no_hole() {
+    let (_dir, backend, database) = with_table().await;
+    let store = Store::over(&backend);
+    let behind = open(store.clone()).await.unwrap();
+    put_row(&database, "k", "v").await;
+    assert!(database.flush(WAIT).await.unwrap());
+    assert_eq!(database.checkpoint().await.unwrap(), 3);
+    trim(backend.as_ref(), 1..=2).await;
+
+    let (release, held) = hold();
+    store.next(Op::List, "app/main/log/", held);
+    let slow = tokio::spawn({
+        let behind = behind.clone();
+        async move { behind.latest().await.map(|snapshot| snapshot.lsn()) }
+    });
+    while store.has_faults() {
+        tokio::task::yield_now().await;
+    }
+    for value in ["w", "x"] {
+        put_row(&behind, "k", value).await;
+    }
+    release.send(()).unwrap();
+    assert_eq!(slow.await.unwrap().unwrap(), 5);
+}
+
 /// It has to look at the log for the table or for the condition, and finds a remnant there.
 #[tokio::test(start_paused = true)]
 async fn a_commit_that_looks_at_a_trimmed_log_goes_by_the_checkpoint() {

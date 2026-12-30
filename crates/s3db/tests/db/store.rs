@@ -36,6 +36,8 @@ pub enum Fault {
     Strand,
     /// Runs first, then the request goes through: another process in between.
     After(BoxFuture<'static, ()>),
+    /// The request goes through, and its reply comes once this has run.
+    ReplyAfter(BoxFuture<'static, ()>),
 }
 
 /// What happens to the requests of a process that dies, or whose store does.
@@ -174,7 +176,14 @@ impl Store {
                 other.await;
                 request.await
             }
-            Some(Fault::AlterThenFail(_) | Fault::Twice | Fault::Strand) => panic!("{op:?} is no write"),
+            Some(Fault::ReplyAfter(other)) => {
+                let reply = request.await;
+                other.await;
+                reply
+            }
+            Some(Fault::AlterThenFail(_) | Fault::Twice | Fault::Strand) => {
+                panic!("{op:?} is no write")
+            }
         }
     }
 }
