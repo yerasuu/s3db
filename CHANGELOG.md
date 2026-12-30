@@ -91,6 +91,7 @@
   another call goes on. With `Remains::Fence` an object of some 200 bytes stays for each commit, and no handle can ever
   commit to it. With `Remains::Nothing` nothing stays, and the root can be used again: only for when no process has the
   database open, as one that is behind could get an `Ok` for a commit that is lost.
+- **`s3db-inspect destroy-database <root> --id <id>`** does the same. Without `--id` it prints the id and changes nothing.
 - **It is not for real data yet.** What isn't flushed stays in memory, and nothing merges or deletes the objects that
   `flush` stores.
 - **It doesn't work on the `files` engine**, bare or under any decorator of this crate: it fails with

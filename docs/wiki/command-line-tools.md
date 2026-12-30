@@ -26,6 +26,7 @@ Passphrases come only from the environment: `S3DB_PASSPHRASE` (for a keyring buc
 | `schema <collection>` | migration state | no |
 | `verify <prefix>` | try to decrypt everything, report failures (large streams are only listed) | no |
 | `rm <key> --yes` | delete one object | yes |
+| `destroy-database <root> [--id <id>] [--leave-nothing]` | delete a whole database of `s3db::db` | with `--id` |
 | `rebind <key> --from <old-key> [--apply]` | re-seal an object that was moved without re-sealing | with `--apply` |
 | `migrate-bootstrap [--apply]` | rewrap the key of a very old bucket | with `--apply` |
 | `repair-counters [--apply]` | `files` engine: fix damaged or missing version counters | with `--apply` |
@@ -34,6 +35,11 @@ Passphrases come only from the environment: `S3DB_PASSPHRASE` (for a keyring buc
 `rm` removes the raw object: it leaves no tombstone and no archive. Use `Collection::delete` from your application
 for entries. It refuses an object of a database of `s3db::db`, which would be lost or open without part of its data. To
 tell an entry named `FORMAT` from the object that every such database has, it opens it, which needs `S3DB_PASSPHRASE`.
+
+`destroy-database` is [`Database::destroy`](databases.md#delete-a-database). Without `--id` it changes nothing and prints
+the id of the database, which has to be given to delete it. It leaves what keeps a process that still has the database open
+from writing to it; `--leave-nothing` deletes that too, and is only for when no process has it open. If it is cut
+short, run it again.
 
 `rebind` refuses the objects of such a database too, by the key they are at or the one given with `--from`: sealing a
 record again breaks the log for good. If its objects were moved, move all of them back to the keys they had.

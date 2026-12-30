@@ -149,6 +149,7 @@ behind can also damage a new database at that root. After a `Fence`, calling it 
 - A damaged database can be destroyed too. If records of its log are missing or can't be read, `Fence` ends as `Corrupt`,
   with the database closed for good, and `Nothing` goes on.
 - Old versions stay in a bucket that keeps them.
+- From a terminal, `s3db-inspect destroy-database`: see [command line tools](command-line-tools.md).
 
 ## What it can't do yet
 

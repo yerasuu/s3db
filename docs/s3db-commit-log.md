@@ -1094,8 +1094,8 @@ Lo que el almacén esconde no se busca por su nombre: estas operaciones van por 
 `delete_prefix` y `MultiIndex::clear` se niegan si hay algún objeto de una base bajo el prefijo, y miran el listado
 entero antes de borrar nada. No tienen clave para abrir un `FORMAT` cifrado, así que lo toman siempre por el de una
 base. Vuelven a mirar cada página antes de borrarla, porque al borrar un objeto aparece lo que el almacén escondía debajo.
-`s3db-inspect rm` se niega con un objeto de una base. Una base entera solo la borra `Database::destroy`
-(sección 9.1). Lo que deja `Remains::Fence` cuenta como una base para todo lo
+`s3db-inspect rm` se niega con un objeto de una base. Una base entera solo la borra `Database::destroy`, y
+`s3db-inspect destroy-database`, que la llama (sección 9.1). Lo que deja `Remains::Fence` cuenta como una base para todo lo
 anterior.
 
 ## 12. Coste

@@ -5,8 +5,9 @@
 //! equivalent of opening a `psql` shell. A caller migrating off a relational
 //! database gives that up on the day of the cutover; this gives it back.
 //!
-//! Read-only apart from `rm`, `rebind`, `migrate-bootstrap`, `repair-counters`
-//! and `compat apply`. The first four need `--yes` or `--apply`: `rm` deletes an
+//! Read-only apart from `rm`, `destroy-database`, `rebind`, `migrate-bootstrap`,
+//! `repair-counters` and `compat apply`. `destroy-database` deletes a database of
+//! `s3db::db` and needs its id. The others need `--yes` or `--apply`: `rm` deletes an
 //! object, `rebind` writes one back re-sealed, `migrate-bootstrap` rewrites
 //! `.conf/encryption.json` and `repair-counters` writes version counters. `compat apply` runs the steps of
 //! [`s3db::compat::apply`], and deletes only with `--delete`. `hidden --probe` writes and
@@ -38,6 +39,7 @@ mod verify_log;
 mod verify_sst;
 
 use anyhow::{Context, Result, anyhow, bail};
+use s3db::db::{Database, DatabaseId, Remains};
 use s3db::{
     Backend, BackendConfig, Cipher, CipherAlgorithm, Collection, EncryptionMode, ErrorKind, LocalBackend, build_backend,
 };
@@ -77,6 +79,16 @@ commands:
   rm <key> --yes          delete one object. Refused for one of a database of
                           s3db::db, which it would break. One called FORMAT is
                           opened to tell, and needs S3DB_PASSPHRASE
+  destroy-database <root> [--id <id>] [--leave-nothing]
+                          delete a database of s3db::db with all that it has, for
+                          good. Without --id it only prints the id, which has to
+                          be given to go on. If it is cut short, run it again. It
+                          leaves an object of some 200 bytes for each commit, so
+                          that no process that still has the database open can
+                          write to it, and the root can't be used again.
+                          --leave-nothing deletes those too: only once no process
+                          has it open, or its commits would be lost and damage a
+                          new database there
   rebind <key> --from <old-key> [--apply]
                           re-seal an object that was moved without being
                           re-sealed: opens it under <old-key> as AAD and
@@ -167,8 +179,8 @@ backend:
 
 environment:
   S3DB_PASSPHRASE         the bucket's passphrase, for every command that opens
-                          objects: get, schema, verify, rebind, migrate-bootstrap
-                          and compat apply. In a bucket with key rotation, that of
+                          objects: get, schema, verify, destroy-database, rebind,
+                          migrate-bootstrap and compat apply. In a bucket with key rotation, that of
                           the active key
   S3DB_RETIRED_PASSPHRASES
                           with key rotation, those of the retired keys the bucket
@@ -232,6 +244,7 @@ async fn run() -> Result<()> {
         "schema" => schema(&backend, encryption, operands).await,
         "verify" => verify(&backend, encryption, operands).await,
         "rm" => rm(&backend, encryption, operands).await,
+        "destroy-database" => destroy_database(&backend, encryption, operands).await,
         "rebind" => rebind(&backend, encryption, operands).await,
         "migrate-bootstrap" => migrate_bootstrap(&backend, operands).await,
         "repair-counters" => repair_counters(&backend, operands).await,
@@ -726,11 +739,48 @@ async fn rm(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[Stri
     Ok(())
 }
 
+/// See [`Database::destroy`]. The id is the confirmation: one that was read from the bucket on the same
+/// run would confirm nothing.
+async fn destroy_database(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[String]) -> Result<()> {
+    let root = operand(operands, 0, "<root>")?;
+    let (mut id, mut remains) = (None, Remains::Fence);
+    let mut flags = operands[1..].iter();
+    while let Some(flag) = flags.next() {
+        match flag.as_str() {
+            "--id" => id = Some(flags.next().context("--id needs a value")?.parse::<DatabaseId>()?),
+            "--leave-nothing" => remains = Remains::Nothing,
+            other => bail!("destroy-database doesn't take {other:?}\n{USAGE}"),
+        }
+    }
+    let cipher = cipher_for(backend, encryption).await?;
+    let Some(id) = id else {
+        let found = Database::id_at(backend.as_ref(), &cipher, root).await?;
+        println!("the database at {root:?} has the id {found}");
+        println!(
+            "nothing was changed: to delete it with all that it has, for good, run this again with --id and that id"
+        );
+        return Ok(());
+    };
+    Database::destroy(Arc::clone(backend), Arc::new(cipher), root, id, remains)
+        .await
+        .with_context(|| format!("destroying the database at {root:?}"))?;
+    match remains {
+        Remains::Fence => {
+            println!("database {id} at {root:?} destroyed: what is left keeps anybody from writing to it")
+        }
+        Remains::Nothing => println!("database {id} at {root:?} destroyed: nothing of it is left"),
+    }
+    Ok(())
+}
+
 /// Fails if `key` is of a database of `s3db::db`: without one of its objects it can't be
 /// opened, or opens without part of what it had.
 async fn refuse_database(backend: &Arc<dyn Backend>, encryption: Encryption, key: &str) -> Result<()> {
     if let Some(root) = forms::root_of_data(key) {
-        bail!("refusing to delete {key}: it is part of the s3db::db database at {root:?}, or of what is left of it");
+        bail!(
+            "refusing to delete {key}: it is part of the s3db::db database at {root:?}, or of what is left of it. \
+             `destroy-database {root}` deletes one whole"
+        );
     }
     let Some(root) = forms::root_of_format(key) else {
         return Ok(());

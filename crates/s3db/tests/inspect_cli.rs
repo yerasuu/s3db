@@ -2151,3 +2151,81 @@ async fn delete_all(root: &std::path::Path, prefix: &str) -> usize {
     }
     page.entries.len()
 }
+
+/// Every object of the bucket under `prefix`. The binary can only open the directory once this has closed it.
+async fn keys(root: &std::path::Path, prefix: &str) -> Vec<String> {
+    let listed = redb(root).list_prefix(prefix).await.unwrap();
+    listed.into_iter().map(|(key, _)| key).collect()
+}
+
+#[tokio::test]
+async fn destroy_database_needs_the_id() {
+    use s3db::db::{Database, Options};
+    let dir = tempfile::tempdir().unwrap();
+    let cipher = s3db::bootstrap::get_or_create_cipher(redb(dir.path()).as_ref(), PASSPHRASE)
+        .await
+        .unwrap();
+    flushed_database(dir.path(), cipher.clone()).await;
+    let id = Database::id_at(redb(dir.path()).as_ref(), &cipher, "app/main")
+        .await
+        .unwrap()
+        .to_string();
+    let before = keys(dir.path(), "").await;
+
+    // By the record, the way to go is told.
+    let rm = run(dir.path(), None, &["rm", "app/main/log/0000000000000000/0001", "--yes"]);
+    assert!(rm.stderr.contains("destroy-database app/main"), "{}", rm.stderr);
+
+    let shown = run(dir.path(), Some(PASSPHRASE), &["destroy-database", "app/main"]);
+    assert!(shown.success, "{}", shown.stderr);
+    assert!(shown.stdout.contains(&id), "{}", shown.stdout);
+    assert!(shown.stdout.contains("nothing was changed"), "{}", shown.stdout);
+
+    let other = "00112233445566778899aabbccddeeff";
+    let wrong: [(Option<&str>, &[&str], &str); 9] = [
+        (None, &["app/main", "--id", &id], "S3DB_PASSPHRASE"),
+        (Some("another"), &["app/main", "--id", &id], "passphrase"),
+        (
+            Some(PASSPHRASE),
+            &["app/main", "--id", other],
+            "isn't the one with the id",
+        ),
+        (Some(PASSPHRASE), &["app/main", "--id", "yes"], "32 hexadecimal digits"),
+        (Some(PASSPHRASE), &["app/main", "--id"], "--id needs a value"),
+        (Some(PASSPHRASE), &["app/main", "--yes"], "doesn't take \"--yes\""),
+        (
+            Some(PASSPHRASE),
+            &["app/main", "--id", &id, "--force"],
+            "doesn't take \"--force\"",
+        ),
+        (Some(PASSPHRASE), &["app", "--id", &id], "there is no database at"),
+        (Some(PASSPHRASE), &[], "missing <root>"),
+    ];
+    for (passphrase, args, said) in wrong {
+        let out = run(dir.path(), passphrase, &[&["destroy-database"], args].concat());
+        assert!(!out.success, "{args:?}");
+        assert!(out.stderr.contains(said), "{args:?}: {}", out.stderr);
+        assert!(!out.stderr.contains(&id), "{args:?}: {}", out.stderr);
+    }
+    assert_eq!(keys(dir.path(), "").await, before);
+
+    let out = run(
+        dir.path(),
+        Some(PASSPHRASE),
+        &["destroy-database", "app/main", "--id", &id],
+    );
+    assert!(out.success, "{}", out.stderr);
+    // `FORMAT`, what is left of three records, and the fence.
+    assert_eq!(keys(dir.path(), "app/").await.len(), 5);
+    let opened = Database::open(redb(dir.path()), cipher.into(), "app/main", Options::default()).await;
+    assert!(format!("{:#}", opened.unwrap_err()).contains("destroyed"));
+    let verify = run(dir.path(), Some(PASSPHRASE), &["verify", "app/"]);
+    assert!(verify.success, "{}", verify.stdout);
+
+    let args = ["destroy-database", "app/main", "--id", &id, "--leave-nothing"];
+    let out = run(dir.path(), Some(PASSPHRASE), &args);
+    assert!(out.success, "{}", out.stderr);
+    assert!(out.stdout.contains("nothing of it is left"), "{}", out.stdout);
+    let left = keys(dir.path(), "").await;
+    assert_eq!(left, [s3db::bootstrap::ENCRYPTION_META_KEY]);
+}
