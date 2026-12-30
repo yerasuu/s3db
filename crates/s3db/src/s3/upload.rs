@@ -36,6 +36,8 @@ enum Phase {
 struct Attempt {
     number: u32,
     phase: Phase,
+    /// Whether the connection has taken the whole body in this attempt or in an earlier one.
+    was_sent: bool,
 }
 
 /// Follows the attempts of one upload, as an interceptor of its request.
@@ -52,6 +54,7 @@ impl Watch {
             current: Arc::new(watch::Sender::new(Attempt {
                 number: 0,
                 phase: Phase::Ended,
+                was_sent: false,
             })),
             limit: RESPONSE_TIMEOUT + Duration::from_secs(buffered / MIN_UPLOAD_BYTES_PER_SEC),
         }
@@ -60,6 +63,11 @@ impl Watch {
     /// How many attempts have been started.
     pub(super) fn attempts(&self) -> u32 {
         self.current.borrow().number
+    }
+
+    /// Whether an attempt has sent its whole body, so that the store may have the object.
+    pub(super) fn was_sent(&self) -> bool {
+        self.current.borrow().was_sent
     }
 
     /// Returns once an attempt has gone unanswered for too long after sending
@@ -134,6 +142,7 @@ impl WatchedBody {
             let ours = current.number == self.attempt && current.phase == Phase::Sending;
             if ours {
                 current.phase = Phase::Sent;
+                current.was_sent = true;
             }
             ours
         });

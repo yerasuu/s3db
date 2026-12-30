@@ -153,6 +153,32 @@ pub(crate) fn permanent_layer(err: &anyhow::Error) -> Option<(&anyhow::Error, Er
     Some((&permanent.error, kind))
 }
 
+/// Opens the file that a [`Backend::put_stream`] uploads, and says how long it is. To be called before anything is
+/// written: what isn't a regular file is turned down here.
+#[cfg(feature = "streaming")]
+pub(crate) async fn open_upload(key: &str, path: &Path) -> Result<(Arc<std::fs::File>, u64)> {
+    match blocking::open_source(path).await {
+        Ok((file, len)) => Ok((Arc::new(file), len)),
+        Err(e) => {
+            let is_no_file = e.kind() == std::io::ErrorKind::InvalidInput;
+            let err = anyhow::Error::new(e).context(format!("{key}: opening {}", path.display()));
+            Err(match is_no_file {
+                true => ErrorKind::InvalidInput.tag(permanent(err)),
+                false => err,
+            })
+        }
+    }
+}
+
+/// Of an upload whose source isn't as long as when it was opened: what there is of it would be stored cut short.
+#[cfg(feature = "streaming")]
+pub(crate) fn upload_changed(key: &str, path: &Path) -> anyhow::Error {
+    ErrorKind::Conflict.tag(refused(anyhow::anyhow!(
+        "{key}: {} changed while it was read, or doesn't say its length",
+        path.display()
+    )))
+}
+
 /// Context of the error a write ends in when the store answered it with a
 /// conflict that may come from the write itself, landed by an attempt whose
 /// reply was lost, and the key couldn't be read to tell. A creation ending like
@@ -734,6 +760,11 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// without it would stop compiling when another crate of the build enables
     /// it. A decorator has to forward this and [`Self::get_stream`], or it
     /// hides that what it wraps can stream.
+    ///
+    /// The drivers in this crate upload a regular file only. Anything else, a
+    /// pipe included, is [`ErrorKind::InvalidInput`], and a file that isn't as
+    /// long as it says, or changes its length while it is read,
+    /// [`ErrorKind::Conflict`]. In both cases what `key` had stays.
     async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
         let _ = source;
         Err(no_streaming(key, "put_stream"))

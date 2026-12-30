@@ -7,7 +7,6 @@
 
 #![allow(deprecated)]
 
-#[cfg(feature = "streaming")]
 use s3db::LocalBackend;
 use s3db::{
     Backend, Cas, Cipher, CipherAlgorithm, DeleteOutcome, FilesBackend, LocalEngine, LocalParams, UpdateOp, get_json,
@@ -16,14 +15,12 @@ use s3db::{
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-#[cfg(feature = "streaming")]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Waker};
 use std::time::Duration;
-#[cfg(feature = "streaming")]
 use std::time::Instant;
 use tokio::runtime::{Builder, Runtime};
 
@@ -54,17 +51,13 @@ impl Abandoned {
 }
 
 /// Leaves the library no thread of its own to run what the pool doesn't get to, until this
-/// process ends: each has an upload from a pipe that nobody writes to.
-#[cfg(feature = "streaming")]
+/// process ends: each has a job that never ends.
 fn take_all_rescue_threads() {
     /// More than there can be.
-    const UPLOADS: usize = 64;
+    const JOBS: usize = 64;
     static TAKEN: OnceLock<Runtime> = OnceLock::new();
     TAKEN.get_or_init(|| {
         let dir = tempfile::tempdir().unwrap();
-        let pipe = dir.path().join("pipe");
-        let made = std::process::Command::new("mkfifo").arg(&pipe).status().unwrap();
-        assert!(made.success());
         let root = dir.path().join("bucket").to_string_lossy().into_owned();
         let db = Arc::new(LocalBackend::new(&LocalParams::new(root, LocalEngine::Redb)));
         let full = Builder::new_multi_thread()
@@ -79,9 +72,12 @@ fn take_all_rescue_threads() {
                 std::thread::park();
             }
         });
-        for _ in 0..UPLOADS {
-            let (db, pipe) = (Arc::clone(&db), pipe.clone());
-            full.spawn(async move { db.put_stream(KEY, &pipe).await });
+        for _ in 0..JOBS {
+            full.spawn(s3db_crypto::blocking::run(|| {
+                loop {
+                    std::thread::park();
+                }
+            }));
         }
         let deadline = Instant::now() + Duration::from_secs(60);
         // Until a call gets none any more.
@@ -94,10 +90,6 @@ fn take_all_rescue_threads() {
         full
     });
 }
-
-/// There the step may run before its time, which makes for a weaker test and not a wrong one.
-#[cfg(not(feature = "streaming"))]
-fn take_all_rescue_threads() {}
 
 /// Drops `call` when its `step`th blocking operation has been queued and not begun, and
 /// hands that to `meanwhile`, which has [`HEAD_START`] to do something before it runs: it

@@ -1,15 +1,16 @@
 //! Files that are too large to be read in one job, a part in each.
 
-use super::{PART, on_path, read_part, run_io};
+use super::{PART, ends_at, read_part, run_io};
 use aws_sdk_s3::primitives::{ByteStream, SdkBody};
 use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
 use std::fs::File;
-use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::os::unix::fs::FileExt;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 /// `Sync` because the body of a request has to be.
@@ -27,23 +28,27 @@ pub(crate) async fn copy_to(file: File, dest: &mut (dyn AsyncWrite + Send + Unpi
     }
 }
 
-/// What `add` makes of `sum` with each part of the first `len` bytes of the file at `path`, in order. It runs along with
-/// the read, so it may take its time too.
+/// What `add` makes of `sum` with each part of the first `len` bytes of `file`, in order. It runs along with the read,
+/// so it may take its time too.
 pub(crate) async fn fold_file<T: Send + 'static>(
-    path: &Path,
+    file: Arc<File>,
     len: u64,
     mut sum: T,
     add: impl Fn(&mut T, &[u8]) + Copy + Send + 'static,
 ) -> io::Result<T> {
-    let file = Arc::new(on_path(path, File::open).await?);
-    let mut left = len;
-    while left > 0 {
+    let mut at = 0;
+    while at < len {
         let file = Arc::clone(&file);
         let (added, read) = run_io(move || {
-            let mut part = Vec::with_capacity(left.min(PART as u64) as usize);
-            file.as_ref().take(left.min(PART as u64)).read_to_end(&mut part)?;
-            add(&mut sum, &part);
-            Ok((sum, part.len() as u64))
+            let mut part = vec![0; (len - at).min(PART as u64) as usize];
+            let read = loop {
+                match file.read_at(&mut part, at) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    read => break read?,
+                }
+            };
+            add(&mut sum, &part[..read]);
+            Ok((sum, read as u64))
         })
         .await?;
         sum = added;
@@ -51,37 +56,50 @@ pub(crate) async fn fold_file<T: Send + 'static>(
         if read == 0 {
             break;
         }
-        left = left.saturating_sub(read);
+        at += read;
     }
     Ok(sum)
 }
 
-/// The first `len` bytes of the file at `path`, read as they are sent and again for every
-/// attempt. In place of `ByteStream::from_path`, which reads on the pool alone.
-pub(crate) fn upload_body(path: PathBuf, len: u64) -> ByteStream {
+/// The first `len` bytes of `file`, read as they are sent and again for every attempt. In place of
+/// `ByteStream::from_path`, which reads on the pool alone and opens the path anew each time.
+///
+/// Fails, and sets `changed`, instead of passing on the last part of a file that isn't `len` bytes long any more.
+pub(crate) fn upload_body(file: Arc<File>, len: u64, changed: Arc<AtomicBool>) -> ByteStream {
     ByteStream::new(SdkBody::retryable(move || {
         SdkBody::from_body_1_x(FileBody {
-            source: Source::Unopened(path.clone()),
+            file: Arc::clone(&file),
+            changed: Arc::clone(&changed),
             len,
             left: len,
+            reading: None,
         })
     }))
 }
 
-struct FileBody {
-    source: Source,
-    len: u64,
-    left: u64,
+/// The part of `file` that has `left` bytes to go of `len`. `None` if the file changed its length.
+async fn body_part(file: Arc<File>, len: u64, left: u64) -> io::Result<Option<Vec<u8>>> {
+    run_io(move || {
+        let mut part = vec![0; left.min(PART as u64) as usize];
+        match file.read_exact_at(&mut part, len - left) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        if part.len() as u64 == left && !ends_at(&file, len)? {
+            return Ok(None);
+        }
+        Ok(Some(part))
+    })
+    .await
 }
 
-enum Source {
-    /// Until it is asked for: many of these are made and never sent.
-    Unopened(PathBuf),
-    Opening(Job<File>),
-    Open(Arc<File>),
-    Reading(Arc<File>, Job<Vec<u8>>),
-    /// At its end, or failed.
-    Ended,
+struct FileBody {
+    file: Arc<File>,
+    changed: Arc<AtomicBool>,
+    len: u64,
+    left: u64,
+    reading: Option<Job<Option<Vec<u8>>>>,
 }
 
 impl Body for FileBody {
@@ -89,39 +107,22 @@ impl Body for FileBody {
     type Error = io::Error;
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
-        loop {
-            self.source = match std::mem::replace(&mut self.source, Source::Ended) {
-                Source::Unopened(path) => Source::Opening(Box::pin(async move { on_path(&path, File::open).await })),
-                Source::Opening(mut opening) => match opening.as_mut().poll(cx) {
-                    Poll::Ready(file) => Source::Open(Arc::new(file?)),
-                    Poll::Pending => {
-                        self.source = Source::Opening(opening);
-                        return Poll::Pending;
-                    }
-                },
-                Source::Open(file) if self.left > 0 => {
-                    let reading = read_part(Arc::clone(&file), self.left);
-                    Source::Reading(file, Box::pin(reading))
-                }
-                Source::Reading(file, mut reading) => match reading.as_mut().poll(cx) {
-                    Poll::Ready(part) => {
-                        let part = part?;
-                        // Short of its length, which whoever sends it notices.
-                        if part.is_empty() {
-                            return Poll::Ready(None);
-                        }
-                        self.left = self.left.saturating_sub(part.len() as u64);
-                        self.source = Source::Open(file);
-                        return Poll::Ready(Some(Ok(Frame::data(part.into()))));
-                    }
-                    Poll::Pending => {
-                        self.source = Source::Reading(file, reading);
-                        return Poll::Pending;
-                    }
-                },
-                Source::Open(_) | Source::Ended => return Poll::Ready(None),
-            };
+        let this = &mut *self;
+        if this.left == 0 {
+            return Poll::Ready(None);
         }
+        let (file, len, left) = (&this.file, this.len, this.left);
+        let reading = this
+            .reading
+            .get_or_insert_with(|| Box::pin(body_part(Arc::clone(file), len, left)));
+        let part = ready!(reading.as_mut().poll(cx));
+        this.reading = None;
+        let Some(part) = part? else {
+            this.changed.store(true, Ordering::Relaxed);
+            return Poll::Ready(Some(Err(io::Error::other("the source changed while it was sent"))));
+        };
+        this.left -= part.len() as u64;
+        Poll::Ready(Some(Ok(Frame::data(part.into()))))
     }
 
     fn is_end_stream(&self) -> bool {

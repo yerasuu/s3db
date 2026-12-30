@@ -45,10 +45,9 @@ pub(super) async fn of_bytes(body: &Bytes) -> Result<String> {
 /// Of the first `len` bytes of the file, read once more to be sent: the header goes before them. If the file is
 /// changed in between, the store refuses it.
 #[cfg(feature = "streaming")]
-pub(super) async fn of_file(path: &std::path::Path, len: u64) -> Result<String> {
-    let digest = blocking::fold_file(path, len, Md5::new(), |digest, part| digest.update(part)).await;
-    let reading = || format!("computing the MD5 of {}", path.display());
-    Ok(header(digest.with_context(reading)?))
+pub(super) async fn of_file(file: std::sync::Arc<std::fs::File>, len: u64) -> std::io::Result<String> {
+    let digest = blocking::fold_file(file, len, Md5::new(), |digest, part| digest.update(part)).await;
+    digest.map(header)
 }
 
 /// The MD5 that the body of a download has if it is as it was stored.

@@ -574,33 +574,26 @@ mod streaming {
     /// pool does, or every time limit is over at once.
     #[test]
     fn a_paused_clock_waits_for_a_rescued_job() {
-        let dir = tempfile::tempdir().unwrap();
-        let pipe = dir.path().join("pipe");
-        let made = std::process::Command::new("mkfifo").arg(&pipe).status().unwrap();
-        assert!(made.success());
-        let db = local(&dir.path().join("bucket"), LocalEngine::Redb);
         let paused = Builder::new_current_thread()
             .max_blocking_threads(1)
             .enable_all()
             .start_paused(true)
             .build()
             .unwrap();
-        let stored = paused.block_on(db.put_cas("k", b"v".to_vec(), None));
-        assert_eq!(stored.unwrap(), Cas::Ok);
         let gate = take_the_thread(paused.handle());
-        let source = pipe.clone();
-        let writer = std::thread::spawn(move || {
-            // By then the job waits for somebody to open the other end.
+        let (sender, sent) = mpsc::channel();
+        let other = std::thread::spawn(move || {
+            // By then the job waits for somebody else.
             std::thread::sleep(Duration::from_millis(500));
             drop(gate);
             std::thread::sleep(Duration::from_millis(500));
-            std::fs::write(source, b"piped").unwrap();
+            sender.send(()).unwrap();
         });
-        let limited = async { tokio::time::timeout(Duration::from_secs(3600), db.put_stream("k", &pipe)).await };
+        let job = s3db_crypto::blocking::run(move || sent.recv());
+        let limited = async { tokio::time::timeout(Duration::from_secs(3600), job).await };
         let ended = paused.block_on(limited);
         assert!(ended.is_ok(), "the clock went on");
-        ended.unwrap().unwrap();
-        writer.join().unwrap();
-        assert_eq!(paused.block_on(db.get("k")).unwrap().0, b"piped");
+        ended.unwrap().unwrap().unwrap();
+        other.join().unwrap();
     }
 }
