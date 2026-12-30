@@ -12,7 +12,7 @@
 
 use super::batch::{Batch, Resolved, Writes, validate_table_name};
 use super::bin::{Digest, Id};
-use super::drive::{Drive, sleep};
+use super::drive::{Drive, here, sleep};
 use super::error::{Unknown, not_stored, same_failure};
 use super::log::Log;
 use super::lookup::{Failure, Objects, Wanted};
@@ -26,12 +26,13 @@ use super::trim::missing;
 use super::{Options, Version};
 use crate::backend::{Cas, is_permanent, is_unsent, never_deleted};
 use crate::error::{ErrorKind, check, fail};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 
 const MAX_TABLES: usize = 4096;
@@ -155,6 +156,7 @@ impl Committer {
     pub(super) async fn settle(self: &Arc<Self>, unknown: Unknown, timeout: Duration) -> Result<bool> {
         let lsn = unknown.lsn();
         check!(InvalidInput, lsn > 0, "the first position of a log is 1");
+        here().map_err(|error| unknown.because(error))?;
         let cause = match tokio::time::timeout(timeout, self.find(unknown, timeout)).await {
             Ok(Ok(Some(is_stored))) => return Ok(is_stored),
             Ok(Ok(None)) => fail!(
@@ -205,9 +207,11 @@ impl Committer {
 
     /// Has `work` done, and waits for the answer.
     pub(super) async fn ask(self: &Arc<Self>, work: Work, size: Size, timeout: Duration) -> Result<Done> {
-        let (waiter, post) = self.queue.submit(work, size);
+        // Before anything is locked or in the queue.
+        let runtime = here().context("nothing was written")?;
+        let (waiter, post) = self.queue.submit(work, size, runtime.id());
         if let Some(post) = post {
-            self.start(&post);
+            self.start(&post, &runtime);
         }
         tokio::select! {
             biased;
@@ -218,8 +222,8 @@ impl Committer {
         }
     }
 
-    /// Starts the task that has the place `post`.
-    fn start(self: &Arc<Self>, post: &Post) {
+    /// Starts the task that has the place `post` in `runtime`.
+    fn start(self: &Arc<Self>, post: &Post, runtime: &Handle) {
         let turn = Turn {
             committer: Arc::clone(self),
             post: post.number,
@@ -231,25 +235,29 @@ impl Committer {
             is_over: false,
         };
         post.work.put(turn.run());
-        tokio::spawn(Drive(Arc::clone(&post.work)));
+        runtime.spawn(Drive(Arc::clone(&post.work)));
     }
 
     /// Has a task of this runtime go on if that of another one stops, for as long as this is polled.
     async fn watch(self: &Arc<Self>) -> Infallible {
-        loop {
-            let wait = match self.queue.relieve() {
+        // It fails if there is no runtime, and that ends the call wherever it waits for its answer.
+        while let Ok(runtime) = here() {
+            let wait = match self.queue.relieve(runtime.id()) {
                 Ok((post, left)) => {
                     tracing::debug!(target: "s3db::db", "nobody drives the runtime that was committing: going on in another");
                     // Its request may still arrive. It is of a record in doubt from here on, and is looked for
                     // before anything else is sent.
                     drop(left);
-                    self.start(&post);
+                    self.start(&post, &runtime);
                     continue;
                 }
                 Err(wait) => wait,
             };
-            sleep(wait).await;
+            if sleep(wait).await.is_err() {
+                break;
+            }
         }
+        std::future::pending().await
     }
 
     /// Whether the next position was trimmed. The records from there on may not exist any more, so

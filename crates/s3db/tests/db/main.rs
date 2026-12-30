@@ -28,6 +28,7 @@ mod many_rows;
 mod open;
 mod open_faults;
 mod outcomes;
+mod outside_runtime;
 mod read;
 mod rotation;
 mod sst;

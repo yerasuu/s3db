@@ -4,6 +4,8 @@
 //! returns. Its tasks are then left halfway, holding whatever they hold, and not even aborting one frees it.
 //! So the work of one that others depend on is kept where any thread gets at it.
 
+use crate::error::ErrorKind;
+use anyhow::Result;
 use std::future::poll_fn;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
@@ -15,13 +17,30 @@ use tokio::runtime::{self, Handle};
 /// was only busy no harm is done, but what was halfway is done again.
 pub(super) const PATIENCE: Duration = Duration::from_millis(250);
 
+/// The runtime that this is polled in.
+///
+/// # Errors
+///
+/// If there is none. Asking tokio for it would panic, and whoever does may have something locked.
+pub(super) fn here() -> Result<Handle> {
+    Handle::try_current()
+        .map_err(|error| ErrorKind::InvalidInput.context(error, "the call isn't polled in a runtime of tokio"))
+}
+
 /// Waits for `time`, also if it is polled in another runtime halfway. A timer of tokio is of the one it was first
 /// polled in: it doesn't end if nobody drives that one, and panics if it was shut down.
-pub(super) async fn sleep(time: Duration) {
+///
+/// # Errors
+///
+/// As [`here`], whenever it is polled.
+pub(super) async fn sleep(time: Duration) -> Result<()> {
     let start = tokio::time::Instant::now();
     let mut timer: Option<(runtime::Id, Pin<Box<tokio::time::Sleep>>)> = None;
     poll_fn(|context| {
-        let here = Handle::current().id();
+        let here = match here() {
+            Ok(here) => here.id(),
+            Err(error) => return Poll::Ready(Err(error)),
+        };
         let (_, timer) = match &mut timer {
             Some(timer) if timer.0 == here => timer,
             other => {
@@ -29,9 +48,9 @@ pub(super) async fn sleep(time: Duration) {
                 other.insert((here, Box::pin(tokio::time::sleep(left))))
             }
         };
-        timer.as_mut().poll(context)
+        timer.as_mut().poll(context).map(Ok)
     })
-    .await;
+    .await
 }
 
 type Work<T> = Pin<Box<dyn Future<Output = T> + Send>>;

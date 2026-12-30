@@ -168,13 +168,17 @@ impl Waiter {
     pub(super) async fn answer(mut self, timeout: Duration) -> Result<Done> {
         let answered = tokio::select! {
             biased;
-            answered = &mut self.answer => Some(answered),
-            () = sleep(timeout) => None,
+            answered = &mut self.answer => Ok(answered),
+            slept = sleep(timeout) => Err(slept),
         };
-        let cause = match answered {
-            Some(Ok(answer)) => return answer,
-            Some(Err(_)) => "the runtime that was committing was shut down".to_string(),
-            None => format!("no answer in {timeout:?}"),
+        let (kind, cause) = match answered {
+            Ok(Ok(answer)) => return answer,
+            Ok(Err(_)) => (
+                ErrorKind::Unavailable,
+                "the runtime that was committing was shut down".to_string(),
+            ),
+            Err(Ok(())) => (ErrorKind::Unavailable, format!("no answer in {timeout:?}")),
+            Err(Err(error)) => (ErrorKind::of(&error), format!("{error:#}")),
         };
         let (stage, found_no_room) = self.leave();
         // It may have come between the deadline and leaving. None comes after that.
@@ -183,10 +187,11 @@ impl Waiter {
         }
         Err(match stage {
             Stage::Sent(record) => record.because(cause),
-            Stage::Queued | Stage::Gone if found_no_room => ErrorKind::Overloaded.tag(anyhow::anyhow!(
-                "nothing was written: the queue of commits is full, and there was no room in {timeout:?}"
-            )),
-            Stage::Queued | Stage::Gone => ErrorKind::Unavailable.tag(anyhow::anyhow!("nothing was written: {cause}")),
+            Stage::Queued | Stage::Gone if found_no_room && kind == ErrorKind::Unavailable => ErrorKind::Overloaded
+                .tag(anyhow::anyhow!(
+                    "nothing was written: the queue of commits is full, and there was no room in {timeout:?}"
+                )),
+            Stage::Queued | Stage::Gone => kind.tag(anyhow::anyhow!("nothing was written: {cause}")),
         })
     }
 

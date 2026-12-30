@@ -2,6 +2,7 @@
 //! caller, and the committer only gets the change that names what is stored by then.
 
 use super::committer::Committer;
+use super::drive::here;
 use super::error::not_stored;
 use super::log::Log;
 use super::lookup::Failure;
@@ -15,7 +16,7 @@ use super::state::View;
 use super::ticket::{Flush, Work};
 use super::upload::Uploads;
 use crate::error::ErrorKind;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -25,6 +26,7 @@ const MAX_SST_BYTES: usize = 64 * 1024 * 1024;
 
 impl Committer {
     pub(super) async fn flush(self: &Arc<Self>, timeout: Duration) -> Result<bool> {
+        here().context("nothing was written")?;
         let start = Instant::now();
         // Until the record is decided, as the committer goes by them.
         let mut uploads = Uploads::new(&self.log);

@@ -449,7 +449,8 @@ impl Database {
     /// [`Unknown`], for [`Self::settle`]. **With any other nothing of it is stored, and never
     /// will be.** None of them stays with the handle. [`ErrorKind`](crate::ErrorKind):
     ///
-    /// - `InvalidInput`: `batch` is empty or breaks one of the limits of [`Batch`].
+    /// - `InvalidInput`: `batch` is empty or breaks one of the limits of [`Batch`], or the call was polled
+    ///   outside of a runtime of tokio.
     /// - `NotFound`: there is no table of that name.
     /// - `Conflict`: one of the conditions of `batch` doesn't hold, also after looking for the
     ///   commits of others. [`Self::snapshot`] has what broke it.

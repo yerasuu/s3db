@@ -13,7 +13,7 @@ use std::ops::{AddAssign, SubAssign};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use tokio::runtime::{self, Handle};
+use tokio::runtime;
 use tokio::sync::Notify;
 
 /// What a record is closed at. The first transaction goes in whatever its size.
@@ -161,13 +161,13 @@ impl Inner {
         (count, self.tickets.len() > count)
     }
 
-    /// A place for a task of this runtime, instead of the one there was.
-    fn new_post(&mut self) -> Post {
+    /// A place for a task of `runtime`, instead of the one there was.
+    fn new_post(&mut self, runtime: runtime::Id) -> Post {
         self.posts += 1;
         let post = Post {
             number: self.posts,
             work: Arc::new(Reachable::new()),
-            runtime: Handle::current().id(),
+            runtime,
         };
         self.post = Some(post.clone());
         post
@@ -209,9 +209,9 @@ impl Queue {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Puts `work` behind all the others. Also returns the place of the task that has to be started for it,
-    /// if there is none.
-    pub(super) fn submit(self: &Arc<Self>, work: Work, size: Size) -> (Waiter, Option<Post>) {
+    /// Puts `work` behind all the others. Also returns the place of the task that has to be started for it in
+    /// `here`, if there is none.
+    pub(super) fn submit(self: &Arc<Self>, work: Work, size: Size, here: runtime::Id) -> (Waiter, Option<Post>) {
         let mut inner = self.lock();
         let number = inner.next;
         inner.next += 1;
@@ -219,7 +219,7 @@ impl Queue {
         inner.tickets.insert(number, ticket);
         inner.admit(&self.options);
         self.arrived.notify_one();
-        let post = inner.post.is_none().then(|| inner.new_post());
+        let post = inner.post.is_none().then(|| inner.new_post(here));
         (waiter, post)
     }
 
@@ -227,17 +227,14 @@ impl Queue {
     /// again. Whoever gets its place drops what it was left at, which puts here all that it had, and then
     /// starts a task.
     ///
-    /// Not if it is of this runtime, which is running: another one would fare no better.
-    pub(super) fn relieve(&self) -> Result<(Post, Left), Duration> {
+    /// Not if it is of `here`, the runtime of the caller, which is running: another one would fare no better.
+    pub(super) fn relieve(&self, here: runtime::Id) -> Result<(Post, Left), Duration> {
         let mut inner = self.lock();
-        let post = inner
-            .post
-            .as_ref()
-            .filter(|post| post.runtime != Handle::current().id());
+        let post = inner.post.as_ref().filter(|post| post.runtime != here);
         // With the queue locked, so that it can't be over, and somebody else at it, by the time that it is
         // taken. The task locks them the other way round, but this doesn't wait for it.
         let left = post.ok_or(PATIENCE)?.work.take_if_stopped()?;
-        Ok((inner.new_post(), left))
+        Ok((inner.new_post(here), left))
     }
 
     /// Forgets the ticket of a caller who left. `true` if it was still waiting for room.
