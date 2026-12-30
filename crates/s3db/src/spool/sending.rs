@@ -372,6 +372,13 @@ impl WriteSpool {
         of_keys.flatten().find(|late| change.waits_for(late)).cloned()
     }
 
+    /// Whether a creation of `key` was given up and hasn't ended.
+    pub(super) fn has_late_creation(&self, key: &str) -> bool {
+        let by_key = self.claims.late.lock().unwrap_or_else(PoisonError::into_inner);
+        let of_key = by_key.get(key);
+        of_key.is_some_and(|of_key| of_key.iter().any(|late| late.kind.may_create()))
+    }
+
     /// Waits until there is none of [`Self::late_before`]. Fails if nobody goes on with one.
     pub(super) async fn late_ended(&self, change: &Change) -> Result<()> {
         self.ended(|| self.late_before(change)).await

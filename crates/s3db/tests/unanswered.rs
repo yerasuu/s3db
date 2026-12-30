@@ -8,6 +8,7 @@ use s3db::backup::{
 };
 use s3db::db::{Batch, Database, NewDatabase, Options};
 use s3db::key_rotation::{forget_key, get_or_create_keyring, reencrypt, rotate};
+use s3db::ttl::{clear_expiry, expiry_of, set_expiry};
 use s3db::{
     Backend, Blob, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, ErrorKind, MultiIndex, RetryBackend,
     S3Backend, S3Params, SecondaryIndex, Segment, delete_object_cas, delete_prefix, object_exists,
@@ -15,7 +16,7 @@ use s3db::{
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -575,6 +576,39 @@ async fn removing_a_prefix_takes_the_marker_away_that_a_creation_is_to_land_over
         assert!(delete_prefix(&s3, "k/").await.unwrap().is_complete());
         store.land();
         assert_eq!(store.stored("k/a"), None);
+    }
+}
+
+/// Nor is it refused where the deadline is to land over a marker, which a conditional delete can only leave again.
+#[tokio::test]
+async fn a_deadline_without_an_answer_is_cancelled_at_once() {
+    static DOCS: Collection = Collection::new("docs");
+    const KEY: &str = "docs/.expiry-at/a.json";
+    for ignores_delete_conditions in [false, true] {
+        for has_marker in [false, true] {
+            for has_another in [false, true] {
+                let endpoint = Endpoint {
+                    ignores_delete_conditions,
+                    ..Endpoint::default()
+                };
+                let (store, s3) = Store::start(endpoint).await;
+                let cipher = cipher();
+                let set = || set_expiry(&s3, &cipher, &DOCS, "a", SystemTime::now());
+                if has_marker {
+                    store.objects.lock().unwrap().insert(KEY.to_string(), MARKER.to_vec());
+                    store.next(&format!("PUT {KEY}"), Mishap::Fails(412));
+                }
+                store.next(&format!("PUT {KEY}"), Mishap::Late);
+                assert!(set().await.is_err());
+                if has_another {
+                    set().await.unwrap();
+                }
+                clear_expiry(&s3, &cipher, &DOCS, "a").await.unwrap();
+                store.land();
+                let deadline = expiry_of(&s3, &cipher, &DOCS, "a").await.unwrap();
+                assert_eq!(deadline, None, "{ignores_delete_conditions} {has_marker} {has_another}");
+            }
+        }
     }
 }
 

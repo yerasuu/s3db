@@ -5,7 +5,7 @@
 use anyhow::Result;
 use s3db::backup::{abandon_restore, delete_backup};
 use s3db::db::{Database, NewDatabase, Options};
-use s3db::ttl::{clear_expiry, expire_due, set_expiry};
+use s3db::ttl::{clear_expiry, expire_due, expiry_of, set_expiry};
 use s3db::txn::{TxnOp, run};
 use s3db::{
     Backend, BatchOp, Blob, Cas, Cipher, Collection, ErrorKind, ExpiryConfig, MultiIndex, RestoreProgress,
@@ -39,7 +39,6 @@ enum Thing {
     EntryForGood,
     /// An entry that a sweep removes once it is due.
     Expired,
-    Deadline,
     Blob,
     Claim,
     ClaimOfHolder,
@@ -50,14 +49,13 @@ enum Thing {
 
 use Thing::*;
 
-const ALL: [Thing; 13] = [
+const ALL: [Thing; 12] = [
     Object,
     ObjectByCas,
     InBatch,
     Entry,
     EntryForGood,
     Expired,
-    Deadline,
     Blob,
     Claim,
     ClaimOfHolder,
@@ -71,7 +69,6 @@ impl Thing {
     fn key(self) -> &'static str {
         match self {
             Object | ObjectByCas | InBatch | Entry | EntryForGood | Expired => ENTRY,
-            Deadline => "docs/.expiry-at/",
             Blob => "blobs/a.json",
             Claim | ClaimOfHolder => "idx/email/",
             ShardedClaim => "/a.json",
@@ -85,10 +82,6 @@ impl Thing {
         let created = match self {
             Object | ObjectByCas | InBatch | Entry | EntryForGood | Expired => {
                 DOCS.put(backend, cipher, "a", &1u32, None).await? == Cas::Ok
-            }
-            Deadline => {
-                set_expiry(backend, cipher, &DOCS, "a", SystemTime::now()).await?;
-                true
             }
             Blob => BLOBS.put(backend, cipher, "a", b"v", None).await? == Cas::Ok,
             Claim | ClaimOfHolder => BY_EMAIL.claim_once(backend, cipher, "a", &1u32).await?,
@@ -125,7 +118,6 @@ impl Thing {
                 let report = expire_due(backend, cipher, &DOCS, later, &ExpiryConfig::default()).await?;
                 anyhow::ensure!(report.failures.is_empty(), "{report:?}");
             }
-            Deadline => clear_expiry(backend, cipher, &DOCS, "a").await?,
             Blob => drop(BLOBS.delete(backend, cipher, "a").await?),
             Claim => BY_EMAIL.release(backend, "a").await?,
             ClaimOfHolder => assert!(BY_EMAIL.release_if_held_by(backend, cipher, "a", &1u32).await?),
@@ -436,6 +428,93 @@ fn a_prefix_is_removed_at_once_whatever_was_given_up_elsewhere() {
             }
         });
     }
+}
+
+const DEADLINE: &str = "docs/.expiry-at/a.json";
+
+/// Gives `docs/a.json` a deadline that has passed.
+async fn set_deadline(backend: Arc<SpooledBackend>) -> Result<()> {
+    set_expiry(backend.as_ref(), &Cipher::disabled(), &DOCS, "a", SystemTime::now()).await
+}
+
+async fn clear_deadline(backend: &SpooledBackend) {
+    let cipher = Cipher::disabled();
+    let clearing = clear_expiry(backend, &cipher, &DOCS, "a");
+    let cleared = tokio::time::timeout(Duration::from_secs(20), clearing).await;
+    cleared.expect("it waits").unwrap();
+}
+
+/// The entry of [`set_deadline`] has none, as another process sees it, and no sweep takes it.
+async fn assert_never_expires(store: &Slow) {
+    let (backend, cipher) = (store.inner.as_ref(), &Cipher::disabled());
+    assert_eq!(expiry_of(backend, cipher, &DOCS, "a").await.unwrap(), None);
+    let later = SystemTime::now() + Duration::from_secs(60);
+    let report = expire_due(backend, cipher, &DOCS, later, &ExpiryConfig::default()).await;
+    let report = report.unwrap();
+    assert!(report.is_complete() && report.expired == 0, "{report:?}");
+    assert!(store.value(ENTRY).await.is_some());
+}
+
+/// While it waited, the entry could expire. The deadline lands after that, over none or over another one.
+#[tokio::test]
+async fn a_deadline_that_was_given_up_is_cancelled_at_once() {
+    for has_another in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Slow::new(dir.path());
+        let backend = spooled(&store, dir.path());
+        Entry.create(backend.clone()).await.unwrap();
+        give_up(&store, DEADLINE, set_deadline(backend.clone())).await;
+        if has_another {
+            set_deadline(backend.clone()).await.unwrap();
+        }
+        // The second time it finds what the first one left.
+        for _ in 0..2 {
+            clear_deadline(&backend).await;
+        }
+        store.release.notify_one();
+        // It deletes nothing, but waits for the one that was given up.
+        assert_eq!(backend.delete_cas(DEADLINE, "none").await.unwrap(), Cas::Conflict);
+        assert_never_expires(&store).await;
+    }
+}
+
+/// Another process, which knows nothing of that write, finds no record that it could remove either.
+#[test]
+fn a_deadline_cut_off_by_a_shutdown_is_cancelled_at_once() {
+    for has_another in [false, true] {
+        let driven = undriven();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Slow::new(dir.path());
+        let backend = spooled(&store, dir.path());
+        driven.block_on(Entry.create(backend.clone())).unwrap();
+        shut_down_with(&store, DEADLINE, true, set_deadline(backend.clone()));
+        driven.block_on(async {
+            if has_another {
+                set_deadline(backend.clone()).await.unwrap();
+            }
+            clear_deadline(&backend).await;
+            let other = SpooledBackend::new(store.inner.clone(), dir.path().join("other"));
+            clear_deadline(&other).await;
+            assert!(store.value(DEADLINE).await.is_some(), "nothing keeps it from landing");
+            assert_never_expires(&store).await;
+            // And the name can have one again.
+            set_deadline(backend.clone()).await.unwrap();
+            let deadline = expiry_of(store.inner.as_ref(), &Cipher::disabled(), &DOCS, "a").await;
+            assert!(deadline.unwrap().is_some());
+        });
+    }
+}
+
+/// Nothing is left where nothing can land.
+#[tokio::test]
+async fn a_deadline_that_nobody_gave_up_leaves_nothing_once_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Slow::new(dir.path());
+    let backend = spooled(&store, dir.path());
+    clear_deadline(&backend).await;
+    set_deadline(backend.clone()).await.unwrap();
+    clear_deadline(&backend).await;
+    assert_eq!(store.inner.list_prefix("").await.unwrap(), []);
 }
 
 /// Its rows would stay there for good, with no database to clean up after.

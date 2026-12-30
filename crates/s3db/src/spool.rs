@@ -1415,12 +1415,14 @@ impl SpooledBackend {
         self.spool.send(change, mark, work)?.await
     }
 
-    /// Runs `read`, a read of `key`. See [`crate::backend::before_removing`] for what it does more if it comes from there.
+    /// Runs `read`, a read of `key`. See [`crate::backend::before_removing`] and [`crate::backend::noticing_late`] for
+    /// what it does more if it comes from there.
     async fn read<F>(&self, key: &str, read: impl Fn() -> F) -> Result<(Vec<u8>, Option<String>)>
     where
         F: Future<Output = Result<(Vec<u8>, Option<String>)>>,
     {
-        if !crate::backend::is_before_removing() {
+        let (is_removing, is_noticing) = (crate::backend::is_before_removing(), crate::backend::is_noticing_late());
+        if !is_removing && !is_noticing {
             return read().await;
         }
         let removal = Change {
@@ -1428,6 +1430,19 @@ impl SpooledBackend {
             len: 0,
             kind: Kind::Remove,
         };
+        if is_noticing {
+            // Before reading, as below.
+            let (has_late, has_creation) = (
+                self.spool.late_before(&removal).is_some(),
+                self.spool.has_late_creation(key),
+            );
+            let found = read().await?;
+            let is_waited_for = if found.1.is_some() { has_late } else { has_creation };
+            if is_waited_for || self.spool.ensure_lands_last(&removal).is_err() {
+                crate::backend::notice_late();
+            }
+            return Ok(found);
+        }
         loop {
             // Before reading: one that ends in between may have stored its value after that.
             let has_late = self.spool.late_before(&removal).is_some();

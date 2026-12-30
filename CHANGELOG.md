@@ -153,7 +153,7 @@
 - **Nothing that is removed through a `SpooledBackend` comes back with a write given up before that** (CWE-367). If a
   caller gave up on creating an entry, as with a timeout, and created it with a second try, `Collection::delete` returned
   `Ok` and the first write could still land after it: the entry was there again. The same went for `delete_cas`,
-  `delete_object_cas`, `delete_without_archive`, `Blob::delete`, `clear_expiry`, `expire_due`, `release_if_held_by`,
+  `delete_object_cas`, `delete_without_archive`, `Blob::delete`, `expire_due`, `release_if_held_by`,
   `release_if_unused`, `ShardedIndex::release`, `abandon_restore` and the sweeps, also when they found nothing to remove. Now
   every delete through that backend waits for the writes of its own key that were given up, as `delete` did. This **changes
   when `delete_cas` answers**: it used not to wait. They fail with `ErrorKind::Conflict` if nobody goes on with that write,
@@ -177,6 +177,11 @@
   - With the `s3` and `r2` drivers nothing is refused for a creation without an answer: a marker keeps its key taken, and
     one that waits for a marker finds none. Only an upload to an endpoint without conditional writes, and a commit of a
     database that is being destroyed, are waited out with that error.
+- **`clear_expiry` never waits for a `set_expiry` that was given up, nor is it refused over one.** That could take 31
+  minutes, and the entry expired meanwhile. If the store may still apply what an earlier `set_expiry` or `clear_expiry` of
+  the name sent, it now leaves a small object under `.expiry-at/` that says that there is no deadline, on any endpoint, as
+  it always did on R2 and MinIO. The deadline does nothing when it lands. All versions read that object, and the name
+  keeps one from then on.
 - **`put_stream` of the `s3` and `r2` drivers uploads with a condition.** One without an answer could land over a later write
   or upload. It now takes a `HEAD` more, and the first one of a backend checks the endpoint as the first `put_cas` does (17
   requests, once, with write and delete access to `.conf/s3-delete-probe/`). It still replaces whatever is there. On an

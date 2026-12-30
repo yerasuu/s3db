@@ -269,6 +269,8 @@ tokio::task_local! {
     static MAY_MARK_DELETED: Cell<bool>;
     /// Set while a key is read, or a prefix listed, by [`before_removing`].
     static BEFORE_REMOVING: ();
+    /// Set while a key is read by [`noticing_late`], to `true` once something is noticed.
+    static NOTICED_LATE: Cell<bool>;
     /// Set while [`taking_back`] is calling into the store.
     static TAKING_BACK: ();
     /// The keys given to [`before_committing`] while it reads one of them, or
@@ -423,6 +425,33 @@ pub(crate) async fn before_removing<F: Future>(read: F) -> F::Output {
 /// Whether the read being run comes from [`before_removing`].
 pub(crate) fn is_before_removing() -> bool {
     BEFORE_REMOVING.try_with(|()| ()).is_ok()
+}
+
+/// Runs `read`, the read of a key that its caller wants without a value, and also says whether the store may still apply
+/// an earlier write of the key that would keep it from going: a delete would wait for that write or be refused over it,
+/// and a creation could land where there is nothing. For a caller that can write over the key what counts as nothing,
+/// which needs no wait: the creation finds the key taken then.
+///
+/// Not a method of [`Backend`], as in [`before_creating`], and it takes [`Backend::get_uncached`], as
+/// [`before_removing`]. If a decorator from outside this crate runs the call in another task, nothing is noticed.
+pub(crate) async fn noticing_late<F: Future>(read: F) -> (F::Output, bool) {
+    NOTICED_LATE
+        .scope(Cell::new(false), async {
+            let found = read.await;
+            (found, NOTICED_LATE.with(Cell::get))
+        })
+        .await
+}
+
+/// Whether the read being run comes from [`noticing_late`].
+pub(crate) fn is_noticing_late() -> bool {
+    NOTICED_LATE.try_with(|_| ()).is_ok()
+}
+
+/// Tells [`noticing_late`] of such a write.
+pub(crate) fn notice_late() {
+    // Nobody is listening for any other read.
+    let _ = NOTICED_LATE.try_with(|noticed| noticed.set(true));
 }
 
 /// Runs `delete`, a [`Backend::delete_cas`] by which a protocol of this crate takes back what it wrote itself, and

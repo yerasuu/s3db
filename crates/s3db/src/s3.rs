@@ -749,6 +749,9 @@ impl Backend for S3Backend {
         if crate::backend::is_before_forgetting() {
             self.unanswered.ensure_nothing_to_store()?;
         }
+        if crate::backend::is_noticing_late() && !matches!(self.unanswered.removal(key), Ok(Removal::Any)) {
+            crate::backend::notice_late();
+        }
         let limit = crate::backend::get_limit(self.max_get_bytes);
         let mut looks = 0;
         loop {

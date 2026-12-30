@@ -103,7 +103,8 @@ it for instance, does go on to its end in the background: it may land, and `forg
 file, for batches and for deletes. Those without a condition could land over a later change, so until one that you gave up
 on ends, other changes of its keys through the same backend wait for it. **Whatever removes a key waits too**, for any
 write of that key that you gave up on, or the entry would be back once it lands: `delete`, `delete_cas`,
-`Collection::delete`, `Blob::delete`, the releases of an index, `clear_expiry`, sweeps, also if they find nothing there yet.
+`Collection::delete`, `Blob::delete`, the releases of an index, sweeps, also if they find nothing there yet.
+`clear_expiry` doesn't wait: it leaves a record that keeps the deadline from landing.
 What removes by prefix (`delete_prefix`, `MultiIndex::clear`, `delete_backup`, `forget_deleted_history`,
 `Database::destroy`) waits for the creations of keys under that prefix, which no listing shows yet. With no such write,
 nobody waits. Whoever waits fails with
