@@ -32,6 +32,8 @@ mod forms;
 #[path = "../msgpack.rs"]
 mod msgpack;
 mod shared;
+#[path = "shared/verify_sst.rs"]
+mod verify_sst;
 
 use anyhow::{Context, Result, anyhow, bail};
 use s3db::{
@@ -40,6 +42,7 @@ use s3db::{
 use shared::printable;
 use std::collections::HashMap;
 use std::sync::Arc;
+use verify_sst::Checked;
 
 const USAGE: &str = "\
 usage: s3db-inspect (--local <dir> | --config <file.json>) [--unencrypted] <command> [args]
@@ -64,7 +67,9 @@ commands:
                           failed, 2 if it found none and there may be some
   schema <collection>     a Collection's migration bookkeeping
   verify <prefix>         try to decrypt everything under a prefix, report what fails
-                          (large stream-sealed objects are listed, not checked)
+                          (large stream-sealed objects are listed, not checked).
+                          It checks what is there: it doesn't tell that an object
+                          is missing
   rm <key> --yes          delete one object. Refused for one of a database of
                           s3db::db, which it would break. One called FORMAT is
                           opened to tell, and needs S3DB_PASSPHRASE
@@ -588,29 +593,39 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
                 continue;
             }
             let (sealed, _etag) = backend.get(key).await?;
+            // By its key alone, before anything that goes by the first bytes: without encryption the
+            // whole of one could open as a single object, with none of its blocks looked at.
+            let is_database_sst = key.ends_with(".sst") && forms::root_of_data(key).is_some();
             // Checking one means writing its plaintext to disk, which a
             // read-only check has no business doing.
-            if s3db::Cipher::is_stream_sealed(&sealed) {
+            if !is_database_sst && s3db::Cipher::is_stream_sealed(&sealed) {
                 println!("SKIP {}: stream-sealed, not verified", printable(key));
                 skipped += 1;
                 continue;
             }
-            checked += 1;
             let opened = match sealed.strip_prefix(forms::REMNANT) {
+                _ if is_database_sst => verify_sst::database(&cipher, key, &sealed),
                 // What a trimmed record leaves: a header in the clear, and the rest sealed
                 // under a name of its own (section 4.3 of `docs/s3db-commit-log.md`).
                 Some(rest) if forms::root_of_data(key).is_some() => {
-                    cipher.open(&format!("{key}#remnant"), rest).map(drop)
+                    cipher.open(&format!("{key}#remnant"), rest).map(|_| Checked::Whole)
                 }
-                _ => cipher.open(key, &sealed).map(drop).or_else(|e| {
+                _ => match cipher.open(key, &sealed) {
+                    Ok(_) => Ok(Checked::Whole),
                     // An SSTable seals its parts one by one, never the object as a whole.
-                    if key.ends_with(".sst") {
-                        verify_sstable(&cipher, key, &sealed)
-                    } else {
-                        Err(e)
-                    }
-                }),
+                    Err(_) if key.ends_with(".sst") => verify_sst::table(&cipher, key, &sealed),
+                    Err(e) => Err(e),
+                },
             };
+            if let Ok(Checked::NewerFormat(format)) = opened {
+                println!(
+                    "SKIP {}: an SST of format {format}, not verified: use a newer s3db-inspect",
+                    printable(key)
+                );
+                skipped += 1;
+                continue;
+            }
+            checked += 1;
             if let Err(e) = opened {
                 failed += 1;
                 // The error quotes the key too.
@@ -638,51 +653,6 @@ fn is_local_leftover(key: &str) -> bool {
             .rsplit('/')
             .next()
             .is_some_and(|name| name.starts_with(".s3db-tmp-"))
-}
-
-/// Opens every block and the footer of an SSTable, following the layout in
-/// [`s3db::lsm::sstable`]'s module doc. The blocks have to cover everything
-/// before the footer, so a missing or extra stretch is a failure too.
-fn verify_sstable(cipher: &Cipher, key: &str, object: &[u8]) -> Result<()> {
-    let (body, footer_len) = object.split_last_chunk::<8>().context("SSTable too short")?;
-    let footer_start = usize::try_from(u64::from_le_bytes(*footer_len))
-        .ok()
-        .and_then(|len| body.len().checked_sub(len))
-        .context("SSTable footer length exceeds the object")?;
-    let (blocks, footer) = body.split_at(footer_start);
-    let footer = cipher
-        .open(&format!("{key}#footer"), footer)
-        .context("opening SSTable footer")?;
-
-    let (bloom_len, rest) = footer.split_first_chunk::<4>().context("SSTable footer too short")?;
-    let index = rest
-        .get(u32::from_le_bytes(*bloom_len) as usize..)
-        .context("SSTable footer shorter than its bloom filter")?;
-    let index: Vec<s3db::lsm::sstable::BlockIndexEntry> =
-        msgpack::from_slice(index).context("parsing SSTable block index")?;
-
-    let mut end = 0usize;
-    for (number, block) in index.iter().enumerate() {
-        // Each block sits right after the previous one, behind a 4-byte length.
-        let start = end + 4;
-        // The stored length alone can wrap a 32-bit `usize`; a sum that doesn't fit is past any object's end.
-        end = start
-            .checked_add(block.len as usize)
-            .with_context(|| format!("block {number} is cut short"))?;
-        if block.offset != start as u64 {
-            bail!("block {number} is not where the index says");
-        }
-        let sealed = blocks
-            .get(start..end)
-            .with_context(|| format!("block {number} is cut short"))?;
-        cipher
-            .open(&format!("{key}#block{number}"), sealed)
-            .with_context(|| format!("opening block {number}"))?;
-    }
-    if end != blocks.len() {
-        bail!("the blocks don't add up to the object's size");
-    }
-    Ok(())
 }
 
 async fn rm(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[String]) -> Result<()> {

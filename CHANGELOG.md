@@ -64,6 +64,9 @@
   collection, and `s3db-inspect names` says that a prefix holds one instead of only counting no entries.
 - **`s3db-inspect verify` opens what a trimmed record of such a database leaves**, a remnant with a clear header, instead
   of reporting it as damaged. Nothing trims yet.
+- **`s3db-inspect verify` checks the objects that `flush` stores**, block by block, instead of reporting each of them as
+  damaged. It doesn't tell that an object is missing, and without encryption it can miss a change to the footer of one that
+  leaves it consistent with its blocks.
 - **`key_rotation::reencrypt` and `Step::ResealOlderFormats` of `compat::apply` refuse a bucket that holds such a
   database**, or what is left of one, before changing any object: sealing its records again in place would break it.
   `reencrypt` fails with `ErrorKind::Refused`, and the step ends as `StepOutcome::Refused`. An object

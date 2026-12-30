@@ -1537,3 +1537,124 @@ async fn compat_moves_the_times_that_have_a_place() {
     let deadline = s3db::ttl::expiry_of(&db, &cipher, &REPOS, "a.json/b").await.unwrap();
     assert!(deadline.is_some());
 }
+
+/// Not through the `files` engine of the rest: a database of `s3db::db` doesn't work on it.
+fn redb(root: &std::path::Path) -> std::sync::Arc<dyn Backend> {
+    std::sync::Arc::new(LocalBackend::new(&LocalParams::new(
+        root.to_string_lossy().to_string(),
+        LocalEngine::Redb,
+    )))
+}
+
+/// A database with rows enough for several blocks, flushed to one SST whose key is returned. The
+/// backend is closed on return, so that the binary can open the directory.
+async fn flushed_database(root: &std::path::Path, cipher: s3db::Cipher) -> String {
+    use s3db::db::{Batch, Database, NewDatabase, Options};
+    let backend = redb(root);
+    let wait = std::time::Duration::from_secs(60);
+    let new = NewDatabase::new(100, 100);
+    let database = Database::open_or_create(backend.clone(), cipher.into(), "app/main", new, Options::default())
+        .await
+        .unwrap();
+    database.create_table("users", wait).await.unwrap();
+    let mut batch = Batch::new();
+    for n in 0..200u32 {
+        batch.put("users", format!("user{n:03}"), vec![7u8; 1024]);
+    }
+    batch.delete("users", "nobody").put("users", "empty", "");
+    database.commit(batch, wait).await.unwrap();
+    assert!(database.flush(wait).await.unwrap());
+    let page = backend.list_page("app/main/sst/", None, 10).await.unwrap();
+    assert_eq!(page.entries.len(), 1);
+    page.entries[0].0.clone()
+}
+
+async fn stored(root: &std::path::Path, key: &str) -> Vec<u8> {
+    redb(root).get(key).await.unwrap().0
+}
+
+async fn store(root: &std::path::Path, key: &str, object: Vec<u8>) {
+    let backend = redb(root);
+    let (_, etag) = backend.get(key).await.unwrap();
+    assert_eq!(backend.put_cas(key, object, etag.as_deref()).await.unwrap(), Cas::Ok);
+}
+
+/// Damage in each part of an SST: a block, the footer, the length at the end, and the size.
+fn damaged_copies(healthy: &[u8]) -> Vec<Vec<u8>> {
+    let flipped = |at: usize| {
+        let mut object = healthy.to_vec();
+        object[at] ^= 1;
+        object
+    };
+    let tail = healthy.len() - 8;
+    let footer = tail - u64::from_le_bytes(healthy[tail..].try_into().unwrap()) as usize;
+    let block = 4 + u32::from_le_bytes(healthy[..4].try_into().unwrap()) as usize;
+    assert!(block + 4 < footer, "there have to be several blocks");
+    vec![
+        flipped(0),
+        flipped(block / 2),
+        flipped(footer - 1),
+        flipped(tail),
+        healthy[..healthy.len() - 9].to_vec(),
+        [healthy, b"more"].concat(),
+        // Without its first block.
+        healthy[block..].to_vec(),
+    ]
+}
+
+/// Its blocks and footer are sealed one by one, as those of an SSTable, but the footer is another.
+#[tokio::test]
+async fn verify_checks_the_objects_of_a_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let cipher = s3db::bootstrap::get_or_create_cipher(redb(dir.path()).as_ref(), PASSPHRASE)
+        .await
+        .unwrap();
+    let sst = flushed_database(dir.path(), cipher).await;
+
+    let clean = run(dir.path(), Some(PASSPHRASE), &["verify", ""]);
+    assert!(clean.success, "{}{}", clean.stdout, clean.stderr);
+    // FORMAT, the records of the table, the rows and the flush, and the SST.
+    assert!(
+        clean
+            .stdout
+            .contains("checked 5 object(s), 0 failed to decrypt, 0 skipped"),
+        "{}",
+        clean.stdout
+    );
+
+    let healthy = stored(dir.path(), &sst).await;
+    for (case, damaged) in damaged_copies(&healthy).into_iter().enumerate() {
+        store(dir.path(), &sst, damaged).await;
+        let out = run(dir.path(), Some(PASSPHRASE), &["verify", ""]);
+        assert!(!out.success, "{case}: {}", out.stdout);
+        assert!(out.stdout.contains(&format!("FAIL {sst}: ")), "{case}: {}", out.stdout);
+        assert!(out.stdout.contains("1 failed"), "{case}: {}", out.stdout);
+    }
+
+    // Sealed under its own name: at another one nothing of it opens.
+    let moved = "app/main/sst/00000000000000000001-0123456789abcdef0123456789abcdef.sst";
+    store(dir.path(), &sst, healthy.clone()).await;
+    store(dir.path(), moved, healthy).await;
+    let out = run(dir.path(), Some(PASSPHRASE), &["verify", ""]);
+    assert!(out.stdout.contains(&format!("FAIL {moved}: ")), "{}", out.stdout);
+    assert!(out.stdout.contains("1 failed"), "{}", out.stdout);
+}
+
+/// Without encryption opening proves nothing, and only the digests of the footer tell of damage
+/// in a block.
+#[tokio::test]
+async fn verify_checks_the_blocks_of_an_unencrypted_database_by_their_digests() {
+    let dir = tempfile::tempdir().unwrap();
+    let sst = flushed_database(dir.path(), s3db::Cipher::disabled()).await;
+
+    let clean = run(dir.path(), None, &["--unencrypted", "verify", ""]);
+    assert!(clean.success, "{}{}", clean.stdout, clean.stderr);
+
+    let mut object = stored(dir.path(), &sst).await;
+    // In the first block, after its length and its header.
+    object[100] ^= 1;
+    store(dir.path(), &sst, object).await;
+    let out = run(dir.path(), None, &["--unencrypted", "verify", ""]);
+    assert!(!out.success, "{}", out.stdout);
+    assert!(out.stdout.contains(&format!("FAIL {sst}: ")), "{}", out.stdout);
+}
