@@ -61,7 +61,7 @@
 //! `put_stream`/`get_stream` are for; this is for the wide middle ground
 //! between one object and a file.
 
-use crate::backend::{Backend, Cas, delete_marking, is_clash, is_refused};
+use crate::backend::{Backend, Cas, before_removing, delete_marking, is_clash, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::collection::{MAX_UPDATE_ATTEMPTS, UPDATE_BASE_BACKOFF};
@@ -755,7 +755,7 @@ impl Blob {
         for attempt in 0..MAX_UPDATE_ATTEMPTS {
             // Uncached, or a blob another process has created since it was last
             // looked for would be reported as deleted and stay there.
-            let (sealed, etag) = backend.get_uncached(&manifest_key).await?;
+            let (sealed, etag) = before_removing(backend.get_uncached(&manifest_key)).await?;
             let Some(etag) = etag else {
                 return self.sweep_generations(backend, name, retired).await;
             };

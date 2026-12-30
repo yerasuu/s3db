@@ -3,7 +3,7 @@
 //! repo configs, server settings, ...) turned out to need, previously
 //! hand-written once per entity.
 
-use crate::backend::{Backend, Cas, delete_marking, is_permanent};
+use crate::backend::{Backend, Cas, before_removing, delete_marking, is_permanent};
 use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
@@ -1454,7 +1454,7 @@ impl Collection {
             // for an entry that is still there.
             // Uncached, or an entry another process has created since it was
             // last looked for would be reported as deleted and stay there.
-            let (sealed, etag) = backend.get_uncached(&key).await.with_context(|| {
+            let (sealed, etag) = before_removing(backend.get_uncached(&key)).await.with_context(|| {
                 format!("reading {name} before deleting it -- refusing to delete without a confirmed read")
             })?;
             let Some(etag) = etag else {

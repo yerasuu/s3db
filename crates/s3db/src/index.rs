@@ -12,7 +12,7 @@
 //! ([`crate::range::RangeBackend`]) underneath, which today only
 //! [`crate::local::RedbBackend`] gives.
 
-use crate::backend::{Backend, Cas, freeing, permanent};
+use crate::backend::{Backend, Cas, before_removing, permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, cas_backoff};
 use crate::error::ErrorKind;
@@ -518,7 +518,8 @@ impl SecondaryIndex {
     {
         let key = self.key(raw)?;
         for _ in 0..MAX_UPDATE_ATTEMPTS {
-            let (held, etag) = get_json_uncached::<T>(backend, &key, cipher).await?;
+            let read = get_json_uncached::<T>(backend, &key, cipher);
+            let (held, etag) = before_removing(read).await?;
             let Some(etag) = etag else { return Ok(true) };
             if held != *holder || is_used().await? {
                 return Ok(false);
@@ -526,8 +527,7 @@ impl SecondaryIndex {
             // Refusing where there is no conditional delete would leave every claim on
             // such a backend unreleasable. A conflict: released, confirmed, or rewritten
             // by `reencrypt` with the same pointer.
-            // `freeing`: a claim given up on the way to a spool would otherwise take the value again.
-            if freeing(delete_unchanged(backend, &key, &etag)).await? == Cas::Ok {
+            if delete_unchanged(backend, &key, &etag).await? == Cas::Ok {
                 return Ok(true);
             }
         }

@@ -135,6 +135,7 @@
 use crate::atomic::{BatchOp, BatchOutcome, as_atomic};
 use crate::backend::{
     Backend, Cas, before_committing, before_creating, finishing, is_clash, is_permanent, is_refused, is_unwritable,
+    taking_back,
 };
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
@@ -834,7 +835,9 @@ async fn release(backend: &dyn Backend, cipher: &Cipher, txn_id: &str, ops: &[Up
 /// its exclusion. Not deleting at all isn't an option: a lock that is never
 /// released blocks its key for good.
 async fn delete_lock(backend: &dyn Backend, key: &str, etag: &str) -> Result<()> {
-    let _ = delete_unchanged(backend, key, etag).await?;
+    // `taking_back`: a lock still on its way that lands after this is freed by its record, or by `free_orphan_lock`.
+    // Waiting for it, or refusing this over one that a shutdown cut off, would only keep the key locked for longer.
+    let _ = taking_back(delete_unchanged(backend, key, etag)).await?;
     Ok(())
 }
 

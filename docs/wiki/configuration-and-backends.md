@@ -451,7 +451,7 @@ what comes next from being undone:
 | Got no answer | Until it can't land any more, through the same backend |
 |---|---|
 | `delete`, `delete_many` | **Writes of those keys are refused**: `put_cas`, `put_stream` and all that uses them. Deleting them again works |
-| `put_cas` that creates a key | Nothing is refused. A delete of the key leaves [a marker](#conditional-deletes), on any endpoint, so that the creation finds it taken |
+| `put_cas` that creates a key | Nothing is refused. A delete of the key leaves [a marker](#conditional-deletes), on any endpoint, so that the creation finds it taken. So does removing an entry, a blob, a deadline or a claim that isn't there yet |
 | The same, over the marker of a deleted object | A conditional delete is refused where it could only leave a marker (R2, MinIO). `delete` works |
 | `put_cas` that replaces a version, `delete_cas` | Nothing |
 | `put_stream` | The same as a `put_cas`, as it goes with a condition too. On an endpoint that doesn't honour those, every write and delete of the key is refused |

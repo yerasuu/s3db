@@ -58,7 +58,7 @@
 //! reason about and CAS correctly than a family of them, and a rebalance is
 //! expected to be rare and short-lived, not a steady-state operation.
 
-use crate::backend::{Backend, Cas, delete_marking, freeing};
+use crate::backend::{Backend, Cas, before_removing, delete_marking};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS};
 use crate::error::is_corrupt;
@@ -851,7 +851,7 @@ impl ShardedIndex {
         let mut releasing = None;
         for _ in 0..MAX_EPOCH_CHANGES {
             if releasing.is_none() {
-                let found = self.stored(backend, cipher, raw, epoch).await?;
+                let found = before_removing(self.stored(backend, cipher, raw, epoch)).await?;
                 // Same as in `resolve`: only on the current layout is it sure
                 // to be the claim to release.
                 let now = self
@@ -1453,7 +1453,7 @@ async fn holds_own_write(backend: &dyn Backend, cipher: &Cipher, key: &str, own:
 /// would otherwise become a copy of it.
 async fn release_entry(backend: &dyn Backend, cipher: &Cipher, key: &str, releasing: &[u8]) -> Result<()> {
     for _ in 0..MAX_UPDATE_ATTEMPTS {
-        let Some((sealed, etag)) = read_uncached(backend, key).await? else {
+        let Some((sealed, etag)) = before_removing(read_uncached(backend, key)).await? else {
             return Ok(());
         };
         if open_lenient(cipher, key, sealed).is_some_and(|claim| claim.value != releasing) {
@@ -1461,8 +1461,7 @@ async fn release_entry(backend: &dyn Backend, cipher: &Cipher, key: &str, releas
         }
         // Also where there is no conditional delete: refusing would leave every claim
         // on such a backend unreleasable.
-        // `freeing`: a claim given up on the way to a spool would otherwise take the value again.
-        if freeing(delete_unchanged(backend, key, &etag)).await? == Cas::Ok {
+        if delete_unchanged(backend, key, &etag).await? == Cas::Ok {
             return Ok(());
         }
     }

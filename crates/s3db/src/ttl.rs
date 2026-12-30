@@ -61,7 +61,7 @@ mod move_deadline;
 pub(crate) use move_deadline::move_deadline;
 use move_deadline::{give_up_original, replace_damaged_copy, what_counts};
 
-use crate::backend::{Backend, Cas, delete_marking, is_permanent};
+use crate::backend::{Backend, Cas, before_removing, delete_marking, is_permanent};
 use crate::capped::Capped;
 use crate::cipher::Cipher;
 use crate::clock;
@@ -776,7 +776,7 @@ pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &C
             at: reverse,
             sealed,
             etag,
-        } = find_to_change(backend, cipher, collection, name).await?;
+        } = before_removing(find_to_change(backend, cipher, collection, name)).await?;
         let (current, etag) = open_record::<ReverseMarker>(&reverse.key, (sealed, etag), cipher)?;
         let Some(etag) = etag else { return Ok(()) };
         if current.expires_at_ms == CLEARED_MS {
@@ -1331,7 +1331,7 @@ impl Purge<'_> {
         let mut refused = None;
         let mut attempt = 0;
         loop {
-            let (sealed, entry_etag) = backend.get_uncached(self.entry_key).await?;
+            let (sealed, entry_etag) = before_removing(backend.get_uncached(self.entry_key)).await?;
             // Read after the entry: a claim still standing now proves that no
             // other sweep had deleted the entry before that read.
             let (marker, marker_etag) =

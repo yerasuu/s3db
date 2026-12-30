@@ -101,7 +101,10 @@ later**. (It may have been applied already, if only the answer was lost.) One th
 it for instance, does go on to its end in the background: it may land, and `forget_key` waits for it. While those take
 256 MiB of memory, others fail with `ErrorKind::Overloaded`. The same goes for `put_stream`, which keeps reading its
 file, for batches and for deletes. Those without a condition could land over a later change, so until one that you gave up
-on ends, other changes of its keys through the same backend wait for it. Whoever waits fails with
+on ends, other changes of its keys through the same backend wait for it. **Whatever removes a key waits too**, for any
+write of that key that you gave up on, or the entry would be back once it lands: `delete`, `delete_cas`,
+`Collection::delete`, `Blob::delete`, the releases of an index, `clear_expiry`, sweeps, also if they find nothing there yet.
+With no such write, nobody waits. Whoever waits fails with
 `ErrorKind::Conflict` after some 5 seconds if nobody goes on with the call: its future isn't polled any more, or its
 runtime isn't driven, as one of a single thread once its `block_on` returns.
 
@@ -110,11 +113,14 @@ minutes. Until then these fail with `ErrorKind::Conflict` through that backend, 
 
 - `forget_key`: one of them may be sealed under the key.
 - Any other change of a key that a `delete`, a `put_stream` or a batch with a delete was cut off at, as it could be undone
-  without a sign. Only the same `delete` or `delete_many` again works after a cut-off one, since the key ends without a
-  value in any order. `recover_pending` leaves the queued writes of the key for later.
-- A `delete`, a `put_stream` or a batch with a delete of a key that a conditional write (`put_cas`, `delete_cas`, a sweep)
-  was cut off at: a creation would bring the key back. The same goes for `SecondaryIndex::release` and
-  `MultiIndex::remove`. Other conditional writes of it work.
+  without a sign. Only deleting it again (`delete`, `delete_many`, `delete_cas`) works after a cut-off `delete`, since the
+  key ends without a value in any order. `recover_pending` leaves the queued writes of the key for later.
+- Whatever removes a key that a creation (a `put_cas` without an etag) was cut off at, as it would bring the key back. Other
+  `put_cas` of it work. One that was replacing a version, or a `delete_cas`, keeps nothing from being removed.
+- A `put_stream` or a batch with a delete of a key that any write was cut off at.
+
+Transactions don't wait, and aren't refused, to take back their own locks and writes: one that lands late is found by the
+next `recover_stale` or `recover_stale_updates`.
 
 The `s3` and `r2` drivers do much the same, with or without this stack, for requests that got no answer because the network
 failed: see [Requests without an answer](configuration-and-backends.md#requests-without-an-answer).

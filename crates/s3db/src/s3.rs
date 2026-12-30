@@ -750,13 +750,25 @@ impl Backend for S3Backend {
             self.unanswered.ensure_nothing_to_store()?;
         }
         let limit = crate::backend::get_limit(self.max_get_bytes);
-        let (body, etag) = self.read(key, limit).await?;
-        if etag.is_some() {
-            let body =
-                body.ok_or_else(|| crate::backend::over_the_limit(key, limit, "read it by ranges or as a stream"))?;
-            if body != marker::BODY {
-                return Ok((body, etag));
+        let mut looks = 0;
+        loop {
+            let (body, etag) = self.read(key, limit).await?;
+            if etag.is_some() {
+                let body =
+                    body.ok_or_else(|| crate::backend::over_the_limit(key, limit, "read it by ranges or as a stream"))?;
+                if body != marker::BODY {
+                    return Ok((body, etag));
+                }
             }
+            if !crate::backend::is_before_removing() || self.keep_absent(key, etag.as_deref()).await? {
+                break;
+            }
+            looks += 1;
+            crate::error::check!(
+                Conflict,
+                looks < marker::MAX_MARKS,
+                "{key} wasn't deleted: others kept writing it"
+            );
         }
         if crate::backend::is_before_creating() {
             ensure_listable(key)?;

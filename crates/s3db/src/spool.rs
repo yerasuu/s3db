@@ -14,6 +14,8 @@
 //!   through the same backend wait for it, and sweeps leave their queued writes for later. A
 //!   `put_cas` doesn't wait for another one. A `put_stream` that was given up goes on reading its
 //!   file.
+//! - A delete, also a [`Backend::delete_cas`], waits for every write of its key that was given up: a creation that lands
+//!   after it would bring the key back. So does what finds nothing to remove, as [`crate::Collection::delete`] may.
 //! - Whoever has to wait for another call, [`crate::key_rotation::forget_key`] included, fails with
 //!   [`crate::ErrorKind::Conflict`] after some 5 seconds if nobody goes on with that one: its future
 //!   isn't polled any more, or its runtime isn't driven.
@@ -21,10 +23,11 @@
 //!   store may still apply what it got of them. For 31 minutes after that, longer than S3 and R2 take a signed request
 //!   for, what they could undo or be needed by fails with [`crate::ErrorKind::Conflict`] through the same backend:
 //!   [`crate::key_rotation::forget_key`], as a value sealed under the key could be about to land, and the changes of
-//!   their keys, as with those that were given up. Only two go on: a `put_cas` or `delete_cas` after others of these,
-//!   and a `delete` after another one, which leaves the key without a value in any order. Sweeps leave the queued writes
-//!   that it could undo for later. **Another process, or another backend for the same bucket, one made later included,
-//!   doesn't know of it** and isn't kept from writing: let the changes end before shutting a runtime down.
+//!   their keys, as with those that were given up. These go on: a `put_cas` after others or after a
+//!   `delete_cas`, and a delete after anything but a creation, a `put_stream` or a batch that creates or deletes something,
+//!   as only those can bring the key back. Sweeps leave the queued writes that it could undo for later.
+//!   **Another process, or another backend for the same bucket, one made later included, doesn't know of it** and isn't
+//!   kept from writing: let the changes end before shutting a runtime down.
 //! - [`SpooledBackend::enqueue`] returns once the write is in a local `redb` file, `fsync`ed.
 //!   It is then *accepted*, not *confirmed*: it reaches the store when
 //!   [`SpooledBackend::recover_pending`] delivers it, and is lost if that disk is.
@@ -1411,6 +1414,34 @@ impl SpooledBackend {
         self.spool.send(change, mark, work)?.await
     }
 
+    /// Runs `read`, a read of `key`. See [`crate::backend::before_removing`] for what it does more if it comes from there.
+    async fn read<F>(&self, key: &str, read: impl Fn() -> F) -> Result<(Vec<u8>, Option<String>)>
+    where
+        F: Future<Output = Result<(Vec<u8>, Option<String>)>>,
+    {
+        if !crate::backend::is_before_removing() {
+            return read().await;
+        }
+        let removal = Change {
+            keys: Arc::new([key.to_string()]),
+            len: 0,
+            kind: Kind::Remove,
+        };
+        loop {
+            // Before reading: one that ends in between may have stored its value after that.
+            let has_late = self.spool.late_before(&removal).is_some();
+            let found = read().await?;
+            if found.1.is_some() {
+                return Ok(found);
+            }
+            if !has_late {
+                self.spool.ensure_lands_last(&removal)?;
+                return Ok(found);
+            }
+            self.spool.late_ended(&removal).await?;
+        }
+    }
+
     /// [`Self::change`] for a delete of `keys`.
     async fn delete_keys<T: Send + 'static>(
         &self,
@@ -1471,11 +1502,11 @@ impl Backend for SpooledBackend {
     }
 
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
-        self.inner.get(key).await
+        self.read(key, || self.inner.get(key)).await
     }
 
     async fn get_uncached(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
-        self.inner.get_uncached(key).await
+        self.read(key, || self.inner.get_uncached(key)).await
     }
 
     /// Reaches `inner` or fails, and is never applied later. On `Err`, reads the key back: a
@@ -1486,7 +1517,7 @@ impl Backend for SpooledBackend {
             keys: Arc::new([key.to_string()]),
             // Twice, as one is kept to compare it with what the store has.
             len: body.len().saturating_mul(2),
-            kind: Kind::Conditional,
+            kind: Kind::of_put(expected_etag),
         };
         let (inner, key) = (Arc::clone(&self.inner), key.to_string());
         let expected_etag = expected_etag.map(str::to_string);
@@ -1522,9 +1553,9 @@ impl Backend for SpooledBackend {
         let (inner, key, etag) = (Arc::clone(&self.inner), key.to_string(), expected_etag.to_string());
         let keys = vec![key.clone()];
         let delete = async move { inner.delete_cas(&key, &etag).await };
-        let kind = match crate::backend::is_freeing() {
-            true => Kind::Freeing,
-            false => Kind::Conditional,
+        let kind = match crate::backend::is_taking_back() {
+            true => Kind::TakeBack,
+            false => Kind::Remove,
         };
         self.delete_keys(keys, kind, delete, |outcome| *outcome == Cas::Ok)
             .await
@@ -1573,12 +1604,19 @@ impl AtomicBackend for SpooledBackend {
         let mut change = Change {
             keys: ops.iter().map(|op| op.key().to_string()).collect(),
             len: 0,
-            kind: Kind::Conditional,
+            kind: Kind::Replace,
         };
         let mut doomed = HashSet::new();
         for op in &ops {
             match op {
-                BatchOp::Put { body, .. } => change.len = change.len.saturating_add(body.len()),
+                BatchOp::Put {
+                    body, expected_etag, ..
+                } => {
+                    change.len = change.len.saturating_add(body.len());
+                    if expected_etag.is_none() && change.kind == Kind::Replace {
+                        change.kind = Kind::Create;
+                    }
+                }
                 BatchOp::Delete { key } => {
                     change.kind = Kind::Unconditional;
                     doomed.insert(key.clone());

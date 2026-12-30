@@ -9,7 +9,7 @@ use super::verify::{
     refuse_databases,
 };
 use super::{BackupManifest, Destination, OnExisting, RestoreOptions, Source, find_backup};
-use crate::backend::{Backend, Cas, freeing, is_permanent};
+use crate::backend::{Backend, Cas, before_removing, is_permanent};
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::Collection;
@@ -133,8 +133,7 @@ async fn checkpoint_restore(
 /// another runner.
 async fn forget_progress(backend: &dyn Backend, key: &str, etag: Option<&str>) -> Result<()> {
     let deleted = match etag {
-        // What was given up on the way to a spool under this backend mustn't bring the cursor back.
-        Some(etag) => freeing(delete_unchanged(backend, key, etag)).await,
+        Some(etag) => delete_unchanged(backend, key, etag).await,
         None => Ok(Cas::Conflict),
     };
     if matches!(deleted, Ok(Cas::Ok)) {
@@ -142,7 +141,7 @@ async fn forget_progress(backend: &dyn Backend, key: &str, etag: Option<&str>) -
     }
     // Gone all the same if only the reply was lost. Run again, a restore reported as failed would be refused over the
     // entries it brought back.
-    let now = match backend.get_uncached(key).await {
+    let now = match before_removing(backend.get_uncached(key)).await {
         Ok((_, None)) => return Ok(()),
         now => now,
     };
@@ -519,7 +518,7 @@ pub async fn abandon_restore(
     collection: &Collection,
 ) -> Result<RestoreProgress> {
     let key = restore_progress_key(collection);
-    let (abandoned, etag) = get_record::<RestoreProgress>(dest_backend, &key, dest_cipher)
+    let (abandoned, etag) = before_removing(get_record::<RestoreProgress>(dest_backend, &key, dest_cipher))
         .await?
         .ok_or_else(|| {
             crate::error::ErrorKind::NotFound.tag(anyhow::anyhow!(
@@ -531,8 +530,7 @@ pub async fn abandon_restore(
     // newer cursor is all it can take, never an entry. Checkpoints are conditional
     // writes, so the restore it was of fails at its next one, as if abandoned a moment
     // later, or had none left to write and is complete.
-    // What was given up on the way to a spool under this backend mustn't bring the record back.
-    if freeing(delete_unchanged(dest_backend, &key, &etag)).await? == Cas::Conflict {
+    if delete_unchanged(dest_backend, &key, &etag).await? == Cas::Conflict {
         crate::error::fail!(
             Conflict,
             "abandon_restore: {key} changed underneath this call, nothing was abandoned"
