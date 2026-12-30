@@ -3,10 +3,13 @@
 
 use anyhow::{Context, Result};
 use s3db::atomic::{AtomicBackend, BatchOp, BatchOutcome};
+use s3db::backup::{
+    BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,
+};
 use s3db::key_rotation::{KeyRing, forget_key, get_or_create_keyring, rotate};
 use s3db::{
-    Backend, Cas, Cipher, CompressionStrategy, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, RecoveryReport,
-    SecondaryIndex, Segment, SpooledBackend,
+    Backend, Cas, Cipher, Collection, CompressionStrategy, DeleteOutcome, LocalBackend, LocalEngine, LocalParams,
+    RecoveryReport, SecondaryIndex, Segment, SpooledBackend,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -556,6 +559,37 @@ fn a_release_cut_off_by_a_shutdown_keeps_nobody_from_the_value() {
         }
         assert!(claim_of(&backend, 2).await.unwrap());
     });
+}
+
+/// The creation would bring the cursor back after the restore is over, and no other backup could be restored then.
+#[tokio::test]
+async fn a_restore_waits_for_a_cursor_that_was_given_up() {
+    static NOTES: Collection = Collection::new("notes");
+    const CURSOR: &str = "notes/.restore.json";
+    let dir = tempfile::tempdir().unwrap();
+    let store = Slow::new(dir.path());
+    let backend = spooled(&store, dir.path());
+    let cipher = Cipher::disabled();
+    let (inner, through) = (store.inner.as_ref(), backend.as_ref() as &dyn Backend);
+    assert_eq!(NOTES.put(inner, &cipher, "a", &1u32, None).await.unwrap(), Cas::Ok);
+    let (source, destination) = (Source::new(inner, &cipher), Destination::new(inner, &cipher));
+    backup_collection(source, destination, &NOTES, "daily", BackupOptions::default())
+        .await
+        .unwrap();
+    let writer = backend.clone();
+    give_up(
+        &store,
+        async move { writer.put_cas(CURSOR, b"begun".to_vec(), None).await },
+    )
+    .await;
+
+    let (source, destination) = (Source::new(through, &cipher), Destination::new(through, &cipher));
+    let overwrite = RestoreOptions::default().on_existing(OnExisting::Overwrite);
+    let mut restore = Box::pin(restore_collection(source, destination, &NOTES, "daily", overwrite));
+    assert!(is_waiting(&mut restore).await);
+    store.release.notify_one();
+    restore.await.unwrap();
+    assert_eq!(inner.get(CURSOR).await.unwrap().1, None);
 }
 
 /// How many times it was woken.

@@ -501,7 +501,8 @@ AWS S3 general purpose buckets document the condition. Where the check fails:
 
 - What the crate deletes at a key that is used again is replaced, with `If-Match`, by a **marker**: the 20 bytes
   `s3db deleted object` and a newline. That covers entries and blobs (`delete`, `expire_due`, `gc::sweep`), the keys of
-  a failed `txn::run`, the locks of `run_update` and index claims, moved ones and those of `release` included. So a write
+  a failed `txn::run`, the locks of `run_update`, the cursor of a finished `restore_collection` and index claims, moved ones
+  and those of `release` included. So a write
   that lands meanwhile is never deleted unseen, but for one that `SecondaryIndex::release` meets, which frees the value
   whoever has it. The members of a `MultiIndex` get no marker: there `remove` is a plain delete. The `s3`/`r2` drivers take a marker for no object: reads don't find it, listings leave it
   out and a create replaces it.

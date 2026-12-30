@@ -9,7 +9,7 @@ use super::verify::{
     refuse_databases,
 };
 use super::{BackupManifest, Destination, OnExisting, RestoreOptions, Source, find_backup};
-use crate::backend::{Backend, Cas};
+use crate::backend::{Backend, Cas, freeing, is_permanent};
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::Collection;
@@ -123,6 +123,41 @@ async fn checkpoint_restore(
     }
     let (_progress, etag) = get_cached_record::<RestoreProgress>(backend, key, cipher).await?;
     Ok(etag)
+}
+
+/// Removes the cursor of a finished restore: left behind, it would make the next restore of this backup resume from
+/// the end, and report success having restored nothing.
+///
+/// It names the version this run left, `etag`. A plain delete that gets no answer may land over the cursor of the next
+/// restore, so the `s3` and `r2` drivers would refuse to begin one for as long as it can. It also spares the cursor of
+/// another runner.
+async fn forget_progress(backend: &dyn Backend, key: &str, etag: Option<&str>) -> Result<()> {
+    let deleted = match etag {
+        // What was given up on the way to a spool under this backend mustn't bring the cursor back.
+        Some(etag) => freeing(delete_unchanged(backend, key, etag)).await,
+        None => Ok(Cas::Conflict),
+    };
+    if matches!(deleted, Ok(Cas::Ok)) {
+        return Ok(());
+    }
+    // Gone all the same if only the reply was lost. Run again, a restore reported as failed would be refused over the
+    // entries it brought back.
+    let now = match backend.get_uncached(key).await {
+        Ok((_, None)) => return Ok(()),
+        now => now,
+    };
+    match deleted {
+        // Refused for good, as by the `r2` driver where a marker would not be safe either. A plain delete still goes,
+        // and the version is checked just before it.
+        Err(error) if is_permanent(&error) && now.is_ok_and(|(_, found)| found.as_deref() == etag) => {
+            delete_confirmed(backend, key).await
+        }
+        Err(error) => Err(error.context(format!("deleting {key}"))),
+        Ok(_) => crate::error::fail!(
+            Conflict,
+            "restore: {key} changed underneath this run -- another restore runner is active"
+        ),
+    }
 }
 
 /// [`restore_one_key`] for every key under `keys_prefix` past the cursor,
@@ -453,16 +488,7 @@ pub async fn restore_collection(
         check_count(backup_id, TIMES, expected_times(&manifest), restored)?;
     }
 
-    // Left behind, it would make the next restore of this backup resume from the
-    // end: report success having restored nothing.
-    if let Err(e) = delete_confirmed(dest_backend, &progress_key).await {
-        // Gone all the same if only the reply was lost. Run again, a restore
-        // reported as failed would be refused over the entries it brought back.
-        match dest_backend.get_uncached(&progress_key).await {
-            Ok((_, None)) => {}
-            _ => return Err(e),
-        }
-    }
+    forget_progress(dest_backend, &progress_key, progress_etag.as_deref()).await?;
     Ok(RestoreReport {
         manifest,
         undated_versions: progress.undated_versions,

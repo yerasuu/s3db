@@ -146,6 +146,10 @@
   can't be read for now. On an endpoint without conditional deletes (R2, MinIO) a released claim leaves the 20 bytes of a
   marker, as with `release_if_held_by`. `MultiIndex::remove` stays a plain delete there, so that removed members don't pile
   up in listings: after one without an answer, `add` of that member fails with `ErrorKind::Conflict` for up to 31 minutes.
+- **`restore_collection` deletes the version of `<prefix>/.restore.json` that it wrote**, so that a removal the store never
+  answers keeps no other restore of the collection from beginning. On an endpoint without conditional deletes (R2, MinIO)
+  that leaves the 20 bytes of a marker there. If another runner has written the record meanwhile, it is left and the call
+  fails with `ErrorKind::Conflict`.
 - **Nor does a creation without an answer bring back what was deleted after it** (CWE-367). Nothing is refused for it: a
   delete of such a key leaves the 20 bytes of a marker, on AWS S3 too, which reads as no object. Only where the creation
   was over a marker and the endpoint has no conditional deletes, `delete_object_cas` and what uses it fail with

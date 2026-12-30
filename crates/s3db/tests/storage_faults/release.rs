@@ -191,7 +191,7 @@ async fn a_restore_that_left_its_progress_behind_is_not_complete() {
     )
     .await
     .unwrap();
-    backend.next(Op::Delete, "users/.restore.json", Fault::Fail);
+    backend.next(Op::DeleteCas, "users/.restore.json", Fault::Fail);
 
     assert!(restore().await.is_err());
     restore().await.unwrap();
@@ -221,12 +221,41 @@ async fn a_restore_whose_progress_went_without_a_reply_is_complete() {
         .await
         .unwrap();
     USERS.delete(backend, &cipher, "a").await.unwrap();
-    backend.next(Op::Delete, "users/.restore.json", Fault::LandThenFail);
+    backend.next(Op::DeleteCas, "users/.restore.json", Fault::LandThenFail);
 
     restore_collection(source, destination, &USERS, "daily", RestoreOptions::default())
         .await
         .unwrap();
     assert_eq!(USERS.get::<u32>(backend, &cipher, "a").await.unwrap().0, Some(1));
+}
+
+/// Whoever wrote it goes on from it.
+#[tokio::test]
+async fn a_restore_leaves_a_cursor_that_another_runner_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let store = backend.as_ref();
+    let (source, destination) = (Source::new(store, &cipher), Destination::new(store, &cipher));
+    assert_eq!(USERS.put(store, &cipher, "a", &1u32, None).await.unwrap(), Cas::Ok);
+    backup_collection(source, destination, &USERS, "daily", BackupOptions::default())
+        .await
+        .unwrap();
+    USERS.delete(store, &cipher, "a").await.unwrap();
+    let other = backend.sibling();
+    let checkpoint = async move {
+        let (body, etag) = other.get(CURSOR).await.unwrap();
+        let written = other.put_cas(CURSOR, body, etag.as_deref()).await.unwrap();
+        assert_eq!(written, Cas::Ok);
+    };
+    backend.next(Op::DeleteCas, CURSOR, Fault::After(Box::pin(checkpoint)));
+
+    let error = restore_collection(source, destination, &USERS, "daily", RestoreOptions::default())
+        .await
+        .unwrap_err();
+
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Conflict, "{error:#}");
+    assert!(!backend.has_faults());
+    assert!(store.get(CURSOR).await.unwrap().1.is_some());
 }
 
 const CURSOR: &str = "users/.restore.json";

@@ -2,6 +2,9 @@
 //! Nothing here leaves the machine.
 
 use md5::{Digest, Md5};
+use s3db::backup::{
+    BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,
+};
 use s3db::db::{Batch, Database, NewDatabase, Options};
 use s3db::key_rotation::{forget_key, get_or_create_keyring, reencrypt, rotate};
 use s3db::{
@@ -20,6 +23,8 @@ const MARKER: &[u8] = b"s3db deleted object\n";
 /// What becomes of a request.
 #[derive(Clone, Copy)]
 enum Mishap {
+    /// Nothing: the request is carried out, so that a later one like it can be picked.
+    None,
     /// It is held up on its way, until [`Store::land`], and its connection breaks.
     Late,
     /// The same, and a proxy answers with this status.
@@ -257,7 +262,7 @@ impl Store {
             self.seen.lock().unwrap().push(seen);
             let is_head = request.method == "HEAD";
             let (status, headers, body) = match mishap {
-                None => self.carry_out(&request),
+                None | Some(Mishap::None) => self.carry_out(&request),
                 Some(Mishap::Fails(status)) => error(status, "Stub"),
                 Some(Mishap::LateBehindProxy(status)) => {
                     self.late.lock().unwrap().push(request);
@@ -633,6 +638,82 @@ async fn a_release_takes_one_read_more() {
         BY_EMAIL.release(&s3, "a").await.unwrap();
     }
     assert_eq!(store.take_seen(), [format!("GET {key}"), format!("DELETE {key}")]);
+}
+
+const USERS: Collection = Collection::new("users");
+const CURSOR: &str = "users/.restore.json";
+
+/// A backup `daily` of one entry, in the same store.
+async fn backed_up(s3: &dyn Backend, cipher: &Cipher) {
+    assert_eq!(USERS.put(s3, cipher, "a", &1u32, None).await.unwrap(), Cas::Ok);
+    let (source, destination) = (Source::new(s3, cipher), Destination::new(s3, cipher));
+    backup_collection(source, destination, &USERS, "daily", BackupOptions::default())
+        .await
+        .unwrap();
+}
+
+async fn restore(s3: &dyn Backend, cipher: &Cipher) -> anyhow::Result<()> {
+    let (source, destination) = (Source::new(s3, cipher), Destination::new(s3, cipher));
+    let overwrite = RestoreOptions::default().on_existing(OnExisting::Overwrite);
+    restore_collection(source, destination, &USERS, "daily", overwrite).await?;
+    Ok(())
+}
+
+/// Another restore of the collection can begin at once, and keeps its cursor when the removal lands.
+#[tokio::test]
+async fn a_late_removal_of_a_restore_cursor_keeps_no_restore_from_beginning() {
+    for ignores_delete_conditions in [false, true] {
+        let endpoint = Endpoint {
+            ignores_delete_conditions,
+            ..Endpoint::default()
+        };
+        let (store, s3) = Store::start(endpoint).await;
+        let (s3, cipher) = (twice(s3), cipher());
+        backed_up(&s3, &cipher).await;
+        store.take_seen();
+        restore(&s3, &cipher).await.unwrap();
+        // Where the cursor goes by a marker, that is the last write of it.
+        let removal = if ignores_delete_conditions {
+            let written = format!("PUT {CURSOR}");
+            for _ in 1..store.take_seen().iter().filter(|seen| **seen == written).count() {
+                store.next(&written, Mishap::None);
+            }
+            written
+        } else {
+            format!("DELETE {CURSOR}")
+        };
+        store.next(&removal, Mishap::Late);
+        // Another attempt gets there.
+        restore(&s3, &cipher).await.unwrap();
+        assert_eq!(s3.get(CURSOR).await.unwrap().1, None);
+
+        restore(&s3, &cipher).await.unwrap();
+        store.land();
+        assert_eq!(s3.get(CURSOR).await.unwrap().1, None);
+        assert_eq!(USERS.get::<u32>(&s3, &cipher, "a").await.unwrap().0, Some(1));
+    }
+}
+
+/// The creation of the cursor over the marker of the one before got no answer, so the driver can't leave a marker
+/// there. A restore that did all its work is not reported as failed for that.
+#[tokio::test]
+async fn a_restore_ends_where_its_cursor_can_only_go_by_a_plain_delete() {
+    let endpoint = Endpoint {
+        ignores_delete_conditions: true,
+        ..Endpoint::default()
+    };
+    let (store, s3) = Store::start(endpoint).await;
+    let cipher = cipher();
+    backed_up(&s3, &cipher).await;
+    restore(&s3, &cipher).await.unwrap();
+    // The first request finds the marker, and the second one replaces it.
+    store.next(&format!("PUT {CURSOR}"), Mishap::Fails(412));
+    store.next(&format!("PUT {CURSOR}"), Mishap::Late);
+    assert!(restore(&s3, &cipher).await.is_err());
+
+    restore(&s3, &cipher).await.unwrap();
+    store.land();
+    assert_eq!(store.stored(CURSOR), None);
 }
 
 /// The log of a database goes by whether its positions are taken, so it copes by itself.
