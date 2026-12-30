@@ -17,6 +17,8 @@ const MIB: usize = 1 << 20;
 const COMMITS: usize = 4;
 /// Of 1 MiB, in each commit.
 const ROWS: usize = 12;
+/// Of 1 KiB each, in each commit that has them.
+const CONDITIONS: usize = 9_000;
 const UNFLUSHED: usize = 32 * MIB;
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -78,12 +80,19 @@ fn private_memory() -> usize {
     line.trim().trim_end_matches(" kB").parse::<usize>().unwrap() * 1024
 }
 
-fn batch(number: usize, is_beaten: bool) -> Batch {
+fn batch(number: usize, case: &str) -> Batch {
     let mut batch = Batch::new();
+    if case == "conditions" {
+        batch.put("t", number.to_string(), "");
+        for row in 0..CONDITIONS {
+            batch.require_absent("t", format!("{number}-{row:01020}"));
+        }
+        return batch;
+    }
     for row in 0..ROWS {
         batch.put("t", format!("{number}-{row}"), vec![row as u8; MIB]);
     }
-    if is_beaten {
+    if case == "beaten" {
         // Only one of them can be the first.
         batch.put("t", "one", "").require_absent("t", "one");
     }
@@ -112,8 +121,8 @@ fn child() {
     let (stopped, other) = (runtime(), runtime());
     let held = match case.as_str() {
         "stored" => "",
-        "upload" => "/sst/",
-        "record" | "beaten" => "/log/",
+        "upload" | "others" => "/sst/",
+        "record" | "beaten" | "conditions" => "/log/",
         other => panic!("{other}"),
     };
     let (held, database) = other.block_on(async {
@@ -130,13 +139,20 @@ fn child() {
     });
     let before = private_memory();
     let commits = |database: Database| {
-        let batches = (0..COMMITS).map(|number| batch(number, case == "beaten"));
+        let batches = (0..COMMITS).map(|number| batch(number, &case));
         futures::future::join_all(batches.map(move |batch| {
             let database = database.clone();
             async move { database.commit(batch, WAIT).await }
         }))
     };
     let mut calls = Box::pin(commits(database.clone()));
+    // Whoever has this one goes on waiting.
+    let mut small = Batch::new();
+    small.put("t", "small", "");
+    let mut other_call = {
+        let database = database.clone();
+        Box::pin(async move { database.commit(small, WAIT).await })
+    };
     stopped.block_on(async {
         if case == "stored" {
             for ended in calls.as_mut().await {
@@ -151,19 +167,34 @@ fn child() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
         tokio::select! {
+            // So that they are asked for in this order.
+            biased;
             _ = calls.as_mut() => panic!("nothing ends"),
+            _ = other_call.as_mut(), if case == "others" => panic!("it goes after them"),
             () = began => {}
         }
     });
     let during = private_memory().saturating_sub(before) / MIB;
     drop(calls);
-    let grown = || private_memory().saturating_sub(before) / MIB;
+    let grown = || {
+        if case != "conditions" {
+            return private_memory().saturating_sub(before) / MIB;
+        }
+        // The allocator doesn't return what is as small as a key, but uses it again before asking for more.
+        let again: Vec<_> = (0..COMMITS * CONDITIONS).map(|_| vec![1_u8; 1024]).collect();
+        let grown = private_memory().saturating_sub(before) / MIB;
+        drop(again);
+        grown.saturating_sub(during)
+    };
     // Some of it may be freed in a thread apart.
     let start = Instant::now();
     while grown() > 8 && start.elapsed() < Duration::from_secs(5) {
         std::thread::sleep(Duration::from_millis(10));
     }
     println!("\nduring: {during}\ngrown: {}", grown());
+    if case == "others" {
+        stopped.block_on(other_call).unwrap();
+    }
     drop((stopped, database));
 }
 
@@ -271,6 +302,17 @@ fn the_rows_go_with_their_callers_while_the_record_is_sent() {
 #[test]
 fn the_rows_of_those_that_lose_go_with_their_callers_too() {
     assert_frees_all("beaten");
+}
+
+/// They wait in the runtime that nobody drives, so none of them notices.
+#[test]
+fn the_rows_go_with_their_callers_while_others_wait() {
+    assert_frees_all("others");
+}
+
+#[test]
+fn the_conditions_go_with_their_callers_while_the_record_is_sent() {
+    assert_frees_all("conditions");
 }
 
 #[test]

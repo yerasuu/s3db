@@ -79,11 +79,20 @@ fn nor_does_what_it_uses_of_the_crate() {
         "msgpack",
         "nesting",
         "payload",
+        // Its waits are in time of the system, and go by `Instant`.
+        "pulse",
         // The engine takes its waits.
         "resilience",
     ];
     assert_eq!(used, known.map(str::to_string).into());
-    for file in ["backend.rs", "lsm/bloom.rs", "msgpack.rs", "nesting.rs", "payload.rs"] {
+    for file in [
+        "backend.rs",
+        "lsm/bloom.rs",
+        "msgpack.rs",
+        "nesting.rs",
+        "payload.rs",
+        "pulse.rs",
+    ] {
         assert_eq!(clocks_in(&code(&source(file))), Vec::<&str>::new(), "{file}");
     }
 }

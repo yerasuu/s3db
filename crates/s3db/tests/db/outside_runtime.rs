@@ -154,6 +154,44 @@ fn any_call_outside_of_a_runtime_fails_and_changes_nothing() {
     });
 }
 
+/// Nothing can be waited for there, neither the store nor the others, and tokio panics for whoever tries.
+#[test]
+fn any_call_in_a_runtime_without_timers_fails_and_changes_nothing() {
+    let runtime = runtime();
+    let backend = Arc::new(Memory::default()) as Arc<dyn Backend>;
+    let database = runtime.block_on(with_rows(&backend));
+    let before = runtime.block_on(objects(backend.as_ref()));
+    let (calls, writes) = (calls(&backend, &database, database.id()), database.clone());
+    let next = database.snapshot().lsn() + 1;
+    let (ended, committed, settled, held) = outside(move || {
+        let bare = Builder::new_current_thread().build().unwrap();
+        let mut ended: Vec<_> = calls
+            .into_iter()
+            .map(|(what, call)| (what, bare.block_on(call)))
+            .collect();
+        ended.push(("create_table", bare.block_on(writes.create_table("u", WAIT))));
+        ended.push(("flush", bare.block_on(writes.flush(WAIT)).map(drop)));
+        (
+            ended,
+            bare.block_on(writes.commit(one("t", "k", "bare"), WAIT)),
+            bare.block_on(writes.settle(&Unknown::new(next, [1; 16], [1; 32]), WAIT)),
+            bare.block_on(writes.snapshot().get("t", "held")),
+        )
+    });
+    for (what, ended) in ended {
+        let error = ended.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{what}: {error:#}");
+        assert!(format!("{error:#}").contains("enable_time"), "{what}: {error:#}");
+    }
+    assert_not_stored(committed, ErrorKind::InvalidInput);
+    assert_eq!(unknown(&settled.unwrap_err()).lsn(), next);
+    assert_eq!(held.unwrap().unwrap().value, b"1");
+    assert_eq!(runtime.block_on(objects(backend.as_ref())), before);
+    runtime.block_on(async {
+        assert_eq!(database.commit(one("t", "k", "1"), WAIT).await.unwrap().lsn(), next);
+    });
+}
+
 /// Its handle still takes calls, and a timer of it is a panic.
 #[test]
 fn any_call_in_a_runtime_that_was_shut_down_fails() {

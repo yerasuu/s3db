@@ -10,7 +10,7 @@
 //! left. A thread of the handle would need no watching, but then the requests, waits and timeouts of a call
 //! would go by another clock and another runtime than the call.
 
-use super::batch::{Batch, Resolved, Writes, free_apart, validate_table_name};
+use super::batch::{Batch, Resolved, Writes, validate_table_name};
 use super::bin::{Digest, Id};
 use super::drive::{Drive, here, in_runtime, shut_down, sleep};
 use super::error::{Unknown, not_stored, same_failure};
@@ -20,7 +20,7 @@ use super::patience::{answered, is_definitive, pause};
 use super::queue::{Post, Queue, Size, Step, Watched};
 use super::record::{At, Edit, Opened, Record, Txn, VERSION, is_remnant};
 use super::state::{Current, Flushed, Shared, Tail};
-use super::ticket::{Done, Flush, Ticket, Work};
+use super::ticket::{Done, Flush, Hold, Over, Ticket, Work, free_apart};
 use super::trim::missing;
 use super::upload::Limit;
 use super::{Options, Version};
@@ -697,7 +697,7 @@ struct Turn {
     /// Transactions whose callers have their answer. Freeing the rows and the conditions of each takes up to a
     /// millisecond, and there may be many of them, so others are let at the thread in between. Not in a task or a
     /// thread apart while there are more: it would fight for the allocator with this one, and commits would take longer.
-    done: Vec<Resolved>,
+    done: Vec<Over>,
     is_over: bool,
 }
 
@@ -817,7 +817,7 @@ impl Turn {
                 match verdict {
                     Verdict::Holds | Verdict::Beaten => behind.push(ticket),
                     Verdict::Broken => self.answer(ticket, Err(conflict())),
-                    Verdict::Gone => self.leave_for_later(ticket.work),
+                    Verdict::Gone => self.leave_for_later(ticket.work, ticket.caller.hold()),
                 }
             }
             return queue.give_back(behind);
@@ -847,7 +847,7 @@ impl Turn {
                 }
                 Verdict::Beaten => group.beaten.push(ticket),
                 Verdict::Broken => self.answer(ticket, Err(conflict())),
-                Verdict::Gone => self.leave_for_later(ticket.work),
+                Verdict::Gone => self.leave_for_later(ticket.work, ticket.caller.hold()),
             }
         }
         if !group.sent.is_empty() {
@@ -1117,19 +1117,20 @@ impl Turn {
     }
 
     /// Keeps `work`, which is over, in [`Self::done`].
-    fn leave_for_later(&mut self, work: Work) {
+    fn leave_for_later(&mut self, work: Work, hold: Hold) {
         if let Work::Write(mut resolved) = work {
             if let Writes::Apart(apart) = &mut resolved.writes {
                 // At once, as the rows may stay for as long as nobody drives the runtime.
                 apart.forget_upload();
             }
-            self.done.push(resolved);
+            self.done.push(Over::new(resolved, hold));
         }
     }
 
     fn answer(&mut self, ticket: Ticket, answer: Result<Done>) {
+        let hold = ticket.caller.hold();
         ticket.caller.answer(answer);
-        self.leave_for_later(ticket.work);
+        self.leave_for_later(ticket.work, hold);
     }
 
     /// Frees what is in [`Self::done`] for as long as the thread may be kept. Returns how much that was, out of
@@ -1137,10 +1138,10 @@ impl Turn {
     fn free_some(&mut self) -> usize {
         let mut freed = 0;
         while freed < RESOLVED_AT_ONCE
-            && let Some(resolved) = self.done.pop()
+            && let Some(over) = self.done.pop()
         {
             // One at least for each, as there may be thousands with nothing left in them.
-            freed += resolved.count().max(1);
+            freed += over.count().max(1);
         }
         freed
     }
@@ -1181,6 +1182,8 @@ impl Turn {
             return;
         };
         let name = proposal.name;
+        // Whoever left them behind can't have them dropped with the task while it is sending.
+        free_apart(std::mem::take(&mut self.done));
         queue.sends(true);
         let fate = committer.decide(proposal, is_sent, group).await;
         match fate {

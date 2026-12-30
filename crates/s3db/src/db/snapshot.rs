@@ -99,7 +99,7 @@ impl Snapshot {
     /// - `Conflict`: this snapshot is too old, and an object that it needs was deleted since. Take
     ///   another one.
     /// - `Unconfirmed`: the store kept failing, or the runtime of the call was shut down halfway.
-    /// - `InvalidInput`: the store has to be asked, and the call was polled outside of a runtime of tokio.
+    /// - `InvalidInput`: the store has to be asked, and the call was polled outside of a runtime of tokio with timers.
     /// - `Refused`: it turned the request down.
     /// - `Config`: a newer version of this crate wrote what has to be read.
     pub async fn get(&self, table: &str, key: impl AsRef<[u8]>) -> Result<Option<Row>> {

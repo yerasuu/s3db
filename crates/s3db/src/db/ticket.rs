@@ -3,7 +3,7 @@
 //! "nothing was written" is never written later.
 
 use super::Version;
-use super::batch::{Batch, Resolved, Writes};
+use super::batch::{Batch, Condition, Resolved, Writes};
 use super::drive::sleep;
 use super::error::Unknown;
 use super::queue::{Lack, Queue, Size};
@@ -12,7 +12,7 @@ use super::rows::{AT_ONCE, drop_apart};
 use super::upload::{Apart, Lent, Running};
 use crate::error::ErrorKind;
 use anyhow::Result;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 use tokio::runtime;
 use tokio::sync::{Notify, oneshot};
@@ -91,6 +91,56 @@ pub(super) fn free_all(mut works: Vec<Work>) {
     }
 }
 
+/// The rows and the conditions of a commit whose caller has an answer or has left.
+pub(super) struct Over {
+    resolved: Resolved,
+    _hold: Hold,
+}
+
+impl Over {
+    pub(super) fn new(resolved: Resolved, hold: Hold) -> Self {
+        Over { resolved, _hold: hold }
+    }
+
+    pub(super) fn count(&self) -> usize {
+        self.resolved.count()
+    }
+}
+
+/// Frees what is over, in a thread apart if it takes longer than starting one does.
+pub(super) fn free_apart(done: Vec<Over>) {
+    if done.iter().map(Over::count).sum::<usize>() > AT_ONCE {
+        drop_apart(done);
+    }
+}
+
+/// Kept along with what there is of a ticket, for [`Held`] to tell.
+pub(super) struct Hold(#[expect(dead_code, reason = "only whether it is there matters")] Shared);
+
+/// Whether something of a ticket whose caller left is still held by the task.
+pub(super) struct Held(Weak<Progress>);
+
+impl Held {
+    pub(super) fn is_freed(&self) -> bool {
+        self.0.strong_count() == 0
+    }
+}
+
+/// What the task doesn't need of a commit while its record is on its way, nor afterwards unless that is lost.
+struct Lending {
+    /// None if they go in the record.
+    rows: Option<Lent>,
+    conditions: Vec<Condition>,
+}
+
+impl Lending {
+    fn free(self) {
+        if self.rows.as_ref().map_or(0, |rows| rows.len()) + self.conditions.len() > AT_ONCE {
+            drop_apart(self);
+        }
+    }
+}
+
 /// How a [`Work`] ended that didn't fail.
 pub(super) struct Done {
     pub(super) at: Version,
@@ -113,9 +163,9 @@ enum Stage {
 type Shared = Arc<Progress>;
 
 struct Progress {
-    /// With the rows that the ticket [lends](Ticket::lends). Under the same lock, so that none are
-    /// lent to a caller who has left.
-    stage: Mutex<(Stage, Option<Lent>)>,
+    /// With what the ticket [lends](Ticket::lends). Under the same lock, so that nothing is lent to a caller who has
+    /// left.
+    stage: Mutex<(Stage, Option<Lending>)>,
     /// It isn't [`Stage::Taken`] any more. Only the caller waits for it.
     untaken: Notify,
 }
@@ -128,7 +178,7 @@ fn advance(stage: &Shared, next: impl FnOnce(&Stage) -> Stage) -> Stage {
 }
 
 impl Progress {
-    fn lock(&self) -> MutexGuard<'_, (Stage, Option<Lent>)> {
+    fn lock(&self) -> MutexGuard<'_, (Stage, Option<Lending>)> {
         self.stage.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -185,21 +235,34 @@ impl Ticket {
         (ticket, waiter)
     }
 
-    /// Leaves its rows within reach of the caller while a record is on its way: if the caller leaves, nobody needs
-    /// them again, and the runtime with the record may not be driven any more.
+    /// Leaves its rows and its conditions within reach of the caller while a record is on its way: if the caller
+    /// leaves, nobody needs them again, and the runtime with the record may not be driven any more.
     pub(super) fn lends(&mut self) {
-        let Some(apart) = self.work.apart() else { return };
+        let Work::Write(resolved) = &mut self.work else { return };
+        let lending = Lending {
+            rows: match &mut resolved.writes {
+                Writes::Apart(apart) => Some(apart.lend()),
+                Writes::Inline(_) => None,
+            },
+            conditions: std::mem::take(&mut resolved.conditions),
+        };
         let mut stage = self.caller.stage.lock();
-        if !matches!(stage.0, Stage::Gone) {
-            stage.1 = Some(apart.lend());
+        if matches!(stage.0, Stage::Gone) {
+            drop(stage);
+            // Whoever left since it was taken can't do it any more.
+            return lending.free();
         }
+        stage.1 = Some(lending);
     }
 
     /// The end of [`Self::lends`], if the caller is still there.
     pub(super) fn gets_back(&mut self) {
         let lent = self.caller.stage.lock().1.take();
-        if let (Some(rows), Some(apart)) = (lent, self.work.apart()) {
-            apart.get_back(rows);
+        if let (Some(Lending { rows, conditions }), Work::Write(resolved)) = (lent, &mut self.work) {
+            resolved.conditions = conditions;
+            if let (Some(rows), Writes::Apart(apart)) = (rows, &mut resolved.writes) {
+                apart.get_back(rows);
+            }
         }
     }
 
@@ -215,6 +278,10 @@ impl Ticket {
 impl Caller {
     pub(super) fn is_gone(&self) -> bool {
         matches!(self.stage.lock().0, Stage::Gone)
+    }
+
+    pub(super) fn hold(&self) -> Hold {
+        Hold(Arc::clone(&self.stage))
     }
 
     /// Returns once the caller doesn't wait any more.
@@ -325,7 +392,9 @@ impl Waiter {
             }
             (std::mem::replace(&mut now.0, Stage::Gone), now.1.take())
         };
-        drop(lent);
+        if let Some(lent) = lent {
+            lent.free();
+        }
         Some((stage, self.queue.leave(self.number)))
     }
 }
@@ -333,6 +402,9 @@ impl Waiter {
 impl Drop for Waiter {
     fn drop(&mut self) {
         self.leave(true);
-        self.queue.has_one_less();
+        // This one has it too.
+        let is_held = Arc::strong_count(&self.stage) > 1;
+        self.queue
+            .has_one_less(is_held.then(|| Held(Arc::downgrade(&self.stage))));
     }
 }
