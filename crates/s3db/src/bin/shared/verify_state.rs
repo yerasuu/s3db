@@ -13,7 +13,7 @@ use futures::StreamExt;
 use s3db::{Backend, Cipher, ErrorKind};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 use std::pin::pin;
 
@@ -27,6 +27,11 @@ const ADOPTING: u32 = 3;
 const NEWEST_FORMAT: u32 = ADOPTING;
 /// How many records are read at once. Each has little more than 1 MiB.
 const MAX_READS: usize = 16;
+/// How many positions of checkpoints are held at once. Whoever writes to the bucket decides how many there are.
+const CHECKPOINTS_AT_ONCE: usize = 1000;
+/// How many names of objects with rows are held. A log that no flush takes any out of has no end of them, and at
+/// 64 MiB for each SST these are far more than the rows that a database that is flushed has.
+const MAX_NAMED: usize = 1 << 17;
 /// How many times it starts again because others were doing the maintenance.
 const MAX_TURNS: u32 = 8;
 
@@ -117,7 +122,7 @@ async fn look_into(backend: &dyn Backend, cipher: &Cipher, root: &str, read: &mu
         ))]);
     }
     for _ in 0..MAX_TURNS {
-        let checkpoints = checkpoints(backend, root).await?;
+        let checkpoints = checkpoints(backend, root, u64::MAX).await?;
         let found = State { backend, cipher, root }.look(&checkpoints, read).await?;
         // Asked again, as it may have been destroyed meanwhile: such a log is all remnants and has no checkpoint,
         // as it should.
@@ -126,7 +131,7 @@ async fn look_into(backend: &dyn Backend, cipher: &Cipher, root: &str, read: &mu
         }
         // What was missing may have been trimmed or replaced meanwhile, and then there are other checkpoints.
         if let Some(found) = found
-            && self::checkpoints(backend, root).await? == checkpoints
+            && self::checkpoints(backend, root, u64::MAX).await? == checkpoints
         {
             return Ok(found);
         }
@@ -134,23 +139,29 @@ async fn look_into(backend: &dyn Backend, cipher: &Cipher, root: &str, read: &mu
     bail!("the checkpoints of the database at {root:?} changed each time that they were looked at: run it again")
 }
 
-/// The positions of the checkpoints listed, the newest one first.
-async fn checkpoints(backend: &dyn Backend, root: &str) -> Result<Vec<u64>> {
+/// The positions of the newest checkpoints below `before`, the newest one first: [`CHECKPOINTS_AT_ONCE`] at most,
+/// and fewer only if there are no more. Listings go from the oldest, so those before these are asked for again.
+async fn checkpoints(backend: &dyn Backend, root: &str, before: u64) -> Result<Vec<u64>> {
     let prefix = format!("{root}/ckpt/");
-    let mut found = Vec::new();
+    let mut found = BTreeSet::new();
     let mut after: Option<String> = None;
     loop {
         let page = backend.list_page(&prefix, after.as_deref(), PAGE).await?;
         let listed = page.entries.iter().map(|(key, _)| key.as_str());
         let listed = listed.filter(|key| forms::root_of_data(key) == Some(root));
-        found.extend(listed.filter_map(|key| key[prefix.len()..].parse::<u64>().ok()));
+        let positions = listed.filter_map(|key| key[prefix.len()..].parse::<u64>().ok());
+        for position in positions.filter(|position| *position < before) {
+            found.insert(position);
+            if found.len() > CHECKPOINTS_AT_ONCE {
+                found.pop_first();
+            }
+        }
         after = page.next_after;
         if after.is_none() {
             break;
         }
     }
-    found.sort_unstable_by(|a, b| b.cmp(a));
-    Ok(found)
+    Ok(found.into_iter().rev().collect())
 }
 
 /// The number of the format that the `FORMAT` of `root` says. `None` if it is missing or can't be read, which is
@@ -176,6 +187,8 @@ struct Named {
     ssts: HashSet<String>,
     /// Those of large transactions, with the position of each.
     data: Vec<(u64, String)>,
+    /// How many there was no room for.
+    omitted: u64,
 }
 
 /// How far the log could be read.
@@ -200,18 +213,27 @@ impl State<'_> {
         let is_trimmed = self.is_remnant(1).await?;
         let mut found = Vec::new();
         let mut usable = Vec::new();
-        for &lsn in checkpoints {
-            match self.checkpoint(lsn).await? {
-                Some(checkpoint) if checkpoint.requires > VERSION => {
-                    found.push(self.newer(&self.key_of(lsn)));
-                    return Ok(Some(found));
+        // One is enough for a log that is whole.
+        let wanted = if is_trimmed { 2 } else { 1 };
+        let mut batch = checkpoints.to_vec();
+        loop {
+            for &lsn in &batch {
+                match self.checkpoint(lsn).await? {
+                    Some(checkpoint) if checkpoint.requires > VERSION => {
+                        found.push(self.newer(&self.key_of(lsn)));
+                        return Ok(Some(found));
+                    }
+                    Some(checkpoint) => usable.push((lsn, checkpoint)),
+                    None => {}
                 }
-                Some(checkpoint) => usable.push((lsn, checkpoint)),
-                None => {}
+                if usable.len() == wanted {
+                    break;
+                }
             }
-            // One is enough for a log that is whole.
-            if usable.len() == if is_trimmed { 2 } else { 1 } {
-                break;
+            let oldest = batch.last().copied();
+            match oldest.filter(|_| usable.len() < wanted && batch.len() == CHECKPOINTS_AT_ONCE) {
+                Some(oldest) => batch = self::checkpoints(self.backend, self.root, oldest).await?,
+                None => break,
             }
         }
         if is_trimmed && usable.len() < 2 {
@@ -221,7 +243,9 @@ impl State<'_> {
         match usable.into_iter().next() {
             Some((_, checkpoint)) => {
                 named.flushed = checkpoint.flushed;
-                named.ssts.extend(checkpoint.sst.into_iter().map(|sst| sst.name));
+                for sst in checkpoint.sst {
+                    named.add_sst(sst.name);
+                }
             }
             // Nothing tells what the records said.
             None if is_trimmed => return Ok(Some(found)),
@@ -239,6 +263,12 @@ impl State<'_> {
             followed = self.follow(&mut named, read, &mut found).await?;
             let still: HashSet<&str> = named.names().collect();
             missing.retain(|(_, name)| still.contains(name.as_str()));
+        }
+        if named.omitted > 0 && !matches!(followed, Followed::Trimmed) {
+            found.push(Finding::Unchecked(format!(
+                "{}: more than {MAX_NAMED} objects with rows are named, and {} of the names weren't looked for",
+                self.root, named.omitted
+            )));
         }
         match followed {
             Followed::Trimmed => return Ok(None),
@@ -427,6 +457,18 @@ impl State<'_> {
 }
 
 impl Named {
+    fn has_room(&mut self) -> bool {
+        let has_room = self.ssts.len() + self.data.len() < MAX_NAMED;
+        self.omitted += u64::from(!has_room);
+        has_room
+    }
+
+    fn add_sst(&mut self, name: String) {
+        if self.has_room() {
+            self.ssts.insert(name);
+        }
+    }
+
     fn names(&self) -> impl Iterator<Item = &str> {
         let data = self.data.iter().map(|(_, name)| name.as_str());
         self.ssts.iter().map(String::as_str).chain(data)
@@ -444,11 +486,16 @@ impl Named {
                 for name in &remove {
                     self.ssts.remove(name);
                 }
-                self.ssts.extend(add.into_iter().map(|sst| sst.name));
+                for sst in add {
+                    self.add_sst(sst.name);
+                }
             }
         }
-        let data = record.txns.into_iter().filter_map(|txn| txn.data);
-        self.data.extend(data.map(|data| (lsn, data.name)));
+        for data in record.txns.into_iter().filter_map(|txn| txn.data) {
+            if self.has_room() {
+                self.data.push((lsn, data.name));
+            }
+        }
     }
 }
 

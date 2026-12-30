@@ -175,3 +175,54 @@ async fn an_object_dropped_and_deleted_while_verify_runs_is_not_called_lost() {
     assert!(is_ok, "{text}");
     assert!(!text.contains(&format!("FAIL {data}")), "{text}");
 }
+
+/// A log that is never flushed names no end of objects: what there is no room for is said.
+#[tokio::test]
+async fn the_names_that_there_is_no_room_for_are_told() {
+    let seeded = seeded().await;
+    let txns: Vec<_> = (0..(1 << 17) + 5)
+        .map(|n| serde_json::json!({ "data": { "name": format!("x{n}") } }))
+        .collect();
+    let record = seeded.next_record();
+    seeded.forge(
+        &record,
+        &serde_json::json!({ "requires": 1, "txns": txns, "edits": [] }),
+    );
+    let (text, is_ok) = verify(&seeded.fake, "").await;
+    assert!(!is_ok);
+    assert!(
+        text.contains("SKIP app/main: more than 131072 objects with rows are named, and 5 of the names"),
+        "{}",
+        &text[text.len().saturating_sub(2000)..]
+    );
+    assert!(text.contains("131072 object(s) with rows of a database missing"));
+}
+
+/// Only the oldest two of all of them can be opened from, far more of them after.
+#[tokio::test]
+async fn a_checkpoint_behind_very_many_damaged_ones_is_found() {
+    let seeded = seeded().await;
+    for value in [b"a", b"b"] {
+        seeded.row(value.to_vec()).await;
+        assert!(seeded.database.flush(WAIT).await.unwrap());
+        seeded.database.checkpoint().await.unwrap();
+    }
+    assert!(seeded.database.trim().await.unwrap() > 0);
+    for n in 0..1001 {
+        seeded
+            .fake
+            .store(&format!("app/main/ckpt/{:020}", 1000 + n), b"damaged");
+    }
+    let (text, is_ok) = verify(&seeded.fake, "").await;
+    assert!(!is_ok, "the damaged ones are reported");
+    assert!(
+        !text.contains("no checkpoint"),
+        "{}",
+        &text[text.len().saturating_sub(2000)..]
+    );
+    assert!(
+        !text.contains("instead of two"),
+        "{}",
+        &text[text.len().saturating_sub(2000)..]
+    );
+}
