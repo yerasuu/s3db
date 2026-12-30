@@ -965,6 +965,10 @@ impl Backend for S3Backend {
         }
     }
 
+    fn max_list_bytes(&self) -> u64 {
+        self.max_list_bytes
+    }
+
     /// Asked of the endpoint once. A probe that fails is an error and isn't remembered.
     async fn hides_nested_keys(&self) -> Result<bool> {
         if let Some(&known) = self.hides_nested_keys.get() {

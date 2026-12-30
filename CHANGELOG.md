@@ -25,6 +25,12 @@
   end. A listing is never cut short. The new `max_list_bytes` of `S3Params` and `R2Params` changes the limit, from 32 MiB
   up. Raise it if you list more than that at once, or to run `reencrypt` or `scan_key_usage` on such a bucket.
   `list_page` isn't limited.
+- **The same limit is now for what is gathered from several pages**: `MultiIndex::members`, `members_with` and
+  `members_unverified`, `Collection::find_hidden`, the entries of earlier secrets that `clear_unhashed` compares, the
+  collections that `rest` shows and `destroy`. They kept every name, however many the server listed or somebody had
+  stored. They fail with `ErrorKind::Refused` and return nothing. `MultiIndex::count` holds one page now and has no
+  limit. The new `Backend::max_list_bytes` tells the limit: it is 1 GiB for a backend of your own unless it says
+  otherwise, and a decorator of your own should forward it. The `local` engines have none.
 - **A listing of the `s3` and `r2` drivers that doesn't advance is an error**, `ErrorKind::Refused`: a key that is at or
   before one already listed or before the start of the page, or over 1000 pages in a row without keys. A server that sent
   the same pages in turns, or took no notice of `start-after`, kept `list_prefix`, and whatever goes page by page, busy

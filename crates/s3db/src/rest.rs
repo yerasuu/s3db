@@ -41,6 +41,7 @@ use crate::cipher::Cipher;
 use crate::collection::Collection;
 use crate::db::is_database_key;
 use crate::error::ErrorKind;
+use crate::gathered::Gathered;
 use crate::naming::validate_path;
 use anyhow::{Context, Result};
 use axum::Router;
@@ -208,6 +209,7 @@ fn host_is_allowed(host: &str, bound: IpAddr) -> bool {
 async fn discover_collections(backend: &dyn Backend) -> Result<Vec<String>> {
     // Each segment, with whether an entry sits right under it.
     let mut roots = BTreeMap::new();
+    let mut gathered = Gathered::new(backend, "the names of the collections in this bucket");
     let mut after: Option<String> = None;
     loop {
         let page = backend.list_page("", after.as_deref(), PAGE).await?;
@@ -222,7 +224,12 @@ async fn discover_collections(backend: &dyn Backend) -> Result<Vec<String>> {
                 continue;
             }
             let direct = !rest.contains('/') && !rest.starts_with('.') && rest.ends_with(".json");
-            *roots.entry(top.to_string()).or_insert(false) |= direct;
+            if let Some(has_direct) = roots.get_mut(top) {
+                *has_direct |= direct;
+            } else {
+                gathered.take(top)?;
+                roots.insert(top.to_string(), direct);
+            }
         }
         match page.next_after {
             Some(next) => after = Some(next),

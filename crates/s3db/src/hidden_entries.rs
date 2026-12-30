@@ -7,6 +7,7 @@
 
 use crate::backend::Backend;
 use crate::collection::Collection;
+use crate::gathered::Gathered;
 use crate::naming::{validate_path, validate_segment};
 use crate::nesting::{names_above, prefixes_above};
 use anyhow::Result;
@@ -89,7 +90,8 @@ impl Collection {
     /// # Errors
     ///
     /// [`crate::ErrorKind::InvalidInput`] for a prefix or a name that can't be of any entry.
-    /// Any other is of the store, and then nothing is known.
+    /// [`crate::ErrorKind::Refused`] if the names and keys that it has to keep take more memory
+    /// than [`Backend::max_list_bytes`]. Any other is of the store. Nothing is known then.
     pub async fn find_hidden(
         &self,
         backend: &dyn Backend,
@@ -114,13 +116,15 @@ impl Collection {
         }
 
         let mut listed = BTreeSet::new();
+        let mut gathered = Gathered::new(backend, "the names found in this collection");
         let prefix = format!("{}/", self.prefix);
-        if !self.scan(backend, &prefix, &mut listed, &mut suspects).await? {
+        let mut found = (&mut listed, &mut suspects);
+        if !self.scan(backend, &prefix, &mut found, &mut gathered).await? {
             // An object at the prefix itself hides all that is right below it, but not what
             // is in the directories there when they are asked for.
             for records in RECORDS {
                 let below = format!("{prefix}{records}");
-                self.scan(backend, &below, &mut listed, &mut suspects).await?;
+                self.scan(backend, &below, &mut found, &mut gathered).await?;
             }
         }
         for name in suspects.difference(&listed) {
@@ -139,6 +143,9 @@ impl Collection {
         } else {
             for name in listed {
                 let hidden_by = self.keys_above(&name)?;
+                // A name has a key above it for each part that ends as one does, so they can take a
+                // hundred times what the name does.
+                hidden_by.iter().try_for_each(|key| gathered.take(key))?;
                 if !hidden_by.is_empty() {
                     report.at_risk.push(EntryAtRisk { name, hidden_by });
                 }
@@ -156,8 +163,8 @@ impl Collection {
         &self,
         backend: &dyn Backend,
         prefix: &str,
-        listed: &mut BTreeSet<String>,
-        recorded: &mut BTreeSet<String>,
+        (listed, recorded): &mut (&mut BTreeSet<String>, &mut BTreeSet<String>),
+        gathered: &mut Gathered,
     ) -> Result<bool> {
         let root = format!("{}/", self.prefix);
         let mut any = false;
@@ -169,11 +176,13 @@ impl Collection {
                 if let Some(name) = self.name_from_key(key, &root) {
                     // Anybody can store an object under the prefix.
                     if self.key(&name).is_ok_and(|own| own == *key) {
+                        gathered.take(&name)?;
                         listed.insert(name);
                     }
                 } else if let Some(name) = key.strip_prefix(&root).and_then(recorded_name) {
                     // One version after another is of the same entry.
                     if !recorded.contains(name) {
+                        gathered.take(name)?;
                         recorded.insert(name.to_string());
                     }
                 }

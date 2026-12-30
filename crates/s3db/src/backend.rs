@@ -665,6 +665,16 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// mustn't trust its store with that. `s3` and `r2` fail with [`ErrorKind::Refused`] if an
     /// endpoint lists any other key.
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>>;
+    /// How much memory the keys that one [`Self::list_prefix`] returns may take, each its length
+    /// and 32 bytes. What this crate gathers from the pages of [`Self::list_page`] has the same
+    /// limit, and fails with [`ErrorKind::Refused`] over it.
+    ///
+    /// `s3` and `r2` give their [`max_list_bytes`](crate::S3Params::max_list_bytes), and the
+    /// `local` engines `u64::MAX`, as they have no limit. The provided body gives 1 GiB. A
+    /// decorator has to forward it, or the limit that the application has set isn't the one used.
+    fn max_list_bytes(&self) -> u64 {
+        crate::config::DEFAULT_MAX_LIST_BYTES
+    }
     /// Whether this store takes an object below another one's key (`a/b` next to `a`)
     /// and leaves one of them out of [`Self::list_prefix`], as MinIO does.
     ///

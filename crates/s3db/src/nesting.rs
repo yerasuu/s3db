@@ -12,6 +12,7 @@
 //! upper one is there the lower one can't be found any more.
 
 use crate::backend::{Backend, Cas, ListPage, clash, is_clash};
+use crate::gathered::Gathered;
 use crate::payload::delete_confirmed;
 use anyhow::{Context, Result};
 
@@ -175,7 +176,7 @@ pub(crate) async fn warn_if_hidden(backend: &dyn Backend, what: &'static str) ->
     true
 }
 
-/// What the name begins with, right below a directory, of the object that [`list_whole`] leaves there while it
+/// What the name begins with, right below a directory, of the object that [`visit_whole`] leaves there while it
 /// lists it. It begins with the last character that any key can have, so that a listing
 /// which gets to it has gone past everything else. Without `.json`: no index takes it for
 /// an entry.
@@ -183,7 +184,7 @@ const WITNESS: &str = "\u{10fffd}s3db-listing-witness-";
 /// What it holds. As with [`PROBE_BODY`], another one can't take its place.
 pub(crate) const WITNESS_BODY: &[u8] = b"s3db listing witness";
 
-/// Whether `key` is what a [`list_whole`] that died left behind, or one under way has there.
+/// Whether `key` is what a [`visit_whole`] that died left behind, or one under way has there.
 pub(crate) fn is_witness(key: &str) -> bool {
     // A value or a member can be called so too, and its entry isn't to be passed over.
     key.rsplit('/')
@@ -191,8 +192,36 @@ pub(crate) fn is_witness(key: &str) -> bool {
         .is_some_and(|name| name.starts_with(WITNESS) && !name.ends_with(ENTRY_SUFFIX))
 }
 
-/// The keys under `directory`, which ends in `/`, after `after`. `None` if the store left some
-/// of them out, or may have.
+/// [`visit_whole`], with the keys in memory together. `None` if the store left some of them out,
+/// or may have.
+pub(crate) async fn list_whole(
+    backend: &dyn Backend,
+    directory: &str,
+    after: Option<&str>,
+) -> Result<Option<Vec<String>>> {
+    let mut keys = Vec::new();
+    let mut gathered = Gathered::new(backend, "the keys in this directory");
+    let is_whole = visit_whole(backend, directory, after, |key| {
+        gathered.take(&key)?;
+        keys.push(key);
+        Ok(())
+    });
+    Ok(is_whole.await?.then_some(keys))
+}
+
+/// Whether there is nothing under `directory`, which ends in `/`. `false` too if the store left
+/// something out, or may have.
+pub(crate) async fn is_empty(backend: &dyn Backend, directory: &str) -> Result<bool> {
+    let mut has_keys = false;
+    let is_whole = visit_whole(backend, directory, None, |_| {
+        has_keys = true;
+        Ok(())
+    });
+    Ok(is_whole.await? && !has_keys)
+}
+
+/// Calls `visit` with each key under `directory`, which ends in `/`, after `after`. `false` if the
+/// store left some of them out, or may have. The first error of `visit` ends it.
 ///
 /// An object at `directory` itself, without the `/`, hides all of it, and a listing
 /// then ends as that of an empty directory does. Looking for such an object doesn't tell: it can
@@ -201,18 +230,19 @@ pub(crate) fn is_witness(key: &str) -> bool {
 /// something, and are whole for that, and the last one is if it has got there.
 ///
 /// Only for a caller that may write, and where [`Backend::hides_nested_keys`] may be `true`.
-pub(crate) async fn list_whole(
+pub(crate) async fn visit_whole(
     backend: &dyn Backend,
     directory: &str,
     after: Option<&str>,
-) -> Result<Option<Vec<String>>> {
+    visit: impl FnMut(String) -> Result<()> + Send,
+) -> Result<bool> {
     // Of its own, or another call could delete it before this one has seen it.
     let mut id = [0u8; 16];
     getrandom::fill(&mut id).context("generating a witness id")?;
     let witness = format!("{directory}{WITNESS}{:032x}", u128::from_be_bytes(id));
     let listed = match backend.put_cas(&witness, WITNESS_BODY.to_vec(), None).await {
         // A conflict can only be with this write itself, sent again by something underneath.
-        Ok(Cas::Ok | Cas::Conflict) => list_to_witness(backend, directory, after, &witness).await,
+        Ok(Cas::Ok | Cas::Conflict) => list_to_witness(backend, directory, after, &witness, visit).await,
         Err(error) => Err(error.context(format!(
             "couldn't write an object to check the listing of {directory:?} with"
         ))),
@@ -230,8 +260,8 @@ async fn list_to_witness(
     directory: &str,
     after: Option<&str>,
     witness: &str,
-) -> Result<Option<Vec<String>>> {
-    let mut keys = Vec::new();
+    mut visit: impl FnMut(String) -> Result<()> + Send,
+) -> Result<bool> {
     let mut is_whole = false;
     let mut after = after.map(str::to_string);
     loop {
@@ -240,12 +270,12 @@ async fn list_to_witness(
             if key == witness {
                 is_whole = true;
             } else if !is_witness(&key) {
-                keys.push(key);
+                visit(key)?;
             }
         }
         match page.next_after {
             Some(next) => after = Some(next),
-            None => return Ok(is_whole.then_some(keys)),
+            None => return Ok(is_whole),
         }
     }
 }
@@ -291,8 +321,12 @@ pub(crate) async fn hidden_from_page(
     for directory in unseen {
         // A page without keys that isn't the last one leaves those after its cursor to the next.
         let is_passed = |key: &String| page.next_after.as_ref().is_none_or(|next| key <= next);
-        let missed = list_whole(backend, &directory, after).await?;
-        if missed.is_none_or(|keys| keys.iter().any(is_passed)) {
+        let mut has_passed = false;
+        let is_whole = visit_whole(backend, &directory, after, |key| {
+            has_passed |= is_passed(&key);
+            Ok(())
+        });
+        if !is_whole.await? || has_passed {
             hidden.push(directory);
         }
     }

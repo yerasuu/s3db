@@ -25,7 +25,7 @@ const DEFAULT_MAX_GET_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const MIN_MAX_GET_BYTES: u64 = 32 * 1024 * 1024;
 
 /// `max_list_bytes` when a config leaves it out: some 8 million keys of 100 bytes.
-const DEFAULT_MAX_LIST_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_LIST_BYTES: u64 = 1024 * 1024 * 1024;
 /// The least that `max_list_bytes` can be, some 250000 keys: this crate lists directories of its own whole.
 pub(crate) const MIN_MAX_LIST_BYTES: u64 = 32 * 1024 * 1024;
 
@@ -106,7 +106,8 @@ pub struct S3Params {
     /// keys for ever isn't able to use up the memory of this process.
     ///
     /// Raise it for a bucket with more objects than that. [`crate::Backend::list_page`] isn't
-    /// limited, as it holds one page.
+    /// limited, as it holds one page, but what this crate gathers from several is, such as the
+    /// members that [`crate::MultiIndex::members`] returns.
     #[serde(default = "default_max_list_bytes")]
     pub max_list_bytes: u64,
 }

@@ -68,7 +68,7 @@ use crate::hashed_copy::{RehashReport, UnhashedClearReport};
 use crate::index::Segment;
 use crate::index_hash::{HashedEntry, MARK};
 use crate::metrics::{MetricsRecorder, escape_label_value};
-use crate::nesting::{ensure_index_listed, index_may_nest, is_witness, list_whole, may_create};
+use crate::nesting::{ensure_index_listed, index_may_nest, is_witness, may_create, visit_whole};
 use crate::payload::{
     decode, delete_unchanged, encode, get_cached_record, get_record_or_default, list_all_keys, put_json,
 };
@@ -456,7 +456,7 @@ impl ShardedIndex {
             // Without an answer nothing is known either.
             _ if matches!(backend.hides_nested_keys().await, Ok(false)) => false,
             // An index with no claims yet looks the same as one whose claims are hidden.
-            _ => hides_a_shard || list_whole(backend, &root, None).await?.is_none(),
+            _ => hides_a_shard || !visit_whole(backend, &root, None, |_| Ok(())).await?,
         };
         Ok(if may_be_hidden {
             Unrecorded::Unknown
@@ -1151,7 +1151,12 @@ impl ShardedIndex {
         }
         for shard in 0..1u32 << prev_bits {
             let prefix = self.shard_prefix(shard, prev_bits);
-            let Some(keys) = list_whole(backend, &prefix, None).await? else {
+            let mut has_to_move = false;
+            let is_whole = visit_whole(backend, &prefix, None, |key| {
+                has_to_move |= self.move_target(&key, &prefix, prev_bits, bits)?.is_some();
+                Ok(())
+            });
+            if !is_whole.await? {
                 crate::error::fail!(
                     Refused,
                     "the rebalance of {}/{} stays in flight: this store, as MinIO does, leaves an object below another \
@@ -1162,11 +1167,9 @@ impl ShardedIndex {
                     self.kind,
                     prefix.trim_end_matches('/')
                 );
-            };
-            for key in &keys {
-                if self.move_target(key, &prefix, prev_bits, bits)?.is_some() {
-                    return Ok(false);
-                }
+            }
+            if has_to_move {
+                return Ok(false);
             }
         }
         Ok(true)

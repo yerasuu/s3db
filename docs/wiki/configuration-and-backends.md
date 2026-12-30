@@ -64,7 +64,10 @@ let r2 = R2Params::new("b", "account", "k", "s".to_string().into());
 could list new ones for ever. Each key takes its length and 32 bytes, so by default there is room for some 8 million of
 100 bytes. A longer listing fails with `ErrorKind::Refused` and is never cut short. `reencrypt` and `scan_key_usage` list
 the whole bucket that way, so raise the limit for a bucket with more objects than that. `list_page` holds one page and has
-no such limit. Versions up to 0.8.1 refuse a config that has it.
+no such limit, but what s3db gathers from several pages has the same one: the members of one value of a `MultiIndex`, the
+names that `find_hidden` finds, the entries of earlier secrets that `clear_unhashed` compares, the collections that
+[the browser](rest-browser.md) shows. The `local` engines have no limit for listings. Versions up to 0.8.1 refuse a config
+that has it.
 
 A listing also has to advance. A page with a key at or before one already listed, or one that isn't in ascending order,
 fails with `ErrorKind::Refused`, and so do over 1000 pages in a row without keys: going on would never end, or would miss
@@ -565,8 +568,9 @@ Two things still need a free thread of the pool:
 `s3db::Backend` is an async trait (use `async_trait`): `get`, `put_cas`, `delete`, `delete_many`, `list_prefix`,
 `get_range` and `as_any` are required. `delete_cas` and streaming have provided bodies that return a permanent error.
 Tag errors no retry can fix with `s3db::backend::permanent`. A decorator should forward `evict`, `get_uncached`,
-`as_atomic`, `as_range` and above all `as_spool`, or [key rotation](encryption-and-key-rotation.md) will not see the
-spool underneath. See the trait's rustdoc for the contract of each method.
+`as_atomic`, `as_range`, `max_list_bytes` and above all `as_spool`, or [key rotation](encryption-and-key-rotation.md) will
+not see the spool underneath. `list_prefix` and `list_page` must give no key that doesn't start with the prefix, whatever
+the store answers, since s3db deletes what is listed. See the trait's rustdoc for the contract of each method.
 
 ## Testing against your server
 

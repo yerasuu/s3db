@@ -41,10 +41,11 @@
 //! a list (the same trade [`crate::SecondaryIndex::claim_inline`] makes,
 //! with the same obligation to keep it fresh).
 
-use crate::backend::{Backend, Cas};
+use crate::backend::{Backend, Cas, ListPage};
 use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::Collection;
+use crate::gathered::Gathered;
 use crate::index::Segment;
 use crate::naming::validate_path;
 use crate::nesting::{index_may_nest, may_create};
@@ -296,9 +297,20 @@ impl MultiIndex {
     ///
     /// When an entry can't be read or doesn't open, as one written without the
     /// key doesn't. It is an error rather than one member less because the
-    /// answer would look complete either way.
+    /// answer would look complete either way. Also as [`Self::members_unverified`].
     pub async fn members(&self, backend: &dyn Backend, cipher: &Cipher, raw: &str) -> Result<Vec<String>> {
         let members = self.members_unverified(backend, raw).await?;
+        self.verified(backend, cipher, raw, members).await
+    }
+
+    /// Those of `members` that have an entry, in their order.
+    async fn verified(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        raw: &str,
+        members: Vec<String>,
+    ) -> Result<Vec<String>> {
         futures::stream::iter(members)
             .map(|member| async move {
                 let found = self.contains(backend, cipher, raw, &member).await?;
@@ -314,18 +326,23 @@ impl MultiIndex {
     ///
     /// **Not authenticated**: whoever can write to the bucket can add names
     /// here without the encryption key. Never decide on this who may do what;
-    /// [`Self::members`] is for that. No object is fetched, and the listing is
-    /// paged, so a very large membership costs one page of keys at a time.
+    /// [`Self::members`] is for that. No object is fetched.
+    ///
+    /// # Errors
+    ///
+    /// Besides a failed listing, [`crate::ErrorKind::Refused`] if the names of the members take
+    /// more memory than [`Backend::max_list_bytes`], never a part of them.
+    /// [`Self::count_unverified`] and [`Self::clear`] hold one page, however many there are.
     pub async fn members_unverified(&self, backend: &dyn Backend, raw: &str) -> Result<Vec<String>> {
         let prefix = self.members_prefix(raw)?;
         let mut members = Vec::new();
+        let mut gathered = Gathered::new(backend, "the members of this value");
         let mut after: Option<String> = None;
         loop {
             let page = backend.list_page(&prefix, after.as_deref(), MEMBER_PAGE).await?;
-            for (key, _size) in &page.entries {
-                if let Some(member) = key.strip_prefix(&prefix).and_then(|rest| rest.strip_suffix(".json")) {
-                    members.push(member.to_string());
-                }
+            for member in members_in(&page, &prefix) {
+                gathered.take(member)?;
+                members.push(member.to_string());
             }
             match page.next_after {
                 Some(next) => after = Some(next),
@@ -362,9 +379,21 @@ impl MultiIndex {
     }
 
     /// How many members `raw` has, each one verified: the length of
-    /// [`Self::members`], at the same cost and failing the same way.
+    /// [`Self::members`], at the same cost and failing the same way, but with no limit to how
+    /// many, as it holds one page of them.
     pub async fn count(&self, backend: &dyn Backend, cipher: &Cipher, raw: &str) -> Result<u64> {
-        Ok(self.members(backend, cipher, raw).await?.len() as u64)
+        let prefix = self.members_prefix(raw)?;
+        let mut count = 0;
+        let mut after: Option<String> = None;
+        loop {
+            let page = backend.list_page(&prefix, after.as_deref(), MEMBER_PAGE).await?;
+            let members = members_in(&page, &prefix).map(str::to_string).collect();
+            count += self.verified(backend, cipher, raw, members).await?.len() as u64;
+            match page.next_after {
+                Some(next) => after = Some(next),
+                None => return Ok(count),
+            }
+        }
     }
 
     /// How many members `raw` has going by listings alone. **Not
@@ -415,4 +444,10 @@ impl MultiIndex {
         let (value, etag) = get_json::<T>(backend, &self.entry_key(raw, member)?, cipher).await?;
         Ok(etag.is_some().then_some(value))
     }
+}
+
+/// The members whose entries `page` has, a listing of `prefix`.
+fn members_in<'a>(page: &'a ListPage, prefix: &'a str) -> impl Iterator<Item = &'a str> {
+    let keys = page.entries.iter().map(|(key, _size)| key);
+    keys.filter_map(move |key| key.strip_prefix(prefix)?.strip_suffix(".json"))
 }

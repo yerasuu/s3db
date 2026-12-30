@@ -5,9 +5,10 @@ use super::{HashedCopy, PAGE_KEYS, Shape, indexed_value, other_segment};
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::collection::MAX_UPDATE_ATTEMPTS;
+use crate::gathered::Gathered;
 use crate::index::Segment;
 use crate::index_hash::{HashedEntry, IndexHasher, generation_of};
-use crate::nesting::{hidden_from_page, is_witness, list_whole, warn_if_hidden};
+use crate::nesting::{hidden_from_page, is_empty, is_witness, warn_if_hidden};
 use crate::payload::{StoredObject, delete_unchanged, read_object};
 use crate::sharded_index::{ShardedIndex, open_claim, shard_directories};
 use anyhow::Result;
@@ -442,6 +443,7 @@ impl<'a> Clear<'a> {
         let all = format!("{}/{}/", self.root, self.kind);
         let keep = self.segment.directory(self.root, self.kind);
         let mut earlier = BTreeMap::<String, Earlier>::new();
+        let mut gathered = Gathered::new(self.backend, "the entries of earlier secrets in this index");
         let mut epoch = None;
         // What `report` lists of the entries that aren't hashed: the ones of
         // other secrets don't need the epoch record of these.
@@ -466,7 +468,7 @@ impl<'a> Clear<'a> {
                     let before = report.left();
                     if generation <= self.newest {
                         let secret = earlier.entry(directory.to_string()).or_default();
-                        self.note_earlier(&key, name, secret, report).await?;
+                        self.note_earlier(&key, name, secret, report, &mut gathered).await?;
                     } else {
                         // Of a rehash begun since the check, which may be the
                         // one in use by now.
@@ -571,10 +573,7 @@ impl<'a> Clear<'a> {
             return Ok(false);
         };
         for shard in shards {
-            if list_whole(self.backend, &shard, None)
-                .await?
-                .is_none_or(|claims| !claims.is_empty())
-            {
+            if !is_empty(self.backend, &shard).await? {
                 return Ok(false);
             }
         }
@@ -626,6 +625,7 @@ impl<'a> Clear<'a> {
         name: &str,
         secret: &mut Earlier,
         report: &mut UnhashedClearReport,
+        gathered: &mut Gathered,
     ) -> Result<()> {
         if self.layout.is_epoch(name) {
             secret.epoch = Some(key.to_string());
@@ -638,11 +638,15 @@ impl<'a> Clear<'a> {
         };
         match self.read(key).await? {
             Held::Entry { indexed, stored, etag } => {
+                let hashed_key = indexed.map(|value| self.hashed_key(&value, rest));
+                for kept in [key, &etag].into_iter().chain(hashed_key.as_deref()) {
+                    gathered.take(kept)?;
+                }
                 secret.entries.push(EarlierEntry {
                     key: key.to_string(),
                     etag,
                     print: fingerprint(rest, &stored),
-                    hashed_key: indexed.map(|value| self.hashed_key(&value, rest)),
+                    hashed_key,
                 });
             }
             Held::Reservation { etag } => {

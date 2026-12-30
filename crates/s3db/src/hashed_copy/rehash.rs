@@ -5,11 +5,12 @@ use super::clear::{Held, Layout};
 use super::{Copied, Shape, entry_may_nest, write_entry};
 use crate::backend::{Backend, ListPage};
 use crate::cipher::Cipher;
+use crate::gathered::Gathered;
 use crate::index::{SecondaryIndex, Segment};
 use crate::index_hash::IndexHasher;
 use crate::multi_index::MultiIndex;
 use crate::nesting::{
-    ensure_index_listed, is_witness, left_out, list_shown_page, list_whole, may_create, warn_if_hidden,
+    ensure_index_listed, is_empty, is_witness, left_out, list_shown_page, may_create, warn_if_hidden,
 };
 use crate::sharded_index::{self, ShardedIndex};
 use anyhow::Result;
@@ -179,6 +180,7 @@ impl<'a> Rehash<'a> {
         }
         let mut report = RehashReport::default();
         let mut shown = HashSet::new();
+        let mut gathered = Gathered::new(self.backend, "the names of the shards of this index");
         let mut after: Option<String> = None;
         loop {
             let page = self.old_page(from, &old, after.as_deref()).await?;
@@ -190,6 +192,7 @@ impl<'a> Rehash<'a> {
                 if let (Layout::Sharded(..), Some((shard, _))) = (from, name.split_once('/'))
                     && !shown.contains(shard)
                 {
+                    gathered.take(shard)?;
                     shown.insert(shard.to_string());
                 }
                 let found = self.find(from, &key, name).await?;
@@ -251,10 +254,7 @@ impl<'a> Rehash<'a> {
             if hides == Some(false) {
                 break;
             }
-            if list_whole(self.backend, &shard, None)
-                .await?
-                .is_none_or(|claims| !claims.is_empty())
-            {
+            if !is_empty(self.backend, &shard).await? {
                 return Err(left_out(WHAT, &shard));
             }
         }

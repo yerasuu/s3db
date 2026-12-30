@@ -91,6 +91,10 @@ names only, which anyone with write access to the bucket can create: **never dec
 `members_with` returns payloads, `clear` drops all members of a value, and refuses (`ErrorKind::Refused`) if there is a
 database of `s3db::db` among them.
 
+`members`, `members_with` and `members_unverified` hold all the names in memory, and with `s3` and `r2` they fail with
+`ErrorKind::Refused` if those take more than `max_list_bytes` (1 GiB if not set). `count`, `count_unverified` and `clear`
+go page by page and have no limit.
+
 ## Hot unique index: `ShardedIndex`
 
 A `SecondaryIndex` spread over 2^n shards, rebalanced online in two phases.

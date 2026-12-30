@@ -926,6 +926,10 @@ impl Backend for CachedBackend {
         self.inner.as_spool()
     }
 
+    fn max_list_bytes(&self) -> u64 {
+        self.inner.max_list_bytes()
+    }
+
     async fn hides_nested_keys(&self) -> Result<bool> {
         self.inner.hides_nested_keys().await
     }

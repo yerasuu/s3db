@@ -47,6 +47,7 @@ use crate::bootstrap::ENCRYPTION_META_KEY;
 use crate::cipher::Cipher;
 use crate::encryption_conf::is_probe;
 use crate::error::ErrorKind;
+use crate::gathered::Gathered;
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 
@@ -256,11 +257,16 @@ pub(super) struct Generations {
 
 pub(super) async fn list_generations(backend: &dyn Backend) -> Result<Generations> {
     let mut found = Generations::default();
+    let mut gathered = Gathered::new(backend, "the generations of index hash secrets in this bucket");
     let mut after: Option<String> = None;
     loop {
         let page = backend.list_page("", after.as_deref(), PAGE_KEYS).await?;
         for (key, _size) in &page.entries {
-            found.in_use.extend(key.split('/').filter_map(generation_of));
+            for generation in key.split('/').filter_map(generation_of) {
+                if found.in_use.insert(generation) {
+                    gathered.take("")?;
+                }
+            }
             // What a bucket has before the secret is made.
             found.may_hide |= key != ENCRYPTION_META_KEY && !is_probe(key);
         }

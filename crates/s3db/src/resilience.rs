@@ -354,6 +354,10 @@ impl Backend for MeteredBackend {
         self.inner.as_spool()
     }
 
+    fn max_list_bytes(&self) -> u64 {
+        self.inner.max_list_bytes()
+    }
+
     async fn hides_nested_keys(&self) -> Result<bool> {
         self.inner.hides_nested_keys().await
     }
@@ -782,6 +786,10 @@ impl Backend for RetryBackend {
         self.inner.as_spool()
     }
 
+    fn max_list_bytes(&self) -> u64 {
+        self.inner.max_list_bytes()
+    }
+
     async fn hides_nested_keys(&self) -> Result<bool> {
         self.run(|| self.inner.hides_nested_keys()).await
     }
@@ -1166,6 +1174,10 @@ impl Backend for ThrottledBackend {
 
     fn as_spool(&self) -> Option<&crate::spool::SpooledBackend> {
         self.inner.as_spool()
+    }
+
+    fn max_list_bytes(&self) -> u64 {
+        self.inner.max_list_bytes()
     }
 
     async fn hides_nested_keys(&self) -> Result<bool> {

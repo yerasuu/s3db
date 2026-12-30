@@ -61,6 +61,7 @@ pub mod encryption_conf;
 pub mod entity;
 pub mod error;
 mod fingerprint;
+mod gathered;
 pub mod gc;
 pub mod hashed_copy;
 pub mod health;

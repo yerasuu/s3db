@@ -151,6 +151,10 @@ impl Backend for LocalBackend {
         self
     }
 
+    fn max_list_bytes(&self) -> u64 {
+        u64::MAX
+    }
+
     async fn hides_nested_keys(&self) -> Result<bool> {
         Ok(false)
     }
