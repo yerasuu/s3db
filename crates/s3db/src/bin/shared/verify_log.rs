@@ -1,6 +1,7 @@
 //! `verify` of the log of a database of `s3db::db`: that neither a record, nor all of them, nor the
 //! `FORMAT` that they need is missing, and that what opens is a whole value.
 
+use crate::PAGE;
 use crate::forms;
 use crate::msgpack;
 use anyhow::{Context, Result};
@@ -18,7 +19,8 @@ pub(crate) struct Holes<'a> {
     asked: HashSet<String>,
     /// The roots with a checkpoint or an SST whose log was looked for.
     looked: HashSet<String>,
-    /// The records reported for a checkpoint, which the listing of the log may show to be missing too.
+    /// The records reported as missing. What a checkpoint or an SST says of a record and what the listing of the log
+    /// shows may be the same loss, in either order.
     told: HashSet<String>,
 }
 
@@ -68,15 +70,20 @@ impl<'a> Holes<'a> {
         if etag.is_some() {
             return Ok(None);
         }
-        let records = backend.list_page(&format!("{root}/log/"), None, 1).await?;
-        if !records.entries.is_empty() {
-            // With others behind it, it is a hole, which `before` reports.
+        if self.told.contains(&first) {
             return Ok(None);
         }
-        Ok(Some(format!(
-            "{first}: missing, as the rest of the log, and there are objects that were stored after it ({key}): restore \
-             it from a backup"
-        )))
+        // With others behind it it is a hole, but the prefix may leave the log out, and then `before` never sees it.
+        let rest = if has_records(backend, root).await? {
+            ""
+        } else {
+            ", as the rest of the log"
+        };
+        let lost = format!(
+            "{first}: missing{rest}, and there are objects that were stored after it ({key}): restore it from a backup"
+        );
+        self.told.insert(first);
+        Ok(Some(lost))
     }
 
     /// The record at the position of the checkpoint `key`, if it is gone, to be reported. Opening reads
@@ -96,12 +103,7 @@ impl<'a> Holes<'a> {
             return Ok(None);
         }
         // With the whole log gone, `lost_log` has said so.
-        if backend
-            .list_page(&format!("{root}/log/"), None, 1)
-            .await?
-            .entries
-            .is_empty()
-        {
+        if self.told.contains(&record) || !has_records(backend, root).await? {
             return Ok(None);
         }
         let lost = format!("{record}: missing, and a checkpoint was made from it ({key}): restore it from a backup");
@@ -129,16 +131,35 @@ impl<'a> Holes<'a> {
             // has nothing now is a hole.
             let (_, etag) = backend.get_uncached(&missing_key).await?;
             if etag.is_none() {
-                if self.told.contains(&missing_key) {
-                    break;
-                }
-                return Ok(Some(format!(
+                let lost = format!(
                     "{missing_key}: missing, and there are records after it ({key} is the next one listed): restore it \
                      from a backup"
-                )));
+                );
+                return Ok(self.told.insert(missing_key).then_some(lost));
             }
         }
         Ok(None)
+    }
+}
+
+/// Whether the log of the database at `root` has any record. Other objects may be listed under it, any number of
+/// them, and they say nothing of the log.
+async fn has_records(backend: &dyn Backend, root: &str) -> Result<bool> {
+    let prefix = format!("{root}/log/");
+    let mut after: Option<String> = None;
+    loop {
+        let page = backend.list_page(&prefix, after.as_deref(), PAGE).await?;
+        if page
+            .entries
+            .iter()
+            .any(|(key, _)| position(key).is_some_and(|(of, _)| of == root))
+        {
+            return Ok(true);
+        }
+        let Some(next) = page.next_after else {
+            return Ok(false);
+        };
+        after = Some(next);
     }
 }
 

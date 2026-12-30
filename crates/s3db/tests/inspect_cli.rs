@@ -1998,6 +1998,67 @@ async fn verify_reports_a_database_whose_whole_log_is_gone() {
     }
 }
 
+/// What is under `log/` without the name of a record is none, so it can't keep a lost log from being told.
+#[tokio::test]
+async fn verify_reports_a_whole_log_gone_beside_objects_that_are_no_records() {
+    use s3db::db::{Database, Options};
+    for stray in ["app/main/log/junk", "app/main/log/"] {
+        let dir = tempfile::tempdir().unwrap();
+        flushed_database(dir.path(), s3db::Cipher::disabled()).await;
+        assert!(delete_all(dir.path(), "app/main/log/").await > 0);
+        let object = s3db::Cipher::disabled().seal(stray, b"\x80", s3db::CompressionStrategy::None);
+        store(dir.path(), stray, object.unwrap()).await;
+        let cipher = s3db::Cipher::disabled().into();
+        let refused = Database::open(redb(dir.path()), cipher, "app/main", Options::default()).await;
+        let refused = refused.err().map(|error| s3db::ErrorKind::of(&error));
+        assert_eq!(refused, Some(s3db::ErrorKind::Corrupt), "{stray}");
+
+        let first = "FAIL app/main/log/0000000000000000/0001: missing";
+        for prefix in ["", "app/main/", "app/main/sst/"] {
+            let out = run(dir.path(), None, &["--unencrypted", "verify", prefix]);
+            assert!(!out.success, "{stray} {prefix}: {}", out.stdout);
+            assert_eq!(out.stdout.matches(first).count(), 1, "{stray} {prefix}: {}", out.stdout);
+            assert!(out.stdout.contains("1 hole(s)"), "{stray} {prefix}: {}", out.stdout);
+        }
+    }
+}
+
+/// A prefix that leaves the log out has no listing of it to show that the first record is gone.
+#[tokio::test]
+async fn verify_of_checkpoints_or_ssts_reports_a_lost_first_record() {
+    use s3db::db::{Database, Options};
+    for checkpoint in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        flushed_database(dir.path(), s3db::Cipher::disabled()).await;
+        if checkpoint {
+            let cipher = s3db::Cipher::disabled().into();
+            let database = Database::open(redb(dir.path()), cipher, "app/main", Options::default())
+                .await
+                .unwrap();
+            database.checkpoint().await.unwrap();
+        }
+        assert_eq!(delete_all(dir.path(), "app/main/log/0000000000000000/0001").await, 1);
+
+        let first = "FAIL app/main/log/0000000000000000/0001: missing";
+        let taken = if checkpoint { "app/main/ckpt/" } else { "app/main/sst/" };
+        for prefix in ["", "app/main/", "app/main/log/", "app/main/sst/", taken] {
+            let out = run(dir.path(), None, &["--unencrypted", "verify", prefix]);
+            assert!(!out.success, "{checkpoint} {prefix}: {}", out.stdout);
+            assert_eq!(
+                out.stdout.matches(first).count(),
+                1,
+                "{checkpoint} {prefix}: {}",
+                out.stdout
+            );
+            assert!(
+                out.stdout.contains("1 hole(s)"),
+                "{checkpoint} {prefix}: {}",
+                out.stdout
+            );
+        }
+    }
+}
+
 /// Section 7.1 of the commit log spec: a checkpoint is made from the log, also where no row was ever flushed to an SST.
 #[tokio::test]
 async fn verify_reports_a_checkpoint_without_its_log() {
