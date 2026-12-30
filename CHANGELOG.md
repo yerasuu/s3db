@@ -332,6 +332,8 @@
   downloads of files had nowhere to do their work, and nobody returned. What the pool doesn't begin within some 20 ms now
   runs on a thread of s3db's own, 16 at most and none while nothing waits. What still needs the pool is in the wiki, under
   "Calling from tokio's blocking threads".
+- **A cache on disk that is dropped with a file still to be written no longer leaves its directory behind.** The late
+  write created it again, and it stayed until another cache was started on the same directory.
 
 ### Retries
 

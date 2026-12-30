@@ -5,8 +5,8 @@
 
 use async_trait::async_trait;
 use s3db::{
-    Acknowledge, Backend, Cas, Cipher, CipherAlgorithm, DeleteOutcome, ErrorKind, LocalBackend, LocalEngine,
-    LocalParams, SpooledBackend, Table, TableConfig, WriterAccess,
+    Acknowledge, Backend, CacheBacking, CacheConfig, CachedBackend, Cas, Cipher, CipherAlgorithm, DeleteOutcome,
+    ErrorKind, LocalBackend, LocalEngine, LocalParams, SpooledBackend, Table, TableConfig, WriterAccess,
 };
 use std::fs::File;
 use std::io::Read;
@@ -211,4 +211,26 @@ fn a_dropped_sweep_has_a_write_until_it_is_set_aside() {
     let swept = other.block_on(db.recover_pending()).unwrap();
     assert_eq!(late, swept.set_aside, "a write that was dealt with is back");
     assert_eq!(files_set_aside(&root).len(), 1);
+}
+
+#[test]
+fn a_dropped_cache_leaves_no_directory_behind() {
+    let _alone = alone();
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("cache");
+    let instances = || {
+        let found = std::fs::read_dir(&parent).unwrap().map(|entry| entry.unwrap());
+        found.filter(|entry| entry.path().is_dir()).count()
+    };
+    let config = CacheConfig::default().with_backing(CacheBacking::disk(&parent));
+    let db = CachedBackend::new(Fixed::new(1), config);
+    let stuck = Stuck::new(runtime(), dir.path());
+    stuck.runtime.block_on(async {
+        let mut get = db.get("k");
+        assert!(futures::poll!(&mut get).is_pending());
+    });
+    assert_eq!(instances(), 1);
+    drop(db);
+    stuck.release();
+    assert_eq!(instances(), 0);
 }

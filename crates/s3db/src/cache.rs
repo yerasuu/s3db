@@ -394,6 +394,9 @@ const REGISTRY_LOCK: &str = ".s3db-cache.lock";
 /// well: instances sharing files would serve each other's bytes under their
 /// own etags. A subdirectory also means nothing in the configured directory
 /// is deleted unless a cache put it there.
+///
+/// Whatever creates files in it has a share: done after the removal, that would bring
+/// the directory back, with no lock.
 struct InstanceDir {
     dir: tempfile::TempDir,
     /// Locked for as long as this instance lives. The kernel releases it even
@@ -526,7 +529,7 @@ enum Store {
         /// The file deletes itself with its last reference, so one being read
         /// outlives its own eviction.
         index: Mutex<Index<Arc<TempPath>>>,
-        dir: Option<InstanceDir>,
+        dir: Option<Arc<InstanceDir>>,
     },
     Redb {
         /// Shared with the blocking task that writes the row, so a caller
@@ -553,7 +556,7 @@ impl Store {
             },
             CacheBacking::Disk { dir } => Store::Disk {
                 index: Mutex::new(Index::new(config)),
-                dir: instance(dir),
+                dir: instance(dir).map(Arc::new),
             },
             CacheBacking::Redb { dir } => {
                 // Where versions up to 0.6.3 kept this cache. Nothing reads it
@@ -653,8 +656,8 @@ impl Store {
                 if !with_index(index, |index| index.admits(key, &ticket, size, max_bytes)) {
                     return;
                 }
-                let dir = dir.path().to_path_buf();
-                match blocking::run(move || write_body(&dir, &bytes)).await {
+                let dir = Arc::clone(dir);
+                match blocking::run(move || write_body(dir.path(), &bytes)).await {
                     Ok(Ok(path)) => with_index(index, |index| {
                         index.insert(key, &ticket, Arc::new(path), size, etag, max_bytes);
                     }),
