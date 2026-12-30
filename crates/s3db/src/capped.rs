@@ -63,13 +63,6 @@ impl<T> Capped<T> {
         self.kept.iter()
     }
 
-    /// What there is of `entries`, as [`Self::push`] keeps them one by one.
-    pub(crate) fn of(entries: impl IntoIterator<Item = T>) -> Self {
-        let mut capped = Capped::default();
-        entries.into_iter().for_each(|entry| capped.push(entry));
-        capped
-    }
-
     pub(crate) fn push(&mut self, entry: T) {
         if self.kept.len() >= MAX_KEPT {
             self.omitted = self.omitted.saturating_add(1);

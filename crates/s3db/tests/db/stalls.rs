@@ -693,7 +693,8 @@ fn a_runtime_that_nobody_drives_after_large_commits_does_not_keep_the_handle() {
 async fn how_long_the_thread_is_kept_by_large_commits() {
     for (count, are_conditions) in [(500, false), (100, true), (500, true)] {
         for _ in 0..3 {
-            let (_dir, _backend, database) = with_table().await;
+            // Rows of so many commits take more than the default limit, and here nobody flushes: they would wait.
+            let (_dir, _backend, database) = with_room().await;
             let (done, stall) = commit_together(&database, many_batches(count, 10_000, are_conditions)).await;
             assert!(done.iter().all(Result::is_ok));
             println!("{count} commits, of conditions: {are_conditions}: {stall:?}");

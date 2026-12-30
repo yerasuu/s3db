@@ -328,11 +328,15 @@ async fn scan(backend: &dyn Backend, cipher: Option<&Cipher>, sealed_formats: bo
         }
         queued = later;
     }
-    for path in queued.files {
-        scan.find(Issue::OlderSealedFormats, "", &path.display().to_string());
-    }
-    for path in queued.not_seen {
-        scan.find(Issue::UnseenSpoolFiles, "", &path.display().to_string());
+    for (issue, files) in [
+        (Issue::OlderSealedFormats, queued.files),
+        (Issue::UnseenSpoolFiles, queued.not_seen),
+    ] {
+        let omitted = files.omitted();
+        for path in files.into_kept() {
+            scan.find(issue, "", &path.display().to_string());
+        }
+        scan.count(issue, "", omitted);
     }
     Ok(scan)
 }
@@ -360,9 +364,10 @@ async fn scan_stored(
         scan.record(backend, cipher, &key, size).await?;
     }
     if sealed_formats {
-        for path in set_aside::in_older_formats(backend).await? {
+        set_aside::in_older_formats(backend, |path| {
             scan.find(Issue::OlderSealedFormats, "", &path.display().to_string());
-        }
+        })
+        .await?;
     }
     Ok(scan)
 }
@@ -440,6 +445,18 @@ impl Scan {
             }
         }
         Ok(())
+    }
+
+    /// Adds `more` to what was found of `issue`, without their keys.
+    fn count(&mut self, issue: Issue, scope: &str, more: u64) {
+        let found = self
+            .findings
+            .iter_mut()
+            .find(|finding| finding.issue == issue && finding.scope == scope);
+        // Only past the first ones, which [`Self::find`] was given.
+        if let Some(finding) = found {
+            finding.count = finding.count.saturating_add(more);
+        }
     }
 
     fn find(&mut self, issue: Issue, scope: &str, example: &str) {

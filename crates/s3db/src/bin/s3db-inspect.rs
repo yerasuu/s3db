@@ -643,6 +643,7 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
     let mut unformatted = 0u64;
     let mut lost = 0u64;
     let mut exposed = 0u64;
+    let mut unfinished = 0u64;
     let mut states = verify_state::States::default();
     let mut log = verify_log::Holes::new(prefix);
     let mut after: Option<String> = None;
@@ -662,32 +663,53 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
                 skipped += 1;
                 continue;
             }
-            if let Some(lost) = log.lost_format(backend.as_ref(), key).await? {
-                println!("FAIL {}", printable(&lost));
-                unformatted += 1;
+            // What a database that nobody ended making lacks was never lost: its `FORMAT` says so, once.
+            if let Some((root, is_first)) = states.unfinished(backend.as_ref(), &cipher, key).await? {
+                let format = format!("{root}/FORMAT");
+                // Where the prefix leaves that out.
+                if is_first && !format.starts_with(prefix) {
+                    println!("FAIL {}: {}", printable(&format), verify_state::UNFINISHED);
+                    unfinished += 1;
+                }
+            } else {
+                if let Some(lost) = log.lost_format(backend.as_ref(), key).await? {
+                    println!("FAIL {}", printable(&lost));
+                    unformatted += 1;
+                }
+                if let Some(lost) = log.lost_log(backend.as_ref(), key).await? {
+                    println!("FAIL {}", printable(&lost));
+                    holes += 1;
+                }
+                if let Some(lost) = log.lost_tail(backend.as_ref(), key).await? {
+                    println!("FAIL {}", printable(&lost));
+                    holes += 1;
+                }
+                if let Some(hole) = log.before(backend.as_ref(), key).await? {
+                    println!("FAIL {}", printable(&hole));
+                    holes += 1;
+                }
+                for finding in states.of(backend.as_ref(), &cipher, key).await? {
+                    let (what, text, count) = match finding {
+                        Finding::LostRows(text) => ("FAIL", text, &mut lost),
+                        Finding::FewCheckpoints(text) => ("FAIL", text, &mut exposed),
+                        Finding::Unchecked(text) => ("SKIP", text, &mut skipped),
+                    };
+                    println!("{what} {}", printable(&text));
+                    *count += 1;
+                }
             }
-            if let Some(lost) = log.lost_log(backend.as_ref(), key).await? {
-                println!("FAIL {}", printable(&lost));
-                holes += 1;
+            if states.has_read(key) {
+                checked += 1;
+                continue;
             }
-            if let Some(lost) = log.lost_tail(backend.as_ref(), key).await? {
-                println!("FAIL {}", printable(&lost));
-                holes += 1;
+            let (sealed, etag) = backend.get(key).await?;
+            // A trim or a sweep may be deleting as this goes. A record of a log is never deleted, and one that
+            // is gone stays a failure.
+            if etag.is_none() && !verify_log::is_record(key) {
+                println!("SKIP {}: deleted since it was listed", printable(key));
+                skipped += 1;
+                continue;
             }
-            if let Some(hole) = log.before(backend.as_ref(), key).await? {
-                println!("FAIL {}", printable(&hole));
-                holes += 1;
-            }
-            for finding in states.of(backend.as_ref(), &cipher, key).await? {
-                let (what, text, count) = match finding {
-                    Finding::LostRows(text) => ("FAIL", text, &mut lost),
-                    Finding::FewCheckpoints(text) => ("FAIL", text, &mut exposed),
-                    Finding::Unchecked(text) => ("SKIP", text, &mut skipped),
-                };
-                println!("{what} {}", printable(&text));
-                *count += 1;
-            }
-            let (sealed, _etag) = backend.get(key).await?;
             if is_check_leftover(key, &sealed) {
                 println!(
                     "SKIP {}: what a check of how the store behaves left behind, safe to delete",
@@ -715,9 +737,12 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
                     .and_then(|object| cipher.open(&format!("{key}#remnant"), object))
                     .and_then(|plain| verify_log::whole(&plain))
                     .map(|()| Checked::Whole),
-                _ if verify_log::is_value(key) => open_value(&cipher, key, &sealed)
-                    .and_then(|plain| verify_log::whole(&plain).and_then(|()| verify_state::is_made(key, &plain)))
-                    .map(|()| Checked::Whole),
+                _ if verify_log::is_value(key) => open_value(&cipher, key, &sealed).and_then(|plain| {
+                    verify_log::whole(&plain)?;
+                    verify_state::is_made(key, &plain)?;
+                    let newer = forms::root_of_format(key).and_then(|_| verify_state::newer_format(&plain));
+                    Ok(newer.map_or(Checked::Whole, Checked::NewerDatabase))
+                }),
                 _ => match cipher.open(key, &sealed) {
                     Ok(_) => Ok(Checked::Whole),
                     // An SSTable seals its parts one by one, never the object as a whole.
@@ -728,6 +753,14 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
             if let Ok(Checked::NewerFormat(format)) = opened {
                 println!(
                     "SKIP {}: an SST of format {format}, not verified: use a newer s3db-inspect",
+                    printable(key)
+                );
+                skipped += 1;
+                continue;
+            }
+            if let Ok(Checked::NewerDatabase(format)) = opened {
+                println!(
+                    "SKIP {}: a database of format {format}, not verified: use a newer s3db-inspect",
                     printable(key)
                 );
                 skipped += 1;
@@ -758,7 +791,10 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
     if exposed > 0 {
         println!("{exposed} database(s) without two checkpoints to open from");
     }
-    if failed + holes + unformatted + lost + exposed > 0 {
+    if unfinished > 0 {
+        println!("{unfinished} database(s) being made out of a copy");
+    }
+    if failed + holes + unformatted + lost + exposed + unfinished > 0 {
         // A nonzero exit so this is usable from a cron job or a CI step
         // without parsing the output.
         std::process::exit(1);

@@ -82,7 +82,7 @@ use crate::payload::{delete_confirmed, delete_unchanged, encode, list_all_keys, 
 use crate::record_format::decode_readable;
 use anyhow::{Result, anyhow};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const DIR: &str = "/.deleted/";
 /// What [`Gathered`] limits when the tombstones of a name are read.
@@ -570,6 +570,14 @@ fn unread(key: &str, place: Place<'_>) -> Filed {
     }
 }
 
+/// Names by the hash that the keys of their tombstones have of them.
+pub(crate) type Names = HashMap<String, String>;
+
+/// Hashed once for all the tombstones to be named: hashing every name for each would take as long as their product.
+pub(crate) fn by_hash(names: BTreeSet<String>) -> Names {
+    names.into_iter().map(|name| (digest(name.as_bytes()), name)).collect()
+}
+
 /// The tombstones of one name, the last first.
 #[derive(Default)]
 pub(crate) struct Filings {
@@ -592,12 +600,12 @@ impl Filings {
     }
 
     /// Finds whose they are among `names`, by the hash in their key.
-    pub(crate) fn find_name(&mut self, names: &BTreeSet<String>) {
+    pub(crate) fn find_name(&mut self, names: &Names) {
         let hash = self.filed.iter().find_map(|filed| match parse_key(&filed.key)?.1 {
             Place::Own { name_hash, .. } => Some(name_hash),
             Place::Shared { .. } => None,
         });
-        self.name = hash.and_then(|hash| names.iter().find(|name| digest(name.as_bytes()) == hash).cloned());
+        self.name = hash.and_then(|hash| names.get(hash).cloned());
     }
 
     pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = &Filed> {

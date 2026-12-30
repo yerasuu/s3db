@@ -223,7 +223,13 @@
 - **`s3db-inspect verify` reports an object with rows that a database needs and is missing**, both those that `flush`
   stored and those of large batches, and **a trimmed database that can only be opened from one checkpoint**, or from none,
   whatever part of the database the prefix takes. Both make it exit with 1. It reads the newest checkpoint and the commits
-  after it for that.
+  after it for that, and reads each of those once, not once more to check them. It prints `SKIP`, not that an object is missing, when it
+  couldn't read the log to its end (a record that is damaged or of a newer version), for a database of a newer format,
+  and for what was deleted since it was listed, as a trim or a sweep does meanwhile. A record of a log that is gone
+  still fails. Of a database that is still being made out of a copy it says so, and no longer lists what it lacks
+  as lost. It looks for 131072 objects with rows of a database at most, and says how many more are named.
+- **The files that a spool set aside are gone over a thousand at a time**, and those still queued or in use are no
+  longer all listed in memory before the reports keep the first thousand. What the reports count is unchanged.
 - **`s3db-inspect get` says what an SST or a part of a large value is**, and to check it with `verify`, instead of
   failing to decrypt it as if it were damaged.
 - **`CachedBackend` no longer downloads each SST of a database after storing it.** It read back up to 64 MiB and kept

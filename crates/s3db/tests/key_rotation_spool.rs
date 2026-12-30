@@ -823,3 +823,26 @@ async fn sealing_a_set_aside_write_again_keeps_who_may_read_it() {
     assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
     assert_eq!(after.mode() & 0o777, 0o400);
 }
+
+/// They are gone over a batch at a time, of which none may be left out.
+#[tokio::test]
+async fn every_file_set_aside_is_looked_at_however_many_there_are() {
+    const FILES: u64 = 2500;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ring, old, _) = rotated(dir.path()).await;
+    let root = dir.path().join("spool");
+    let rejected = root.join("rejected");
+    std::fs::create_dir_all(&rejected).unwrap();
+    for n in 0..FILES {
+        std::fs::write(rejected.join(format!("{n:05}.json")), "damaged").unwrap();
+    }
+    let backend = SpooledBackend::new(store.clone(), &root);
+    let usage = scan_key_usage(&backend, &ring, &old, "").await.unwrap();
+    assert_eq!(usage.set_aside_unreadable.total(), FILES);
+    let report = reencrypt(&backend, &ring, NO_LIMIT).await.unwrap();
+    assert_eq!(report.set_aside_unreadable.total(), FILES);
+    assert_eq!(
+        report.set_aside_unreadable.kept().first(),
+        Some(&rejected.join("00000.json"))
+    );
+}

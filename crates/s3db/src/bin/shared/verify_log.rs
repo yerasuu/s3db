@@ -28,7 +28,7 @@ impl Roots {
 }
 
 /// Whether every key below `root` sorts before `key`.
-fn is_behind(root: &str, key: &str) -> bool {
+pub(crate) fn is_behind(root: &str, key: &str) -> bool {
     let below = format!("{root}/");
     key > below.as_str() && !key.starts_with(&below)
 }
@@ -200,11 +200,16 @@ async fn has_records(backend: &dyn Backend, root: &str) -> Result<bool> {
 }
 
 /// The database whose log `key` is in, and the position it has there.
-fn position(key: &str) -> Option<(&str, u64)> {
+pub(crate) fn position(key: &str) -> Option<(&str, u64)> {
     let root = forms::root_of_data(key)?;
     let (directory, record) = key.strip_prefix(root)?.strip_prefix("/log/")?.split_once('/')?;
     let first = directory.parse::<u64>().ok()?.checked_mul(forms::LOG_DIRECTORY)?;
     Some((root, first.checked_add(record.parse().ok()?)?))
+}
+
+/// Whether `key` is that of a position of a log.
+pub(crate) fn is_record(key: &str) -> bool {
+    position(key).is_some()
 }
 
 /// Whether `key` is that of an object which opens to one MessagePack value.

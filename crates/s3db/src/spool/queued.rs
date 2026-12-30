@@ -5,6 +5,7 @@ use super::file::SpoolFile;
 use super::pulse::watched;
 use super::{Claim, SpooledBackend, file_claim, pending_one, restore_modified, scan};
 use crate::blocking;
+use crate::capped::Capped;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,18 +18,19 @@ pub(crate) type Counts = Arc<dyn Fn(&str, &[u8]) -> bool + Send + Sync>;
 pub(crate) struct Queued {
     pub(crate) writes: usize,
     /// Those that hold the writes, and those that can't be read, which may hold more.
-    pub(crate) files: Vec<PathBuf>,
+    pub(crate) files: Capped<PathBuf>,
     /// Files that somebody else has open, or may be about to: whether they hold writes
     /// can't be told, so each caller has to say that they are there.
-    pub(crate) not_seen: Vec<PathBuf>,
+    pub(crate) not_seen: Capped<PathBuf>,
 }
 
 impl Queued {
     /// Whether a file that wasn't seen has since been let go of, as `later` tells. What
     /// it held may be in the bucket, put there by a sweep of another process.
     pub(crate) fn may_have_landed(&self, later: &Queued) -> bool {
-        let still_there = |path| later.not_seen.contains(path) || later.files.contains(path);
-        !self.not_seen.iter().all(still_there)
+        let still_there = |path| later.not_seen.kept().contains(path) || later.files.kept().contains(path);
+        // Of those that aren't kept nothing tells, and going over everything once more does no harm.
+        self.not_seen.omitted() > 0 || !self.not_seen.iter().all(still_there)
     }
 
     /// A file that can't be read counts as holding something, as it does in a sweep.
@@ -63,7 +65,10 @@ impl SpooledBackend {
             queued.add(own.path(), outcome);
         }
         let _sweeps_ended = self.claim_siblings().await?;
-        for (path, modified) in self.spool.orphan_candidates(&mut queued.not_seen).await? {
+        let mut young = Vec::new();
+        let candidates = self.spool.orphan_candidates(&mut young).await?;
+        young.into_iter().for_each(|path| queued.not_seen.push(path));
+        for (path, modified) in candidates {
             match SpoolFile::open_if_unlocked(path.clone()).await {
                 Ok(None) => queued.not_seen.push(path),
                 Ok(Some(file)) => {

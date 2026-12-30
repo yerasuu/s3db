@@ -9,6 +9,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::fs::{File, Metadata};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -319,12 +320,15 @@ impl SpooledBackend {
     /// its length, in the order of their names, whatever a person has renamed them to:
     /// [`Self::read_rejected`] tells what is in one. Only those named for another store
     /// are left out, as they are sealed under keys that say nothing about this bucket's.
-    pub(crate) async fn rejected_files(&self) -> Result<Vec<(PathBuf, u64)>> {
-        let dir = self.spool.root.join(REJECTED_DIR);
-        let owner = self.spool.owner.clone();
-        blocking::run(move || list_rejected(&dir, owner.as_deref()))
-            .await
-            .context("listing the writes set aside panicked")?
+    ///
+    /// A batch at a time, as nothing bounds how many there are.
+    pub(crate) fn rejected_files(&self) -> RejectedFiles {
+        RejectedFiles {
+            dir: self.spool.root.join(REJECTED_DIR),
+            owner: self.spool.owner.clone(),
+            after: None,
+            is_done: false,
+        }
     }
 
     /// What is in one of [`Self::rejected_files`]. As with the spool's own files, a
@@ -386,20 +390,62 @@ fn not_whole(path: &Path, raw: &[u8]) -> Rejected {
     Rejected::Nothing
 }
 
+/// How many names of [`RejectedFiles`] are held at once.
+const BATCH: usize = 1000;
+
 /// See [`SpooledBackend::rejected_files`].
-fn list_rejected(dir: &Path, owner: Option<&str>) -> Result<Vec<(PathBuf, u64)>> {
+pub(crate) struct RejectedFiles {
+    dir: PathBuf,
+    owner: Option<String>,
+    /// The last name that was gone over.
+    after: Option<PathBuf>,
+    is_done: bool,
+}
+
+impl RejectedFiles {
+    /// The next ones, or `None` once all of them were given. A batch may be empty.
+    pub(crate) async fn next(&mut self) -> Result<Option<Vec<(PathBuf, u64)>>> {
+        if self.is_done {
+            return Ok(None);
+        }
+        let (dir, owner, after) = (self.dir.clone(), self.owner.clone(), self.after.take());
+        let (files, last) = blocking::run(move || list_rejected(&dir, owner.as_deref(), after.as_deref()))
+            .await
+            .context("listing the writes set aside panicked")??;
+        self.is_done = last.is_none();
+        self.after = last;
+        Ok(Some(files))
+    }
+}
+
+/// Each with its length.
+type Files = Vec<(PathBuf, u64)>;
+
+/// The files among the first [`BATCH`] names after `after`, and the last of those names if there may be more.
+fn list_rejected(dir: &Path, owner: Option<&str>, after: Option<&Path>) -> Result<(Files, Option<PathBuf>)> {
     let listing = || format!("listing {}", dir.display());
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Vec::new(), None)),
         Err(e) => return Err(e).with_context(listing),
     };
-    let mut files = Vec::new();
+    let mut first = BTreeSet::new();
     for entry in entries {
         let path = entry.with_context(listing)?.path();
-        if is_unfinished(&path) || is_named_for_another(owner, &path) {
+        if after.is_some_and(|after| path.as_path() <= after)
+            || is_unfinished(&path)
+            || is_named_for_another(owner, &path)
+        {
             continue;
         }
+        first.insert(path);
+        if first.len() > BATCH {
+            first.pop_last();
+        }
+    }
+    let last = first.last().filter(|_| first.len() == BATCH).cloned();
+    let mut files = Vec::new();
+    for path in first {
         let looked = || {
             // Not the entry's own, which is the link's if it is one.
             let metadata = std::fs::metadata(&path)?;
@@ -414,8 +460,7 @@ fn list_rejected(dir: &Path, owner: Option<&str>) -> Result<Vec<(PathBuf, u64)>>
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         }
     }
-    files.sort();
-    Ok(files)
+    Ok((files, last))
 }
 
 fn is_named_for_another(owner: Option<&str>, path: &Path) -> bool {

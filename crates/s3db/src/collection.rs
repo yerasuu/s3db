@@ -1851,7 +1851,7 @@ impl Collection {
         backend: &dyn Backend,
         cipher: &Cipher,
         filings: &mut Filings,
-        names: &mut [Option<BTreeSet<String>>; 2],
+        names: &mut [Option<tombstones::Names>; 2],
     ) {
         for (by_creation, names) in [true, false].into_iter().zip(names) {
             if filings.name().is_some() {
@@ -1866,7 +1866,7 @@ impl Collection {
                     self.list_history_names(backend).await
                 };
                 // It only makes an error say more, so failing here is none.
-                *names = Some(found.unwrap_or_default());
+                *names = Some(tombstones::by_hash(found.unwrap_or_default()));
             }
             if let Some(names) = names {
                 filings.find_name(names);

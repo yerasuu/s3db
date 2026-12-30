@@ -287,8 +287,8 @@ async fn go_over_and_queue(
         queued = later;
     }
     report.queued = queued.writes;
-    report.queued_files = Capped::of(queued.files);
-    report.unseen_files = Capped::of(queued.not_seen);
+    report.queued_files = queued.files;
+    report.unseen_files = queued.not_seen;
     Ok(report)
 }
 
