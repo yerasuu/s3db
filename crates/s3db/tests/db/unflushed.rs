@@ -414,3 +414,30 @@ fn another_runtime_goes_on_waiting_for_room() {
         ended.0.unwrap();
     });
 }
+
+/// None of those that are left needs the rows of the one that is dropped, however long they are kept.
+#[tokio::test(start_paused = true)]
+async fn an_older_snapshot_does_not_keep_the_rows_of_one_that_is_dropped() {
+    let (_dir, _backend, database) = with_least().await;
+    database.commit(one("t", "old", "x"), SHORT).await.unwrap();
+    let oldest = database.snapshot();
+    // Dropped before somebody waits for room, and while somebody does.
+    for wait in [Duration::ZERO, SHORT * 12] {
+        fill_up(&database, "a", VALUE).await;
+        let held = database.snapshot();
+        assert!(database.flush(WAIT).await.unwrap());
+        let (ended, ()) = tokio::join!(
+            async {
+                sleep(SHORT).await;
+                database.commit(no_fit(), WAIT).await
+            },
+            async {
+                sleep(wait).await;
+                drop(held);
+            }
+        );
+        ended.unwrap();
+        assert_eq!(read(&oldest, "t", "old").await.unwrap(), "x");
+        assert_eq!(read(&oldest, "t", "a0").await, None);
+    }
+}

@@ -104,6 +104,16 @@ impl Drop for Rows {
     }
 }
 
+/// Which rows there may be to [sweep](Rows::sweep) once a snapshot is released.
+pub(super) enum Released {
+    Nothing,
+    /// Those that no other snapshot from before the last flush needs, if there are any. Which ones is only known
+    /// by going over all the rows, and that for each snapshot is too much unless somebody needs the memory.
+    Some,
+    /// All those that were flushed.
+    Rest,
+}
+
 /// The snapshots of a position.
 struct Held {
     count: usize,
@@ -175,24 +185,26 @@ impl Rows {
         held.count += 1;
     }
 
-    /// Whether there may be rows to [sweep](Self::sweep) from now on.
     #[must_use]
-    pub(super) fn release(&mut self, lsn: u64) -> bool {
+    pub(super) fn release(&mut self, lsn: u64) -> Released {
         let Some(held) = self.snapshots.get_mut(&lsn) else {
-            return false;
+            return Released::Nothing;
         };
         held.count -= 1;
         if held.count > 0 {
-            return false;
+            return Released::Nothing;
         }
         let was_behind = held.flushed < self.flushed;
         self.snapshots.remove(&lsn);
-        // Only once for each flush, as it goes over all the rows.
         let is_any_behind = self
             .snapshots
             .first_key_value()
             .is_some_and(|(_, held)| held.flushed < self.flushed);
-        was_behind && !is_any_behind
+        match (was_behind, is_any_behind) {
+            (false, _) => Released::Nothing,
+            (true, true) => Released::Some,
+            (true, false) => Released::Rest,
+        }
     }
 
     /// Whether moving the rows up to `to` out of here, into the SSTs `add`, would lose any for sure.

@@ -781,6 +781,7 @@ impl Turn {
                 () = log.state.freed() => {}
                 () = queue.changed() => {}
             }
+            log.state.sweep_rest();
             // Without starting to look again for each one who comes.
             if !queue.is_stuck() {
                 return;

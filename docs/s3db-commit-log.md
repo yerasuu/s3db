@@ -669,7 +669,9 @@ de quienes escriben, por muchos que sean. Una reserva al entrar en la cola no lo
 **Lo que se cuenta** es lo que el manejador tiene en memoria, no lo que dice el registro:
 
 - De cada versión de una fila, clave, valor y 336 bytes, que es lo medido con filas pequeñas. También las que solo están
-  por una instantánea y las que el vaciado aún no ha soltado: ocupan lo mismo.
+  por una instantánea y las que el vaciado aún no ha soltado: ocupan lo mismo. Al soltar una instantánea mientras queda otra
+  anterior al último vaciado no se busca qué filas sobran, porque obliga a recorrerlas todas: se hace si alguien espera
+  sitio.
 - De cada `data`, 1 MiB, su pie y las claves de su resumen. Sus filas no están en memoria, pero el vaciado necesita un
   bloque de cada uno a la vez (sección 8.1), que puede ser un valor de 1 MiB. Su tamaño guardado no sirve: va comprimido.
 - Una transacción cuenta como 16 MiB como mucho, el menor límite que se admite. Así cualquiera cabe tras un vaciado, y

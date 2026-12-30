@@ -7,7 +7,7 @@ use super::bin::{Digest, Id};
 use super::checkpoint::{Checkpoint, Kept, Retired, Table};
 use super::lookup::{Objects, Ssts};
 use super::record::{At, Data, Edit, IdempotencyKey, Place, Record, Sst, SstName, VERSION, at};
-use super::rows::{AT_ONCE, Rows, Stored, Sweep};
+use super::rows::{AT_ONCE, Released, Rows, Stored, Sweep};
 use super::sst::{Live, Row};
 use crate::error::{ErrorKind, check, fail};
 use anyhow::Result;
@@ -34,7 +34,7 @@ pub(super) struct Shared {
     sweeping: Mutex<Sweeping>,
     /// [`State::unflushed_bytes`], without locking it.
     unflushed_bytes: AtomicUsize,
-    /// They were less than before. Only the committer waits for it.
+    /// They were less than before, or may be after [`Self::sweep_rest`]. Only the committer waits for it.
     freed: Notify,
 }
 
@@ -43,8 +43,10 @@ pub(super) struct Shared {
 #[derive(Default)]
 struct Sweeping {
     is_running: bool,
-    /// There may be more to free since the last pass started, or there was no thread to go on with it.
+    /// There may be more to free since the last pass started.
     is_asked_for: bool,
+    /// There may be more to free, which is left for when somebody needs the memory.
+    is_left: bool,
 }
 
 /// Goes on with a pass from `next`, and with others for as long as anybody asks for them. It doesn't keep
@@ -239,7 +241,8 @@ impl Shared {
         self.unflushed_bytes.load(Ordering::Relaxed)
     }
 
-    /// Comes when [`Self::unflushed_bytes`] is less than before, also if that was since the last time.
+    /// Comes when [`Self::unflushed_bytes`] is less than before, or may be after [`Self::sweep_rest`]. Also if
+    /// that was since the last time.
     pub(super) async fn freed(&self) {
         self.freed.notified().await;
     }
@@ -400,6 +403,7 @@ impl Shared {
             let mut sweeping = self.sweeping();
             // Whoever is at it goes over the rows again.
             sweeping.is_asked_for = sweeping.is_running;
+            sweeping.is_left = false;
             if std::mem::replace(&mut sweeping.is_running, true) {
                 return;
             }
@@ -418,19 +422,16 @@ impl Shared {
         if let Err(error) = thread.spawn(move || go_on_sweeping(&state, next)) {
             // The rows only take up memory until somebody asks again.
             *self.sweeping() = Sweeping {
-                is_running: false,
-                is_asked_for: true,
+                is_left: true,
+                ..Sweeping::default()
             };
             tracing::warn!(target: "s3db::db", %error, "no thread to free the rows that were flushed");
         }
     }
 
-    /// Goes on freeing rows if there was no thread for it. Whoever waits for them would wait for good.
+    /// Frees the rows that were left for later. Whoever waits for room would wait for good otherwise.
     pub(super) fn sweep_rest(self: &Arc<Self>) {
-        let is_left = {
-            let sweeping = self.sweeping();
-            sweeping.is_asked_for && !sweeping.is_running
-        };
+        let is_left = self.sweeping().is_left;
         if is_left {
             self.sweep();
         }
@@ -509,9 +510,16 @@ impl Shared {
     }
 
     pub(super) fn release(self: &Arc<Self>, view: &View) {
-        let is_to_sweep = self.write().rows.release(view.lsn);
-        if is_to_sweep {
-            self.sweep();
+        // Unlocked before going on.
+        let released = self.write().rows.release(view.lsn);
+        match released {
+            Released::Nothing => {}
+            Released::Some => {
+                self.sweeping().is_left = true;
+                // Whoever waits for room has to ask for them.
+                self.freed.notify_one();
+            }
+            Released::Rest => self.sweep(),
         }
     }
 
