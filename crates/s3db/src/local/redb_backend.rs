@@ -46,8 +46,7 @@ use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome};
 use crate::backend::{Backend, Cas, DeleteOutcome, at_second_key, get_limit, over_the_limit, permanent, second_key_of};
 #[cfg(feature = "streaming")]
 use crate::backend::{download_refused, open_upload, upload_changed};
-#[cfg(feature = "streaming")]
-use crate::blocking;
+use crate::blocking::{self, Reach};
 #[cfg(feature = "streaming")]
 use crate::blocking::{FileId, Replacement};
 use crate::config::{LocalParams, MIN_MAX_GET_BYTES, MIN_MAX_LIST_BYTES};
@@ -61,7 +60,6 @@ use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Tab
 #[cfg(feature = "streaming")]
 use std::io::Read;
 use std::ops::Deref;
-#[cfg(feature = "streaming")]
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -256,6 +254,7 @@ fn open_database(root: &std::path::Path, cache_bytes: usize, files_data: FilesDa
 
 impl RedbBackend {
     pub fn new(cfg: &LocalParams) -> Self {
+        blocking::keep_out(Path::new(&cfg.bucket), Reach::Below);
         RedbBackend {
             db: Handle::default(),
             root: PathBuf::from(&cfg.bucket),
@@ -770,7 +769,7 @@ impl Backend for RedbBackend {
         let database = blocking::on_path(&path, std::fs::metadata)
             .await
             .with_context(|| format!("looking at {}", path.display()))?;
-        let download = Replacement::begin_outside(dest, None, Some(FileId::of(&database)), &self.root)
+        let download = Replacement::begin(dest, None, Some(FileId::of(&database)))
             .await
             .map_err(|e| download_refused(e, writing()))?;
         let mut file = download.file().with_context(writing)?;

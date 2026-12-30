@@ -214,7 +214,7 @@
 
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome};
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage};
-use crate::blocking;
+use crate::blocking::{self, Reach};
 use crate::bootstrap::ENCRYPTION_META_KEY;
 use crate::collection::Collection;
 use crate::error::{ErrorKind, check};
@@ -379,6 +379,8 @@ impl Drop for Claim {
 impl WriteSpool {
     fn new(root: impl Into<PathBuf>, owner: Option<String>) -> Self {
         let root = root.into();
+        // From the start: what an earlier process left there is waiting to be sent.
+        blocking::keep_out(&root, Reach::Below);
         WriteSpool {
             order: Order::new(root.clone(), owner.clone()),
             root,

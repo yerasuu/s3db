@@ -75,7 +75,7 @@ use crate::backend::{
 };
 #[cfg(feature = "streaming")]
 use crate::backend::{download_refused, open_upload, upload_changed};
-use crate::blocking;
+use crate::blocking::{self, Reach};
 #[cfg(feature = "streaming")]
 use crate::blocking::{FileId, Replacement};
 use crate::bootstrap::ENCRYPTION_META_KEY;
@@ -303,6 +303,7 @@ impl FilesBackend {
              sidecars per key) -- migrate with `s3db-local-migrate` to `redb` (a single file, \
              real ACID CAS)"
         );
+        blocking::keep_out(Path::new(&cfg.bucket), Reach::Below);
         FilesBackend {
             root: PathBuf::from(&cfg.bucket),
             durable_dirs: DurableDirs::default(),
@@ -1374,10 +1375,9 @@ impl Backend for FilesBackend {
         let found = source
             .metadata()
             .with_context(|| format!("reading the permissions of {}", data_path.display()))?;
-        let download =
-            Replacement::begin_outside(dest, Some(found.permissions()), Some(FileId::of(&found)), &self.root)
-                .await
-                .map_err(failed)?;
+        let download = Replacement::begin(dest, Some(found.permissions()), Some(FileId::of(&found)))
+            .await
+            .map_err(failed)?;
         let mut file = download.file().map_err(failed)?;
         if download.is_staged() {
             in_one_step(move || std::io::copy(&mut source, &mut file).context("copying the body"))

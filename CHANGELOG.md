@@ -4,6 +4,13 @@
 
 ### Breaking changes
 
+- **The `files` engine follows no symbolic link inside its bucket.** A subdirectory that linked elsewhere was read and
+  written through, its keys were left out of a listing of the whole bucket (and so of backups and migrations) without a
+  sign, and a download could write over its files under the name they have outside. Now every call on a key that comes
+  to a link (the object, its counter, its lock or a directory above it) fails with `ErrorKind::Config`, and so does every
+  listing, counter check or `etag_floor` that reaches one. **Before upgrading, look for links** (`find <bucket> -type l`)
+  and put what they lead to in their place; a directory on another disk can be bind mounted there. The bucket directory
+  itself may still be a link.
 - **`Cipher::seal_stream` and `open_stream` only read regular files.** A pipe, a device or anything else fails at once,
   with nothing written. `seal_stream` took the length from the file's metadata, `0` for a pipe, so it sealed an empty
   stream and returned `Ok`: **check what you sealed from a pipe, a device or a file of `/proc`.** It also fails now for a
@@ -22,13 +29,17 @@
   and put the object over its own file, and with `redb` over the database, **which left the bucket as that one object.**
   A destination named by descriptor (`/proc/self/fd/N`) was emptied before it was read. All of them now fail with
   nothing written; `get_stream` with `ErrorKind::InvalidInput`.
-- **`Backend::get_stream` of the `local` driver writes nothing inside its bucket.** A destination there could be another
-  object, its version counter, a lock file or the database, and with `files` a download over the object being written
-  raced with `put`: **if you ever downloaded into the bucket directory, check what is in it.** Every name that leads in
-  is refused (`..`, symlinks, bind mounts, what is mounted inside the bucket, an open descriptor), and so is a path
-  through the bucket to a link that leads out, with `ErrorKind::InvalidInput` and nothing written. So is a destination
-  written in place (by descriptor, or a file that is a mount point) that has more than one hard link. Download outside
-  the bucket; to write an object, use `put_cas` or `put_stream`.
+- **`Backend::get_stream` writes nothing into what the library keeps data in**, with every driver and through every
+  wrapper: the bucket of a `local` backend, a spool (writes not sent yet), a `disk` or `redb` cache `dir`, and the files
+  of an LSM log (`wal_path` and `<wal_path>.*`). A destination there could be an object, its version counter, the
+  database, a queued write or the log of rows not flushed, and with `files` a download over the object being written
+  raced with `put`: **if you ever downloaded into one of them, check what is in it.** Every name that leads in is refused
+  (`..`, symlinks, bind mounts, what is mounted inside, an open descriptor), and so is a path through such a directory to
+  a link that leads out, with `ErrorKind::InvalidInput` and nothing written. So is a destination written in place (by
+  descriptor, or a file that is a mount point) that has more than one hard link. The list is one per process and is never
+  shortened, so **a cache or spool `dir` that holds other things further down now refuses downloads there.** Give each its
+  own directory, and download outside; to write an object, use `put_cas` or `put_stream`. What other processes keep isn't
+  known.
 - **`get_stream`, `Cipher::seal_stream` and `open_stream` sync what they write**: the new file before it takes the
   destination's name, and the directory after, so that a power cut leaves no empty destination. A sync that fails is an
   error. **A destination on a file system that can't sync a directory, such as an SMB share, is refused** with nothing
@@ -464,9 +475,10 @@
 - **`s3db-local-migrate` no longer holds two copies of the bucket in memory.** It copies one object at a time, still in
   a single write transaction, and checks each against its SHA-256 instead of a second copy of its body. Its memory now
   grows with the number of keys and the size of the largest object. It reads each file twice.
-- **A name that is listed but has no object stops the migration.** A symbolic link to nothing or to a directory, or a
-  file name that isn't UTF-8, was stored as an empty object and reported as verified, without what was behind it.
-  Check a bucket migrated before for empty entries under such names; the old files are still there.
+- **A name that is listed but has no object stops the migration**, and so does a symbolic link or a file name that isn't
+  UTF-8. A link to nothing or to a directory, and such a name, were stored as an empty object and reported as verified,
+  without what was behind them. Check a bucket migrated before for empty entries under such names; the old files are
+  still there.
 - New `RedbBackend::migrate_files`, which the tool uses: it copies `files` objects of the same directory into the
   database that way.
 

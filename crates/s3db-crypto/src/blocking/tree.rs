@@ -1,20 +1,62 @@
-//! A directory that no destination may be in: the bucket of a local store, where any file is
-//! an object, its counter, a lock or the database.
+//! The directories that the process keeps data in, which no destination may be in: the bucket of a
+//! local store, where any file is an object, its counter, a lock or the database; a spool, with the
+//! writes not sent yet; a cache. And the files of a log.
+//!
+//! One list for the whole process, as a download of any store can reach the data of another, and so
+//! can what `Cipher` writes, which knows of no store. What another process keeps isn't in it.
 //!
 //! Nothing here goes by the text of a path alone. Other names lead into the same directory:
 //! symlinks, `..`, a bind mount of it or of something below it. So a directory is asked what
 //! it is, and each of those above it, and the mount table says which part of which file
 //! system each mount shows. All of it blocks.
 
-use std::ffi::OsString;
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata};
 use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use super::FileId;
+
+/// How much of a directory is the library's.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reach {
+    /// All that is below it.
+    Below,
+    /// The file of this name in it, and those named after it with a `.` and more: a log and what
+    /// goes with it, in a directory that is the caller's and may hold anything else.
+    Named(OsString),
+}
+
+/// Whether `name` is `file` or one of those that go with it.
+fn goes_with(name: Option<&OsStr>, file: &OsStr) -> bool {
+    name.and_then(|name| name.as_encoded_bytes().strip_prefix(file.as_encoded_bytes()))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"."))
+}
+
+/// Never shortened: what a store leaves behind it, unsent writes and unflushed rows, is data
+/// after the store is gone.
+static KEPT: Mutex<BTreeSet<(PathBuf, Reach)>> = Mutex::new(BTreeSet::new());
+
+/// From now on no destination of this process may be in `dir`, which need not exist yet.
+pub fn keep_out(dir: &Path, reach: Reach) {
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    // Both: a store goes on using a relative path wherever the process moves to, and the files
+    // it left behind stay where they are.
+    if let Ok(absolute) = std::path::absolute(dir) {
+        kept.insert((absolute, reach.clone()));
+    }
+    kept.insert((dir.to_path_buf(), reach));
+}
 
 /// A directory of a file system, whatever it is mounted as.
 struct Place {
@@ -22,10 +64,14 @@ struct Place {
     path: PathBuf,
 }
 
-impl Place {
-    fn holds(&self, other: &Place) -> bool {
-        self.device == other.device && other.path.starts_with(&self.path)
-    }
+/// What of a file system is kept.
+enum Covers {
+    /// The place and all below it.
+    Below,
+    /// The files of [`Reach::Named`] in the place.
+    Named(OsString),
+    /// A single file, mounted under one of those names.
+    Itself,
 }
 
 struct Mount {
@@ -35,49 +81,113 @@ struct Mount {
     at: PathBuf,
 }
 
-pub struct Tree {
-    root: FileId,
-    /// The directory itself and whatever is mounted below it.
-    places: Vec<Place>,
+/// The directories of [`keep_out`], as they are now.
+pub struct Trees {
+    roots: Vec<(FileId, Reach)>,
+    /// The directories themselves and whatever is mounted in them.
+    places: Vec<(Place, Covers)>,
 }
 
 fn inside() -> io::Error {
     io::Error::new(
         ErrorKind::InvalidInput,
-        "the destination is inside the bucket directory",
+        "the destination is inside a directory that s3db keeps data in",
     )
 }
 
 fn untold(why: &str) -> io::Error {
     io::Error::new(
         ErrorKind::InvalidInput,
-        format!("the destination may be inside the bucket directory: {why}"),
+        format!("the destination may be inside a directory that s3db keeps data in: {why}"),
     )
 }
 
-impl Tree {
-    pub fn of(root: &Path) -> io::Result<Self> {
-        let dir = File::open(root)?;
-        let found = dir.metadata()?;
+impl Trees {
+    /// `None` if the process keeps no directory that is there.
+    pub fn current() -> io::Result<Option<Self>> {
+        let kept: Vec<(PathBuf, Reach)> = KEPT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect();
+        if kept.is_empty() {
+            return Ok(None);
+        }
         let mounts = mounts()?;
+        let mut trees = Trees {
+            roots: Vec::new(),
+            places: Vec::new(),
+        };
+        for (dir, reach) in kept {
+            // One that can't be looked into may hold anything: nothing is written then.
+            trees
+                .add(&dir, reach, &mounts)
+                .map_err(|e| untold(&format!("one of those can't be looked at: {e}")))?;
+        }
+        Ok((!trees.roots.is_empty()).then_some(trees))
+    }
+
+    fn add(&mut self, root: &Path, reach: Reach, mounts: &[Mount]) -> io::Result<()> {
+        // Looked at first, as opening a pipe would wait for its other end. Without a directory
+        // there is nothing to be inside of.
+        match fs::metadata(root) {
+            Ok(found) if found.is_dir() => {}
+            Ok(_) => return Ok(()),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        let dir = match File::open(root) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let found = dir.metadata()?;
+        // Removed by now.
+        if found.nlink() == 0 {
+            return Ok(());
+        }
         let path = path_of(&dir)?;
-        let mut places = vec![place_of(&mounts, &dir, &path)?];
-        places.extend(
-            mounts
-                .into_iter()
-                .filter(|mount| mount.at != path && mount.at.starts_with(&path))
-                .map(|mount| mount.shows),
-        );
-        Ok(Tree {
-            root: FileId::of(&found),
-            places,
+        let covers = match &reach {
+            Reach::Below => Covers::Below,
+            Reach::Named(file) => Covers::Named(file.clone()),
+        };
+        self.places.push((place_of(mounts, &dir, &path)?, covers));
+        for mount in mounts.iter().filter(|mount| mount.at != path) {
+            let covers = match &reach {
+                Reach::Below if mount.at.starts_with(&path) => Covers::Below,
+                Reach::Named(file) if mount.at.parent() == Some(&path) && goes_with(mount.at.file_name(), file) => {
+                    Covers::Itself
+                }
+                _ => continue,
+            };
+            let shows = Place {
+                device: mount.shows.device.clone(),
+                path: mount.shows.path.clone(),
+            };
+            self.places.push((shows, covers));
+        }
+        self.roots.push((FileId::of(&found), reach));
+        Ok(())
+    }
+
+    /// Whether `found`, a directory `depth` levels above a destination called `name`, is one
+    /// that keeps it.
+    fn keeps(&self, found: &Metadata, depth: usize, name: Option<&OsStr>) -> bool {
+        let found = FileId::of(found);
+        self.roots.iter().any(|(root, reach)| {
+            *root == found
+                && match reach {
+                    Reach::Below => true,
+                    Reach::Named(file) => depth == 0 && goes_with(name, file),
+                }
         })
     }
 
-    /// Refuses a `dest` that is named through the directory, also where a link in it leads out:
-    /// what is read by that name would be written over.
+    /// Refuses a `dest` that is named through one of the directories, also where a link in it
+    /// leads out: what is read by that name would be written over.
     pub fn keep_name_out(&self, dest: &Path) -> io::Result<()> {
-        for above in dest.ancestors().skip(1) {
+        for (depth, above) in dest.ancestors().skip(1).enumerate() {
             let rest = dest.strip_prefix(above).unwrap_or(dest);
             // After a `..` the name no longer says where it is. The directory it opens does.
             if rest.components().any(|part| part == Component::ParentDir) {
@@ -88,20 +198,20 @@ impl Tree {
             } else {
                 above
             };
-            if fs::metadata(above).is_ok_and(|found| FileId::of(&found) == self.root) {
+            if fs::metadata(above).is_ok_and(|found| self.keeps(&found, depth, dest.file_name())) {
                 return Err(inside());
             }
         }
         Ok(())
     }
 
-    /// Refuses a directory that is this one or is below it.
-    pub fn keep_dir_out(&self, dir: &File) -> io::Result<()> {
+    /// Refuses a destination called `name` in the open `dir`.
+    pub fn keep_dir_out(&self, dir: &File, name: Option<&OsStr>) -> io::Result<()> {
         // Up from what is open, which no renaming or relinking of its path changes.
         let mut above = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
         let mut found = dir.metadata()?;
-        loop {
-            if FileId::of(&found) == self.root {
+        for depth in 0.. {
+            if self.keeps(&found, depth, name) {
                 return Err(inside());
             }
             above.push("..");
@@ -114,7 +224,12 @@ impl Tree {
         }
         // A bind mount of something below shows none of the directories up to this one.
         let mounts = mounts()?;
-        self.keep_place_out(&place_of(&mounts, dir, &path_of(dir)?)?)
+        let place = place_of(&mounts, dir, &path_of(dir)?)?;
+        self.keep_place_out(&place, |kept, covers| match covers {
+            Covers::Below => place.path.starts_with(kept),
+            Covers::Named(file) => place.path == *kept && goes_with(name, file),
+            Covers::Itself => false,
+        })
     }
 
     /// Refuses a file that is about to be written in place, `found` of the open `file`.
@@ -131,13 +246,19 @@ impl Tree {
             return Err(untold("where it is can't be told"));
         }
         let dir = path.parent().ok_or_else(|| untold("where it is can't be told"))?;
-        self.keep_dir_out(&File::open(dir)?)?;
+        self.keep_dir_out(&File::open(dir)?, path.file_name())?;
         // The file itself may be what is mounted.
-        self.keep_place_out(&place_of(&mounts()?, file, &path)?)
+        let place = place_of(&mounts()?, file, &path)?;
+        self.keep_place_out(&place, |kept, covers| match covers {
+            Covers::Below => place.path.starts_with(kept),
+            Covers::Named(file) => place.path.parent() == Some(kept) && goes_with(place.path.file_name(), file),
+            Covers::Itself => place.path == *kept,
+        })
     }
 
-    fn keep_place_out(&self, place: &Place) -> io::Result<()> {
-        if self.places.iter().any(|kept| kept.holds(place)) {
+    fn keep_place_out(&self, place: &Place, holds: impl Fn(&PathBuf, &Covers) -> bool) -> io::Result<()> {
+        let held = |(kept, covers): &(Place, Covers)| kept.device == place.device && holds(&kept.path, covers);
+        if self.places.iter().any(held) {
             return Err(inside());
         }
         Ok(())
