@@ -103,6 +103,7 @@ pub(super) use salvage::salvage_log;
 pub use salvage::{LogGap, SalvagedLog};
 
 use super::LsmKey;
+use super::halfway::{self, Holder};
 use super::manifest::Generation;
 use super::memtable::MemValue;
 use super::table::LogContents;
@@ -112,7 +113,7 @@ use crate::durable_dir;
 use anyhow::{Context, Result};
 use reading::LogReader;
 use std::collections::BTreeMap;
-use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -212,8 +213,9 @@ pub(super) struct WalLock(File);
 impl WalLock {
     /// Creates `path`'s missing parent directories on the way. Fails instead of
     /// waiting when another handle has it: that one may live as long as its
-    /// process.
-    pub(super) async fn acquire(path: &Path) -> Result<Self> {
+    /// process. Only a call of this process that was left halfway is made to let go
+    /// of it, see [`halfway`]. `holder` is the call that this is for.
+    pub(super) async fn acquire(path: &Path, holder: &Holder) -> Result<Self> {
         create_dir_synced(dir_of(path)).await?;
         let mut lock_path = path.as_os_str().to_owned();
         lock_path.push(".lock");
@@ -224,26 +226,22 @@ impl WalLock {
         let file = options
             .open(&lock_path)
             .with_context(|| format!("opening {}", lock_path.display()))?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => crate::error::fail!(
-                Conflict,
-                "WAL {} is already open, in this process or another, or a write that was cancelled is still on its \
-                 way to it -- a table's log takes one handle at a time; open the table read-only to read it",
-                path.display()
-            ),
-            // A filesystem without locks is no reason to stop working on it:
-            // it only loses this check.
-            Err(TryLockError::Error(error)) if error.kind() == ErrorKind::Unsupported => tracing::warn!(
-                target: "s3db::lsm",
-                path = %path.display(),
-                "this filesystem has no file locks, so nothing prevents a second handle on this WAL"
-            ),
-            Err(TryLockError::Error(error)) => {
-                return Err(error).with_context(|| format!("locking {}", lock_path.display()));
-            }
+        let locking = || format!("locking {}", lock_path.display());
+        let mut lock = WalLock(file);
+        let mut is_ours = holder.lock(&lock.0, path).with_context(locking)?;
+        if !is_ours && halfway::is_held_by_a_call(&lock.0).with_context(locking)? {
+            let (holder, log) = (holder.clone(), path.to_path_buf());
+            let take_over = move || holder.take_over(&lock.0, &log).map(|is_ours| (lock, is_ours));
+            (lock, is_ours) = blocking::run_io(take_over).await.with_context(locking)?;
         }
-        Ok(WalLock(file))
+        crate::error::check!(
+            Conflict,
+            is_ours,
+            "WAL {} is already open, in this process or another, or a write that was cancelled is still on its \
+             way to it -- a table's log takes one handle at a time; open the table read-only to read it",
+            path.display()
+        );
+        Ok(lock)
     }
 }
 
@@ -422,7 +420,7 @@ fn write_folded(path: &Path, cipher: &Cipher, aad: &str) -> Result<Option<(Folde
 /// Both files of the log at `path`, those that are there, oldest first, and the
 /// lock they are to be read under: without it a flush could move rows from one file to
 /// the other between the two reads.
-async fn log_files(path: &Path) -> Result<(WalLock, Vec<LogReader>)> {
+async fn log_files(path: &Path, holder: &Holder) -> Result<(WalLock, Vec<LogReader>)> {
     let files = [rotating_path(path), path.to_path_buf()];
     // Before locking, which would create the directories of a mistyped path.
     // An error and not an empty log: it would pass for having nothing to recover.
@@ -433,7 +431,7 @@ async fn log_files(path: &Path) -> Result<(WalLock, Vec<LogReader>)> {
             .with_context(|| format!("looking for WAL {}", file.display()))?;
     }
     crate::error::check!(NotFound, found, "there is no WAL at {}", path.display());
-    let lock = WalLock::acquire(path).await?;
+    let lock = WalLock::acquire(path, holder).await?;
     let opened = blocking::run(move || {
         let logs = files.iter().filter_map(|file| LogReader::open(file).transpose());
         logs.collect::<Result<Vec<_>>>()
@@ -556,9 +554,8 @@ fn ensure_nothing_lost(path: &Path, missing: u64, accept_lost: bool) -> Result<(
 /// Both files of the log at `path`, as [`heal_rotating_wal`] and [`Wal::recover`]
 /// would leave them, without writing to either.
 pub(super) async fn read_log(path: &Path, cipher: &Cipher, aad: &str) -> Result<LogContents> {
-    let (_lock, files) = log_files(path).await?;
-    let (cipher, aad) = (cipher.clone(), aad.to_string());
-    let read = move || {
+    let (path, cipher, aad) = (path.to_path_buf(), cipher.clone(), aad.to_string());
+    let read = move |files: Vec<LogReader>| {
         let mut contents = LogContents {
             rows: BTreeMap::new(),
             unreadable_bytes: 0,
@@ -574,7 +571,13 @@ pub(super) async fn read_log(path: &Path, cipher: &Cipher, aad: &str) -> Result<
         }
         Ok(contents)
     };
-    blocking::run(read).await.context("reading a log panicked")?
+    halfway::run(|holder| async move {
+        let (_lock, files) = log_files(&path, &holder).await?;
+        blocking::run(move || read(files))
+            .await
+            .context("reading a log panicked")?
+    })
+    .await
 }
 
 /// Ceiling on one frame's sealed length, so a corrupt or hostile length

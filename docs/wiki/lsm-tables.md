@@ -197,6 +197,11 @@ fails until the first is dropped. The lock is an advisory one on a `<wal_path>.l
 purpose; do not delete it while the table is open. On a filesystem without file locks the table opens anyway, with a
 warning and without this check.
 
+An `open`, `read_log` or `salvage_log` left halfway in a runtime that nobody drives any more, or whose future isn't polled,
+doesn't keep the log: the next one in the same process takes over within about a second, and the one that was left fails
+with `ErrorKind::Conflict` if somebody goes on with it. Another process has no way to tell, and is refused until the
+process that has it drops the call or ends.
+
 Before [forgetting an encryption key](encryption-and-key-rotation.md#key-rotation), flush every table.
 
 `BackendRegistry` and `TableLocation` route tables to different backends; see the `lsm` rustdoc.

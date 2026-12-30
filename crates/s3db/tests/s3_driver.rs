@@ -580,7 +580,8 @@ fn a_probe_that_stopped_halfway_does_not_hold_up_the_writes_of_others() {
         assert!(futures::poll!(delete.as_mut()).is_pending());
     });
     other.block_on(async {
-        let limit = Duration::from_secs(30);
+        // Less than one that goes on is waited for.
+        let limit = Duration::from_secs(4);
         let written = tokio::time::timeout(limit, s3.put_cas("k", b"other".to_vec(), None)).await;
         assert_eq!(written.expect("the write never ended").unwrap(), Cas::Ok);
         let deleted = tokio::time::timeout(limit, s3.delete_cas("k", ETAG)).await;

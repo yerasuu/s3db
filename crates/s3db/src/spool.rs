@@ -19,8 +19,12 @@
 //!   isn't polled any more, or its runtime isn't driven.
 //! - A runtime that is shut down takes the changes on their way in it along, also those that were given up, and the
 //!   store may still apply what it got of them. For 16 minutes after that, longer than S3 and R2 take a signed request
-//!   for, [`crate::key_rotation::forget_key`] fails with [`crate::ErrorKind::Conflict`] through the same backend: a
-//!   value sealed under the key could be about to land. Another process, or a backend made later, doesn't know of it.
+//!   for, what they could undo or be needed by fails with [`crate::ErrorKind::Conflict`] through the same backend:
+//!   [`crate::key_rotation::forget_key`], as a value sealed under the key could be about to land, and the changes of
+//!   their keys, as with those that were given up. Only two go on: a `put_cas` or `delete_cas` after others of these,
+//!   and a `delete` after another one, which leaves the key without a value in any order. Sweeps leave the queued writes
+//!   that it could undo for later. **Another process, or another backend for the same bucket, one made later included,
+//!   doesn't know of it** and isn't kept from writing: let the changes end before shutting a runtime down.
 //! - [`SpooledBackend::enqueue`] returns once the write is in a local `redb` file, `fsync`ed.
 //!   It is then *accepted*, not *confirmed*: it reaches the store when
 //!   [`SpooledBackend::recover_pending`] delivers it, and is lost if that disk is.
@@ -237,7 +241,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 use tokio::sync::Notify;
 
 mod body;
@@ -253,7 +257,7 @@ use order::{Left, Order};
 use pulse::{Pulse, Waiting, watched};
 pub(crate) use queued::{Counts, Queued};
 pub(crate) use rejected::Rejected;
-use sending::{Change, LateByKey};
+use sending::{Change, CutOffs, Kind, LateByKey};
 
 const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_writes");
 const DB_EXTENSION: &str = "redb";
@@ -350,8 +354,7 @@ struct Claims {
     given_up_bytes: AtomicUsize,
     /// Those changes.
     late: Mutex<LateByKey>,
-    /// When a change was last cut off by the end of its runtime, which leaves nobody to be told how it ended.
-    cut_off: Mutex<Option<Instant>>,
+    cut_off: Mutex<CutOffs>,
 }
 
 /// What the claim of a write that is on its way to the store starts with.
@@ -1210,11 +1213,14 @@ impl SpooledBackend {
             tracing::warn!(target: "s3db::spool", key = %crate::redact::key(key), "dropped a queued write of the bucket's configuration, or of the state of an operation, never confirmed to whoever made it: applied now, it could undo what they have done since. Run that operation again if it is still wanted");
             return Ok(Redone::Settled);
         }
-        // One without a condition, which could undo this delivery.
+        // One without a condition, which could undo this delivery. Looked at even before finding out that it had landed, as
+        // its record would be gone by then.
+        let delivery = Change::delivery(pending);
         anyhow::ensure!(
-            self.spool.late_before(&delivery(pending)).is_none(),
+            self.spool.late_before(&delivery).is_none(),
             "{key}: a change that its caller gave up on hasn't ended yet"
         );
+        self.spool.ensure_lands_last(&delivery)?;
         let creates = pending.expected_etag.is_none();
         let mut has_conflicted = false;
         for _ in 0..MAX_REDO_ATTEMPTS {
@@ -1314,7 +1320,7 @@ impl SpooledBackend {
         let (inner, key, body) = (Arc::clone(&self.inner), pending.key.clone(), pending.body.clone());
         let expected_etag = expected_etag.map(str::to_string);
         let write = async move { inner.put_cas(&key, body, expected_etag.as_deref()).await };
-        self.spool.send(delivery(pending), held, write)?.await
+        self.spool.send(Change::delivery(pending), held, write)?.await
     }
 
     fn outdated(key: &str) -> Redone {
@@ -1382,7 +1388,7 @@ impl SpooledBackend {
             }
         }
         let number = self.number(&change.keys).await;
-        let (spool, keys) = (Arc::clone(&self.spool), change.keys.clone());
+        let (spool, keys) = (Arc::clone(&self.spool), Arc::clone(&change.keys));
         let work = async move {
             let outcome = work.await?;
             if !is_done(&outcome) {
@@ -1409,25 +1415,17 @@ impl SpooledBackend {
     async fn delete_keys<T: Send + 'static>(
         &self,
         keys: Vec<String>,
-        is_conditional: bool,
+        kind: Kind,
         delete: impl Future<Output = Result<T>> + Send + 'static,
         is_gone: impl FnOnce(&T) -> bool + Send + 'static,
     ) -> Result<T> {
         let doomed = keys.iter().cloned().collect();
         let change = Change {
-            keys,
+            keys: keys.into(),
             len: 0,
-            is_conditional,
+            kind,
         };
         self.change(change, doomed, delete, is_gone).await
-    }
-}
-
-fn delivery(pending: &PendingWrite) -> Change {
-    Change {
-        keys: vec![pending.key.clone()],
-        len: pending.body.len(),
-        is_conditional: true,
     }
 }
 
@@ -1485,10 +1483,10 @@ impl Backend for SpooledBackend {
     /// if this future is dropped: see this module's doc comment.
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         let change = Change {
-            keys: vec![key.to_string()],
+            keys: Arc::new([key.to_string()]),
             // Twice, as one is kept to compare it with what the store has.
             len: body.len().saturating_mul(2),
-            is_conditional: true,
+            kind: Kind::Conditional,
         };
         let (inner, key) = (Arc::clone(&self.inner), key.to_string());
         let expected_etag = expected_etag.map(str::to_string);
@@ -1508,7 +1506,7 @@ impl Backend for SpooledBackend {
         let (inner, key) = (Arc::clone(&self.inner), key.to_string());
         let keys = vec![key.clone()];
         let delete = async move { inner.delete(&key).await };
-        self.delete_keys(keys, false, delete, DeleteOutcome::all_confirmed)
+        self.delete_keys(keys, Kind::Delete, delete, DeleteOutcome::all_confirmed)
             .await
     }
 
@@ -1516,7 +1514,7 @@ impl Backend for SpooledBackend {
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         let (inner, owned) = (Arc::clone(&self.inner), keys.to_vec());
         let delete = async move { inner.delete_many(&owned).await };
-        self.delete_keys(keys.to_vec(), false, delete, DeleteOutcome::all_confirmed)
+        self.delete_keys(keys.to_vec(), Kind::Delete, delete, DeleteOutcome::all_confirmed)
             .await
     }
 
@@ -1524,7 +1522,7 @@ impl Backend for SpooledBackend {
         let (inner, key, etag) = (Arc::clone(&self.inner), key.to_string(), expected_etag.to_string());
         let keys = vec![key.clone()];
         let delete = async move { inner.delete_cas(&key, &etag).await };
-        self.delete_keys(keys, true, delete, |outcome| *outcome == Cas::Ok)
+        self.delete_keys(keys, Kind::Conditional, delete, |outcome| *outcome == Cas::Ok)
             .await
     }
 
@@ -1543,9 +1541,9 @@ impl Backend for SpooledBackend {
     #[cfg(feature = "streaming")]
     async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
         let change = Change {
-            keys: vec![key.to_string()],
+            keys: Arc::new([key.to_string()]),
             len: 0,
-            is_conditional: false,
+            kind: Kind::Unconditional,
         };
         let (inner, key, source) = (Arc::clone(&self.inner), key.to_string(), source.to_path_buf());
         let write = async move { inner.put_stream(&key, &source).await };
@@ -1569,17 +1567,16 @@ impl AtomicBackend for SpooledBackend {
     /// [`Backend::put_cas`] and [`Backend::delete`].
     async fn commit_batch(&self, ops: Vec<BatchOp>) -> Result<BatchOutcome> {
         let mut change = Change {
-            keys: Vec::with_capacity(ops.len()),
+            keys: ops.iter().map(|op| op.key().to_string()).collect(),
             len: 0,
-            is_conditional: true,
+            kind: Kind::Conditional,
         };
         let mut doomed = HashSet::new();
         for op in &ops {
-            change.keys.push(op.key().to_string());
             match op {
                 BatchOp::Put { body, .. } => change.len = change.len.saturating_add(body.len()),
                 BatchOp::Delete { key } => {
-                    change.is_conditional = false;
+                    change.kind = Kind::Unconditional;
                     doomed.insert(key.clone());
                 }
             }

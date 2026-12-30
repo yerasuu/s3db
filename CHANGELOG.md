@@ -222,7 +222,8 @@
   They looked open, so a request from another runtime was sent over one of them and ended a minute later without an
   answer, once for each. Each runtime now has connections of its own, which it keeps for as long as it uses the backend
   every 90 seconds, up to 512 runtimes. Nor does a
-  write or a conditional delete wait more than 5 seconds for another one that is finding out what the endpoint does.
+  write or a conditional delete wait more than 5 seconds for another one that is finding out what the endpoint does, or
+  about one if nobody goes on with that one.
 - **`ThrottledBackend` no longer loses a permit to a call left halfway in a runtime that nobody drives any more**, as one
   of a single thread is once its `block_on` returns. The call kept it for good, also if it was only waiting for one, so
   with enough of them every other call hung. One that was the trial of an open circuit breaker had all the others turned
@@ -236,6 +237,11 @@
   `release_lease`. Now a lock is only taken by work that gets to its end by itself, and whoever only has the turn
   loses it once nobody goes on with the call. If somebody does later, it undoes nothing of what was written meanwhile: a
   flush that another one has taken over fails with `ErrorKind::Unconfirmed`.
+- **A `Table::open`, `read_log` or `salvage_log` left halfway in such a runtime no longer keeps the table from being
+  opened** (CWE-833). It had the lock of the local log until it was dropped, and every other `open` failed with
+  `ErrorKind::Conflict`. Now the next one in the process drops what is left of it. If somebody goes on with it later, it
+  fails with `ErrorKind::Conflict` and has changed nothing since. To tell, an `open` next to another that hasn't ended
+  waits for up to a second before it fails. One left in another process still keeps the lock until that process ends.
 - **`Table::get` and the scans no longer wait for a write or a flush that is syncing the local log.**
 
 ### Key rotation
@@ -254,6 +260,13 @@
   was sent, and with its runtime gone nobody waited for its answer, so the key could be dropped right before a value sealed
   under it landed: that value would never open again. Now `forget_key`, `reencrypt`, `scan_key_usage` and what else looks
   at the queue of a spool fail with `ErrorKind::Conflict` for 16 minutes after that, through the same backend.
+- **Nor does such a change undo what was written after it** (CWE-367). A `delete`, a `put_stream` or a batch that a shutdown
+  cut off could still land over a later write of the key, which was lost after its writer was told that it was stored, or
+  bring back a key that was deleted since. For those 16 minutes the changes that it could undo now fail with
+  `ErrorKind::Conflict` through the same `SpooledBackend`, with nothing sent, and `recover_pending` leaves the queued
+  writes of the key for later. Repeating a `delete` that was cut off works, and so do conditional writes after another one.
+  Other processes, and other backends for the same bucket, aren't kept from writing: **let writes end before shutting
+  their runtime down.**
 
 ### New engine, under construction
 

@@ -460,6 +460,149 @@ fn a_scan_left_halfway_stops_no_flush() {
     assert_eq!(scanned, whole, "rows of different moments");
 }
 
+/// Opens the table of [`config`] while `left` is halfway, writes to it and has `left` go on, which must change nothing.
+#[track_caller]
+fn opens_next_to<T>(
+    store: &Arc<Store>,
+    dir: &Path,
+    [stopped, driven]: [&Runtime; 2],
+    left: Call<Result<T>>,
+    what: &str,
+) {
+    let access = WriterAccess::SingleProcess;
+    let opening = Table::open(config(store, dir), access, Acknowledge::InLocalLog);
+    let table = ends(driven, what, opening).unwrap();
+    ends(driven, what, table.put(b"b".to_vec(), vec![2])).unwrap();
+    let Err(refused) = ends(stopped, what, left) else {
+        panic!("{what}: two have the log");
+    };
+    assert_eq!(ErrorKind::of(&refused), ErrorKind::Conflict, "{what}: {refused:#}");
+    ends(driven, what, table.put(b"c".to_vec(), vec![3])).unwrap();
+    ends(driven, what, table.flush()).unwrap();
+    drop(table);
+    let table = driven.block_on(open(store, dir, Acknowledge::InLocalLog));
+    let rows = [
+        (b"a".to_vec(), vec![1]),
+        (b"b".to_vec(), vec![2]),
+        (b"c".to_vec(), vec![3]),
+    ];
+    assert_eq!(driven.block_on(table.scan(None, None)).unwrap(), rows, "{what}");
+}
+
+/// One acknowledged row, in the log alone.
+async fn log_one_row(store: &Arc<Store>, dir: &Path) {
+    let table = open(store, dir, Acknowledge::InLocalLog).await;
+    table.put(b"a".to_vec(), vec![1]).await.unwrap();
+}
+
+#[test]
+fn an_open_left_halfway_keeps_nobody_from_the_table() {
+    for step in 1..MAX_STEPS {
+        let dir = tempfile::tempdir().unwrap();
+        let (stopped, driven) = (single(), single());
+        let store = Store::new();
+        driven.block_on(log_one_row(&store, dir.path()));
+        let access = WriterAccess::SingleProcess;
+        let opening = Table::open(config(&store, dir.path()), access, Acknowledge::InLocalLog);
+        let mut left: Call<Result<Table>> = Box::pin(opening);
+        if let Some(opened) = begin(&stopped, &mut left, step) {
+            opened.unwrap();
+            assert!(step > 5, "it was never left with the log");
+            return;
+        }
+        let what = format!("an open after {step} steps of another");
+        opens_next_to(&store, dir.path(), [&stopped, &driven], left, &what);
+    }
+    panic!("it never ended");
+}
+
+#[test]
+fn an_open_left_at_a_request_keeps_nobody_from_the_table() {
+    for (part, is_answer_held) in [
+        ("LEASE", false),
+        ("LEASE", true),
+        ("MANIFEST", false),
+        ("MANIFEST", true),
+    ] {
+        // The first request of each kind, and later ones.
+        for passed in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            let (stopped, driven) = (single(), single());
+            let store = Store::new();
+            driven.block_on(log_one_row(&store, dir.path()));
+            store.hold(part, is_answer_held);
+            store.gate.add_permits(passed);
+            let access = WriterAccess::SingleProcess;
+            let opening = Table::open(config(&store, dir.path()), access, Acknowledge::InLocalLog);
+            let mut left: Call<Result<Table>> = Box::pin(opening);
+            if begin(&stopped, &mut left, 40).is_some() {
+                assert!(passed > 0, "{part} was never asked for");
+                continue;
+            }
+            store.hold_no_more();
+            let what = format!("an open next to one at request {passed} of {part}, answered: {is_answer_held}");
+            // Whatever it asked for may be done, in part or as a whole, and nobody has told it.
+            store.gate.add_permits(100);
+            opens_next_to(&store, dir.path(), [&stopped, &driven], left, &what);
+        }
+    }
+}
+
+#[test]
+fn a_log_that_was_being_read_opens_for_others() {
+    type Read = fn(TableConfig) -> Call<Result<()>>;
+    let reads: [Read; 2] = [
+        |config| Box::pin(async move { Table::read_log(&config).await.map(drop) }),
+        |config| Box::pin(async move { Table::salvage_log(&config).await.map(drop) }),
+    ];
+    for read in reads {
+        for step in 1..MAX_STEPS {
+            let dir = tempfile::tempdir().unwrap();
+            let (stopped, driven) = (single(), single());
+            let store = Store::new();
+            driven.block_on(log_one_row(&store, dir.path()));
+            let mut left = read(config(&store, dir.path()));
+            if begin(&stopped, &mut left, step).is_some() {
+                break;
+            }
+            let what = format!("an open after {step} steps of a read");
+            opens_next_to(&store, dir.path(), [&stopped, &driven], left, &what);
+        }
+    }
+}
+
+/// Neither a table nor an open that takes its time is taken for one that nobody goes on with.
+#[test]
+fn a_log_in_use_is_still_refused_to_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let (stopped, driven) = (single(), single());
+    let store = Store::new();
+    let refused = |what: &str| {
+        let access = WriterAccess::SingleProcess;
+        let opening = Table::open(config(&store, dir.path()), access, Acknowledge::InLocalLog);
+        let Err(refused) = ends(&driven, what, opening) else {
+            panic!("{what}: two have the log");
+        };
+        assert_eq!(ErrorKind::of(&refused), ErrorKind::Conflict, "{what}: {refused:#}");
+    };
+    let table = stopped.block_on(open(&store, dir.path(), Acknowledge::InLocalLog));
+    refused("next to a table whose runtime nobody drives");
+    drop(table);
+
+    store.hold("MANIFEST", false);
+    let (slow_store, path) = (store.clone(), dir.path().to_path_buf());
+    let slow = std::thread::spawn(move || {
+        let runtime = single();
+        runtime.block_on(open(&slow_store, &path, Acknowledge::InLocalLog))
+    });
+    // For it to get to that request.
+    std::thread::sleep(Duration::from_secs(1));
+    refused("next to a slow open");
+    store.hold_no_more();
+    store.gate.add_permits(100);
+    slow.join().unwrap();
+}
+
 #[test]
 fn a_renewal_left_halfway_stops_no_write_and_no_release() {
     for is_answer_held in [false, true] {

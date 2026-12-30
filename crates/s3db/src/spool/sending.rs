@@ -5,15 +5,16 @@
 //! and whatever has to be held until then is: the mark that [`WriteSpool::writes_ended`] waits for, and the claims
 //! of the queued writes that it sends or makes too old.
 //!
-//! It can't go on once its runtime is shut down, and the store may apply it all the same. That is noted, for
-//! [`WriteSpool::ensure_none_cut_off`]; what was held is let go of.
-//!
 //! One that has no condition could then land over what was stored after its caller gave up on it, so what comes
 //! next to its keys waits for it. See [`Change::waits_for`].
+//!
+//! It can't go on once its runtime is shut down, and the store may apply it all the same. That is noted, see
+//! [`CutOffs`], and what was held is let go of. There is no end to wait for then, only the time after which it can't
+//! land any more, so what it could undo is refused until that has passed.
 
 use super::pulse::{self, Pulse, Waiting};
-use super::{Claim, Claims, WRITING, WriteSpool, random_op_id};
-use crate::error::check;
+use super::{Claim, Claims, PendingWrite, WRITING, WriteSpool, random_op_id};
+use crate::error::{check, fail};
 use anyhow::{Context as _, Result};
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -34,26 +35,101 @@ const MAY_STILL_LAND: Duration = Duration::from_secs(16 * 60);
 
 /// What is known of a change to the store before it is sent.
 pub(super) struct Change {
-    pub(super) keys: Vec<String>,
+    pub(super) keys: Arc<[String]>,
     /// How many bytes of values it has in memory.
     pub(super) len: usize,
-    /// Whether it only replaces or deletes the versions it names, so that landing late it can't undo a later
-    /// change.
-    pub(super) is_conditional: bool,
+    pub(super) kind: Kind,
+}
+
+/// What a change may do to others of its keys, if it lands after them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    /// It only replaces or deletes the versions it names, or creates what isn't there. So it undoes no other of these,
+    /// but a creation does undo a delete.
+    Conditional,
+    /// It only deletes, whatever is there.
+    Delete,
+    /// It stores a value over whatever is there, or does different things to its keys.
+    Unconditional,
 }
 
 impl Change {
+    /// The delivery of a queued write.
+    pub(super) fn delivery(pending: &PendingWrite) -> Self {
+        Change {
+            keys: Arc::new([pending.key.clone()]),
+            len: pending.body.len(),
+            kind: Kind::Conditional,
+        }
+    }
+
     /// Whether this one can't be sent before `late`, of the same key, has ended. Between two with a condition the
     /// store tells which came first, and whoever tries a write again must not depend on the answer to the one
     /// before.
     fn waits_for(&self, late: &Late) -> bool {
-        !(self.is_conditional && late.is_conditional)
+        !(self.kind == Kind::Conditional && late.kind == Kind::Conditional)
     }
+
+    /// Whether this one comes to the same if one of `cut_off`, of the same key, lands after it. A repeated delete does:
+    /// the key ends without a value in any order.
+    fn stands_before(&self, cut_off: Kind) -> bool {
+        self.kind == cut_off && cut_off != Kind::Unconditional
+    }
+}
+
+/// The changes that were cut off by the end of their runtime, which leaves nobody to be told how they ended.
+#[derive(Default)]
+pub(super) struct CutOffs {
+    /// When the last one was.
+    last: Option<Instant>,
+    /// When the last one of each kind was, for each key.
+    by_key: HashMap<String, Vec<(Kind, Instant)>>,
+    /// When those that can't land any more were last taken out of `by_key`.
+    tidied: Option<Instant>,
+}
+
+impl CutOffs {
+    pub(super) fn note(&mut self, keys: &[String], kind: Kind, at: Instant) {
+        // Not each time: a shutdown can cut off any number of them at once.
+        if self.tidied.is_none_or(|tidied| time_left(tidied).is_none()) {
+            self.by_key.retain(|_, of_key| {
+                of_key.retain(|(_, at)| time_left(*at).is_some());
+                !of_key.is_empty()
+            });
+            self.tidied = Some(Instant::now());
+        }
+        self.last = Some(at);
+        for key in keys {
+            let of_key = self.by_key.entry(key.clone()).or_default();
+            of_key.retain(|(other, _)| *other != kind);
+            of_key.push((kind, at));
+        }
+    }
+
+    /// The key at which one may land after `change` and undo it for longest, and for how long.
+    fn after<'a>(&self, change: &'a Change) -> Option<(&'a str, Duration)> {
+        self.last.and_then(time_left)?;
+        let of_keys = change.keys.iter().filter_map(|key| {
+            let undoing = self
+                .by_key
+                .get(key)?
+                .iter()
+                .filter(|(kind, _)| !change.stands_before(*kind));
+            let left = undoing.filter_map(|(_, at)| time_left(*at)).max()?;
+            Some((key.as_str(), left))
+        });
+        of_keys.max_by_key(|(_, left)| *left)
+    }
+}
+
+/// For how long a change that was cut off `at` that moment may still land. `None` if it can't any more.
+fn time_left(at: Instant) -> Option<Duration> {
+    MAY_STILL_LAND.checked_sub(at.elapsed())
 }
 
 /// A change that was given up and hasn't ended.
 pub(super) struct Late {
-    is_conditional: bool,
+    kind: Kind,
     /// Of the task that goes on with it.
     pulse: Arc<Pulse>,
 }
@@ -95,37 +171,48 @@ impl<T: Send + 'static> Drop for Sending<T> {
         let Some(work) = self.work.take() else {
             return;
         };
-        let given_up = GivenUp::new(&self.claims, &mut self.change, &self.pulse);
+        let rest = Rest {
+            work,
+            _given_up: GivenUp::new(&self.claims, &self.change, &self.pulse),
+        };
         let rest = async move {
-            if let Err(e) = work.await {
+            // All of it, for the order in which it is dropped.
+            let mut rest = rest;
+            if let Err(e) = rest.work.as_mut().await {
                 tracing::debug!(target: "s3db::spool", error = %e, "a change that nobody waited for failed");
             }
-            drop(given_up);
         };
         self.runtime.spawn(pulse::go_on(Arc::clone(&self.pulse), rest));
     }
+}
+
+/// What is left of a change that was given up. The work goes first: it notes that it was cut off, if it was, and whoever
+/// waits for the change to end looks at that next.
+struct Rest<T> {
+    work: Work<T>,
+    _given_up: GivenUp,
 }
 
 /// Counts a change among those given up until it is dropped.
 struct GivenUp {
     claims: Arc<Claims>,
     size: usize,
-    keys: Vec<String>,
+    keys: Arc<[String]>,
     late: Arc<Late>,
 }
 
 impl GivenUp {
-    fn new(claims: &Arc<Claims>, change: &mut Change, pulse: &Arc<Pulse>) -> Self {
-        let keys = std::mem::take(&mut change.keys);
+    fn new(claims: &Arc<Claims>, change: &Change, pulse: &Arc<Pulse>) -> Self {
+        let keys = Arc::clone(&change.keys);
         // The keys are here twice, and in the work itself.
         let size = change.len + CHANGE_OVERHEAD + 4 * keys.iter().map(String::len).sum::<usize>();
         claims.given_up_bytes.fetch_add(size, Ordering::Relaxed);
         let late = Arc::new(Late {
-            is_conditional: change.is_conditional,
+            kind: change.kind,
             pulse: Arc::clone(pulse),
         });
         let mut by_key = claims.late.lock().unwrap_or_else(PoisonError::into_inner);
-        for key in &keys {
+        for key in keys.iter() {
             by_key.entry(key.clone()).or_default().push(Arc::clone(&late));
         }
         drop(by_key);
@@ -142,7 +229,7 @@ impl Drop for GivenUp {
     fn drop(&mut self) {
         self.claims.given_up_bytes.fetch_sub(self.size, Ordering::Relaxed);
         let mut by_key = self.claims.late.lock().unwrap_or_else(PoisonError::into_inner);
-        for key in &self.keys {
+        for key in self.keys.iter() {
             if let Some(of_key) = by_key.get_mut(key) {
                 of_key.retain(|late| !Arc::ptr_eq(late, &self.late));
                 if of_key.is_empty() {
@@ -161,6 +248,8 @@ impl Drop for GivenUp {
 /// nobody will know what became of it.
 struct Sent<H> {
     claims: Arc<Claims>,
+    keys: Arc<[String]>,
+    kind: Kind,
     has_ended: bool,
     /// Let go of after noting that it was cut off, or whoever waits for it could miss that.
     _held: H,
@@ -170,7 +259,7 @@ impl<H> Drop for Sent<H> {
     fn drop(&mut self) {
         if !self.has_ended {
             let mut cut_off = self.claims.cut_off.lock().unwrap_or_else(PoisonError::into_inner);
-            *cut_off = Some(Instant::now());
+            cut_off.note(&self.keys, self.kind, Instant::now());
         }
     }
 }
@@ -178,8 +267,8 @@ impl<H> Drop for Sent<H> {
 impl WriteSpool {
     /// Fails while the store may still apply a change that was cut off.
     pub(super) fn ensure_none_cut_off(&self) -> Result<()> {
-        let cut_off = *self.claims.cut_off.lock().unwrap_or_else(PoisonError::into_inner);
-        let left = cut_off.and_then(|at| MAY_STILL_LAND.checked_sub(at.elapsed()));
+        let last = self.claims.cut_off.lock().unwrap_or_else(PoisonError::into_inner).last;
+        let left = last.and_then(time_left);
         check!(
             Conflict,
             left.is_none(),
@@ -187,6 +276,24 @@ impl WriteSpool {
              can't any more in {} seconds: try again then",
             left.unwrap_or_default().as_secs() + 1
         );
+        Ok(())
+    }
+
+    /// Fails while the store may still apply a change that was cut off, and undo `change` with it.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ErrorKind::Conflict`], and not a wait: nobody would sit out what it may take.
+    pub(super) fn ensure_lands_last(&self, change: &Change) -> Result<()> {
+        let cut_off = self.claims.cut_off.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((key, left)) = cut_off.after(change) {
+            fail!(
+                Conflict,
+                "{key}: nothing was done: a runtime was shut down with another change of this key on its way to the \
+                 store, which may still apply it, after this one. It can't any more in {} seconds: try again then",
+                left.as_secs() + 1
+            );
+        }
         Ok(())
     }
 
@@ -224,13 +331,16 @@ impl WriteSpool {
     ///
     /// # Errors
     ///
-    /// [`crate::ErrorKind::Overloaded`], with nothing sent, while too many were given up and haven't ended.
+    /// With nothing sent, those of [`Self::ensure_lands_last`], and [`crate::ErrorKind::Overloaded`] while too many were
+    /// given up and haven't ended.
     pub(super) fn send<T: Send + 'static>(
         &self,
         change: Change,
         held: impl Send + 'static,
         work: impl Future<Output = Result<T>> + Send + 'static,
     ) -> Result<Sending<T>> {
+        // This late, as another one may have been cut off while this one waited for its turn.
+        self.ensure_lands_last(&change)?;
         let given_up = self.claims.given_up_bytes.load(Ordering::Relaxed);
         check!(
             Overloaded,
@@ -239,12 +349,14 @@ impl WriteSpool {
              the store hasn't answered yet"
         );
         let runtime = Handle::try_current().context("a write needs a runtime of tokio")?;
-        let claims = Arc::clone(&self.claims);
+        let (claims, keys, kind) = (Arc::clone(&self.claims), Arc::clone(&change.keys), change.kind);
         Ok(Sending {
             work: Some(Box::pin(async move {
                 // From here on: before it is polled, nothing was sent.
                 let mut sent = Sent {
                     claims,
+                    keys,
+                    kind,
                     has_ended: false,
                     _held: held,
                 };

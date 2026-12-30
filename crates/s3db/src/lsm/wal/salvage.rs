@@ -4,6 +4,7 @@
 //! it went over.
 
 use super::super::LsmKey;
+use super::super::halfway;
 use super::super::memtable::MemValue;
 use super::reading::LogReader;
 use super::{Header, Record, log_files, next_frame, next_intact_frame, parse_whole_record, split_number};
@@ -46,11 +47,14 @@ pub struct LogGap {
 
 /// See [`super::super::Table::salvage_log`].
 pub(in crate::lsm) async fn salvage_log(path: &Path, cipher: &Cipher, aad: &str) -> Result<SalvagedLog> {
-    let (_lock, files) = log_files(path).await?;
     let (path, cipher, aad) = (path.to_path_buf(), cipher.clone(), aad.to_string());
-    blocking::run(move || salvage(&path, files, &cipher, &aad))
-        .await
-        .context("salvaging a log panicked")?
+    halfway::run(|holder| async move {
+        let (_lock, files) = log_files(&path, &holder).await?;
+        blocking::run(move || salvage(&path, files, &cipher, &aad))
+            .await
+            .context("salvaging a log panicked")?
+    })
+    .await
 }
 
 fn salvage(path: &Path, files: Vec<LogReader>, cipher: &Cipher, aad: &str) -> Result<SalvagedLog> {

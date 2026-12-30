@@ -105,10 +105,19 @@ on ends, other changes of its keys through the same backend wait for it. Whoever
 `ErrorKind::Conflict` after some 5 seconds if nobody goes on with the call: its future isn't polled any more, or its
 runtime isn't driven, as one of a single thread once its `block_on` returns.
 
-Shutting a runtime down cuts off the writes on their way in it, and the store may still apply them. For 16 minutes after
-that `forget_key` fails with `ErrorKind::Conflict` through that backend, as one of them may be sealed under the key. A new
-process doesn't know of them, so wait for the writes to end before shutting down, or for those 16 minutes before you
-forget a key.
+**Shutting a runtime down cuts off the writes on their way in it, and the store may still apply them**, for up to 16
+minutes. Until then these fail with `ErrorKind::Conflict` through that backend, with nothing sent:
+
+- `forget_key`: one of them may be sealed under the key.
+- Any other change of a key that a `delete`, a `put_stream` or a batch with a delete was cut off at, as it could be undone
+  without a sign. Only the same `delete` or `delete_many` again works after a cut-off one, since the key ends without a
+  value in any order. `recover_pending` leaves the queued writes of the key for later.
+- A `delete`, a `put_stream` or a batch with a delete of a key that a conditional write (`put_cas`, `delete_cas`, a sweep)
+  was cut off at: a creation would bring the key back. Other conditional writes of it work.
+
+Reads and other keys go on as always. Another process, or another backend object for the same bucket (one made after a
+restart too), doesn't know of them and isn't kept from writing. So wait for the writes to end before shutting down, or
+for those 16 minutes before you change the same keys or forget a key from there.
 
 For a write that is better late than refused there is a separate call, `enqueue`, with a weaker promise:
 

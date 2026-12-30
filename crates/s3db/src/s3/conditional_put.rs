@@ -7,16 +7,18 @@
 //! every write that is under way at the same time, all but one of which are lost. So the
 //! probe also has several writers meet at one key, for each of the two headers.
 
+use super::probing::Probing;
 use super::{
-    CONNECT_TIMEOUT, DELETE_PROBE_PREFIX, PROBE_WAIT, S3Backend, WRONG_ETAG, is_not_found, is_precondition_failed,
-    raw_status, status_is_permanent, tag_if,
+    CONNECT_TIMEOUT, DELETE_PROBE_PREFIX, S3Backend, WRONG_ETAG, is_not_found, is_precondition_failed, raw_status,
+    status_is_permanent, tag_if,
 };
 use crate::backend::{is_permanent, permanent};
+use crate::pulse::Pulse;
 use anyhow::{Context, Result};
 use aws_sdk_s3::config::timeout::TimeoutConfig;
 use aws_sdk_s3::primitives::ByteStream;
 use futures::future::join_all;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 const BODY: &[u8] = b"s3db conditional write probe";
@@ -106,7 +108,7 @@ enum Race {
 #[derive(Debug, Default)]
 pub(super) struct ConditionalPut {
     verdict: OnceLock<Verdict>,
-    probing: tokio::sync::Mutex<()>,
+    probing: Probing,
 }
 
 impl S3Backend {
@@ -120,39 +122,8 @@ impl S3Backend {
     pub(super) async fn ensure_conditional_put(&self) -> Result<()> {
         let state = &self.conditional_put;
         if state.verdict.get().is_none() {
-            // Whoever comes during a probe waits for that one only, and not for long. If it fails they ask
-            // side by side: one after another, their timeouts would add up while the
-            // endpoint is down.
-            let _first = match state.probing.try_lock() {
-                Ok(first) => Some(first),
-                Err(_) => {
-                    // Not for longer: nobody may be driving the runtime of that one.
-                    drop(tokio::time::timeout(PROBE_WAIT, state.probing.lock()).await);
-                    None
-                }
-            };
-            if state.verdict.get().is_none() {
-                let verdict = self.probe_conditional_put().await.context(
-                    "couldn't check that this S3 endpoint honours conditional writes, so nothing was written \
-                     (the credentials need write and delete access to .conf/s3-delete-probe/)",
-                )?;
-                if state.verdict.set(verdict).is_ok() {
-                    match verdict {
-                        Verdict::Honours => {}
-                        Verdict::Ignores(header) => tracing::error!(
-                            target: "s3db::s3",
-                            %header,
-                            "this S3 endpoint ignores the conditions of a PUT, so every conditional write is refused"
-                        ),
-                        Verdict::Overlaps(header) => tracing::error!(
-                            target: "s3db::s3",
-                            %header,
-                            "this S3 endpoint accepts several simultaneous PUTs under one condition, so every \
-                             conditional write is refused"
-                        ),
-                    }
-                }
-            }
+            let pulse = Pulse::new();
+            pulse.follow(self.find_out_conditional_put(&pulse)).await?;
         }
         match state.verdict.get() {
             // Not marked as a write the store can never hold: what is queued in a spool is
@@ -170,6 +141,36 @@ impl S3Backend {
             Some(Verdict::Honours) => Ok(()),
             None => Err(anyhow::anyhow!("the check for conditional writes left no answer")),
         }
+    }
+
+    /// Leaves the verdict where it is remembered. For the call that `pulse` follows.
+    async fn find_out_conditional_put(&self, pulse: &Arc<Pulse>) -> Result<()> {
+        let state = &self.conditional_put;
+        let _first = state.probing.turn(pulse).await;
+        if state.verdict.get().is_some() {
+            return Ok(());
+        }
+        let verdict = self.probe_conditional_put().await.context(
+            "couldn't check that this S3 endpoint honours conditional writes, so nothing was written \
+             (the credentials need write and delete access to .conf/s3-delete-probe/)",
+        )?;
+        if state.verdict.set(verdict).is_ok() {
+            match verdict {
+                Verdict::Honours => {}
+                Verdict::Ignores(header) => tracing::error!(
+                    target: "s3db::s3",
+                    %header,
+                    "this S3 endpoint ignores the conditions of a PUT, so every conditional write is refused"
+                ),
+                Verdict::Overlaps(header) => tracing::error!(
+                    target: "s3db::s3",
+                    %header,
+                    "this S3 endpoint accepts several simultaneous PUTs under one condition, so every \
+                     conditional write is refused"
+                ),
+            }
+        }
+        Ok(())
     }
 
     async fn probe_conditional_put(&self) -> Result<Verdict> {

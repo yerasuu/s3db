@@ -345,17 +345,118 @@ fn a_sweep_left_in_a_runtime_that_nobody_drives_is_an_error_and_not_a_wait() {
 
     driven.block_on(refusal(forget_key(backend.as_ref(), &ring, &old)));
     driven.block_on(refusal(backend.delete(KEY)));
-    // With its runtime goes what it holds, and the write is still queued.
+    // With its runtime goes what it holds. The store may have the write and create the key yet, so it can't be deleted.
     drop(sweep);
     drop(left);
-    driven.block_on(async {
-        let delete = tokio::time::timeout(Duration::from_secs(60), backend.delete(KEY));
-        delete.await.unwrap().unwrap().ensure_complete().unwrap();
+    driven.block_on(cut_off(backend.delete(KEY)));
+    // The write is still queued, and sending it again does no harm: only one of them creates it.
+    let report = driven.block_on(backend.recover_pending()).unwrap();
+    assert_eq!((report.resolved, report.still_pending), (1, 0), "{report:?}");
+    assert_eq!(driven.block_on(store.value()).as_deref(), Some(b"queued".as_slice()));
+}
+
+/// `call` fails because the store may still apply a change that a shutdown cut off.
+async fn cut_off<T: std::fmt::Debug>(call: impl Future<Output = Result<T>>) {
+    let answer = tokio::time::timeout(Duration::from_secs(60), call).await;
+    let refused = answer.expect("it waits for ever").unwrap_err();
+    assert_eq!(s3db::ErrorKind::of(&refused), s3db::ErrorKind::Conflict, "{refused:#}");
+    assert!(format!("{refused:#}").contains("shut down"), "{refused:#}");
+}
+
+/// Begins `change` in a runtime that is shut down once the store has it, also after giving up on it.
+fn shut_down_with<T: Send + 'static>(
+    store: &Slow,
+    is_given_up: bool,
+    change: impl Future<Output = Result<T>> + Send + 'static,
+) {
+    let runtime = undriven();
+    if is_given_up {
+        runtime.block_on(give_up(store, change));
+    } else {
+        store.hold_next();
+        runtime.spawn(change);
+        runtime.block_on(store.entered.notified());
+    }
+}
+
+/// Nobody can tell when it lands, so nothing that it would undo is stored meanwhile.
+#[test]
+fn a_change_cut_off_by_a_shutdown_undoes_nothing_later() {
+    for is_given_up in [false, true] {
+        let driven = undriven();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Slow::new(dir.path());
+        let backend = spooled(&store, dir.path());
+        let deleter = backend.clone();
+        shut_down_with(&store, is_given_up, async move { deleter.delete(KEY).await });
+
+        driven.block_on(async {
+            cut_off(backend.put_cas(KEY, b"later".to_vec(), None)).await;
+            cut_off(backend.delete_cas(KEY, "1")).await;
+            for &write in WRITES {
+                cut_off(write.run(backend.as_ref(), b"later".to_vec(), dir.path())).await;
+            }
+            assert_eq!(store.value().await, None);
+            // Accepted, but not delivered yet. Nor is it taken for delivered when its value is there.
+            backend.enqueue(KEY, b"queued".to_vec(), None).await.unwrap();
+            for is_there in [false, true] {
+                if is_there {
+                    let stored = store.inner.put_cas(KEY, b"queued".to_vec(), None).await;
+                    assert_eq!(stored.unwrap(), Cas::Ok);
+                }
+                let report = backend.recover_pending().await.unwrap();
+                assert_eq!((report.resolved, report.still_pending), (0, 1), "{report:?}");
+            }
+            // Those of other keys go on, but not one that also has this.
+            assert_eq!(backend.put_cas("other", b"v".to_vec(), None).await.unwrap(), Cas::Ok);
+            let both = ["other", KEY].map(|key| BatchOp::delete(key.to_string()));
+            cut_off(backend.as_atomic().unwrap().commit_batch(both.to_vec())).await;
+            assert!(store.inner.get("other").await.unwrap().1.is_some());
+
+            // The same delete again comes to the same in any order, and changes nothing for the rest.
+            backend.delete(KEY).await.unwrap().ensure_complete().unwrap();
+            let both = ["other", KEY].map(str::to_string);
+            backend.delete_many(&both).await.unwrap().ensure_complete().unwrap();
+            assert_eq!(store.value().await, None);
+            assert_eq!(backend.recover_pending().await.unwrap(), RecoveryReport::default());
+            cut_off(backend.put_cas(KEY, b"later".to_vec(), None)).await;
+        });
+    }
+}
+
+#[test]
+fn a_value_cut_off_by_a_shutdown_comes_back_after_no_delete() {
+    for &write in WRITES {
+        let driven = undriven();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Slow::new(dir.path());
+        let backend = spooled(&store, dir.path());
+        let (writer, source) = (backend.clone(), dir.path().to_path_buf());
+        shut_down_with(&store, false, async move {
+            write.run(writer.as_ref(), b"cut off".to_vec(), &source).await
+        });
+        driven.block_on(cut_off(backend.delete(KEY)));
+        driven.block_on(cut_off(backend.delete_many(&[KEY.to_string()])));
+    }
+}
+
+/// The store tells which of them came first, as it does with those that end.
+#[test]
+fn a_conditional_write_cut_off_by_a_shutdown_keeps_no_other_from_the_key() {
+    let driven = undriven();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Slow::new(dir.path());
+    let backend = spooled(&store, dir.path());
+    let writer = backend.clone();
+    shut_down_with(&store, true, async move {
+        writer.put_cas(KEY, b"cut off".to_vec(), None).await
     });
-    assert_eq!(
-        driven.block_on(backend.recover_pending()).unwrap(),
-        RecoveryReport::default()
-    );
+    driven.block_on(async {
+        assert_eq!(backend.put_cas(KEY, b"later".to_vec(), None).await.unwrap(), Cas::Ok);
+        // It would find no value and create the key.
+        cut_off(backend.delete(KEY)).await;
+        assert_eq!(store.value().await.as_deref(), Some(b"later".as_slice()));
+    });
 }
 
 /// However long the store takes to answer.
