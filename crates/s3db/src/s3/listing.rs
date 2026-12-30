@@ -4,6 +4,9 @@
 //! with pages that have nothing. S3 lists in ascending order of key, so a listing that advances never has a key at or
 //! before one that it has had, and that needs no memory of the earlier pages. What would come out of any other isn't
 //! only endless: a caller takes a key that isn't listed for one that is gone.
+//!
+//! Nor may a page have a key that isn't under the prefix, as from an endpoint that takes no notice of it. Sweeps delete
+//! what they list, so this is what keeps them from deleting the rest of the bucket.
 
 use super::Listed;
 use anyhow::Result;
@@ -45,11 +48,15 @@ impl<'a> Listing<'a> {
     ///
     /// # Errors
     ///
-    /// If the listing doesn't advance or can't be continued. The caller must not return what it has so far: it would be
-    /// taken for complete.
+    /// If a key isn't under the prefix, or the listing doesn't advance or can't be continued. The caller must not return
+    /// what it has so far: it would be taken for complete.
     pub(super) fn advance(&mut self, page: &ListObjectsV2Output, listed: &[Listed]) -> Result<bool> {
         let mut last = self.last.as_deref();
         for Listed { key, .. } in listed {
+            // Not left out: what is under the prefix may be missing from such a page.
+            if !key.starts_with(self.prefix) {
+                return Err(self.broken("S3 listed a key that isn't under the prefix it was asked for"));
+            }
             if last.is_some_and(|last| key.as_str() <= last) {
                 return Err(self.broken("S3 listed a key again, or not in ascending order"));
             }

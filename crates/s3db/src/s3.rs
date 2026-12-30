@@ -111,7 +111,8 @@
 //! a permanent error. After any other request it is one that leaves in doubt whether it was carried out.
 //!
 //! A listing has to advance: a key at or before one already listed, as when an endpoint takes no notice of where a page
-//! has to begin, is a permanent error, and so are over 1000 pages in a row without any key.
+//! has to begin, is a permanent error, and so are over 1000 pages in a row without any key. So is a key that isn't
+//! under the prefix asked for: [`crate::delete_prefix`] and the sweeps delete what is listed.
 //! [`Backend::list_prefix`] also fails once its keys take more memory than [`S3Params::max_list_bytes`], and
 //! never returns a part of them.
 //!

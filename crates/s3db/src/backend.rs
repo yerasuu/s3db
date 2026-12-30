@@ -659,6 +659,11 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
         )))
     }
     /// Every `(key, size)` under `prefix`, fully paginated internally.
+    ///
+    /// Only keys that start with `prefix`, or an error, and the same goes for [`Self::list_page`]:
+    /// [`crate::delete_prefix`] and the sweeps of this crate delete what is listed. A driver
+    /// mustn't trust its store with that. `s3` and `r2` fail with [`ErrorKind::Refused`] if an
+    /// endpoint lists any other key.
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>>;
     /// Whether this store takes an object below another one's key (`a/b` next to `a`)
     /// and leaves one of them out of [`Self::list_prefix`], as MinIO does.
@@ -849,6 +854,12 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// guarantee should check its driver rather than assume.
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<ListPage> {
         let mut entries = self.list_prefix(prefix).await?;
+        // The driver is from outside this crate, and the callers delete what is listed.
+        if entries.iter().any(|(key, _)| !key.starts_with(prefix)) {
+            return Err(permanent(anyhow::anyhow!(
+                "listing {prefix}: the backend listed a key that isn't under that prefix"
+            )));
+        }
         entries.sort_by(|(a, _), (b, _)| a.cmp(b));
         let start = match after {
             // `partition_point` over sorted keys: the first index whose key

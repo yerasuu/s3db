@@ -31,6 +31,13 @@
   for ever. This also turns down a server that doesn't list in ascending order of key, as S3 does, where a listing by
   pages missed keys without a sign.
 
+### Security
+
+- **A listing of the `s3` and `r2` drivers with a key outside the prefix asked for is an error**, `ErrorKind::Refused`.
+  With an endpoint or a proxy that ignores `prefix`, `delete_prefix`, `MultiIndex::clear` and the other sweeps deleted
+  whatever it listed, up to the whole bucket with its encryption config. Nothing is deleted now. The same goes for the
+  `Backend::list_page` that a backend of your own gets from `list_prefix`.
+
 ### MinIO
 
 - **A write to a key that MinIO has a directory at is refused until the directory is gone.** Some MinIO versions answer

@@ -68,7 +68,9 @@ no such limit. Versions up to 0.8.1 refuse a config that has it.
 
 A listing also has to advance. A page with a key at or before one already listed, or one that isn't in ascending order,
 fails with `ErrorKind::Refused`, and so do over 1000 pages in a row without keys: going on would never end, or would miss
-keys. S3 and R2 list in ascending order of the bytes of the key.
+keys. S3 and R2 list in ascending order of the bytes of the key. And every key has to start with the prefix asked for, or
+the listing fails the same way: `delete_prefix`, the sweeps, `expire_due` and `gc` delete by what is listed, so with an
+endpoint that ignores the prefix they would delete what isn't theirs.
 
 Answers of `s3` and `r2` that aren't objects have a limit of their own, which can't be changed and is above anything that
 S3 sends: 8 MiB and 64000 XML tags for a page of a listing or the answer to a batch delete, 1 MiB for the rest, errors
