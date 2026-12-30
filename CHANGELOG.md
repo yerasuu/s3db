@@ -16,6 +16,12 @@
   by name or a mount point is refused with nothing written; both calls always ended in an error for a pipe, after
   writing into it. The destination's directory has to take new files and have room for both. A replaced file loses its
   hard links, ACLs and extended attributes.
+- **A call that reads one file and writes another refuses to write over what it reads.** `Cipher::seal_stream(p, p)`
+  emptied `p` and failed, and `open_stream(p, p)` emptied it and then deleted it, also through a symlink or a hard link:
+  **data lost that way can't be recovered from this library.** `Backend::get_stream` of the `local` driver returned `Ok`
+  and put the object over its own file, and with `redb` over the database, **which left the bucket as that one object.**
+  A destination named by descriptor (`/proc/self/fd/N`) was emptied before it was read. All of them now fail with
+  nothing written; `get_stream` with `ErrorKind::InvalidInput`.
 - **`Backend::put_stream` only uploads regular files**, with every driver and wrapper. A pipe, a device or anything else
   is `ErrorKind::InvalidInput`, with nothing written. The `s3` and `r2` drivers took the length from the file's metadata,
   `0` for a pipe, so they **stored an empty object over what was there and returned `Ok`: check what you uploaded from a

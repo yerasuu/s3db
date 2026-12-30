@@ -104,6 +104,11 @@ that fails would leave part of a result there; `open_stream_to` writes into any 
 can leave the `.s3db-download-*` file, after `open_stream` with plaintext in it. What the list below says of a replaced
 file holds here too.
 
+No call writes over the file it reads, whatever leads there: the same path, a symlink, a hard link or a descriptor by
+name. `seal_stream` and `open_stream` refuse a destination that is their source, and `get_stream` of the `local` driver
+one that is the object's file (`files`) or the database (`redb`), with `ErrorKind::InvalidInput`. The calls that take a
+reader and a writer, such as `open_stream_to` and `reseal_stream`, can't tell: don't give them both ends of one file.
+
 `put_stream` takes a regular file too, and anything else is `ErrorKind::InvalidInput`. A file that isn't as long as it
 says, or changes its length while it is uploaded, is `ErrorKind::Conflict` and isn't stored: what was at the key stays.
 Only the length is watched, so don't write over the file while it is uploaded.

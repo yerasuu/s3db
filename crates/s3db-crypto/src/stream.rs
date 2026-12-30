@@ -7,7 +7,7 @@
 
 use crate::Cipher;
 use crate::algorithm::{Scheme, Sealer};
-use crate::blocking::{self, FileReader, FileWriter, Replacement};
+use crate::blocking::{self, FileId, FileReader, FileWriter, Replacement};
 use crate::cipher::NONCE_LEN;
 use anyhow::{Context, Result, bail};
 use std::fmt::Display;
@@ -170,7 +170,10 @@ pub(crate) async fn seal_stream(cipher: &Cipher, aad: &str, plaintext_path: &Pat
     // Before anything is written, and again before the last chunk is.
     ensure_ends_at(&input, total_len, plaintext_path).await?;
     let creating = || format!("creating {}", sealed_path.display());
-    let replacement = Replacement::begin_whole(sealed_path).await.with_context(creating)?;
+    let source = id_of(&input, plaintext_path)?;
+    let replacement = Replacement::begin_whole(sealed_path, source)
+        .await
+        .with_context(creating)?;
     let (mut reader, mut output) = (
         FileReader::new(Arc::clone(&input)),
         FileWriter::new(replacement.file().with_context(creating)?),
@@ -218,6 +221,14 @@ pub(crate) async fn seal_stream(cipher: &Cipher, aad: &str, plaintext_path: &Pat
     let header_len = (STREAM_MAGIC_LEN + 8 + id.len()) as u64;
     let expected_len = header_len + num_chunks * (4 + NONCE_LEN as u64 + sealer.tag_len() as u64) + total_len;
     finish_at(replacement, expected_len, sealed_path).await
+}
+
+/// Of the open `source`, for the destination not to be it.
+fn id_of(source: &File, path: &Path) -> Result<FileId> {
+    let found = source
+        .metadata()
+        .with_context(|| format!("looking at {}", path.display()))?;
+    Ok(FileId::of(&found))
 }
 
 /// Gives what was written its name, `path`, if it is `len` bytes long.
@@ -549,7 +560,10 @@ pub(crate) async fn open_stream(cipher: &Cipher, aad: &str, sealed_path: &Path, 
         .await
         .with_context(|| format!("opening {}", sealed_path.display()))?;
     let creating = || format!("creating {}", plaintext_path.display());
-    let replacement = Replacement::begin_whole(plaintext_path).await.with_context(creating)?;
+    let source = id_of(&input, sealed_path)?;
+    let replacement = Replacement::begin_whole(plaintext_path, source)
+        .await
+        .with_context(creating)?;
     let (mut input, mut output) = (
         FileReader::new(Arc::new(input)),
         FileWriter::new(replacement.file().with_context(creating)?),

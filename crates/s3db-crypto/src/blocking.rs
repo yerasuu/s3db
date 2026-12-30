@@ -23,7 +23,7 @@ mod replacement;
 
 pub use files::{FileReader, FileWriter, PART, ends_at, open_source, read_part};
 pub use nap::nap;
-pub use replacement::Replacement;
+pub use replacement::{FileId, Replacement};
 
 use std::cell::Cell;
 use std::collections::VecDeque;

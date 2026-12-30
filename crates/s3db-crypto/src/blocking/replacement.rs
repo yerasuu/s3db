@@ -11,6 +11,9 @@
 //! What a rename can't replace is written to directly by [`Replacement::begin`], without any of
 //! that: a pipe, a device, an open descriptor under its `/proc` name, a file that is a mount
 //! point. [`Replacement::begin_whole`] refuses those.
+//!
+//! What the body is read from is never the destination, whatever name leads to it: writing
+//! it would destroy what is being read, or the only copy of it.
 
 use super::files::create;
 use super::on_path;
@@ -22,6 +25,28 @@ use tempfile::TempPath;
 const PREFIX: &str = ".s3db-download-";
 /// As many links as Linux follows in one path.
 const MAX_LINKS: usize = 40;
+
+/// Which file a handle or a path leads to: the same for every name it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileId(u64, u64);
+
+impl FileId {
+    pub fn of(found: &Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        FileId(found.dev(), found.ino())
+    }
+
+    /// An [`ErrorKind::InvalidInput`] if `found` is this file.
+    fn keep_from(self, found: &Metadata) -> io::Result<()> {
+        if Self::of(found) == self {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "the destination is the file being read, by this name or another",
+            ));
+        }
+        Ok(())
+    }
+}
 
 pub struct Replacement {
     file: File,
@@ -39,27 +64,32 @@ impl Replacement {
     /// otherwise have. They are asked for here because the new file must never be open to
     /// more than the finished one: the body is in it long before it is finished, and stays
     /// there if the process is killed.
-    pub async fn begin(dest: &Path, permissions: Option<Permissions>) -> io::Result<Self> {
+    ///
+    /// `source` is the file the body comes from, if it comes from one: a `dest` that leads
+    /// to it is an [`ErrorKind::InvalidInput`], with nothing written.
+    pub async fn begin(dest: &Path, permissions: Option<Permissions>, source: Option<FileId>) -> io::Result<Self> {
         let wanted = permissions.clone();
-        match on_path(dest, move |dest| Self::staged(&dest, wanted)).await? {
+        match on_path(dest, move |dest| Self::staged(&dest, wanted, source)).await? {
             Some(staged) => Ok(staged),
-            None => Self::straight_to(dest, permissions).await,
+            None => Self::straight_to(dest, permissions, source).await,
         }
     }
 
     /// [`Self::begin`] for what must not be found in part at `dest`: where only writing to
     /// `dest` itself would do, it is an [`ErrorKind::InvalidInput`] and nothing is written.
-    pub async fn begin_whole(dest: &Path) -> io::Result<Self> {
-        on_path(dest, |dest| Self::staged(&dest, None)).await?.ok_or_else(|| {
-            io::Error::new(
-                ErrorKind::InvalidInput,
-                "can't be replaced as a whole: not a regular file, an open descriptor by name or a mount point",
-            )
-        })
+    pub async fn begin_whole(dest: &Path, source: FileId) -> io::Result<Self> {
+        on_path(dest, move |dest| Self::staged(&dest, None, Some(source)))
+            .await?
+            .ok_or_else(|| {
+                io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "can't be replaced as a whole: not a regular file, an open descriptor by name or a mount point",
+                )
+            })
     }
 
     /// `None` if `dest` can only be written to itself. Blocks.
-    fn staged(dest: &Path, permissions: Option<Permissions>) -> io::Result<Option<Self>> {
+    fn staged(dest: &Path, permissions: Option<Permissions>, source: Option<FileId>) -> io::Result<Option<Self>> {
         let Some(target) = follow_links(dest) else {
             return Ok(None);
         };
@@ -71,6 +101,9 @@ impl Replacement {
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
+        if let (Some(source), Some(found)) = (source, &found) {
+            source.keep_from(found)?;
+        }
         match &found {
             // The text of a link wasn't where it leads, as in a procfs mounted elsewhere.
             None if reachable => return Ok(None),
@@ -111,8 +144,13 @@ impl Replacement {
 
     /// Opens `dest` itself, so that it is the kernel that finds where it leads. A dropped
     /// call may still truncate it or go on writing, and a failed one leaves part of a body.
-    async fn straight_to(dest: &Path, permissions: Option<Permissions>) -> io::Result<Self> {
-        let file = create(dest).await?;
+    async fn straight_to(dest: &Path, permissions: Option<Permissions>, source: Option<FileId>) -> io::Result<Self> {
+        // Emptied only once it is known not to be the source: by what was opened, as the
+        // name may lead elsewhere by now.
+        let file = create(dest, move |found| {
+            source.map_or(Ok(()), |source| source.keep_from(found))
+        })
+        .await?;
         // Before the body is in it. Those of a pipe or a device aren't the object's to set.
         if let Some(permissions) = permissions
             && file.metadata()?.is_file()
