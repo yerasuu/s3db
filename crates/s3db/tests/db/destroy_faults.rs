@@ -2,7 +2,7 @@
 //! The clock is paused.
 
 use crate::checkpoint::{has_all, key as checkpoint_key, put_row, with_checkpoint_in_memory};
-use crate::commit::{WAIT, one, with_table};
+use crate::commit::{WAIT, one, read, with_table};
 use crate::destroy::{BOTH, assert_destroyed, destroy, fenced};
 use crate::log::key;
 use crate::open::{create, open};
@@ -394,5 +394,37 @@ async fn a_fence_does_not_stay_after_an_error_either() {
         assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
         assert!(!store.has_faults());
         assert_eq!(backend.list_prefix("").await.unwrap(), [], "{remains:?}");
+    }
+}
+
+/// There is a new database by the time that the first request of this call is repeated, or that it gets to
+/// put its fence.
+#[tokio::test(start_paused = true)]
+async fn a_call_that_is_late_leaves_a_new_database_alone() {
+    // The last one looks for the end of the log, and finds position 5 free by then.
+    for (op, at, fence) in [(Op::Delete, key(1), 8), (Op::Delete, key(2), 8), (Op::Get, key(8), 5)] {
+        let (backend, database) = with_checkpoint_in_memory().await;
+        let id = database.id();
+        let store = Store::over(&backend);
+        let other = Arc::clone(&backend);
+        let meanwhile = async move {
+            destroy(&other, id, Remains::Nothing).await.unwrap();
+            let database = create(other).await.unwrap();
+            database.create_table("t", WAIT).await.unwrap();
+            put_row(&database, "new", "1").await;
+        };
+        // Nothing is sent there, not even to be taken back.
+        store.next(Op::Put, &key(fence), Fault::Fail);
+        let fault = match op {
+            Op::Delete => Fault::Then(Box::pin(meanwhile), Box::new(Fault::Fail)),
+            _ => Fault::After(Box::pin(meanwhile)),
+        };
+        store.next(op, &at, fault);
+        let through: Arc<dyn Backend> = store.clone();
+        destroy(&through, id, Remains::Nothing).await.unwrap();
+        assert_eq!(store.has_faults(), op == Op::Get, "{op:?} {at}");
+        let database = open(backend).await.unwrap();
+        assert_eq!(database.snapshot().lsn(), 2, "{op:?} {at}");
+        assert_eq!(read(&database.snapshot(), "t", "new").await.unwrap(), "1");
     }
 }

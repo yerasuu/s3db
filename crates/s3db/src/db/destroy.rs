@@ -298,7 +298,7 @@ impl Demolition {
         Ok(etag.is_some())
     }
 
-    /// Puts a fence at the position `lsn`, unless there is something.
+    /// Puts a fence at the position `lsn`, unless there is something, or the database is [`Gone`].
     async fn take(&self, lsn: u64) -> Result<Taken> {
         let Log {
             backend,
@@ -311,6 +311,8 @@ impl Demolition {
         self.fences().insert(lsn);
         let mut turn = 0;
         loop {
+            // Each time: it would be in the log of a new one.
+            self.stored().await?;
             // As for a commit: a record leaves a remnant behind, never a deleted object.
             let create = never_deleted(backend.put_cas(&key, sealed.clone(), None));
             let error = match answered(create, sealed.len()).await {
@@ -346,11 +348,9 @@ impl Demolition {
         let sealed = Destroyed::new(self.log.database, end).seal(&key, &self.log.cipher)?;
         let mut turn = 0;
         loop {
-            let etag = match self.log.place().stored().await? {
-                Some((stored, _)) if stored.database() != self.log.database => return Err(gone()),
-                None => return Err(gone()),
-                Some((Stored::Destroyed(Destroyed { end, .. }), _)) => return Ok(end),
-                Some((Stored::Live(_), etag)) => etag,
+            let etag = match self.stored().await? {
+                (Stored::Destroyed(Destroyed { end, .. }), _) => return Ok(end),
+                (Stored::Live(_), etag) => etag,
             };
             let replace = self.log.backend.put_cas(&key, sealed.clone(), Some(&etag));
             let error = match answered(replace, sealed.len()).await {
@@ -418,18 +418,36 @@ impl Demolition {
 
     /// Deletes `keys`, unless the database is [`Gone`].
     async fn delete(&self, keys: &[String]) -> Result<()> {
-        self.marked().await?;
         insist(self.log.root.as_str(), || async {
+            // Each time: these can be the names of what a new one has.
+            self.look_marked().await?;
             self.log.backend.delete_many(keys).await?.ensure_complete()
         })
         .await
     }
 
+    /// `FORMAT` and its version, unless the database is [`Gone`].
+    async fn stored(&self) -> Result<(Stored, String)> {
+        insist(self.log.root.as_str(), || self.look()).await
+    }
+
+    async fn look(&self) -> Result<(Stored, String)> {
+        let found = self.log.place().look().await?;
+        found
+            .filter(|(stored, _)| stored.database() == self.log.database)
+            .ok_or_else(gone)
+    }
+
     /// The version of `FORMAT`, which still says that this database is destroyed unless it is [`Gone`].
     async fn marked(&self) -> Result<String> {
-        match self.log.place().stored().await? {
-            Some((Stored::Destroyed(Destroyed { database, .. }), etag)) if database == self.log.database => Ok(etag),
-            _ => Err(gone()),
+        insist(self.log.root.as_str(), || self.look_marked()).await
+    }
+
+    /// [`Self::marked`], once.
+    async fn look_marked(&self) -> Result<String> {
+        match self.look().await? {
+            (Stored::Destroyed(_), etag) => Ok(etag),
+            (Stored::Live(_), _) => Err(gone()),
         }
     }
 

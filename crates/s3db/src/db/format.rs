@@ -208,7 +208,7 @@ impl Place<'_> {
     }
 
     /// What is there, whatever it says, with its etag.
-    async fn look(&self) -> Result<Option<(Stored, String)>> {
+    pub(super) async fn look(&self) -> Result<Option<(Stored, String)>> {
         let key = self.root.format();
         let (sealed, etag) = for_database(self.backend.get_uncached(&key)).await?;
         etag.map(|etag| Ok((Stored::open(&key, &sealed, self.cipher)?, etag)))

@@ -1027,9 +1027,10 @@ en una raíz sin `FORMAT`.
 
 Por eso `Nothing` es solo para cuando ningún proceso tiene ya la base abierta, y no se puede crear otra en esa raíz hasta
 que haya terminado: un `Ok` atrasado de la vieja dejaría en el registro de la nueva algo que no es suyo, y la dañaría. No
-hay forma de evitarlo sin dejar ocupadas las posiciones (D8) o sin una petición más en cada commit. Antes de cada tanda de 1 000
-borrados se comprueba que `FORMAT` siga siendo el de la base borrada, para que una llamada que se quedó atrás no toque una
-nueva; entre esa lectura y el borrado queda un margen.
+hay forma de evitarlo sin dejar ocupadas las posiciones (D8) o sin una petición más en cada commit. Antes de poner cada
+cierre y de cada tanda de 1 000 borrados, **también cada vez que se repite la petición**, se comprueba que `FORMAT` siga
+siendo el de la base borrada, para que una llamada que se quedó atrás no toque una nueva; entre esa lectura y la petición
+queda un margen.
 
 - **Un resto sin punto de control** no siempre es daño: tras no encontrar ninguno la primera vez se lee `FORMAT`, y si está
   marcado es `Refused` y no `Corrupt`.
@@ -1138,7 +1139,7 @@ anterior.
 | Punto de control | 1 `GET` que contesta «no está» y 1 `PUT`; si ya estaba, 1 `GET` más |
 | Abrir | 4 `GET`, 2 listados y un `GET` por registro desde `flushed`. Sin ningún registro, 1 listado más |
 | Recorte | 1 `GET` y 1 `PUT` por registro. Además, 1 `GET` del punto de control, 1 listado, 1 borrado si hay anteriores, y como mucho unos 20 `GET` para encontrar dónde seguir y 32 de restos |
-| Borrar la base | Unos `2·log2(n)` `GET` para encontrar el final, 2 `PUT` y, por directorio listado, 1 `PUT` y 1 borrado de más. Con `Fence`, 1 `GET` y 1 `PUT` por registro sin recortar. Con `Nothing`, 1 `GET` y 1 borrado por cada 1 000 posiciones |
+| Borrar la base | Unos `2·log2(n)` `GET` para encontrar el final, 2 `GET` y 2 `PUT` para el cierre y `FORMAT`, y, por directorio listado, 1 `PUT` y 1 borrado de más. Con `Fence`, 1 `GET` y 1 `PUT` por registro sin recortar. Con `Nothing`, 1 `GET` y 1 borrado por cada 1 000 posiciones |
 
 Un resto pesa del orden de 100 a 200 bytes con su sello, más lo que cueste su clave (cálculo, no medida).
 
