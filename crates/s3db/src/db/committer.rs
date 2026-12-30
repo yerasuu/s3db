@@ -29,6 +29,9 @@ use tokio::sync::Semaphore;
 const MAX_TABLES: usize = 4096;
 /// How many large transactions are stored at once, before the records that name them.
 const MAX_UPLOADS_AT_ONCE: usize = 16;
+/// How many writes and conditions are resolved without letting others at the thread. A record may have a
+/// thousand transactions with ten thousand of them each.
+const RESOLVED_AT_ONCE: usize = 4096;
 
 pub(super) struct Committer {
     pub(super) log: Arc<Log>,
@@ -488,7 +491,7 @@ impl Turn {
         // the record to a position that is taken, and is looked at again. The other way round it
         // would pass over a commit.
         let tail = log.state.tail();
-        let (mut tickets, behind) = self.resolve(queue.take(), &tail);
+        let (mut tickets, behind) = self.resolve(queue.take(), &tail).await;
         let name = match Id::random() {
             Ok(id) => Unknown::of(tail.applied + 1, id),
             Err(error) => {
@@ -540,11 +543,21 @@ impl Turn {
 
     /// Finds the tables of `tickets`. Also returns those from the first one on that has to look
     /// for its own in the commits of others.
-    fn resolve(&self, tickets: Vec<Ticket>, tail: &Tail) -> (Vec<Ticket>, Vec<Ticket>) {
+    ///
+    /// It can be dropped halfway: no record is in doubt here, and none of `tickets` is in one. So whoever
+    /// leaves meanwhile, or loses the runtime, is rightly told that nothing was written.
+    async fn resolve(&self, tickets: Vec<Ticket>, tail: &Tail) -> (Vec<Ticket>, Vec<Ticket>) {
         let mut resolved = Vec::with_capacity(tickets.len());
         let mut tickets = tickets.into_iter();
+        let mut gone_over = 0;
         while let Some(mut ticket) = tickets.next() {
+            // They are out of the queue, so those who come meanwhile can't get ahead of any.
+            if gone_over >= RESOLVED_AT_ONCE {
+                gone_over = 0;
+                tokio::task::yield_now().await;
+            }
             if let Work::Commit(batch) = ticket.work {
+                gone_over += batch.count();
                 if ticket.number >= self.looked && !batch.has_its_tables_in(&tail.tables) {
                     ticket.work = Work::Commit(batch);
                     return (resolved, std::iter::once(ticket).chain(tickets).collect());

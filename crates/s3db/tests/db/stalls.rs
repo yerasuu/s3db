@@ -1,14 +1,15 @@
 //! For how long a handle keeps the thread of its runtime from everything else, with many rows in memory.
 
+use crate::bucket::Memory;
 use crate::commit::{WAIT, one, read, with_table};
 use crate::flush::has;
 use crate::log::{Edit, append, txn};
 use crate::many_rows::{all_but, fill, name};
-use crate::open::open;
+use crate::open::{create, open, open_with};
 use crate::sst::named;
 use crate::trim::trimmed;
 use futures::future::join_all;
-use s3db::db::{Batch, Database, Snapshot};
+use s3db::db::{Batch, Database, Options, Snapshot, Unknown, Version};
 use s3db::{Backend, ErrorKind};
 use sha2::{Digest, Sha256};
 use std::pin::pin;
@@ -28,8 +29,9 @@ async fn stall_of<T>(work: impl Future<Output = T>) -> (T, Stall) {
     let is_over = Arc::new(AtomicBool::new(false));
     let ticker = tokio::spawn({
         let is_over = Arc::clone(&is_over);
+        // Before its first turn, which it may have to wait for behind others.
+        let (mut last, mut longest) = (Instant::now(), Duration::ZERO);
         async move {
-            let (mut last, mut longest) = (Instant::now(), Duration::ZERO);
             while !is_over.load(Ordering::Relaxed) {
                 tokio::task::yield_now().await;
                 longest = longest.max(last.elapsed());
@@ -38,8 +40,8 @@ async fn stall_of<T>(work: impl Future<Output = T>) -> (T, Stall) {
             longest
         }
     });
-    tokio::task::yield_now().await;
     let start = Instant::now();
+    tokio::task::yield_now().await;
     let done = work.await;
     let took = start.elapsed();
     is_over.store(true, Ordering::Relaxed);
@@ -470,4 +472,208 @@ async fn a_flush_that_is_dropped_halfway_does_not_free_what_it_read_ahead_there(
     }
     let share = least.as_secs_f64() / least_here.as_secs_f64();
     assert!(share < 0.4, "dropping it took {share} of the time that its rows take");
+}
+
+/// Commits `batches` in one go, and says how long the thread was kept once all were waiting.
+async fn commit_together(database: &Database, batches: Vec<Batch>) -> (Vec<anyhow::Result<Version>>, Stall) {
+    let mut commits = Box::pin(join_all(batches.into_iter().map(|batch| database.commit(batch, WAIT))));
+    // Checking them is done by the callers, here all of them at once.
+    assert!(futures::poll!(commits.as_mut()).is_pending());
+    stall_of(commits).await
+}
+
+/// Batches with so many of the smallest rows, or with one row and as many conditions.
+fn many_batches(count: usize, rows: usize, are_conditions: bool) -> Vec<Batch> {
+    let batch = |txn: usize| {
+        let mut batch = Batch::new();
+        batch.put("t", format!("{txn:04}"), "");
+        for row in 1..rows {
+            let key = format!("{txn:04}{row:05}");
+            match are_conditions {
+                true => batch.require_absent("t", key),
+                false => batch.put("t", key, ""),
+            };
+        }
+        batch
+    };
+    (0..count).map(batch).collect()
+}
+
+/// Their rows are stored apart, but the committer goes over all of them first.
+#[tokio::test]
+async fn the_thread_is_not_kept_while_many_large_commits_are_resolved() {
+    let mut least = f64::INFINITY;
+    for _ in 0..3 {
+        let (_dir, _backend, database) = with_table().await;
+        let (done, stall) = commit_together(&database, many_batches(60, 10_000, false)).await;
+        assert!(done.iter().all(Result::is_ok));
+        println!("{stall:?}");
+        least = least.min(stall.longest.as_secs_f64() / stall.took.as_secs_f64());
+    }
+    assert!(least < 0.12, "the thread was kept for {least} of the commits");
+}
+
+/// In a store that answers at once, so that everything is where it is after so many turns, and with commits
+/// that don't wait for others.
+async fn at_once() -> (Arc<dyn Backend>, Database) {
+    let backend: Arc<dyn Backend> = Arc::new(Memory::default());
+    create(Arc::clone(&backend)).await.unwrap();
+    let options = Options::default().with_batch_wait(Duration::ZERO);
+    let database = open_with(Arc::clone(&backend), options).await.unwrap();
+    database.create_table("t", WAIT).await.unwrap();
+    (backend, database)
+}
+
+/// How many large commits are resolved together, each of them in a turn of its own.
+const LARGE: usize = 8;
+
+/// They all write the row `last`, and each one some that only it has.
+fn large_batches() -> Vec<Batch> {
+    let mut batches = many_batches(LARGE, 5000, false);
+    for (number, batch) in batches.iter_mut().enumerate() {
+        batch.put("t", "last", number.to_string());
+    }
+    batches
+}
+
+/// Whether the first and the last row that only the large commit `number` writes are there.
+async fn has_rows_of(database: &Database, number: usize) -> bool {
+    let latest = database.latest().await.unwrap();
+    let first = latest.get("t", format!("{number:04}")).await.unwrap().is_some();
+    let last = latest.get("t", format!("{number:04}04999")).await.unwrap().is_some();
+    assert_eq!(first, last, "half of {number}");
+    first
+}
+
+/// While the committer goes over them others get in: callers leave, more commits are asked for, and the handle
+/// reads what somebody else has committed.
+#[tokio::test]
+async fn whatever_happens_while_commits_are_resolved_they_keep_their_order_and_conditions() {
+    for turns in 0..=LARGE + 4 {
+        let (backend, database) = at_once().await;
+        let rival = open(Arc::clone(&backend)).await.unwrap();
+        rival.commit(one("t", "taken", "rival"), WAIT).await.unwrap();
+        let mut batches = large_batches();
+        // One is broken by the rival, whom the handle doesn't know of yet, and another by the one before it.
+        batches[4].require_absent("t", "taken");
+        batches[6].require_absent("t", "000504999");
+        let commits = batches.into_iter().map(|batch| Box::pin(database.commit(batch, WAIT)));
+        let mut commits: Vec<_> = commits.map(Some).collect();
+        for commit in commits.iter_mut().flatten() {
+            assert!(futures::poll!(commit.as_mut()).is_pending());
+        }
+        for _ in 0..turns {
+            tokio::task::yield_now().await;
+        }
+        for gone in [2, 7] {
+            commits[gone] = None;
+        }
+        let mut late = Box::pin(database.commit(one("t", "last", "late"), WAIT));
+        assert!(futures::poll!(late.as_mut()).is_pending());
+        database.latest().await.unwrap();
+
+        let mut before = None;
+        for (number, commit) in commits.into_iter().enumerate() {
+            let Some(commit) = commit else {
+                // Nobody was told, but it is there whole or not at all.
+                let is_there = has_rows_of(&database, number).await;
+                assert!(!is_there || turns >= LARGE, "{number} after {turns} turns");
+                continue;
+            };
+            match commit.await {
+                Ok(version) => {
+                    assert!(before < Some(version), "{number} after {turns} turns");
+                    before = Some(version);
+                    assert!(has_rows_of(&database, number).await, "{number} after {turns} turns");
+                }
+                Err(error) => {
+                    assert!([4, 6].contains(&number), "{number} after {turns} turns: {error:#}");
+                    assert_eq!(ErrorKind::of(&error), ErrorKind::Conflict, "{error:#}");
+                    assert!(!has_rows_of(&database, number).await, "{number} after {turns} turns");
+                }
+            }
+        }
+        for number in [4, 6] {
+            assert!(!has_rows_of(&database, number).await, "{number} after {turns} turns");
+        }
+        assert!(before < Some(late.await.unwrap()), "after {turns} turns");
+        let reopened = open(backend).await.unwrap().snapshot();
+        assert_eq!(read(&reopened, "t", "last").await.unwrap(), "late");
+        assert_eq!(read(&reopened, "t", "taken").await.unwrap(), "rival");
+    }
+}
+
+/// Everybody is told what is true, and the handle goes on in another runtime.
+#[test]
+fn a_runtime_can_be_shut_down_at_any_turn_while_commits_are_resolved() {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let waiting = runtime();
+    for turns in 0..=LARGE + 4 {
+        let (backend, database) = waiting.block_on(at_once());
+        let commits = large_batches().into_iter().map(|batch| database.commit(batch, WAIT));
+        let mut commits: Vec<_> = commits.map(Box::pin).collect();
+        let committing = runtime();
+        committing.block_on(async {
+            for commit in &mut commits {
+                assert!(futures::poll!(commit.as_mut()).is_pending());
+            }
+            for _ in 0..turns {
+                tokio::task::yield_now().await;
+            }
+        });
+        drop(committing);
+        waiting.block_on(async {
+            for (number, commit) in commits.into_iter().enumerate() {
+                let is_stored = match commit.await {
+                    Ok(_) => true,
+                    Err(error) => match error.downcast_ref::<Unknown>() {
+                        Some(unknown) => database.settle(unknown, WAIT).await.unwrap(),
+                        None => {
+                            assert_eq!(ErrorKind::of(&error), ErrorKind::Unavailable, "{error:#}");
+                            false
+                        }
+                    },
+                };
+                assert!(!is_stored || turns >= LARGE, "{number} after {turns} turns");
+                assert_eq!(
+                    has_rows_of(&database, number).await,
+                    is_stored,
+                    "{number} after {turns} turns"
+                );
+            }
+            database.commit(one("t", "last", "after"), WAIT).await.unwrap();
+            let reopened = open(backend).await.unwrap().snapshot();
+            assert_eq!(read(&reopened, "t", "last").await.unwrap(), "after");
+        });
+    }
+}
+
+/// Run it alone, with `--release --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "a measurement, not a test"]
+async fn how_long_the_thread_is_kept_by_large_commits() {
+    for (count, are_conditions) in [(500, false), (100, true), (500, true)] {
+        for _ in 0..3 {
+            let (_dir, _backend, database) = with_table().await;
+            let (done, stall) = commit_together(&database, many_batches(count, 10_000, are_conditions)).await;
+            assert!(done.iter().all(Result::is_ok));
+            println!("{count} commits, of conditions: {are_conditions}: {stall:?}");
+        }
+    }
+    for (count, rows, len) in [(100, 10_000, 1), (4, 1, 1_000_000), (16, 1, 1_000_000)] {
+        for _ in 0..3 {
+            let (_dir, _backend, database) = with_table().await;
+            let batches = (0..count).map(|txn| large_batch(txn, rows, len)).collect();
+            let (done, commit) = commit_together(&database, batches).await;
+            assert!(done.iter().all(Result::is_ok));
+            let (flushed, flush) = stall_of(database.flush(WAIT)).await;
+            assert!(flushed.unwrap());
+            println!("{count} with {rows} rows of {len} bytes: commit {commit:?}, flush {flush:?}");
+        }
+    }
 }

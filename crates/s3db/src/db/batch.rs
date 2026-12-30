@@ -214,6 +214,11 @@ impl Batch {
         self.conditions.values().map(BTreeSet::len).sum()
     }
 
+    /// How many writes and conditions it has.
+    pub(super) fn count(&self) -> usize {
+        self.len() + self.count_conditions()
+    }
+
     /// How many rows it writes. Its conditions don't count.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -229,7 +234,7 @@ impl Batch {
     pub(super) fn validate(&self) -> Result<()> {
         self.tables().try_for_each(validate_table_name)?;
         check!(InvalidInput, !self.is_empty(), "a batch has at least one write");
-        let count = self.len() + self.count_conditions();
+        let count = self.count();
         check!(
             InvalidInput,
             count <= MAX_OPERATIONS,
