@@ -64,6 +64,8 @@ pub(super) struct Post {
     pub(super) number: u64,
     pub(super) work: Arc<Reachable<()>>,
     runtime: runtime::Id,
+    /// Whether anybody of that runtime has waited since the task got it.
+    had_own: bool,
 }
 
 /// What there is to do about the task for one who waits.
@@ -136,6 +138,8 @@ pub(super) enum Step {
     Change(Ticket),
     /// Nobody waits.
     Over,
+    /// Nobody waits in the runtime of the task, so one of those who do in another starts the next one.
+    Leave,
 }
 
 impl Inner {
@@ -192,6 +196,7 @@ impl Inner {
             number: self.posts,
             work: Arc::new(Reachable::new(PATIENCE * 2_u32.pow(self.taken.min(MAX_DOUBLINGS)))),
             runtime,
+            had_own: false,
         };
         self.post = Some(post.clone());
         post
@@ -211,6 +216,26 @@ impl Inner {
             }
         }
         gone
+    }
+
+    /// Whether the task is to go to a runtime of those who wait, `held` being the ones who aren't here. Nobody may
+    /// drive its own any more once all of that one have their answer, and the others would only find out later.
+    fn is_to_leave<'a>(&mut self, mut held: impl Iterator<Item = &'a Ticket>) -> bool {
+        let Some(post) = &mut self.post else { return false };
+        let mut is_uploading = false;
+        let mut is_own = |ticket: &Ticket| {
+            is_uploading |= ticket.work.is_uploading();
+            ticket.runtime == post.runtime && !ticket.caller.is_gone()
+        };
+        if self.tickets.values().any(&mut is_own) || held.any(&mut is_own) {
+            post.had_own = true;
+            return false;
+        }
+        // Without having had any it was started by a caller who moved from another runtime, and who would only
+        // start it again. As it is, there is an answer for each time that it leaves.
+        //
+        // The uploads are of its runtime too, and would have to start again.
+        post.had_own && !is_uploading
     }
 
     /// The callers of the record in doubt, once all have left with no task to notice: their rows would take up
@@ -248,7 +273,7 @@ impl Queue {
         let mut inner = self.lock();
         let number = inner.next;
         inner.next += 1;
-        let (ticket, waiter) = Ticket::new(number, work, size, self);
+        let (ticket, waiter) = Ticket::new(number, work, size, here, self);
         inner.tickets.insert(number, ticket);
         inner.admit(&self.options);
         self.arrived.notify_one();
@@ -326,6 +351,17 @@ impl Queue {
         !had_room
     }
 
+    /// Whether the task leaves its runtime once `held` are back here, of whom it was about to send some.
+    pub(super) fn is_to_leave<'a>(&self, held: impl Iterator<Item = &'a Ticket>) -> bool {
+        self.lock().is_to_leave(held)
+    }
+
+    /// Whether the task has more to do, in its own runtime.
+    pub(super) fn goes_on(&self) -> bool {
+        let mut inner = self.lock();
+        !inner.tickets.is_empty() && !inner.is_to_leave(std::iter::empty())
+    }
+
     pub(super) fn is_awaited(&self) -> bool {
         !self.lock().tickets.is_empty()
     }
@@ -350,6 +386,14 @@ impl Queue {
             inner.post = None;
             inner.in_doubt = in_doubt.take();
             return Step::Over;
+        }
+        let group = in_doubt.iter().flat_map(|in_doubt| in_doubt.group.tickets());
+        if inner.is_to_leave(group) {
+            inner.post = None;
+            inner.in_doubt = in_doubt.take();
+            drop(inner);
+            self.vacated.notify_waiters();
+            return Step::Leave;
         }
         if in_doubt.is_some() {
             return Step::Decide;

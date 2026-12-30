@@ -539,6 +539,14 @@ impl Turn {
                     }
                     return;
                 }
+                Step::Leave => {
+                    self.is_over = true;
+                    if !self.done.is_empty() {
+                        // Here it might stay in memory for as long as nobody drives the runtime.
+                        drop_apart(std::mem::take(&mut self.done));
+                    }
+                    return;
+                }
             }
         }
     }
@@ -596,6 +604,22 @@ impl Turn {
         };
         let (verdicts, need) = committer.judge(&tickets, name, self.looked);
         let mut behind: Vec<Ticket> = tickets.split_off(verdicts.len()).into_iter().chain(behind).collect();
+        let judged = tickets.iter().zip(&verdicts);
+        let held = judged.filter_map(|(ticket, verdict)| match verdict {
+            Verdict::Holds | Verdict::Beaten => Some(ticket),
+            Verdict::Broken | Verdict::Gone => None,
+        });
+        if queue.is_to_leave(held.chain(&behind)) {
+            // Before sending anything: whoever is told here may be the last one to drive this runtime.
+            for (ticket, verdict) in tickets.into_iter().zip(verdicts) {
+                match verdict {
+                    Verdict::Holds | Verdict::Beaten => behind.push(ticket),
+                    Verdict::Broken => ticket.caller.answer(Err(conflict())),
+                    Verdict::Gone => {}
+                }
+            }
+            return queue.give_back(behind);
+        }
         if let Need::Upload = need {
             // Before sending those ahead: it goes on meanwhile.
             for ticket in &mut behind {
@@ -878,7 +902,7 @@ impl Turn {
                 self.leave_for_later(ticket.work);
             }
             // With nobody else waiting this has to end first, without letting go of the thread.
-            while queue.is_awaited()
+            while queue.goes_on()
                 && let Some(resolved) = self.done.pop()
             {
                 drop(resolved);

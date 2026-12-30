@@ -587,6 +587,13 @@ fija, dos ejecutores que se retrasan por turnos se quitarían la tarea sin fin, 
 tenía a medias, subidas grandes incluidas. A una tarea que aún no se ha ejecutado ni una vez se le da el doble: no tiene
 nada hecho, y quien la releva empieza igual que ella.
 
+**La tarea se va de su ejecutor en cuanto nadie espera en él** y sí en otro. Con un `block_on` por llamada, ese ejecutor
+se para justo al recibir la respuesta, y los demás tardarían medio segundo en notarlo con cada commit. La tarea lo mira
+entre un registro y otro, y antes de enviar uno si acaba de contestar a alguien: devuelve a la cola lo que tenga, deja el
+puesto libre y avisa, como al apagarse un ejecutor. No se va con una subida en marcha, porque habría que empezarla de
+nuevo; si resulta que el ejecutor se para, queda el relevo. Tampoco si nunca esperó nadie en él: la arrancó una llamada que
+cambió de ejecutor, y la volvería a arrancar sin haber avanzado.
+
 No se usa un hilo propio del manejador: con él, los plazos, las esperas y las peticiones de una llamada irían por otro
 reloj y otro ejecutor que los de quien llama.
 

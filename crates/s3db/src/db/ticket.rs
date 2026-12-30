@@ -13,6 +13,7 @@ use crate::error::ErrorKind;
 use anyhow::Result;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use tokio::runtime;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
@@ -40,6 +41,16 @@ impl Work {
         match self {
             Work::Commit(_) | Work::Write(_) => false,
             Work::CreateTable(_) | Work::Close(_) | Work::Flush(_) => true,
+        }
+    }
+
+    pub(super) fn is_uploading(&self) -> bool {
+        match self {
+            Work::Write(Resolved {
+                writes: Writes::Apart(apart),
+                ..
+            }) => apart.is_running(),
+            _ => false,
         }
     }
 
@@ -84,6 +95,8 @@ pub(super) struct Ticket {
     /// Its place in the queue, for good.
     pub(super) number: u64,
     pub(super) since: Instant,
+    /// The one that the call was made in.
+    pub(super) runtime: runtime::Id,
     pub(super) size: Size,
     pub(super) work: Work,
     pub(super) caller: Caller,
@@ -104,12 +117,13 @@ pub(super) struct Waiter {
 }
 
 impl Ticket {
-    pub(super) fn new(number: u64, work: Work, size: Size, queue: &Arc<Queue>) -> (Self, Waiter) {
+    pub(super) fn new(number: u64, work: Work, size: Size, runtime: runtime::Id, queue: &Arc<Queue>) -> (Self, Waiter) {
         let (sender, receiver) = oneshot::channel();
         let stage = Arc::new(Mutex::new(Stage::Queued));
         let ticket = Ticket {
             number,
             since: Instant::now(),
+            runtime,
             size,
             work,
             caller: Caller {
@@ -173,13 +187,14 @@ impl Waiter {
     ) -> Result<Done> {
         let failed = tokio::select! {
             biased;
-            // First, so that it is polled also if there is no time at all: calls that are always too short would
-            // never find out that nobody drives the runtime of the task.
-            error = stopped => Some(error),
+            // First: with an answer nothing is left to be done for the others, by one who is about to leave.
             answered = &mut self.answer => match answered {
                 Ok(answer) => return answer,
                 Err(_) => Some(ErrorKind::Unavailable.tag(anyhow::anyhow!("the task that was committing panicked"))),
             },
+            // Before the timeout, so that it is polled also if there is no time at all: calls that are always too
+            // short would never find out that nobody drives the runtime of the task.
+            error = stopped => Some(error),
             slept = sleep(timeout) => slept.err(),
         };
         let (kind, cause) = match failed {

@@ -582,6 +582,40 @@ fn runtimes_that_stop_all_the_time_lose_nothing() {
     });
 }
 
+/// One that nobody drives once its call returns, as with a `block_on` for each, leaves the others their turn at once:
+/// they don't have to find out each time.
+#[test]
+fn a_runtime_whose_calls_have_ended_does_not_keep_others_waiting() {
+    const ROUNDS: usize = 16;
+    let (own, other) = (runtime(), runtime());
+    let database = other.block_on(async { at_once(Turns::over(&with_old_row().await.0)).await });
+    let commit = |batch| call(&database, |database| async move { database.commit(batch, SOON).await });
+    for kind in ["small", "large", "broken"] {
+        let mut waited = Duration::ZERO;
+        for round in 0..ROUNDS {
+            let key = format!("{kind}-{round}");
+            let mut first = [commit(match kind {
+                "small" => insert(&key, "1"),
+                "large" => large(&key, "1"),
+                // It is there already.
+                _ => insert("old", "1"),
+            })];
+            let mut second = [commit(insert(&format!("{key}-second"), "2"))];
+            own.block_on(begin(&mut first, round % 8));
+            other.block_on(begin(&mut second, 0));
+            let ([first], [second]) = (first, second);
+            let first = own.block_on(first);
+            assert_eq!(first.is_err(), kind == "broken");
+            let start = std::time::Instant::now();
+            let second = other.block_on(second).unwrap();
+            waited += start.elapsed();
+            assert!(first.is_err() || first.unwrap() < second);
+        }
+        // Finding out once takes half of this.
+        assert!(waited < Duration::from_secs(1), "{kind}: {waited:?}");
+    }
+}
+
 /// Each is late for longer than it takes to go on without it, and has no time to do anything with what it takes from
 /// the other before that one is back.
 #[test]

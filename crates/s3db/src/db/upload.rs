@@ -167,6 +167,10 @@ impl Apart {
         }
     }
 
+    pub(super) fn is_running(&self) -> bool {
+        matches!(&self.upload, Upload::Running(running) if !running.task.is_finished())
+    }
+
     pub(super) fn has_ended(&self) -> bool {
         matches!(&self.upload, Upload::Running(running) if running.task.is_finished())
     }

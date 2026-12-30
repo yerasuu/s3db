@@ -683,6 +683,16 @@ fn shut_down_with_commits(is_stored: bool) {
         sent(1).await;
         let shut_down = async {
             tokio::task::yield_now().await;
+            // Behind all the others. Without anybody waiting in it, the runtime would leave them to this one before.
+            let (queued, is_queued) = oneshot::channel();
+            let own = database.clone();
+            committing.spawn(async move {
+                let mut last = Box::pin(own.create_table("never", WAIT));
+                assert!(futures::poll!(last.as_mut()).is_pending());
+                queued.send(()).unwrap();
+                last.await
+            });
+            is_queued.await.unwrap();
             release.send(()).unwrap();
             assert_eq!(first.await.unwrap().unwrap().lsn(), 2);
             sent(2).await;
