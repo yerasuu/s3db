@@ -144,13 +144,16 @@ impl Committer {
     /// Whether the record is where it was sent to. `None` if the log doesn't get there.
     async fn find(self: &Arc<Self>, unknown: Unknown, timeout: Duration) -> Result<Option<bool>> {
         let (log, lsn) = (&self.log, unknown.lsn());
+        // Up to where the log was followed when the record was found further on.
+        let mut stopped = None;
         loop {
             let followed = log.follow_to(lsn).await;
             let applied = log.state.applied();
             // Also if that failed: whose record it is can be told without being able to apply it.
             if let Some(id) = log.id_at(lsn).await? {
-                if followed.is_ok() && log.state.applied() < lsn {
-                    // It has just got there. The handle is to know of what it says is stored.
+                if followed.is_ok() && applied < lsn && stopped.replace(applied).is_none_or(|before| before < applied) {
+                    // It has just got there. The handle is to know of what it says is stored, unless a
+                    // record before it was lost: then it never gets any further.
                     continue;
                 }
                 return Ok(Some(id == unknown.id()));

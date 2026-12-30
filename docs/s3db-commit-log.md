@@ -528,7 +528,8 @@ que poder guardarse y volver a construirse, o no se podría preguntar desde otro
 **Todo lo demás que impida contestar es otra vez el mismo `Unknown`**, con la causa en el texto: el plazo, un almacén que
 falla o que rechaza la lectura, un objeto dañado, un registro de una versión más nueva por delante, un registro que se tenía y ya no está. `Refused` o
 `Unavailable` serían de la pregunta, y quien los recibiera los leería como «no se escribió» (sección 10). De quién es el
-registro de `lsn` se puede decir aunque no se pueda aplicar: basta con abrirlo.
+registro de `lsn` se puede decir aunque no se pueda aplicar: basta con abrirlo. Tampoco si falta uno anterior: se vuelve
+a seguir la cola solo mientras avance, y si no avanza se contesta con el `id`.
 
 **Si pregunta el manejador que lo envió**, y la posición sigue en duda, no la ocupa con un `Noop`: vuelve a mandar los
 mismos bytes (sección 5.6). El commit acaba escrito, salvo que otro llegue antes, y la respuesta es `true`.

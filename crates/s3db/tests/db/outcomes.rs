@@ -502,6 +502,24 @@ async fn a_commit_whose_record_was_lost_since_stays_unknown() {
     assert!(format!("{still:#}").contains(&key(2)), "{still:#}");
 }
 
+/// Whose record it is can be told, although the log can't be followed up to there. The clock isn't
+/// paused, as it wouldn't go on for a call that never waits.
+#[tokio::test]
+async fn a_commit_behind_a_lost_record_is_told_at_once() {
+    let (_dir, backend, store, behind) = through_store().await;
+    let database = open(Arc::clone(&backend)).await.unwrap();
+    for value in ["lost", "kept"] {
+        database.commit(one("t", "k", value), WAIT).await.unwrap();
+    }
+    let own = ids(backend.as_ref()).await.remove(2).try_into().unwrap();
+    let _ = backend.delete(&key(2)).await.unwrap();
+    let requests = store.requests();
+    assert!(behind.settle(&Unknown::new(3, own), SHORT).await.unwrap());
+    assert!(!behind.settle(&Unknown::new(3, [7; 16]), SHORT).await.unwrap());
+    // Two rounds each, of a look for the lost one and another at the position.
+    assert_eq!(store.requests() - requests, 8);
+}
+
 /// A handle from before position 2 was written, on a log that can't be opened any more.
 async fn open_before(backend: &Arc<dyn Backend>) -> Database {
     let store = Store::over(backend);
