@@ -26,7 +26,7 @@ pub(super) async fn usage(
     for (path, _size) in spool.rejected_files().await? {
         let file = match spool.read_rejected(&path).await? {
             Rejected::Nothing => continue,
-            Rejected::Damaged => {
+            Rejected::Damaged | Rejected::TooLarge => {
                 report.set_aside_unreadable.push(path);
                 continue;
             }
@@ -46,16 +46,19 @@ pub(super) async fn usage(
     Ok(())
 }
 
-/// The files with a write in a format this release reads but no longer writes.
+/// The files with a write in a format this release reads but no longer writes, and those too large to tell.
 pub(crate) async fn in_older_formats(backend: &dyn Backend) -> Result<Vec<PathBuf>> {
     let mut older = Vec::new();
     let Some(spool) = backend.as_spool() else {
         return Ok(older);
     };
     for (path, _size) in spool.rejected_files().await? {
-        if let Rejected::File(file) = spool.read_rejected(&path).await?
-            && !stored::in_current_format(file.key(), file.body())
-        {
+        let is_older = match spool.read_rejected(&path).await? {
+            Rejected::File(file) => !stored::in_current_format(file.key(), file.body()),
+            Rejected::TooLarge => true,
+            Rejected::Nothing | Rejected::Damaged => false,
+        };
+        if is_older {
             older.push(path);
         }
     }
@@ -81,6 +84,10 @@ pub(super) async fn reencrypt(
         }
         let file = match spool.read_rejected(&path).await? {
             Rejected::Nothing => continue,
+            Rejected::TooLarge => {
+                report.set_aside_skipped.push((path, SkipReason::TooLarge));
+                continue;
+            }
             // Nothing says that it is in an older format, as with such an object.
             Rejected::Damaged if matches!(target, Target::CurrentFormat) => continue,
             Rejected::Damaged => {

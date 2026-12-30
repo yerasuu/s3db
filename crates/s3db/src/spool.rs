@@ -143,7 +143,8 @@
 //! counts as unreadable if its name ends in `.json` or still has the 32 hexadecimal digits
 //! it was given, or if it starts as a write does or has the name of its fields in it
 //! (`"body"`, `"expected_etag"`), as a damaged one does; any other is left out with a
-//! warning.
+//! warning. So does one too large to be a write of this queue, which isn't read: more than the limit
+//! of the queue, or its default if that is higher, takes in base64. Raise the limit to have it read.
 //!
 //! A write below a key that the `files` engine has an object at (`a.json/b` with an
 //! `a.json`), or that a transaction is writing, is refused too, but stays queued: it can

@@ -90,6 +90,11 @@
   missing. Nor is such a 409 taken for a conflict.
 - **The `files` engine no longer reads a whole object to know its etag** when it has lost its version counter and is
   written or deleted, nor a version counter (`<key>.s3dbrev`) too long to be a number, which is `ErrorKind::Corrupt`.
+- **The files of a spool can't fill the memory.** `reencrypt`, `scan_key_usage`, `forget_key` and `compat::check` read
+  each file of the `rejected` directory whole, however large it was. One with more than a write of the queue can take
+  is no longer read, and still counts: it is in `set_aside_unreadable`, or in `set_aside_skipped` as
+  `SkipReason::TooLarge`, and `forget_key` refuses. If it does hold a write, raise `max_queued_bytes`. What is in the
+  `order` directory is read a line at a time.
 
 ### Disk cache
 

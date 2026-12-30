@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs::{File, Metadata};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -23,6 +24,10 @@ const UNFINISHED: (&str, &str) = (".s3db-rejected-", ".tmp");
 /// How much of a file is enough to tell that it may be a write: more than what comes
 /// before the body in one, as a key takes 1024 bytes at most, 6 for each if escaped.
 const START_LEN: u64 = 8 * 1024;
+/// What a file may have besides the body: far above what this crate writes, for whatever a person adds.
+const MAX_FIELDS_LEN: u64 = 1024 * 1024;
+/// How much of a file is in memory at a time while it is gone over.
+const PART_LEN: usize = 64 * 1024;
 
 /// A [`super::PendingWrite`] as it is set aside, for a person to read.
 #[derive(Serialize, Deserialize)]
@@ -46,7 +51,9 @@ struct RejectedWrite {
 /// One file of the directory, as it was read.
 pub(crate) struct RejectedFile {
     path: PathBuf,
-    raw: Vec<u8>,
+    /// Of the whole file, to know it again.
+    sum: Sum,
+    /// Without its body, which is below.
     write: RejectedWrite,
     body: Vec<u8>,
 }
@@ -59,6 +66,9 @@ pub(crate) enum Rejected {
     /// Not in the form this crate gives them, but named as it does, or with what is left
     /// of a write in it.
     Damaged,
+    /// It has more than the queue can hold in one write, so it isn't read. It may be one from when the limit of
+    /// the queue was higher.
+    TooLarge,
     File(Box<RejectedFile>),
 }
 
@@ -80,8 +90,8 @@ impl RejectedFile {
     pub(crate) async fn replace_body(mut self, body: &[u8]) -> Result<bool> {
         self.write.body = BASE64.encode(body);
         blocking::run(move || {
-            let unchanged = || match std::fs::read(&self.path) {
-                Ok(raw) => Ok(raw == self.raw),
+            let unchanged = || match File::open(&self.path).and_then(|file| Sum::of_file(file, self.sum.len)) {
+                Ok(sum) => Ok(sum == self.sum),
                 Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
                 Err(e) => Err(e).with_context(|| format!("reading {}", self.path.display())),
             };
@@ -95,6 +105,48 @@ impl RejectedFile {
         })
         .await
         .context("rewriting a rejected write panicked")?
+    }
+}
+
+/// Tells one content from another.
+#[derive(PartialEq, Eq)]
+struct Sum {
+    len: u64,
+    sha256: Vec<u8>,
+}
+
+impl Sum {
+    fn of(contents: &[u8]) -> Self {
+        Sum {
+            len: contents.len() as u64,
+            sha256: Sha256::digest(contents).to_vec(),
+        }
+    }
+
+    /// Reads no further than one byte after `len`, which is enough to tell that it isn't of that length.
+    fn of_file(file: File, len: u64) -> std::io::Result<Self> {
+        let mut hasher = Sha256::new();
+        let mut read = 0;
+        for_each_part(file.take(len.saturating_add(1)), |part| {
+            hasher.update(part);
+            read += part.len() as u64;
+        })?;
+        Ok(Sum {
+            len: read,
+            sha256: hasher.finalize().to_vec(),
+        })
+    }
+}
+
+fn for_each_part(mut from: impl Read, mut each: impl FnMut(&[u8])) -> std::io::Result<()> {
+    let mut part = vec![0; PART_LEN];
+    loop {
+        match from.read(&mut part) {
+            Ok(0) => return Ok(()),
+            Ok(len) => each(&part[..len]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -277,32 +329,61 @@ impl SpooledBackend {
 
     /// What is in one of [`Self::rejected_files`]. As with the spool's own files, a
     /// write that names no store counts as this one's.
+    ///
+    /// No more is taken into memory than the largest write that the queue accepts, whatever is in the
+    /// directory. A limit set lower than the default doesn't count, as the file may be from before.
     pub(crate) async fn read_rejected(&self, path: &Path) -> Result<Rejected> {
-        let raw = match blocking::read(path).await {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Rejected::Nothing),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-        };
-        let decoded = serde_json::from_slice::<RejectedWrite>(&raw)
-            .ok()
-            .and_then(|write| Some((BASE64.decode(&write.body).ok()?, write)));
-        let Some((body, write)) = decoded else {
-            if has_extension(path) || has_op_id(path) || holds_part_of_write(&raw) {
-                return Ok(Rejected::Damaged);
-            }
-            not_a_write(path);
-            return Ok(Rejected::Nothing);
-        };
-        if write.store.is_some() && write.store != self.spool.owner {
-            return Ok(Rejected::Nothing);
+        let largest_body = self.max_queued_bytes.max(super::DEFAULT_MAX_QUEUED_BYTES).get();
+        let limit = largest_body
+            .div_ceil(3)
+            .saturating_mul(4)
+            .saturating_add(MAX_FIELDS_LEN);
+        let (owned, owner) = (path.to_path_buf(), self.spool.owner.clone());
+        match blocking::run(move || read_here(owned, owner.as_deref(), limit))
+            .await
+            .flatten()
+        {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Rejected::Nothing),
+            read => read.with_context(|| format!("reading {}", path.display())),
         }
-        Ok(Rejected::File(Box::new(RejectedFile {
-            path: path.to_path_buf(),
-            raw,
-            write,
-            body,
-        })))
     }
+}
+
+/// See [`SpooledBackend::read_rejected`].
+fn read_here(path: PathBuf, owner: Option<&str>, limit: u64) -> std::io::Result<Rejected> {
+    let Some(raw) = blocking::read_up_to_here(&path, limit)? else {
+        if has_extension(&path) || has_op_id(&path) || file_holds_part_of_write(&path)? {
+            tracing::warn!(target: "s3db::spool", path = %path.display(), limit, "a file of the writes set aside is too large to be read: raise max_queued_bytes if it holds one");
+            return Ok(Rejected::TooLarge);
+        }
+        not_a_write(&path);
+        return Ok(Rejected::Nothing);
+    };
+    let Ok(mut write) = serde_json::from_slice::<RejectedWrite>(&raw) else {
+        return Ok(not_whole(&path, &raw));
+    };
+    let encoded = std::mem::take(&mut write.body);
+    let Ok(body) = BASE64.decode(&encoded) else {
+        return Ok(not_whole(&path, &raw));
+    };
+    if write.store.is_some() && write.store.as_deref() != owner {
+        return Ok(Rejected::Nothing);
+    }
+    Ok(Rejected::File(Box::new(RejectedFile {
+        sum: Sum::of(&raw),
+        path,
+        write,
+        body,
+    })))
+}
+
+/// What a file is that can't be read as a write.
+fn not_whole(path: &Path, raw: &[u8]) -> Rejected {
+    if has_extension(path) || has_op_id(path) || holds_part_of_write(raw) {
+        return Rejected::Damaged;
+    }
+    not_a_write(path);
+    Rejected::Nothing
 }
 
 /// See [`SpooledBackend::rejected_files`].
@@ -360,11 +441,40 @@ fn starts_as_write(path: &Path) -> std::io::Result<bool> {
 /// and written like this.
 fn holds_part_of_write(contents: &[u8]) -> bool {
     let starts: [&[u8]; 2] = [b"{\"store\":\"", b"{\"key\":\""];
+    starts.iter().any(|start| contents.starts_with(start)) || holds_field_of_write(contents)
+}
+
+fn holds_field_of_write(contents: &[u8]) -> bool {
     let fields: [&[u8]; 2] = [b"\"body\"", b"\"expected_etag\""];
-    starts.iter().any(|start| contents.starts_with(start))
-        || fields
+    // Asked first because it is much faster, and whatever a person keeps there may be large.
+    contents.contains(&b'"')
+        && fields
             .iter()
             .any(|field| contents.windows(field.len()).any(|window| window == *field))
+}
+
+/// [`holds_part_of_write`] of a file of any size.
+fn file_holds_part_of_write(path: &Path) -> std::io::Result<bool> {
+    // The longest thing looked for may be cut by the end of a part.
+    const OVERLAP: usize = 16;
+    let mut seen = Vec::with_capacity(PART_LEN + OVERLAP);
+    let (mut found, mut is_start) = (false, true);
+    for_each_part(File::open(path)?, |part| {
+        if found {
+            return;
+        }
+        // Only the start of the file counts as one, and not that of a part.
+        let kept = seen.len().saturating_sub(OVERLAP);
+        seen.drain(..kept);
+        seen.extend_from_slice(part);
+        found = if is_start {
+            holds_part_of_write(&seen)
+        } else {
+            holds_field_of_write(&seen)
+        };
+        is_start = false;
+    })?;
+    Ok(found)
 }
 
 /// Whether the name still has the id that [`WriteSpool::set_aside`] gave it, whatever has

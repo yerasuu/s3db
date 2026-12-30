@@ -704,7 +704,8 @@ pub struct KeyUsageReport {
     /// key sealed. Not counted in the fields above, which are about objects.
     pub set_aside_under_this_key: Vec<PathBuf>,
     /// Such files that no key in the ring opens, or that aren't in the form the
-    /// spool gives them. The latter are here whatever prefix was scanned, as they
+    /// spool gives them, or are too large to be read
+    /// ([`crate::SpooledBackend::with_max_queued_bytes`]). The last two are here whatever prefix was scanned, as they
     /// don't say what their key is.
     pub set_aside_unreadable: Vec<PathBuf>,
     /// Writes queued in the spool when it was looked at, whatever key sealed them: they

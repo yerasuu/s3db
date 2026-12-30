@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{DirBuilder, File, OpenOptions};
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -36,6 +36,9 @@ const CHECKED_AT: usize = 2 * SLOT_LEN;
 /// has started again doesn't have it. That version leaves it alone and goes on counting, as it
 /// isn't a number with its complement.
 const CHECKED: &[u8; SLOT_LEN] = b"s3db-order-floor";
+
+/// How much of a counter is read, whatever became of the file.
+const MAX_COUNTER_LEN: u64 = 4096;
 
 /// A queued write, without its value.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -84,11 +87,33 @@ impl Left {
     }
 }
 
-/// The lines of a log. One that a power cut left halfway says nothing, like the empty ones
-/// between.
-fn lines(log: &[u8]) -> impl Iterator<Item = Line> {
-    log.split(|byte| *byte == b'\n')
-        .filter_map(|line| serde_json::from_slice(line).ok())
+/// Far above what a line takes, which is a few hundred bytes.
+const MAX_LINE_LEN: u64 = 1024 * 1024;
+
+/// The lines of the log at `path`, one at a time, or none if it isn't there. One that a power cut left halfway says
+/// nothing, like the empty ones between, and neither does one too long to be of this crate, which isn't taken to
+/// memory.
+fn for_each_line(path: &Path, mut each: impl FnMut(Line)) -> Result<()> {
+    let reading = || format!("reading {}", path.display());
+    let mut log = match File::open(path) {
+        Ok(log) => BufReader::new(log),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(reading),
+    };
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let mut part = (&mut log).take(MAX_LINE_LEN);
+        part.read_until(b'\n', &mut line).with_context(reading)?;
+        if line.is_empty() {
+            return Ok(());
+        }
+        if line.len() as u64 == MAX_LINE_LEN && !line.ends_with(b"\n") {
+            log.skip_until(b'\n').with_context(reading)?;
+        } else if let Ok(line) = serde_json::from_slice(&line) {
+            each(line);
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -281,14 +306,9 @@ impl Order {
     }
 
     pub(super) fn past(&self, key: &str) -> Result<Past> {
-        let path = self.log(key);
-        let log = match std::fs::read(&path) {
-            Ok(log) => log,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Past::default()),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-        };
         let mut past = Past::default();
-        for (at, line) in lines(&log).enumerate() {
+        let mut at = 0;
+        for_each_line(&self.log(key), |line| {
             match line {
                 Line::Left(left) => {
                     let first = past.left.get(&left.op_id).map_or(at, |known| known.at);
@@ -299,7 +319,8 @@ impl Order {
                     past.landed.insert(op_id);
                 }
             }
-        }
+            at += 1;
+        })?;
         Ok(past)
     }
 
@@ -450,7 +471,9 @@ impl Counter {
     fn next(&mut self, dir: &Path, recorded: u64) -> Result<u64> {
         let context = || format!("numbering a write in {}", self.path.display());
         let mut slots = Vec::new();
-        self.file.read_to_end(&mut slots).with_context(context)?;
+        // No version writes even a part of that.
+        let mut start = (&mut self.file).take(MAX_COUNTER_LEN);
+        start.read_to_end(&mut slots).with_context(context)?;
         let last = slots.as_chunks().0.iter().filter_map(read_slot).max();
         if last.is_none() && slots.iter().any(|byte| *byte != 0) {
             bail!(
@@ -512,17 +535,16 @@ fn highest_recorded(dir: &Path) -> Result<u64> {
 
 /// The highest number in a log, zero if there is none.
 fn highest_in(path: &Path) -> Result<u64> {
-    let log = match std::fs::read(path) {
-        Ok(log) => log,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
-    let numbers = lines(&log).map(|line| match line {
-        Line::Left(left) => left.order,
-        Line::Settled(order) => order,
-        Line::Landed(_) => 0,
-    });
-    Ok(numbers.max().unwrap_or(0))
+    let mut highest = 0;
+    for_each_line(path, |line| {
+        let number = match line {
+            Line::Left(left) => left.order,
+            Line::Settled(order) => order,
+            Line::Landed(_) => 0,
+        };
+        highest = highest.max(number);
+    })?;
+    Ok(highest)
 }
 
 /// Where a counter goes on from if it has to start again, for the numbers that no log has: that

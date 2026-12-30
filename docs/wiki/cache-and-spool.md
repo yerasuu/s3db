@@ -126,6 +126,8 @@ What `enqueue` promises, and what it doesn't:
 - It is conditional, like `put_cas`: `None` creates the key, `Some(etag)` replaces that version. The condition is checked
   on delivery. If somebody else has written the key by then, nothing is replaced and the write is set aside as a file
   in the `rejected` directory, with a warning. Look at `set_aside` in the report: somebody has to deal with those files.
+  One with more than a write of the queue can take (`max_queued_bytes`, or its default if that is higher) isn't read, and
+  `forget_key` refuses while it is there.
 - **A queued creation can bring back a deleted key.** If a delivery got no answer, the write stays queued; if it had
   landed, and the key is then deleted from another machine or through another spool directory, the next sweep creates it
   again. Where that matters use `put_cas`, or delete through a backend that shares the directory. Updates can't do this.
