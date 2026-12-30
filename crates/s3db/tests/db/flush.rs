@@ -365,7 +365,7 @@ async fn what_does_not_fit_in_an_sst_goes_in_the_next_one() {
     let backend = redb(dir.path());
     // Sealing this much without optimizations takes long.
     let cipher = Arc::new(Cipher::disabled());
-    let new = NewDatabase::new(1000, 100);
+    let new = NewDatabase::new(1000).with_retention(100);
     let opened = Database::open_or_create(
         Arc::clone(&backend),
         Arc::clone(&cipher),
@@ -438,7 +438,7 @@ async fn a_damaged_sst_is_never_taken_for_missing_rows() {
             let dir = tempfile::tempdir().unwrap();
             let backend = redb(dir.path());
             let create = async || {
-                let new = NewDatabase::new(1000, 100);
+                let new = NewDatabase::new(1000).with_retention(100);
                 let (backend, cipher) = (Arc::clone(&backend), Arc::clone(&cipher));
                 Database::open_or_create(backend, cipher, "app/main", new, Options::default())
                     .await

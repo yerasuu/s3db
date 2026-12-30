@@ -25,7 +25,7 @@ struct Newer {
 }
 
 async fn create_database(db: &Arc<dyn Backend>, root: &str) {
-    let new = NewDatabase::new(10, 10);
+    let new = NewDatabase::new(10).with_retention(10);
     let created = Database::open_or_create(Arc::clone(db), cipher(), root, new, Options::default());
     created
         .await

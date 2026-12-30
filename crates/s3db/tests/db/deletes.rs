@@ -14,7 +14,7 @@ const RECORD: &str = "log/0000000000000000/0001";
 const UNIQUE: &str = "00000000000000000007-0123456789abcdef0123456789abcdef";
 
 async fn create_database(db: &Arc<dyn Backend>, cipher: Arc<Cipher>, root: &str) -> Database {
-    let new = NewDatabase::new(10, 10);
+    let new = NewDatabase::new(10).with_retention(10);
     Database::open_or_create(Arc::clone(db), cipher, root, new, Options::default())
         .await
         .unwrap()

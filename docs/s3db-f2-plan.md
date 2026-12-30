@@ -87,7 +87,8 @@ Hecho: secciones 4.6 a 4.8, 5.6 y 5.7 nuevas, y precisiones en las demás. D10, 
   `tests/db/{main,open}.rs`, `CHANGELOG.md`.
 - **Público**:
   - `[PUB] Database`, barato de clonar.
-  - `[PUB] NewDatabase::new(key_window, retention)`: lo que se guarda en la base. `#[non_exhaustive]`, sin `Default`.
+  - `[PUB] NewDatabase::new(key_window)`, con `with_retention`: lo que se guarda en la base. `#[non_exhaustive]`, sin
+    `Default`.
   - `[PUB] Options`: lo que es del proceso. `#[non_exhaustive]`, con `Default`. Nace vacío; S4 le da la cola y la
     espera.
   - `[PUB] Database::open_or_create(Arc<dyn Backend>, Arc<Cipher>, root, NewDatabase, Options)`.
@@ -286,5 +287,5 @@ memoria ([especificación, 5.8](s3db-commit-log.md#58-cuando-no-caben-más-filas
 
 ## 5. Decisiones que no bloquean F2
 
-D6 (F8), D7 (F6) y D12. D11 y `key_window` tampoco: son argumentos obligatorios de `NewDatabase`, pero hacen falta
-valores recomendados antes de publicar.
+D6 (F8), D7 (F6) y D12. `key_window` tampoco: es un argumento obligatorio de `NewDatabase`, pero hace falta un valor
+recomendado antes de publicar. La retención (D11) está decidida: 1 000 commits si no se dice otra cosa.

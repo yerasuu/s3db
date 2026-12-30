@@ -30,7 +30,7 @@
 //! # let path = dir.path().to_string_lossy();
 //! let backend: Arc<dyn Backend> = Arc::new(LocalBackend::new(&LocalParams::new(path, LocalEngine::Redb)));
 //! let cipher = Arc::new(Cipher::derive("a long passphrase", &[7; s3db::cipher::SALT_LEN])?);
-//! let new = NewDatabase::new(1_000_000, 100_000);
+//! let new = NewDatabase::new(1_000_000);
 //! let database = Database::open_or_create(backend, cipher, "app/main", new, Options::default()).await?;
 //!
 //! let timeout = Duration::from_secs(10);
@@ -127,7 +127,7 @@ pub(crate) fn is_sst_key(key: &str) -> bool {
 /// What is decided when a database is created, and stored in it: every process that opens
 /// it has to go by the same values, so they are not [`Options`].
 ///
-/// There is no default, as they can't be guessed. Both count commits, not time.
+/// Both values count commits, not time.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct NewDatabase {
@@ -136,17 +136,29 @@ pub struct NewDatabase {
 }
 
 impl NewDatabase {
+    const DEFAULT_RETENTION: u64 = 1000;
+
     /// `key_window` is for how many commits the idempotency key of a transaction is
     /// remembered: repeating one later may apply it twice. Those of the last `key_window` commits are in the memory
     /// of every process with the database open and in each checkpoint, some 100 bytes each, and never more
-    /// than those. `retention` is for how many commits, at least, the
-    /// data that was replaced is kept, for the reads still using it. It is kept for that many records of the log
-    /// too, and commits that are asked for at once share one, so a busy database keeps it for more commits.
-    ///
-    /// Both have to be 1 at least, which is checked when they are used.
+    /// than those. 1 at least, which is checked when it is used. It has no default, as it can't be guessed.
     #[must_use]
-    pub fn new(key_window: u64, retention: u64) -> Self {
-        NewDatabase { key_window, retention }
+    pub fn new(key_window: u64) -> Self {
+        NewDatabase {
+            key_window,
+            retention: Self::DEFAULT_RETENTION,
+        }
+    }
+
+    /// For how many commits, at least, the data that was replaced is kept, for the reads still using it. 1000 if
+    /// not set, and 1 at least, which is checked when it is used.
+    ///
+    /// It is kept for that many records of the log too, and commits that are asked for at once share one, so a busy
+    /// database keeps it for more commits.
+    #[must_use]
+    pub fn with_retention(mut self, commits: u64) -> Self {
+        self.retention = commits;
+        self
     }
 }
 

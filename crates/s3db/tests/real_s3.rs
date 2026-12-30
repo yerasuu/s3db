@@ -569,7 +569,7 @@ async fn a_rebalance_ends_only_with_every_claim_moved() {
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 async fn open_database(backend: &Arc<Scratch>, cipher: &Arc<Cipher>) -> Database {
-    let (backend, new) = (Arc::clone(backend), NewDatabase::new(1000, 100));
+    let (backend, new) = (Arc::clone(backend), NewDatabase::new(1000).with_retention(100));
     Database::open_or_create(backend, Arc::clone(cipher), "app/main", new, Options::default())
         .await
         .unwrap()

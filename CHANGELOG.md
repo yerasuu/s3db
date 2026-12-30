@@ -187,7 +187,9 @@
 - **`key_window` of `NewDatabase` counts commits, as it says.** It counted records, which have up to 1000 commits each, so
   the idempotency keys in memory and in each checkpoint could be a thousand times as many. Nor does maintenance use up the
   window any more. A retry with fewer than `key_window` commits after the first attempt is still recognised.
-- **`retention` of `NewDatabase` keeps what was replaced for that many commits at least.** It counted records, and those of
+- **`NewDatabase::new` takes only the `key_window`**, and `NewDatabase::with_retention` changes the retention, 1000
+  commits if not set.
+- **The retention keeps what was replaced for that many commits at least.** It counted records, and those of
   a flush or a new table have no commit, so it could be fewer. It is still kept for that many records too, so that a
   record with up to 1000 commits doesn't take it away from whoever is reading. Checkpoints stored by earlier builds of
   this unreleased version can't be read if they list any replaced object.

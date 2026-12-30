@@ -12,7 +12,7 @@ const MARKER: [&str; 1] = ["app/main/FORMAT"];
 const WAIT: Duration = Duration::from_secs(60);
 
 async fn create(s3: &Arc<dyn Backend>) -> Database {
-    let new = NewDatabase::new(10, 10);
+    let new = NewDatabase::new(10).with_retention(10);
     let database = Database::open_or_create(Arc::clone(s3), cipher().into(), ROOT, new, Options::default());
     database.await.unwrap()
 }

@@ -71,7 +71,7 @@ pub async fn create(backend: Arc<dyn Backend>) -> anyhow::Result<Database> {
 }
 
 async fn create_at(backend: Arc<dyn Backend>, root: &str) -> anyhow::Result<Database> {
-    let new = NewDatabase::new(1000, 100);
+    let new = NewDatabase::new(1000).with_retention(100);
     Database::open_or_create(backend, cipher(), root, new, Options::default()).await
 }
 
@@ -106,7 +106,7 @@ async fn a_database_is_created_once_and_opened_after() {
 
     let before = objects(backend.as_ref()).await;
     assert_eq!(before.len(), 1);
-    let other = NewDatabase::new(5, 6);
+    let other = NewDatabase::new(5).with_retention(6);
     let again = Database::open_or_create(Arc::clone(&backend), cipher(), "app/main", other, Options::default());
     let again = again.await.unwrap();
     let opened = open(Arc::clone(&backend)).await.unwrap();
@@ -185,7 +185,10 @@ async fn an_invalid_root_is_refused_before_any_request() {
 async fn a_window_of_nothing_is_refused_before_any_request() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::over(&redb(dir.path()));
-    for new in [NewDatabase::new(0, 1), NewDatabase::new(1, 0)] {
+    for new in [
+        NewDatabase::new(0).with_retention(1),
+        NewDatabase::new(1).with_retention(0),
+    ] {
         let opened = Database::open_or_create(store.clone(), cipher(), "app", new, Options::default()).await;
         assert_eq!(kind(opened), ErrorKind::InvalidInput);
     }
@@ -293,7 +296,7 @@ async fn another_key_does_not_open_a_database() {
     let other = Cipher::derive("another passphrase", &[7; SALT_LEN]).unwrap();
     for cipher in [other, Cipher::disabled()] {
         let cipher = Arc::new(cipher);
-        let new = NewDatabase::new(1, 1);
+        let new = NewDatabase::new(1).with_retention(1);
         let opened = Database::open_or_create(
             Arc::clone(&backend),
             Arc::clone(&cipher),

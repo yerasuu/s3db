@@ -445,7 +445,7 @@ async fn a_damaged_object_is_never_taken_for_missing_rows() {
             let dir = tempfile::tempdir().unwrap();
             let backend = redb(dir.path());
             let create = async || {
-                let new = NewDatabase::new(1000, 100);
+                let new = NewDatabase::new(1000).with_retention(100);
                 let (backend, cipher) = (Arc::clone(&backend), Arc::clone(&cipher));
                 Database::open_or_create(backend, cipher, "app/main", new, Options::default())
                     .await

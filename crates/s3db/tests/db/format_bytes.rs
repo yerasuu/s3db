@@ -390,7 +390,7 @@ async fn idempotency_keys_are_remembered_for_the_window() {
     let window_of = async |window: u64| {
         let dir = tempfile::tempdir().unwrap();
         let backend = redb(dir.path());
-        let new = NewDatabase::new(window, 1);
+        let new = NewDatabase::new(window).with_retention(1);
         let opened = Database::open_or_create(Arc::clone(&backend), cipher(), "app/main", new, Options::default());
         let database = opened.await.unwrap();
         database.create_table("t", WAIT).await.unwrap();

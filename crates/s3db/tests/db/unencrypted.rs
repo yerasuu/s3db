@@ -74,7 +74,7 @@ async fn a_copy_at_another_root_is_told_from_the_original() {
 
         let shared = || Arc::clone(&backend);
         let (root, id, options) = ("app/copy", database.id(), Options::default);
-        let new = NewDatabase::new(1000, 100);
+        let new = NewDatabase::new(1000).with_retention(100);
         for result in [
             Database::open(shared(), plain(), root, options()).await.map(drop),
             Database::open_or_create(shared(), plain(), root, new, options())

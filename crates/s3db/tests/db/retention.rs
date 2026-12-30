@@ -15,7 +15,7 @@ const RETENTION: u64 = 3;
 async fn with_one_retired() -> (tempfile::TempDir, Arc<dyn Backend>, Database) {
     let dir = tempfile::tempdir().unwrap();
     let backend = redb(dir.path());
-    let new = NewDatabase::new(1000, RETENTION);
+    let new = NewDatabase::new(1000).with_retention(RETENTION);
     let database = Database::open_or_create(Arc::clone(&backend), cipher(), "app/main", new, Options::default());
     let database = database.await.unwrap();
     database.create_table("t", WAIT).await.unwrap();
@@ -33,6 +33,19 @@ async fn retired(backend: &Arc<dyn Backend>, database: &Database) -> usize {
     // It fails if this one makes another checkpoint of the same position.
     assert_eq!(opened.unwrap().checkpoint().await.unwrap(), at);
     kept
+}
+
+#[tokio::test]
+async fn it_is_a_thousand_commits_if_not_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = redb(dir.path());
+    let new = NewDatabase::new(5);
+    let database = Database::open_or_create(Arc::clone(&backend), cipher(), "app/main", new, Options::default());
+    let database = database.await.unwrap();
+    database.create_table("t", WAIT).await.unwrap();
+    let at = database.checkpoint().await.unwrap();
+    let options = stored(backend.as_ref(), at).await.options;
+    assert_eq!((options.key_window, options.retention), (5, 1000));
 }
 
 /// By positions, a flush and a table used it up like commits, and what was kept was less than what was asked for.

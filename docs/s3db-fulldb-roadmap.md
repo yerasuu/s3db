@@ -948,7 +948,9 @@ Y el 2026-12-29, sobre preguntas de la especificación:
 - Se aceptan claves de idempotencia de los clientes de la aplicación, con garantía más débil. Repetir una con otro
   contenido, mientras se recuerda, es un error y no se pasa por alto.
 
-Siguen abiertas D6, D7, D11 y D12, y las
+D11: 1 000 commits por defecto, y configurable al crear la base.
+
+Siguen abiertas D6, D7 y D12, y las
 [preguntas de la especificación](s3db-commit-log.md#15-preguntas-para-el-dueño). La tabla conserva las opciones que
 había en cada una:
 

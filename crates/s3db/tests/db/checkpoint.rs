@@ -59,8 +59,8 @@ pub struct Retired {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Kept {
-    key_window: u64,
-    retention: u64,
+    pub key_window: u64,
+    pub retention: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

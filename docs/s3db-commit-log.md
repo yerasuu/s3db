@@ -32,7 +32,8 @@ Y el 2026-12-29:
   ([sección 6.3](#63-claves-de-idempotencia)). Repetir una con otro contenido, dentro de la ventana, es un error
   ([sección 6.4](#64-la-huella-de-una-petición-ajena)).
 
-D6, D7, D11 y D12 siguen abiertas. Donde una de ellas haría falta, el texto deja un parámetro sin valor.
+D11: 1 000 commits de retención si no se dice otra cosa al crear la base (sección 9). D6, D7 y D12 siguen abiertas. Donde
+una de ellas haría falta, el texto deja un parámetro sin valor.
 
 ## 2. Claves
 
@@ -1553,7 +1554,7 @@ S1 y S2 del [plan](s3db-f2-plan.md).
 | P8 | La cola (64 MiB, 10 000 transacciones) y la espera del lote (5 ms) son opciones del proceso, con esos valores por defecto | Dependen del almacén y del tráfico, y no afectan al formato |
 | P9 | `create_table` de una que ya existe es `Ok` | Repetirlo tras un `Unknown` no da un error falso |
 | P10 | Una condición «no existe» se cumple sobre una fila borrada | Es lo que hace la API de hoy con una entrada borrada |
-| P11 | Al crear una base hay que dar `key_window` y `retention`; no hay valor por defecto | Ver la pregunta siguiente |
+| P11 | Al crear una base hay que dar `key_window`; no hay valor por defecto. **La retención, decidida por el dueño: 1 000 commits si no se da otra**, con `NewDatabase::with_retention` | Ver la pregunta siguiente |
 | P12 | `reencrypt` se niega en un bucket con una base del motor nuevo, hasta F7 | Saltarse sus objetos dejaría creer que la rotación terminó |
 | P13 | El recorte del registro se adelanta de F4 a F2 | Dejarlo en F4 deja sin probar la parte más delicada |
 | P14 | `flush` devuelve `bool`: `false` si no había nada que hacer o se adelantó otro. Sin filas, pero con otros registros que dejar listos para el recorte, es `true` | Un informe con filas y bytes sería otro tipo público |
@@ -1565,9 +1566,9 @@ S1 y S2 del [plan](s3db-f2-plan.md).
 
 ### Pregunta abierta
 
-**`key_window` y retención (D11).** ¿Qué valores iniciales? Los dos cuentan transacciones. Cuanto mayor `key_window`, más tarde se puede repetir una
+**`key_window`.** ¿Qué valor inicial? Cuenta transacciones. Cuanto mayor `key_window`, más tarde se puede repetir una
 transacción y más grande es el punto de control. Es también toda la protección de una clave de idempotencia ajena. Se
-pueden cambiar después. No bloquea F2 (P11); hace falta antes de publicar.
+puede cambiar después. No bloquea F2 (P11); hace falta antes de publicar.
 
 ### Contestadas
 

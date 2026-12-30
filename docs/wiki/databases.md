@@ -15,7 +15,7 @@ good; and all of them have one order, the same for everybody, which no clock tak
 use s3db::db::{Batch, Database, NewDatabase, Options};
 use std::time::Duration;
 
-let new = NewDatabase::new(1_000_000, 100_000);
+let new = NewDatabase::new(1_000_000);
 let database = Database::open_or_create(backend.clone(), cipher.clone(), "app/main", new, Options::default()).await?;
 
 let timeout = Duration::from_secs(10);
@@ -34,10 +34,9 @@ assert_eq!(row.version, version);
   rules included: see [bucket layout](bucket-layout.md#databases-root).
 - `open_or_create` creates one if there is none, so a mistyped root gives an empty database. Where one has to be there,
   use `Database::open`, which fails with `NotFound`.
-- `NewDatabase` only counts when the database is created. Both numbers are commits, not time. The first is
-  how many commits an idempotency key is remembered for, at most some 100 bytes of memory and of each checkpoint for each.
-  The second is for how many, at least, replaced data is kept for the reads still using it. Flushes and new tables don't
-  count. A busy database, whose commits share requests, keeps it for more.
+- `NewDatabase` only counts when the database is created. Its numbers are commits, not time. The one of `new` is how many commits an idempotency key is remembered for, at most some 100 bytes of memory and of each checkpoint for each.
+  The one of `with_retention`, 1000 if not set, is for how many, at least, replaced data is kept for the reads still using
+  it. Flushes and new tables don't count. A busy database, whose commits share requests, keeps it for more.
 - `Database` is cheap to clone, and the clones are the same handle. Make commits from several tasks at once rather than
   one after another: they share requests.
 - Any number of processes can have it open and write. There is no lease and nobody to wait for if one dies.

@@ -1585,7 +1585,7 @@ async fn flushed_database(root: &std::path::Path, cipher: s3db::Cipher) -> Strin
     use s3db::db::{Batch, Database, NewDatabase, Options};
     let backend = redb(root);
     let wait = std::time::Duration::from_secs(60);
-    let new = NewDatabase::new(100, 100);
+    let new = NewDatabase::new(100).with_retention(100);
     let database = Database::open_or_create(backend.clone(), cipher.into(), "app/main", new, Options::default())
         .await
         .unwrap();
@@ -2174,7 +2174,7 @@ async fn verify_reports_a_checkpoint_without_its_log() {
     };
     {
         let cipher = s3db::Cipher::disabled().into();
-        let new = NewDatabase::new(100, 100);
+        let new = NewDatabase::new(100).with_retention(100);
         let database = Database::open_or_create(redb(dir.path()), cipher, "app/main", new, Options::default())
             .await
             .unwrap();
@@ -2208,7 +2208,7 @@ async fn verify_reports_a_log_that_ends_before_its_checkpoint() {
     let wait = std::time::Duration::from_secs(60);
     {
         let cipher = s3db::Cipher::disabled().into();
-        let new = NewDatabase::new(100, 100);
+        let new = NewDatabase::new(100).with_retention(100);
         let database = Database::open_or_create(redb(dir.path()), cipher, "app/main", new, Options::default())
             .await
             .unwrap();

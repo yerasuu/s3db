@@ -165,7 +165,7 @@ async fn nothing_of_the_rows_is_left_and_the_log_stays_taken() {
 #[tokio::test]
 async fn with_nothing_left_the_root_can_be_used_again() {
     let (_dir, backend, database) = with_checkpoint().await;
-    let inner = NewDatabase::new(10, 10);
+    let inner = NewDatabase::new(10).with_retention(10);
     let inner = Database::open_or_create(Arc::clone(&backend), cipher(), "app/main/in", inner, Options::default());
     let inner = inner.await.unwrap();
     inner.create_table("t", WAIT).await.unwrap();
