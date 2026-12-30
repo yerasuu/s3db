@@ -106,7 +106,8 @@
 //! writer has the bytes by then. A range can't be checked.
 //!
 //! No more than 8 MiB of a page of a listing or of the answer to a batch delete is read into memory, and 1 MiB of any
-//! other answer that isn't an object, errors included, which is more than S3 has to say. A longer page of a listing is
+//! other answer that isn't an object, errors included, which is more than S3 has to say. Nor may the first two have over
+//! 64000 XML tags, as the SDK takes far more memory for each than its text. A longer page of a listing is
 //! a permanent error. After any other request it is one that leaves in doubt whether it was carried out.
 //!
 //! An upload is a single `PutObject`, so [`Backend::put_stream`] stops at

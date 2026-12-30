@@ -109,6 +109,22 @@ async fn a_listing_without_end_is_an_error_and_is_not_read() {
     }
 }
 
+/// Each element takes many times its text once the SDK has parsed it: 8 MiB of the shortest ones, some 190 MiB.
+#[tokio::test]
+async fn a_page_of_more_elements_than_a_thousand_keys_have_is_an_error() {
+    for element in ["<Contents/>", "<Contents></Contents>", "<CommonPrefixes/>"] {
+        let entries = element.repeat(100_000);
+        let page = format!("<ListBucketResult><IsTruncated>false</IsTruncated>{entries}</ListBucketResult>");
+        let s3 = serve(200, Length::Unknown, page.into_bytes());
+        let error = s3.list_prefix("").await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{element}: {error:#}");
+    }
+    let answer = format!("<DeleteResult>{}</DeleteResult>", "<Error/>".repeat(100_000));
+    let s3 = serve(200, Length::Unknown, answer.into_bytes());
+    let error = s3.delete_many(&["k".to_string()]).await.unwrap_err();
+    assert!(!is_permanent(&error), "{error:#}");
+}
+
 /// Of an endpoint that takes no notice of `encoding-type=url`, each key as long as it gets in XML.
 #[tokio::test]
 async fn the_longest_page_that_s3_can_send_is_read() {
@@ -119,7 +135,13 @@ async fn the_longest_page_that_s3_can_send_is_read() {
             format!(
                 "<Contents><Key>{key}</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified>\
                  <ETag>&quot;0123456789abcdef0123456789abcdef&quot;</ETag><Size>7</Size>\
-                 <StorageClass>STANDARD</StorageClass></Contents>"
+                 <StorageClass>STANDARD</StorageClass>{}</Contents>",
+                concat!(
+                    "<ChecksumAlgorithm>CRC32</ChecksumAlgorithm><ChecksumType>FULL_OBJECT</ChecksumType>",
+                    "<Owner><ID>1</ID><DisplayName>o</DisplayName></Owner>",
+                    "<RestoreStatus><IsRestoreInProgress>false</IsRestoreInProgress>",
+                    "<RestoreExpiryDate>2026-01-01T00:00:00.000Z</RestoreExpiryDate></RestoreStatus>",
+                )
             )
         })
         .collect();

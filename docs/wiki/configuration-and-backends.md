@@ -60,8 +60,8 @@ let r2 = R2Params::new("b", "account", "k", "s".to_string().into());
 - The `local` engines have the same limit, see [below](#local-parameters-and-engines).
 
 Answers of `s3` and `r2` that aren't objects have a limit of their own, which can't be changed and is above anything that
-S3 sends: 8 MiB for a page of a listing or the answer to a batch delete, 1 MiB for the rest, errors included. A longer
-page fails with `ErrorKind::Refused`; after a longer answer to a write or a delete it isn't known whether it was carried
+S3 sends: 8 MiB and 64000 XML tags for a page of a listing or the answer to a batch delete, 1 MiB for the rest, errors
+included. A longer page fails with `ErrorKind::Refused`; after a longer answer to a write or a delete it isn't known whether it was carried
 out.
 
 Every upload carries a checksum of its body, so the store turns down one that was damaged on its way (`BadDigest`),

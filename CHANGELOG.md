@@ -56,7 +56,8 @@
 
 - **The `s3` and `r2` drivers no longer read an answer of any length that isn't an object.** Listings, the answers to
   batch deletes and the text of errors were read whole, so a broken or hostile endpoint could use up the memory of the
-  process. Now it is 8 MiB at most for a page of a listing and a batch delete, and 1 MiB for anything else.
+  process. Now it is 8 MiB at most for a page of a listing and a batch delete, and 1 MiB for anything else. Nor may the
+  first two have more than 64000 XML tags: 8 MiB of the shortest elements took 190 MiB once the AWS SDK had parsed them.
 - **A 404 whose text can't be read is an error.** It was taken for a missing key, though it could be the bucket that is
   missing. Nor is such a 409 taken for a conflict.
 - **The `files` engine no longer reads a whole object to know its etag** when it has lost its version counter and is
