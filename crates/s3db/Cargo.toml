@@ -9,6 +9,10 @@ repository.workspace = true
 keywords = ["database", "s3", "object-storage", "encryption", "cas"]
 categories = ["database-implementations", "asynchronous"]
 
+[package.metadata.docs.rs]
+# It only builds for Linux, so docs.rs must not try another target.
+targets = ["x86_64-unknown-linux-gnu"]
+
 [features]
 default = []
 # put_stream/get_stream chunked upload/download -- only compiled in when a
