@@ -33,10 +33,10 @@ impl RedbBackend {
     /// has to be moved out of the directory to keep using the files.
     pub async fn migrate_files(&self, keys: Vec<String>) -> Result<usize> {
         #[allow(deprecated)] // reading the deprecated format to move off it
-        let files = FilesBackend::new(&LocalParams {
-            bucket: self.db.root().to_string_lossy().into_owned(),
-            engine: LocalEngine::Files,
-        });
+        let files = FilesBackend::new(&LocalParams::new(
+            self.db.root().to_string_lossy().into_owned(),
+            LocalEngine::Files,
+        ));
         let etag_floor = files.etag_floor().await.context("reading the etag floor")?;
         let db = self.open_to_write(FilesData::Migrating).await?;
         let runtime = Handle::current();

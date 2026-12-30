@@ -226,9 +226,9 @@ pub(crate) mod test_support {
     /// instead of one at every call site.
     #[allow(deprecated)]
     pub(crate) fn files_backend(root: &std::path::Path) -> LocalBackend {
-        LocalBackend::new(&LocalParams {
-            bucket: root.to_string_lossy().to_string(),
-            engine: LocalEngine::Files,
-        })
+        LocalBackend::new(&LocalParams::new(
+            root.to_string_lossy().to_string(),
+            LocalEngine::Files,
+        ))
     }
 }

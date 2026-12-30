@@ -28,6 +28,7 @@ use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 #[derive(Debug)]
 pub(super) struct Handle {
     root: PathBuf,
+    cache_bytes: usize,
     slot: Arc<RwLock<Slot>>,
 }
 
@@ -58,9 +59,10 @@ impl FileId {
 }
 
 impl Handle {
-    pub(super) fn new(root: PathBuf) -> Self {
+    pub(super) fn new(root: PathBuf, cache_bytes: usize) -> Self {
         Handle {
             root,
+            cache_bytes,
             slot: Arc::default(),
         }
     }
@@ -78,9 +80,9 @@ impl Handle {
         let mut slot = Arc::clone(&self.slot).write_owned().await;
         // Unless another call did it while this one waited.
         if !slot.works() {
-            let root = self.root.clone();
+            let (root, cache_bytes) = (self.root.clone(), self.cache_bytes);
             // The job has the slot, so it isn't opened again beside a call that was given up.
-            slot = blocking::run(move || slot.open(&root, files_data).map(|()| slot))
+            slot = blocking::run(move || slot.open(&root, cache_bytes, files_data).map(|()| slot))
                 .await
                 .context("redb open task panicked")??;
         }
@@ -95,13 +97,13 @@ impl Slot {
             .is_some_and(|opened| !opened.failed.load(Ordering::Acquire))
     }
 
-    fn open(&mut self, root: &Path, files_data: FilesData) -> Result<()> {
+    fn open(&mut self, root: &Path, cache_bytes: usize, files_data: FilesData) -> Result<()> {
         let path = root.join(DB_FILENAME);
         let reopens = self.opened.take().is_some();
         if let Some(file) = self.file {
             ensure_same(file, &path)?;
         }
-        let opened = open_database(root, files_data)?;
+        let opened = open_database(root, cache_bytes, files_data)?;
         self.file = Some(FileId::of(&path).with_context(|| format!("looking at {}", path.display()))?);
         self.opened = Some(opened);
         if reopens {

@@ -3,10 +3,10 @@ use crate::Cas;
 use crate::config::LocalEngine;
 
 fn backend(root: &Path) -> FilesBackend {
-    FilesBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().to_string(),
-        engine: LocalEngine::Files,
-    })
+    FilesBackend::new(&LocalParams::new(
+        root.to_string_lossy().to_string(),
+        LocalEngine::Files,
+    ))
 }
 
 /// Regression test for the live half of the two-file tear this module's

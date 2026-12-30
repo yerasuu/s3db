@@ -67,10 +67,9 @@ use std::sync::atomic::AtomicBool;
 const TABLE: TableDefinition<&str, (u64, &[u8])> = TableDefinition::new("s3db");
 const FLOOR_TABLE: TableDefinition<(), u64> = TableDefinition::new("s3db_etag_floor");
 
-/// The page cache of a database opened to be filled. Its transaction is as big as the
-/// bucket, and what doesn't fit here is written out before the commit: with `redb`'s own
-/// default, 1 GiB, that is how much memory a migration could take.
-const MIGRATION_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// The page cache of a database if the config has none. `redb`'s own default is 1 GiB for each
+/// one that is open, which one that is read or filled whole does take.
+const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Whether opening a database that holds nothing yet may ignore what the
 /// `files` engine left in the directory: only the migration off it may.
@@ -192,7 +191,7 @@ pub struct RedbBackend {
 }
 
 /// Opens the database in `root`, creating it if it is missing or empty.
-fn open_database(root: &std::path::Path, files_data: FilesData) -> Result<Opened> {
+fn open_database(root: &std::path::Path, cache_bytes: usize, files_data: FilesData) -> Result<Opened> {
     let path = root.join(DB_FILENAME);
     let is_missing = || std::fs::metadata(&path).map_or(true, |found| found.len() == 0);
     let syncs = durable_dir::require_sync(root);
@@ -214,8 +213,7 @@ fn open_database(root: &std::path::Path, files_data: FilesData) -> Result<Opened
     // valid redb database, and initializes a fresh one if
     // it's missing or empty -- there's no separate
     // "does this already exist" branch to write here.
-    let cache = (files_data == FilesData::Migrating).then_some(MIGRATION_CACHE_BYTES);
-    let db = SharedDatabase::create(&path, cache).with_context(|| format!("opening {}", path.display()))?;
+    let db = SharedDatabase::create(&path, cache_bytes).with_context(|| format!("opening {}", path.display()))?;
     restrict_to_owner(&path).with_context(|| format!("restricting permissions on {}", path.display()))?;
     // Its commits only sync the file, not its name. One that was there may be
     // of a process that died before it got here.
@@ -258,7 +256,10 @@ fn commit(write_txn: WriteTransaction, doing: &'static str) -> Result<()> {
 impl RedbBackend {
     pub fn new(cfg: &LocalParams) -> Self {
         RedbBackend {
-            db: Handle::new(PathBuf::from(&cfg.bucket)),
+            db: Handle::new(
+                PathBuf::from(&cfg.bucket),
+                cfg.redb_cache_bytes.unwrap_or(DEFAULT_CACHE_BYTES),
+            ),
         }
     }
 

@@ -349,6 +349,9 @@
   other error nothing was written.
 - **A `redb` bucket in a directory that takes no new files syncs twice for each write**, as it does anywhere else. With
   a single sync, one that failed could leave the database damaged after a power loss.
+- **A `redb` bucket keeps at most 64 MiB of its database in memory** for each backend that has it open, and not up to
+  1 GiB. `LocalParams::redb_cache_bytes`, also in a config file, sets another limit. A write can go beyond it by its own
+  size.
 
 ### Retries
 

@@ -68,6 +68,10 @@ shows them. That is also what it takes data of the `files` engine for if all tha
 directory copied without the version counters (`<key>.s3dbrev`), the lock files (`<key>.s3dblock`) and
 `.conf/encryption.json`: it opens as an empty bucket, with the files left as they were.
 
+`redb_cache_bytes` limits the memory in which the `redb` engine keeps pages of its database: 64 MiB if not set, for each
+backend that is open. The system caches the file as well, so a higher limit helps little; where memory is short, a lower
+one costs little. A write can go beyond it by its own size. Versions up to 0.8.1 refuse a config that has it.
+
 Neither engine is for a directory shared between machines (NFS and the like).
 
 #### File systems

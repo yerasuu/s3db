@@ -5,10 +5,7 @@ use crate::local::LocalBackend;
 use crate::payload::{get_json, list_all_keys, put_json};
 
 fn backend_and_cipher(root: &std::path::Path, engine: LocalEngine) -> (LocalBackend, Cipher) {
-    let backend = LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().to_string(),
-        engine,
-    });
+    let backend = LocalBackend::new(&LocalParams::new(root.to_string_lossy().to_string(), engine));
     let cipher = Cipher::derive("test passphrase", &[23u8; crate::cipher::SALT_LEN]).unwrap();
     (backend, cipher)
 }

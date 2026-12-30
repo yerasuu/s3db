@@ -304,10 +304,10 @@ async fn two_concurrent_flushes_do_not_clobber_each_others_wal_rotation() {
 #[tokio::test]
 async fn rows_stored_under_a_root_no_longer_accepted_can_still_be_read() {
     let dir = tempfile::tempdir().unwrap();
-    let backend: Arc<dyn Backend> = Arc::new(crate::local::LocalBackend::new(&crate::config::LocalParams {
-        bucket: dir.path().join("bucket").to_string_lossy().into_owned(),
-        engine: crate::config::LocalEngine::Redb,
-    }));
+    let backend: Arc<dyn Backend> = Arc::new(crate::local::LocalBackend::new(&crate::config::LocalParams::new(
+        dir.path().join("bucket").to_string_lossy().into_owned(),
+        crate::config::LocalEngine::Redb,
+    )));
     let key = "a//b/sst/1700000000000-0123456789abcdef.sst".to_string();
     let rows = [(b"k".to_vec(), MemValue::Put(b"v".to_vec()))];
     let (object, meta) = sstable::build(&test_cipher(), &key, None, &rows.into(), 500).unwrap();

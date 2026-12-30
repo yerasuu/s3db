@@ -147,6 +147,13 @@ pub struct LocalParams {
     /// for what `Redb` gives up the file format for.
     #[serde(default)]
     pub engine: LocalEngine,
+    /// How much memory, in bytes, the [`LocalEngine::Redb`] engine keeps pages of its database in:
+    /// 64 MiB if not set. It is of each open backend, so several of them add up. Pages that don't
+    /// fit are read again from the file, which the system caches as well, so more of it helps
+    /// little. A write goes beyond it by its own size. The [`LocalEngine::Files`] engine has no
+    /// such memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redb_cache_bytes: Option<usize>,
 }
 
 impl LocalParams {
@@ -157,6 +164,7 @@ impl LocalParams {
         LocalParams {
             bucket: bucket.into(),
             engine,
+            redb_cache_bytes: None,
         }
     }
 }

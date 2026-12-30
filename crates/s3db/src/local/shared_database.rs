@@ -52,8 +52,8 @@ impl Deref for SharedDatabase {
 impl SharedDatabase {
     /// Opens the database at `path`, creating it if it's missing or empty.
     /// Blocks while another process is in a write transaction. `cache` bounds the memory
-    /// that `redb` keeps pages in, its own default if `None`.
-    pub(super) fn create(path: &Path, cache: Option<usize>) -> Result<Self> {
+    /// that `redb` keeps pages in.
+    pub(super) fn create(path: &Path, cache: usize) -> Result<Self> {
         let old_versions_out = match SharedFlock::acquire(path)? {
             Guard::Held(flock) => Some(flock),
             Guard::NotNeeded => None,
@@ -77,7 +77,7 @@ impl SharedDatabase {
 
     /// One process at a time, which needs no guard: redb looks for old
     /// versions itself in this mode.
-    fn create_exclusive(path: &Path, cache: Option<usize>) -> Result<Self> {
+    fn create_exclusive(path: &Path, cache: usize) -> Result<Self> {
         Ok(SharedDatabase {
             db: open(path, ConcurrencyMode::ExclusiveWriter, cache).map_err(explain)?,
             _old_versions_out: None,
@@ -85,11 +85,9 @@ impl SharedDatabase {
     }
 }
 
-fn open(path: &Path, mode: ConcurrencyMode, cache: Option<usize>) -> Result<Database, DatabaseError> {
+fn open(path: &Path, mode: ConcurrencyMode, cache: usize) -> Result<Database, DatabaseError> {
     let mut builder = Database::builder();
-    if let Some(bytes) = cache {
-        builder.set_cache_size(bytes);
-    }
+    builder.set_cache_size(cache);
     builder.set_concurrency_mode(mode);
     for _ in 1..LOCK_ATTEMPTS {
         match builder.create(path) {
