@@ -44,8 +44,20 @@ let r2 = R2Params::new("b", "account", "k", "s".to_string().into());
 | `endpoint_url` | none (AWS) | for another S3-compatible server |
 | `path_style` | `false` | path-style addressing |
 | `allow_insecure_http` | `false` | required for an `http://` endpoint |
+| `max_get_bytes` | 256 MiB (268435456) | the largest object read into memory whole; 32 MiB at least |
 
-`r2` takes `bucket`, `account_id`, `access_key_id` and `secret_access_key`.
+`r2` takes `bucket`, `account_id`, `access_key_id`, `secret_access_key` and `max_get_bytes`.
+
+`max_get_bytes` keeps a server, or anybody who can write to the bucket, from using up the memory of your process. A
+`Backend::get` of a larger object fails with `ErrorKind::Refused`, also if the server gives a wrong length or none.
+
+- It is for each read, so count with as many as you make at once.
+- `get_range` takes no more than the bytes asked for, and `get_stream` and `get_stream_to` don't hold the object in memory:
+  read large objects of your own with those. Writes have no such limit.
+- Compacting an [LSM table](lsm-tables.md) reads its SSTables whole however large they are, since the manifest says how
+  long each one is. `reencrypt` and `scan_key_usage` do depend on the limit: with a larger object in the bucket they stop
+  with that error, so raise it for them.
+- The `local` engines have no such limit.
 
 ### `local` parameters and engines
 

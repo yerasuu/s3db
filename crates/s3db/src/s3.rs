@@ -124,6 +124,7 @@
 //! refuses too. [`Backend::put_cas`] doesn't look: don't write such keys with it.
 
 mod attempts;
+mod body;
 mod clients;
 mod conditional_delete;
 mod conditional_put;
@@ -206,6 +207,9 @@ const MAX_KEY_BYTES: usize = 1024;
 /// The longest part of a key between slashes that RustFS and MinIO take, each
 /// one being a directory on their disks.
 const MAX_SEGMENT_BYTES: usize = 255;
+/// The least that `max_get_bytes` can be: with room to spare for the largest objects that this
+/// crate reads whole without saying how long they are, the records of [`crate::db`] among them.
+const MIN_MAX_GET_BYTES: u64 = 32 * 1024 * 1024;
 /// Where [`S3Backend::conditional_delete`] and
 /// [`S3Backend::ensure_conditional_put`] put their objects.
 const DELETE_PROBE_PREFIX: &str = ".conf/s3-delete-probe";
@@ -222,6 +226,7 @@ pub struct S3Backend {
     conditional_delete: conditional_delete::ConditionalDelete,
     /// [`Backend::hides_nested_keys`], once a probe has told.
     hides_nested_keys: OnceLock<bool>,
+    max_get_bytes: u64,
 }
 
 /// Written out rather than derived: the client's own `Debug` is pages of SDK
@@ -256,7 +261,8 @@ impl S3Backend {
             cfg.endpoint_url.as_deref(),
             cfg.path_style,
             cfg.allow_insecure_http,
-        )
+        )?
+        .limit_reads(cfg.max_get_bytes)
     }
 
     /// R2's own S3-compatible endpoint is derived from the account id
@@ -292,7 +298,8 @@ impl S3Backend {
             Some(&endpoint),
             true,
             false,
-        )
+        )?
+        .limit_reads(cfg.max_get_bytes)
     }
 
     /// Names the store behind this backend, the same from one run to the next,
@@ -428,11 +435,21 @@ impl S3Backend {
             conditional_put: conditional_put::ConditionalPut::default(),
             conditional_delete: conditional_delete::ConditionalDelete::default(),
             hides_nested_keys: OnceLock::new(),
+            max_get_bytes: MIN_MAX_GET_BYTES,
         })
     }
 
-    /// What is stored at `key`, a [`marker`] included.
-    async fn read(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+    fn limit_reads(self, max_get_bytes: u64) -> Result<Self> {
+        crate::error::check!(
+            Config,
+            max_get_bytes >= MIN_MAX_GET_BYTES,
+            "max_get_bytes is {max_get_bytes}, and it takes {MIN_MAX_GET_BYTES} at least to read what s3db stores"
+        );
+        Ok(S3Backend { max_get_bytes, ..self })
+    }
+
+    /// What is stored at `key`, a [`marker`] included. No body if it is longer than `limit`.
+    async fn read(&self, key: &str, limit: u64) -> Result<(Option<Vec<u8>>, Option<String>)> {
         let req = self.client().get_object().bucket(&self.bucket).key(key).customize();
         match Self::leave_retries_above(req).send().await {
             Ok(out) => {
@@ -445,15 +462,12 @@ impl S3Backend {
                          (check the S3 endpoint/proxy)"
                     )));
                 };
-                let bytes = out
-                    .body
-                    .collect()
+                let body = body::up_to(limit, out.body, out.content_length)
                     .await
-                    .with_context(|| format!("reading body of {key}"))?
-                    .into_bytes();
-                Ok((bytes.to_vec(), Some(etag)))
+                    .with_context(|| format!("reading body of {key}"))?;
+                Ok((body, Some(etag)))
             }
-            Err(err) if is_not_found(&err) => Ok((Vec::new(), None)),
+            Err(err) if is_not_found(&err) => Ok((None, None)),
             Err(err) => {
                 let permanent = status_is_permanent(&err);
                 // Asked all the same, in case the endpoint takes longer keys
@@ -618,9 +632,18 @@ impl Backend for S3Backend {
     }
 
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
-        let (body, etag) = self.read(key).await?;
-        if etag.is_some() && body != marker::BODY {
-            return Ok((body, etag));
+        let limit = self.max_get_bytes.max(crate::backend::known_size().unwrap_or(0));
+        let (body, etag) = self.read(key, limit).await?;
+        if etag.is_some() {
+            let body = body.ok_or_else(|| {
+                crate::backend::permanent(anyhow::anyhow!(
+                    "{key} has more than {limit} bytes, the most that is read into memory: raise max_get_bytes, or \
+                     read it by ranges or as a stream"
+                ))
+            })?;
+            if body != marker::BODY {
+                return Ok((body, etag));
+            }
         }
         if crate::backend::is_before_creating() {
             ensure_listable(key)?;
@@ -688,12 +711,10 @@ impl Backend for S3Backend {
                 "get_range: {len} bytes at offset {offset} are past the end of the {size} bytes of {key}"
             )));
         }
-        let bytes = out
-            .body
-            .collect()
+        let bytes = body::up_to(len, out.body, out.content_length)
             .await
             .with_context(|| format!("reading ranged body of {key}"))?
-            .into_bytes();
+            .with_context(|| format!("get_range: {key} returned more than the {len} bytes requested at {offset}"))?;
         // The trait's own contract (see `Backend::get_range`'s doc) is that
         // a short read is an error, never truncated-but-silently-accepted
         // data -- a provider or proxy returning fewer bytes than asked must
@@ -704,7 +725,7 @@ impl Backend for S3Backend {
             "get_range: {key} returned {} bytes for a {len}-byte request at offset {offset}",
             bytes.len()
         );
-        Ok(bytes.to_vec())
+        Ok(bytes)
     }
 
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {

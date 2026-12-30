@@ -18,6 +18,13 @@ use zeroize::Zeroizing;
 /// give it file permissions to match.
 pub type Secret = Zeroizing<String>;
 
+/// [`S3Params::max_get_bytes`] and [`R2Params::max_get_bytes`] when a config leaves it out.
+const DEFAULT_MAX_GET_BYTES: u64 = 256 * 1024 * 1024;
+
+fn default_max_get_bytes() -> u64 {
+    DEFAULT_MAX_GET_BYTES
+}
+
 /// Which storage driver a bucket entry uses, and that driver's own
 /// connection parameters — tagged on `driver` so every entry shares the
 /// same top-level shape no matter which backend it points at.
@@ -52,6 +59,16 @@ pub struct S3Params {
     /// either way.
     #[serde(default)]
     pub allow_insecure_http: bool,
+    /// The largest object that [`crate::Backend::get`] takes into memory, 256 MiB if not
+    /// set and 32 MiB at least. A larger one is an error, [`crate::ErrorKind::Refused`],
+    /// also when the server gives a wrong length or none, so that neither a server nor
+    /// whoever can write to the bucket is able to use up the memory of this process.
+    ///
+    /// It is for each read, and several can be under way. Ranges and streams aren't
+    /// limited, nor are the SSTables that [`crate::Table::compact`] reads. Raise it to
+    /// read larger objects of your own whole.
+    #[serde(default = "default_max_get_bytes")]
+    pub max_get_bytes: u64,
 }
 
 impl S3Params {
@@ -66,6 +83,7 @@ impl S3Params {
             secret_access_key,
             path_style: false,
             allow_insecure_http: false,
+            max_get_bytes: DEFAULT_MAX_GET_BYTES,
         }
     }
 }
@@ -80,6 +98,7 @@ impl std::fmt::Debug for S3Params {
             .field("secret_access_key", &"REDACTED")
             .field("path_style", &self.path_style)
             .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("max_get_bytes", &self.max_get_bytes)
             .finish()
     }
 }
@@ -99,6 +118,9 @@ pub struct R2Params {
     pub account_id: String,
     pub access_key_id: String,
     pub secret_access_key: Secret,
+    /// See [`S3Params::max_get_bytes`].
+    #[serde(default = "default_max_get_bytes")]
+    pub max_get_bytes: u64,
 }
 
 impl R2Params {
@@ -113,6 +135,7 @@ impl R2Params {
             account_id: account_id.into(),
             access_key_id: access_key_id.into(),
             secret_access_key,
+            max_get_bytes: DEFAULT_MAX_GET_BYTES,
         }
     }
 }
@@ -124,6 +147,7 @@ impl std::fmt::Debug for R2Params {
             .field("account_id", &self.account_id)
             .field("access_key_id", &self.access_key_id)
             .field("secret_access_key", &"REDACTED")
+            .field("max_get_bytes", &self.max_get_bytes)
             .finish()
     }
 }

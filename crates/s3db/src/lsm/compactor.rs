@@ -27,7 +27,7 @@
 use super::memtable::MemValue;
 use super::value::Schema;
 use super::{LsmKey, manifest, sstable};
-use crate::backend::{Backend, Cas};
+use crate::backend::{Backend, Cas, of_size};
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::lsm::manifest::{Manifest, ManifestEntry};
@@ -177,7 +177,7 @@ async fn merge(
     let mut rows_read = 0;
     let mut any_oversized = false;
     for old_entry in &manifest.sstables {
-        let (object, object_etag) = backend.get(&old_entry.key).await?;
+        let (object, object_etag) = of_size(old_entry.byte_len, backend.get(&old_entry.key)).await?;
         if object_etag.is_none() {
             crate::error::fail!(
                 Corrupt,

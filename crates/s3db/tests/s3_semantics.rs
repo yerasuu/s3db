@@ -46,6 +46,8 @@ mod hidden_keys;
 mod hidden_migrations;
 #[path = "s3_semantics/history_times.rs"]
 mod history_times;
+#[path = "s3_semantics/large_sstables.rs"]
+mod large_sstables;
 mod log_capture;
 #[path = "s3_semantics/markers.rs"]
 mod markers;

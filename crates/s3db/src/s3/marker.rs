@@ -54,8 +54,9 @@ impl S3Backend {
         if has_etag(head.e_tag()) {
             return Ok(head.e_tag().map(str::to_string));
         }
-        let (body, etag) = self.read(key).await?;
-        Ok(etag.filter(|_| body == BODY))
+        // Something larger, if it has been written meanwhile, is no marker, however much there is of it.
+        let (body, etag) = self.read(key, BODY.len() as u64).await?;
+        Ok(etag.filter(|_| body.as_deref() == Some(BODY)))
     }
 
     /// The keys and sizes of a page, without those of markers.

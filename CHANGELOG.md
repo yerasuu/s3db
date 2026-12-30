@@ -7,6 +7,12 @@
 - **`s3db` builds for Linux only.** Any other `target_os`, Windows and macOS included, stops with a `compile_error!`.
   The stand-ins that other systems got are gone: no sync of directories, no owner-only modes, no guard against an older
   version opening a `redb` bucket. Nothing changes on Linux.
+- **The `s3` and `r2` drivers no longer read an object over 256 MiB whole.** `Backend::get` took all that the server sent
+  into memory, whatever its length. It now fails with `ErrorKind::Refused`, also if the server gives a wrong length or
+  none. The new `max_get_bytes` of `S3Params` and `R2Params` changes the limit, from 32 MiB up. Raise it if you read
+  larger objects with `get`, or to run `reencrypt` or `scan_key_usage` on a bucket that has them. `get_range`, the streams
+  and compacting LSM tables aren't limited, and `get_range` no longer downloads the rest of an object from a server that
+  ignores `Range`.
 
 ### MinIO
 

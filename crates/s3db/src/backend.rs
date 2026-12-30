@@ -228,6 +228,8 @@ tokio::task_local! {
     static COMMITTING: Arc<[String]>;
     /// The keys given to [`finishing`] while it writes one of them.
     static FINISHING: Arc<[String]>;
+    /// The size given to [`of_size`] while it reads an object.
+    static KNOWN_SIZE: u64;
     /// The keys given to [`or_at_second_key`] while it reads or creates the first.
     static SECOND_KEY: (String, String);
 }
@@ -365,6 +367,21 @@ pub(crate) async fn finishing<F: Future>(keys: Arc<[String]>, write: F) -> F::Ou
 /// The batch of the [`finishing`] the write being run comes from.
 pub(crate) fn finishing_batch() -> Option<Arc<[String]>> {
     FINISHING.try_with(Arc::clone).ok()
+}
+
+/// Runs `read`, a [`Backend::get`] of an object that is `bytes` long, so that a driver with a limit for what it takes
+/// into memory lets it through. Only for a size that this crate wrote down itself and has authenticated: one that the
+/// store gives, as in a listing, is up to whoever the limit is there for.
+///
+/// Not a method of [`Backend`], as in [`before_creating`]. If a decorator from outside this crate runs the call in
+/// another task, the driver has only its own limit.
+pub(crate) async fn of_size<F: Future>(bytes: u64, read: F) -> F::Output {
+    KNOWN_SIZE.scope(bytes, read).await
+}
+
+/// How long the object being read is, if the call being run comes from [`of_size`].
+pub(crate) fn known_size() -> Option<u64> {
+    KNOWN_SIZE.try_with(|bytes| *bytes).ok()
 }
 
 /// Runs `call`, which reads `usual` or creates it, a key whose object goes to `second`
@@ -554,6 +571,10 @@ fn no_streaming(key: &str, method: &str) -> anyhow::Error {
 pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// Raw body + an opaque version token ("etag"), or empty bytes and
     /// `None` if `key` doesn't exist yet.
+    ///
+    /// All of it is held in memory. `s3` and `r2` fail with [`ErrorKind::Refused`] for an
+    /// object over their `max_get_bytes`, whatever length the server gives.
+    /// [`Self::get_range`] and [`Self::get_stream`] have no such limit.
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)>;
     /// Compare-and-swap write. `expected_etag = None` means "must not exist
     /// yet". A driver with no native conditional-write support (e.g. a
