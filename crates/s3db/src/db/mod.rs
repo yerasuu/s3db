@@ -45,6 +45,7 @@
 //! # }
 //! ```
 
+mod ahead;
 mod batch;
 mod bin;
 mod blocks;
@@ -318,6 +319,7 @@ impl Database {
             database: format.database,
             state: Arc::new(Shared::new(format.key_window, format.retention)),
             past: Past::default(),
+            spare: ahead::spare(),
             blocks: Blocks::default(),
         });
         if creator != Creator::ThisCall {

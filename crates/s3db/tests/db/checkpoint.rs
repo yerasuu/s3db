@@ -479,8 +479,10 @@ async fn opening_from_a_checkpoint_reads_only_what_it_does_not_have() {
     put_row(&database, "later", "5").await;
     let store = Store::over(&backend);
     let opened = open(store.clone()).await.unwrap();
-    // `FORMAT` twice, the checkpoint, the records 5 to 8, that there is no more, and both listings.
-    assert_eq!(store.requests(), 10);
+    // `FORMAT` twice, the checkpoint, the records 5 to 8, that there is no more, and both listings. The last ones
+    // are asked for four at once, so two more may be behind the end.
+    let requests = store.requests();
+    assert!((10..=12).contains(&requests), "{requests}");
     has_all(&opened).await;
     assert_eq!(read(&opened.snapshot(), "t", "later").await.unwrap(), "5");
 

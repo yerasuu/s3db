@@ -6,6 +6,7 @@
 //! damaged is passed over: the one before it and the log tell the same.
 
 use super::Version;
+use super::ahead::MAX_READS;
 use super::bin::{Digest, Id};
 use super::format::decode;
 use super::log::Log;
@@ -25,8 +26,6 @@ use std::pin::pin;
 use std::sync::Arc;
 
 const COMPRESSION: CompressionStrategy = CompressionStrategy::auto(4096);
-/// How many records are read at once.
-const MAX_READS: usize = 16;
 /// A checkpoint with more things than this takes too long to seal for the thread of the caller, and it can't
 /// be done in parts.
 const SEALED_HERE: usize = 1024;

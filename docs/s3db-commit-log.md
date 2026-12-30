@@ -914,6 +914,15 @@ Con el estado en `n`, `get log/<n+1>`:
   control: puede no haber otro posterior, y no hace falta. **Lo subido y no nombrado se olvida aquí**, no solo en
   la sección 5.3: también salta quien lee al día o vacía.
 
+**Se leen varios registros a la vez, y se aplican de uno en uno y en orden.** Se empieza con una lectura, porque lo normal
+es que no haya nada nuevo, y cada vez que estaban todos se pide el doble, hasta 16. Son también los que hay como mucho en
+memoria sin aplicar, de poco más de 1 MiB cada uno: las llamadas simultáneas de un manejador se reparten los 15 de más, y
+la que no consigue ninguno sigue de uno en uno, sin esperar. Lo que conteste una posición solo cuenta cuando le toca: lo que haya
+detrás de una vacía, o el error al leerlo, no existe para quien lee. **Mientras se aplican no queda ninguna petición en
+curso**: nadie la haría avanzar mientras se espera a otra cosa del almacén, y podría tener el último permiso que esa
+necesita. Tras saltar a un punto de control, o tras un listado (sección 7.1, paso 6), lo leído antes se descarta y se pide
+otra vez.
+
 **No se sigue a quien no para de escribir.** Si otros confirman más deprisa de lo que se lee, la posición vacía no llega
 nunca, y abrir, leer al día, vaciar o guardar un punto de control no acabarían. Tras 16 registros se busca una posición
 vacía por delante, pidiéndola por su nombre: cada vez el doble de lejos, desde 64, hasta que una no está, y después por
@@ -1282,12 +1291,12 @@ anterior.
 | Commit de más de 64 KiB | 1 `PUT` más, antes, que no se repite al perder, salvo al quedarse atrás del recorte |
 | Commit que pierde `k` veces | `k+1` `PUT` y `k` `GET` |
 | Commit con una condición rota | 1 `GET` que contesta «no está», salvo que choque con otra de su registro |
-| Lectura al día | 1 `GET` que contesta «no está», y 1 por registro que falte. A partir de 16, unos `2·log2` de los que falten, entre 64, para saber dónde parar |
+| Lectura al día | 1 `GET` que contesta «no está», y 1 por registro que falte, con hasta 15 más que contestan «no está» por leer varios a la vez. A partir de 16, unos `2·log2` de los que falten, entre 64, para saber dónde parar |
 | Leer una fila vaciada, o de un commit de más de 64 KiB | 1 `GET` del bloque por cada objeto cuyo filtro no la descarta, hasta dar con la última versión; ninguno si el bloque sigue en memoria (sección 7.4). La primera vez, además, 1 `GET` del pie de cada uno que abarca la clave |
 | Commit con condiciones sobre filas vaciadas | Lo mismo que leerlas, y cada bloque una vez para todo el lote |
 | Vaciar | 1 `GET` que contesta «no está», 1 `PUT` por SST y 1 `PUT`; solo el `GET` si no hay nada que hacer. Por cada `data`, además, 1 `GET` del pie y los de sus bloques, varios por petición |
 | Punto de control | 1 `GET` que contesta «no está» y 1 `PUT`; si ya estaba, 1 `GET` más |
-| Abrir | 4 `GET`, 2 listados y un `GET` por registro desde `flushed`. Por cada punto de control dañado, 1 `GET` y 1 listado más. Sin ningún registro, 1 listado más |
+| Abrir | 4 `GET`, 2 listados y un `GET` por registro desde `flushed`, y los que se piden de más como en la lectura al día. Por cada punto de control dañado, 1 `GET` y 1 listado más. Sin ningún registro, 1 listado más |
 | Recorte | 1 `GET` y 1 `PUT` por registro. Además, 1 `GET` de cada uno de los dos puntos de control, 1 del registro del más viejo, 1 listado, 1 borrado si hay anteriores, y como mucho unos 20 `GET` para encontrar dónde seguir y 32 de restos. Si hay algo que recortar, 1 listado de `sst/` por cada 1 000 objetos y 1 `GET` del pie de cada SST con filas de esos registros |
 | Borrar la base | Unos `2·log2(n)` `GET` para encontrar el final, 2 `GET` y 2 `PUT` para el cierre y `FORMAT`, y, por directorio listado, 1 `PUT` y 1 borrado de más. Con `destroy`, 1 `GET` y 1 `PUT` por registro sin recortar, y dos listados de `log/`. Con `destroy_leaving_nothing`, 1 `GET` y 1 borrado por cada 1 000 posiciones |
 

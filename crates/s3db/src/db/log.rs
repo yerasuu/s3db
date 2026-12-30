@@ -1,5 +1,6 @@
 //! Reading the log, sections 7.1 and 7.2 of `docs/s3db-commit-log.md`.
 
+use super::ahead::{Ahead, Read};
 use super::bin::{Digest, Id};
 use super::blocks::Blocks;
 use super::format::{FIRST_LSN, Place, has_ssts};
@@ -13,6 +14,7 @@ use crate::cipher::Cipher;
 use crate::error::{ErrorKind, check, fail, is_corrupt};
 use anyhow::Result;
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 
 /// How many records are read before asking where the log ends. Whoever is that little behind gets to the first
 /// empty position sooner.
@@ -31,6 +33,8 @@ pub(super) struct Log {
     pub(super) database: Id,
     pub(super) state: Arc<Shared>,
     pub(super) past: Past,
+    /// See [`super::ahead::spare`].
+    pub(super) spare: Semaphore,
     pub(super) blocks: Blocks,
 }
 
@@ -38,10 +42,16 @@ pub(super) struct Log {
 #[derive(PartialEq, Eq)]
 enum Next {
     /// At this one, when it was looked at. The committer of this handle may have gone past it since.
-    Nothing(u64),
+    Nothing {
+        lsn: u64,
+        /// See [`Read::damaged`].
+        damaged: u64,
+    },
     Record,
     /// What is left of a record that was trimmed. The state is of a later position by now.
     Remnant,
+    /// It is past the last one asked for.
+    NotAsked,
 }
 
 impl Log {
@@ -110,46 +120,55 @@ impl Log {
         let (mut end, mut steps) = (None, 0);
         // The last record that a listing showed.
         let mut listed = 0;
+        let mut ahead = Ahead::new(self);
         loop {
-            // Before the next read: there was a record at that position, so it can't be empty after this.
-            let damaged = self.past.damaged();
-            let mut last = u64::MAX;
-            if end.is_none_or(|end| self.state.applied() < damaged.max(end)) {
-                match self.advance().await? {
-                    Next::Nothing(lsn) => last = lsn - 1,
+            // There was a record where it is of, so what is before it is read in any case.
+            let last = end.map_or(u64::MAX, |end: u64| end.max(self.past.damaged()));
+            // What the log was found to end at, and the damaged checkpoint known by then.
+            let mut found = None;
+            if self.state.applied() < last {
+                match self.advance(&mut ahead, last).await? {
+                    Next::Nothing { lsn, damaged } => found = Some((lsn - 1, damaged)),
+                    Next::NotAsked => continue,
                     next => {
                         // What was trimmed has to be looked at again, unless a listing was already: whoever trims
                         // faster than this reads would keep it here.
                         is_new |= next == Next::Remnant && listed == 0;
                         steps += 1;
-                        if steps == STEPS_WITHOUT_END {
+                        if steps == STEPS_WITHOUT_END && end.is_none() {
                             end = Some(self.end_by_now().await?);
                         }
                         continue;
                     }
                 }
+            }
+            if let Some((at, _)) = found {
                 check!(
                     Corrupt,
-                    last >= listed,
+                    at >= listed,
                     "{} is missing, and there are records after it: restore it from a backup",
-                    self.root.log(last + 1)
+                    self.root.log(at + 1)
                 );
             }
             // The log ends there, unless a record was lost: then there are others behind it. They may also
             // have been written since, and that one before them, so all are read to find out.
             if std::mem::take(&mut is_new)
-                && let Some(found) = self.record_after(self.state.applied()).await?
+                && let Some(last) = self.record_after(self.state.applied()).await?
             {
-                (listed, end) = (found, Some(found));
+                (listed, end) = (last, Some(last));
+                // What was found empty before the listing may not be any more.
+                ahead.start_again();
                 continue;
             }
-            // One that can be read is checked as it is loaded.
-            check!(
-                Corrupt,
-                last >= damaged,
-                "{} is damaged, and the log ends at {last}, before it: restore what is missing from a backup",
-                self.root.checkpoint(damaged)
-            );
+            if let Some((at, damaged)) = found {
+                // One that can be read is checked as it is loaded.
+                check!(
+                    Corrupt,
+                    at >= damaged,
+                    "{} is damaged, and the log ends at {at}, before it: restore what is missing from a backup",
+                    self.root.checkpoint(damaged)
+                );
+            }
             return Ok(());
         }
     }
@@ -213,7 +232,8 @@ impl Log {
 
     /// [`Self::follow`], but no further than the position `lsn`.
     pub(super) async fn follow_to(&self, lsn: u64) -> Result<()> {
-        while self.state.applied() < lsn && !matches!(self.advance().await?, Next::Nothing(_)) {}
+        let mut ahead = Ahead::new(self);
+        while self.state.applied() < lsn && !matches!(self.advance(&mut ahead, lsn).await?, Next::Nothing { .. }) {}
         Ok(())
     }
 
@@ -232,15 +252,20 @@ impl Log {
         Ok(Some((id, Digest::of(&stored))))
     }
 
-    /// Applies the next record, if there is one.
-    async fn advance(&self) -> Result<Next> {
-        let lsn = self.state.applied() + 1;
-        let key = self.root.log(lsn);
-        // A cache may remember that nothing was there.
-        let (stored, etag) = insist(&key, || self.backend.get_uncached(&key)).await?;
-        if etag.is_none() {
-            return Ok(Next::Nothing(lsn));
-        }
+    /// Applies the next record, if there is one. `ahead` has it, and asks for more, none of them after `last`.
+    async fn advance(&self, ahead: &mut Ahead<'_>, last: u64) -> Result<Next> {
+        let Some(read) = ahead.next(last).await? else {
+            return Ok(Next::NotAsked);
+        };
+        let Read {
+            lsn,
+            key,
+            stored,
+            damaged,
+        } = read;
+        let Some(stored) = stored else {
+            return Ok(Next::Nothing { lsn, damaged });
+        };
         if is_remnant(&stored) {
             let applied = self.state.applied();
             // Another call may have gone past it meanwhile, to the newest checkpoint: then there is
@@ -248,8 +273,12 @@ impl Log {
             if applied < lsn {
                 self.load_checkpoint(applied, lsn).await?;
             }
+            ahead.start_again();
             return Ok(Next::Remnant);
         }
+        // It may have been there already, as many others behind it: without this the thread would be kept until all
+        // of them are applied.
+        tokio::task::yield_now().await;
         let opened = Opened::new(&key, &stored, &self.cipher)?;
         self.apply(&key, &opened, lsn, &stored).await?;
         Ok(Next::Record)

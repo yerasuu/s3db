@@ -133,6 +133,8 @@
 - **A batch over 64 KiB has its rows in an object of its own**, also under `sst/`, which is stored before the record that
   names it. Those who follow the log don't download them: they are read when they are needed, and the next `flush` moves
   them along with the others. Such a commit takes two requests, and the commits asked for after it wait for both.
+- **Opening a database and catching up with it read up to 16 commits at once**, and apply them in their order, so that a
+  handle that is far behind doesn't wait for a round trip for each. With nothing new it is still a single request.
 - **`Database::checkpoint` stores what opening a database needs**, under `ckpt/`, and returns the position in the log that
   it is of. From then on opening reads the newest checkpoint, the commits whose rows weren't flushed by then and the later
   ones, not the whole log. Call it after `flush`: nothing calls it by itself. A checkpoint that is damaged, or that a

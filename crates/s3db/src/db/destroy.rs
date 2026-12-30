@@ -9,6 +9,7 @@
 //!
 //! Each step finds what an earlier call did, so whoever dies halfway is followed by another call.
 
+use super::ahead;
 use super::bin::Id;
 use super::blocks::Blocks;
 use super::checkpoint::PAGE_KEYS;
@@ -149,6 +150,7 @@ impl Demolition {
             // Nothing is applied to it: a database that is too damaged to be read can go as well.
             state: Arc::new(Shared::new(1, 1)),
             past: Past::default(),
+            spare: ahead::spare(),
             blocks: Blocks::default(),
         };
         Demolition {

@@ -106,7 +106,7 @@ impl Backend for Busy {
 }
 
 /// A database with `count` records, the last of which writes the row `last`.
-async fn with_records(count: u64) -> (Arc<dyn Backend>, Database) {
+pub async fn with_records(count: u64) -> (Arc<dyn Backend>, Database) {
     let backend: Arc<dyn Backend> = Arc::new(Memory::default());
     create(Arc::clone(&backend))
         .await
