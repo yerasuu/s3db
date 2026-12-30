@@ -35,6 +35,10 @@ const COMPRESSION: CompressionStrategy = CompressionStrategy::auto(4096);
 /// What a row takes up besides its key and its value, at most. Without it, many small rows would
 /// make a block, a footer or a whole object far larger than the limits say.
 const ROW_OVERHEAD: usize = 32;
+/// What a table of a [`Data`] takes up in memory besides its lowest and its highest key.
+const RANGE_OVERHEAD: usize = 128;
+/// What the index has of a block besides two keys: the names of the fields, the numbers and the digest.
+const BLOCK_OVERHEAD: usize = 128;
 /// The length of a block, before it.
 const LENGTH_BYTES: u64 = 4;
 /// The length of the footer, at the end of the object.
@@ -122,8 +126,6 @@ struct Block {
 impl Index {
     /// About how much it takes up once it is encoded.
     fn size(&self) -> usize {
-        // The names of the fields, the numbers and the digest.
-        const BLOCK_OVERHEAD: usize = 96;
         let blocks = self.blocks.iter();
         blocks
             .map(|block| block.first.1.0.len() + block.last.1.0.len() + BLOCK_OVERHEAD)
@@ -298,6 +300,24 @@ impl Sst {
     }
 }
 
+/// [`Live::bytes_apart`], of an object with rows of so many `tables`, whose lowest and highest `keys` take up as
+/// much.
+pub(super) fn bytes_apart(tables: usize, keys: usize, footer: usize) -> usize {
+    (MAX_VALUE_LEN + RANGE_OVERHEAD * tables + keys).saturating_add(footer)
+}
+
+/// The longest footer there can be for so many `rows`, with so many `bytes` of keys and values, before the object is
+/// built.
+pub(super) fn max_footer_bytes(rows: usize, bytes: usize, longest_key: usize) -> usize {
+    // The lengths, the marks, the fields that there are once, and the seal.
+    const FOOTER_OVERHEAD: usize = 512;
+    // Ten bits for each row, up to the next power of two.
+    let bloom = rows * 20 / 8;
+    // Two blocks in a row have more than one block at most, or they would be one.
+    let blocks = 2 * (bytes + ROW_OVERHEAD * rows) / MAX_BLOCK_BYTES + 1;
+    FOOTER_OVERHEAD + bloom + blocks * (2 * longest_key + BLOCK_OVERHEAD)
+}
+
 impl Live {
     pub(super) fn new(sst: Sst) -> Self {
         Live {
@@ -313,11 +333,10 @@ impl Live {
     /// are, and the block of each that whoever moves them has to have. That one may be a single value of the
     /// greatest length, whatever it was compressed to.
     pub(super) fn bytes_apart(&self) -> usize {
-        let ranges = self.ranges.iter();
-        let ranges = ranges.map(|((_, min), (_, max))| min.0.len() + max.0.len() + ROW_OVERHEAD);
-        let footer = usize::try_from(self.sst.footer).unwrap_or(usize::MAX);
+        let keys = self.ranges.iter().map(|((_, min), (_, max))| min.0.len() + max.0.len());
         // Of a forged record the number may be any.
-        (ranges.sum::<usize>() + MAX_VALUE_LEN).saturating_add(footer)
+        let footer = usize::try_from(self.sst.footer).unwrap_or(usize::MAX);
+        bytes_apart(self.ranges.len(), keys.sum(), footer)
     }
 
     /// The rows of the transaction `written`. `None` if `data` says that it has none.

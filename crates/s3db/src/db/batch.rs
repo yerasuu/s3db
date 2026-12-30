@@ -5,7 +5,7 @@ use super::bin::Bin;
 use super::queue::Size;
 use super::record::{At, Txn, Write};
 use super::rows::ROW_OVERHEAD;
-use super::sst::{NO_VERSION, Row};
+use super::sst::{NO_VERSION, Row, bytes_apart, max_footer_bytes};
 use super::state::{Flushed, Shared, Tables, no_table};
 use super::upload::Apart;
 use crate::error::check;
@@ -289,17 +289,19 @@ impl Batch {
         let inline = self.inline_bytes();
         let (stored, unflushed) = match inline > MAX_INLINE_BYTES {
             true => {
-                let named = TXN_OVERHEAD + DATA_OVERHEAD + self.ranges_bytes();
-                // As `Live::bytes_apart`, but for what isn't known until it is stored.
-                (named, named + MAX_VALUE_LEN)
+                let keys = self.range_keys_bytes();
+                let named = TXN_OVERHEAD + DATA_OVERHEAD + DATA_TABLE_OVERHEAD * self.writes.len() + keys;
+                let longest_key = self.writes.values().flat_map(BTreeMap::keys).map(Vec::len).max();
+                let footer = max_footer_bytes(self.len(), written, longest_key.unwrap_or(0));
+                (named, bytes_apart(self.writes.len(), keys, footer))
             }
             false => (inline, written + ROW_OVERHEAD * self.len()),
         };
         Size {
             held: written + required.sum::<usize>(),
             stored,
-            // Only one with thousands of tables gets there. It has to fit in the least that a handle can have, or
-            // it would wait in vain, with all those behind it.
+            // Only one that names more tables than a database can have gets there: 12 MiB is the most for the
+            // others. It is never stored, but it has to get to where it is turned down for that.
             unflushed: unflushed.min(MAX_BATCH_BYTES),
         }
     }
@@ -309,11 +311,11 @@ impl Batch {
         TXN_OVERHEAD + self.written_bytes() + WRITE_OVERHEAD * self.len()
     }
 
-    /// The same for what a record says of the rows that aren't in it.
-    fn ranges_bytes(&self) -> usize {
+    /// The lowest and the highest key of each table, which a record says of the rows that aren't in it.
+    fn range_keys_bytes(&self) -> usize {
         let tables = self.writes.values().filter_map(|rows| {
             let ((first, _), (last, _)) = (rows.first_key_value()?, rows.last_key_value()?);
-            Some(first.len() + last.len() + DATA_TABLE_OVERHEAD)
+            Some(first.len() + last.len())
         });
         tables.sum()
     }

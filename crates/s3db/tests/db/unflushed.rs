@@ -5,7 +5,7 @@ use crate::commit::{WAIT, one, read, with_table};
 use crate::commit_faults::rival;
 use crate::flush::{insert, replace};
 use crate::idle_runtimes::runtime;
-use crate::log::{append, key, records, txn};
+use crate::log::{append, create_table, key, records, txn};
 use crate::open::{create, open, open_with};
 use crate::outcomes::{assert_not_stored, unknown};
 use crate::store::{Dying, Fault, Op, Store, redb};
@@ -466,4 +466,39 @@ async fn changes_do_not_keep_it_from_learning_of_a_flush() {
         ended = database.commit(no_fit(), SHORT) => drop(ended.unwrap()),
         () = changes => {}
     }
+}
+
+/// What a record says of its tables, and the footer of the object, are known by whoever reads the log. So whoever
+/// writes it has to have counted as much.
+#[tokio::test(start_paused = true)]
+async fn large_batches_of_many_tables_do_not_go_over_the_limit() {
+    const TABLES: usize = 3500;
+    let (_dir, backend, database) = with_least().await;
+    let tables = (0..TABLES).map(|table| create_table(&format!("t{table}")));
+    append(backend.as_ref(), Vec::new(), tables.collect()).await;
+    let mut committed = 0;
+    let error = loop {
+        let mut batch = Batch::new();
+        for table in 0..TABLES {
+            batch.put(format!("t{table}"), format!("{committed:0100}"), "");
+        }
+        match database.commit(batch, SHORT).await {
+            Ok(_) => committed += 1,
+            Err(error) => break error,
+        }
+    };
+    assert_not_stored(Err(error), ErrorKind::Overloaded);
+    let txns = records(backend.as_ref())
+        .await
+        .into_iter()
+        .flat_map(|record| record.txns);
+    let counts = txns.filter_map(|txn| txn.data).map(|data| {
+        let tables = data.tables.iter().map(|(_, min, max, _)| min.len() + max.len() + 128);
+        MIB + data.footer as usize + tables.sum::<usize>()
+    });
+    let bytes: usize = counts.sum();
+    assert!(
+        (12 * MIB..=16 * MIB).contains(&bytes),
+        "{bytes} bytes in {committed} batches"
+    );
 }
