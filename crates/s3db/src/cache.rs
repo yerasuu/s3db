@@ -84,7 +84,8 @@ pub enum CacheBacking {
     /// what's comfortable to hold in the process's own RAM (a "cache local
     /// hasta 1GB" in front of a remote driver is the motivating case), at the
     /// cost of a local disk write/read per miss/insert instead of a `Vec<u8>`
-    /// clone.
+    /// clone. The files are never synced, as nothing reads them once the process ends. One that can't be
+    /// read, or gives back other bytes than were stored, is dropped, and the store is asked again.
     ///
     /// Versions up to 0.6.3 wrote `dir/<key>` directly and wiped `dir` on
     /// start. Those files can't be told apart from anyone else's, so they are
@@ -481,11 +482,29 @@ fn abandoned_instances(parent: &Path) -> Vec<(PathBuf, Option<File>)> {
         .collect()
 }
 
+/// The file of an object, and what it takes to know the object again. This part is in memory, so whatever
+/// becomes of the file, no other bytes pass for those of the object.
+struct BodyFile {
+    path: TempPath,
+    len: u64,
+    sum: u64,
+}
+
+impl BodyFile {
+    fn read(&self, sums: &RandomState) -> Result<Vec<u8>> {
+        // No more than was stored, or whatever made it grow would decide how much goes to memory.
+        let read = blocking::read_up_to_here(&self.path, self.len);
+        let body = read.with_context(|| format!("reading {}", self.path.display()))?;
+        body.filter(|body| body.len() as u64 == self.len && sums.hash_one(body) == self.sum)
+            .with_context(|| format!("{} has other bytes than were stored", self.path.display()))
+    }
+}
+
 /// Writes one body to a new file in `dir`. No fsync, unlike
 /// `local::files::write_atomic`: that driver IS the source of truth,
 /// this is a cache and starts empty anyway, so there is nothing a power cut
-/// could lose.
-fn write_body(dir: &Path, bytes: &[u8]) -> Result<TempPath> {
+/// could lose. What the disk doesn't give back as it was is told by [`BodyFile::read`].
+fn write_body(dir: &Path, bytes: &[u8], sums: &RandomState) -> Result<BodyFile> {
     ensure_dir(dir)?;
     let mut file = tempfile::Builder::new()
         .prefix("entry-")
@@ -493,7 +512,11 @@ fn write_body(dir: &Path, bytes: &[u8]) -> Result<TempPath> {
         .with_context(|| format!("creating a file in {}", dir.display()))?;
     file.write_all(bytes)
         .with_context(|| format!("writing {}", file.path().display()))?;
-    Ok(file.into_temp_path())
+    Ok(BodyFile {
+        path: file.into_temp_path(),
+        len: bytes.len() as u64,
+        sum: sums.hash_one(bytes),
+    })
 }
 
 /// Recreates `dir` if something cleaned it away (a tmp reaper), or the cache
@@ -643,7 +666,8 @@ enum Store {
     Disk {
         /// The file deletes itself with its last reference, so one being read
         /// outlives its own eviction.
-        index: Mutex<Index<Arc<TempPath>>>,
+        index: Mutex<Index<Arc<BodyFile>>>,
+        sums: RandomState,
         dir: Option<Arc<InstanceDir>>,
     },
     Redb {
@@ -667,6 +691,7 @@ impl Store {
             },
             CacheBacking::Disk { dir } => Store::Disk {
                 index: Mutex::new(Index::new(config)),
+                sums: RandomState::new(),
                 dir: instance(dir).map(Arc::new),
             },
             CacheBacking::Redb { dir } => {
@@ -713,14 +738,20 @@ impl Store {
     async fn get_fresh(&self, key: &str) -> Option<(Vec<u8>, Option<String>)> {
         match self {
             Store::Memory { index } => with_index(index, |index| index.lookup(key)),
-            Store::Disk { index, .. } => {
-                let (path, etag) = with_index(index, |index| index.lookup(key))?;
-                match blocking::read(&path).await {
+            Store::Disk { index, sums, .. } => {
+                let (file, etag) = with_index(index, |index| index.lookup(key))?;
+                let (reading, sums) = (Arc::clone(&file), sums.clone());
+                match blocking::run(move || reading.read(&sums))
+                    .await
+                    .map_err(Into::into)
+                    .flatten()
+                {
                     Ok(bytes) => Some((bytes, etag)),
-                    Err(_) => {
-                        // Cleared by hand or by a tmp reaper: a miss.
+                    // Cleared by hand or by a tmp reaper, or damaged: a miss.
+                    Err(e) => {
+                        tracing::debug!(target: "s3db::cache", key = %crate::redact::key(key), error = %e, "dropping a disk cache entry that can't be read back");
                         with_index(index, |index| {
-                            index.discard_lost(key, |body| Arc::ptr_eq(body, &path));
+                            index.discard_lost(key, |body| Arc::ptr_eq(body, &file));
                         });
                         None
                     }
@@ -756,16 +787,16 @@ impl Store {
             Store::Memory { index } => {
                 with_index(index, |index| index.insert(key, &ticket, bytes, size, etag, max_bytes));
             }
-            Store::Disk { index, dir } => {
+            Store::Disk { index, sums, dir } => {
                 let Some(dir) = dir else { return };
                 // Asked before writing too, so a refused object costs no I/O.
                 if !with_index(index, |index| index.admits(key, &ticket, size, max_bytes)) {
                     return;
                 }
-                let dir = Arc::clone(dir);
-                match blocking::run(move || write_body(dir.path(), &bytes)).await {
-                    Ok(Ok(path)) => with_index(index, |index| {
-                        index.insert(key, &ticket, Arc::new(path), size, etag, max_bytes);
+                let (dir, sums) = (Arc::clone(dir), sums.clone());
+                match blocking::run(move || write_body(dir.path(), &bytes, &sums)).await {
+                    Ok(Ok(file)) => with_index(index, |index| {
+                        index.insert(key, &ticket, Arc::new(file), size, etag, max_bytes);
                     }),
                     Ok(Err(e)) => {
                         tracing::warn!(target: "s3db::cache", key = %crate::redact::key(key), error = %e, "failed to write disk cache entry");

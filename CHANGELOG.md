@@ -91,6 +91,13 @@
 - **The `files` engine no longer reads a whole object to know its etag** when it has lost its version counter and is
   written or deleted, nor a version counter (`<key>.s3dbrev`) too long to be a number, which is `ErrorKind::Corrupt`.
 
+### Disk cache
+
+- **`CacheBacking::disk` checks what it reads back.** If a file of it had changed on disk, `get` returned those bytes as the
+  value of the object, for as long as `ttl`: opening it then failed, or without encryption gave a wrong value. Such an
+  object is now dropped from the cache and read from the store again. No more of a file is read than what was stored,
+  as one that had grown was taken whole into memory.
+
 ### Several runtimes
 
 - **An S3 or R2 backend used from several tokio runtimes no longer waits on the connections of one that nobody drives.**

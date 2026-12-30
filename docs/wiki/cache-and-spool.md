@@ -66,6 +66,7 @@ They are no longer removed, so delete them by hand once; the `s3db-cache-*` subd
 With `CacheBacking::redb` some 8 MiB of the file are kept in memory. It is never synced: a cache always starts empty, so
 nothing in the file is read after a crash or a restart. If a read or write of it fails, as on a full disk, or gives back
 other bytes than were stored, the cache starts again empty in a new file; reads go to the store meanwhile.
+`CacheBacking::disk` syncs nothing either, and drops only the object whose file can't be read or has changed.
 
 Two other caches, both opt-in:
 
