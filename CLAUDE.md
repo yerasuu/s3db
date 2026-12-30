@@ -25,11 +25,15 @@
     A breaking change takes `!` (`feat(crypto)!:`), so the version can be derived without reading the diff.
   - `scope`: optional when the change spans many: `s3db`, `crypto`, `macros`, `docs`, `ci`, `deps`.
   - Subject: imperative English, ~50 characters, 72 at most, no trailing period.
-- Into `develop`: rebase the branch on `develop` and fast-forward (linear history, no merge commits).
+- Into `develop`, by how many commits the branch adds:
+  - One: rebase the branch on `develop` and fast-forward.
+  - More than one: merge the branch as it is, with a signed merge commit (`git merge --no-ff -S <branch>`, subject
+    `Merge <branch>`), so that the history shows where it left and where it came back. No rebase. Conflicts are solved
+    in the merge commit, and what had them is checked again on the result.
 - Releases: `release/X.Y.Z` leaves `develop` once its scope is validated, is validated and fixed there (important or
   urgent only), and `master` fast-forwards to it. `develop` carries on meanwhile. After publishing, one signed merge
-  of `master` into `develop` brings the fixes back: the only merge commit allowed.
-- Never merge `master` into a work branch; always rebase.
+  of `master` into `develop` brings the fixes back.
+- Never merge `master` into a work branch.
 - Commits and tags are signed.
 - Never a `Co-Authored-By` trailer or any AI mention, in commits or PR descriptions.
   Caught by `.githooks/commit-msg` (`git config core.hooksPath .githooks`).
