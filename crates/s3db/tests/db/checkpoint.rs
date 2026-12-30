@@ -69,7 +69,7 @@ pub struct Remembered {
 pub async fn stored(backend: &dyn Backend, lsn: u64) -> Checkpoint {
     let (body, etag) = backend.get(&key(lsn)).await.unwrap();
     assert!(etag.is_some(), "no checkpoint at {lsn}");
-    let plain = cipher().open(&key(lsn), &body).unwrap();
+    let plain = opened(lsn, &body);
     let found = rmp_serde::from_slice(&plain).unwrap();
     assert_eq!(
         plain,
@@ -77,6 +77,25 @@ pub async fn stored(backend: &dyn Backend, lsn: u64) -> Checkpoint {
         "the documented encoding"
     );
     found
+}
+
+/// What is inside the seal of the checkpoint `body`, which ends with the SHA-256 of the rest.
+fn opened(lsn: u64, body: &[u8]) -> Vec<u8> {
+    let (sealed, digest) = body.split_at(body.len() - 32);
+    assert_eq!(digest, Sha256::digest(sealed).as_slice());
+    cipher().open(&key(lsn), sealed).unwrap()
+}
+
+/// `sealed` as the checkpoint that it is of is stored.
+pub fn digested(mut sealed: Vec<u8>) -> Vec<u8> {
+    let digest = Sha256::digest(&sealed);
+    sealed.extend_from_slice(&digest);
+    sealed
+}
+
+/// The object of the position `lsn` that says `checkpoint`, true or not.
+pub fn forged(lsn: u64, checkpoint: &impl Serialize) -> Vec<u8> {
+    digested(sealed(&key(lsn), checkpoint))
 }
 
 /// The positions of those that are stored, in order.
@@ -259,7 +278,7 @@ pub async fn with_checkpoint_in_memory() -> (Arc<dyn Backend>, Database) {
     (backend, database)
 }
 
-async fn write_checkpoint(database: &Database) {
+pub async fn write_checkpoint(database: &Database) {
     for (key, value) in [("a", "1"), ("b", "2"), ("a", "3")] {
         put_row(database, key, value).await;
     }
@@ -365,7 +384,7 @@ async fn the_bytes_of_a_checkpoint_are_the_documented_ones() {
     let (_dir, backend, database) = with_table().await;
     assert_eq!(database.checkpoint().await.unwrap(), 1);
     let (body, _) = backend.get(&key(1)).await.unwrap();
-    let plain = cipher().open(&key(1), &body).unwrap();
+    let plain = opened(1, &body);
     let (first, _) = backend.get(&log_key(1)).await.unwrap();
     let id = &records(backend.as_ref()).await[0].database;
     let expected = [
@@ -834,10 +853,10 @@ async fn a_checkpoint_that_says_something_else_is_not_taken_for_the_own_one() {
             requires,
             ..sound.clone()
         };
-        sealed(&key(7), &Extended { known, shard: None })
+        forged(7, &Extended { known, shard: None })
     };
     for (what, body, expected, opens) in [
-        ("other options", sealed(&key(7), &other), ErrorKind::Corrupt, true),
+        ("other options", forged(7, &other), ErrorKind::Corrupt, true),
         ("unknown field", extended(1), ErrorKind::Corrupt, false),
         ("newer", extended(2), ErrorKind::Config, false),
         ("junk", b"junk".to_vec(), ErrorKind::Corrupt, false),
@@ -857,7 +876,7 @@ async fn a_checkpoint_that_says_something_else_is_not_taken_for_the_own_one() {
     // The same inside another seal is the same.
     let plain = rmp_serde::to_vec_named(&sound).unwrap();
     let again = cipher().seal(&key(7), &plain, CompressionStrategy::None).unwrap();
-    overwrite(backend.as_ref(), &key(7), again).await;
+    overwrite(backend.as_ref(), &key(7), digested(again)).await;
     assert_eq!(database.checkpoint().await.unwrap(), 7);
     has_all(&open(backend).await.unwrap()).await;
 }
@@ -933,23 +952,23 @@ async fn a_checkpoint_that_breaks_the_rules_is_damage() {
     // Nothing else has what these said.
     trim(backend.as_ref(), 1..=5).await;
     for (what, forge) in forgeries {
-        let mut forged = sound.clone();
-        forge(&mut forged);
-        assert_ne!(forged, sound, "{what}");
-        overwrite(backend.as_ref(), &key(at), sealed(&key(at), &forged)).await;
+        let mut wrong = sound.clone();
+        forge(&mut wrong);
+        assert_ne!(wrong, sound, "{what}");
+        overwrite(backend.as_ref(), &key(at), forged(at, &wrong)).await;
         let error = open(Arc::clone(&backend)).await.unwrap_err();
         assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{what}: {error:#}");
     }
     let trailing = [rmp_serde::to_vec_named(&sound).unwrap(), vec![0]].concat();
     let body = cipher().seal(&key(at), &trailing, CompressionStrategy::None).unwrap();
-    overwrite(backend.as_ref(), &key(at), body).await;
+    overwrite(backend.as_ref(), &key(at), digested(body)).await;
     assert_eq!(
         ErrorKind::of(&open(Arc::clone(&backend)).await.unwrap_err()),
         ErrorKind::Corrupt
     );
     // Authentic, of another position.
     let moved = cipher().seal(&key(at + 1), &trailing[..trailing.len() - 1], CompressionStrategy::None);
-    put(backend.as_ref(), &key(at + 1), &moved.unwrap()).await;
+    put(backend.as_ref(), &key(at + 1), &digested(moved.unwrap())).await;
     assert_eq!(ErrorKind::of(&open(backend).await.unwrap_err()), ErrorKind::Corrupt);
 }
 
@@ -1034,7 +1053,7 @@ async fn a_forged_checkpoint_at_the_end_of_all_positions_overflows_nothing() {
     record.lsn = last;
     let body = sealed(&log_key(last), &record);
     put(backend.as_ref(), &log_key(last), &body).await;
-    let forged = Checkpoint {
+    let first = Checkpoint {
         requires: 1,
         database: record.database.clone(),
         applied: last,
@@ -1054,7 +1073,7 @@ async fn a_forged_checkpoint_at_the_end_of_all_positions_overflows_nothing() {
         keys_since: 1,
         keys: Vec::new(),
     };
-    put(backend.as_ref(), &key(last), &sealed(&key(last), &forged)).await;
+    put(backend.as_ref(), &key(last), &forged(last, &first)).await;
     let database = open(Arc::clone(&backend)).await.unwrap();
     assert_eq!(read(&database.snapshot(), "t", "k").await.unwrap(), "v");
     for _ in 0..2 {
@@ -1068,11 +1087,11 @@ async fn a_forged_checkpoint_at_the_end_of_all_positions_overflows_nothing() {
         applied: u64::MAX,
         flushed: last,
         digest: ByteBuf::from(Sha256::digest(&after).to_vec()),
-        ..forged
+        ..first
     };
     for with_checkpoint in [false, true] {
         if with_checkpoint {
-            put(backend.as_ref(), &key(u64::MAX), &sealed(&key(u64::MAX), &after)).await;
+            put(backend.as_ref(), &key(u64::MAX), &forged(u64::MAX, &after)).await;
         }
         let error = open(Arc::clone(&backend)).await.unwrap_err();
         assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
@@ -1230,7 +1249,7 @@ async fn a_checkpoint_of_a_newer_version_is_not_passed_over() {
         requires: 3,
         ..stored(backend.as_ref(), 8).await
     };
-    overwrite(backend.as_ref(), &key(8), sealed(&key(8), &newer)).await;
+    overwrite(backend.as_ref(), &key(8), forged(8, &newer)).await;
     let error = open(backend).await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Config, "{error:#}");
 }

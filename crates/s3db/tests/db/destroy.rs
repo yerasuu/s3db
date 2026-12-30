@@ -1,7 +1,9 @@
 //! Destroying a database: what it takes to do it, what is left, and what the handles that are open
 //! are told.
 
-use crate::checkpoint::{PREFIX, another_checkpoint, has_all, key as checkpoint_key, put_row, stored, with_checkpoint};
+use crate::checkpoint::{
+    PREFIX, another_checkpoint, forged, has_all, key as checkpoint_key, put_row, stored, with_checkpoint,
+};
 use crate::commit::{WAIT, one, read, with_table};
 use crate::large::large;
 use crate::log::{Edit, HEADER, Record, key, next, sealed};
@@ -415,7 +417,7 @@ async fn what_is_left_without_format_has_to_agree() {
     let of_another = sealed(&key(8), &record);
     checkpoint.applied = 9;
     checkpoint.database = ByteBuf::from([3; 16]);
-    let checkpoint = sealed(&checkpoint_key(9), &checkpoint);
+    let checkpoint = forged(9, &checkpoint);
     let far = key(9_000_000_000_000_000);
     for (what, at, body, kind) in [
         ("another", key(8), of_another, ErrorKind::Corrupt),

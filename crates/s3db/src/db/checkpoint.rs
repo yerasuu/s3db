@@ -9,10 +9,11 @@ use super::Version;
 use super::ahead::MAX_READS;
 use super::bin::{Digest, Id};
 use super::format::decode;
+use super::forms::sealed_in_checkpoint;
 use super::log::Log;
 use super::patience::{MAX_TURNS, answered, gave_up, insist, is_definitive, pause};
 use super::record::{IdempotencyKey, Opened, Sst, SstName, VERSION, is_remnant};
-use super::sst::{open, open_as};
+use super::sst::open_as;
 use super::state::State;
 use super::thread::computed;
 use crate::backend::Cas;
@@ -90,7 +91,7 @@ struct Header {
 impl Checkpoint {
     /// The one at `lsn`, whose key is `key`, from what is `stored` there. Also what is inside its seal.
     pub(super) fn open(log: &Log, key: &str, stored: &[u8], lsn: u64) -> Result<(Self, Vec<u8>)> {
-        let plain = open(log, key, key, stored)?;
+        let plain = unseal(&log.cipher, key, stored)?;
         Ok((Self::decode(key, &plain, log.database, lsn)?, plain))
     }
 
@@ -165,11 +166,21 @@ impl Checkpoint {
     fn seal(&self, key: &str, cipher: &Cipher) -> Result<(Vec<u8>, Vec<u8>)> {
         self.check(key)?;
         let plain = rmp_serde::to_vec_named(self).with_context(|| format!("encoding {key}"))?;
-        let sealed = cipher
+        let mut object = cipher
             .seal(key, &plain, COMPRESSION)
             .with_context(|| format!("sealing {key}"))?;
-        Ok((plain, sealed))
+        let digest = Digest::of(&object);
+        object.extend(digest.bytes());
+        Ok((plain, object))
     }
+}
+
+/// What is inside the seal of the checkpoint `stored` at `key`.
+pub(super) fn unseal(cipher: &Cipher, key: &str, stored: &[u8]) -> Result<Vec<u8>> {
+    let Some(sealed) = sealed_in_checkpoint(stored) else {
+        fail!(Corrupt, "{key} isn't what was stored there: it is damaged");
+    };
+    open_as(cipher, key, key, sealed)
 }
 
 /// Before the strict decoding, which would take a field of a newer version for damage.
@@ -190,7 +201,7 @@ fn check_header(key: &str, plain: &[u8], of: Id) -> Result<()> {
 
 /// An error unless what is `stored` at `key` is a checkpoint of the database `of`.
 pub(super) fn check_is_of(cipher: &Cipher, key: &str, stored: &[u8], of: Id) -> Result<()> {
-    check_header(key, &open_as(cipher, key, key, stored)?, of)
+    check_header(key, &unseal(cipher, key, stored)?, of)
 }
 
 /// Nobody gets an error for it, and there is one less to fall back on.
@@ -259,7 +270,7 @@ impl Log {
         if etag.is_none() {
             return Ok(false);
         }
-        let stored = open(self, key, key, &stored)?;
+        let stored = unseal(&self.cipher, key, &stored)?;
         if stored != plain {
             check_header(key, &stored, self.database)?;
             fail!(

@@ -1,12 +1,11 @@
 //! The blocks of SSTs that a handle keeps in memory: what they save, and what they must not hide. The
 //! clock is paused.
 
-use crate::checkpoint::{another_checkpoint, key as checkpoint_key, put_row, stored};
+use crate::checkpoint::{another_checkpoint, forged, key as checkpoint_key, put_row, stored};
 use crate::commit::{WAIT, one, read};
 use crate::commit_faults::through_store;
 use crate::flush::{insert, overwrite, replace};
 use crate::large::{data, large};
-use crate::log::sealed;
 use crate::open::open;
 use crate::outcomes::assert_not_stored;
 use crate::sst::{key as sst_key, named};
@@ -211,12 +210,12 @@ async fn a_block_is_not_taken_for_one_of_other_versions() {
         other.checkpoint().await.unwrap();
         let at = another_checkpoint(&other).await;
         assert!(other.trim().await.unwrap() > 0);
-        let mut forged = stored(backend.as_ref(), at).await;
-        let sst = forged.sst.iter_mut().find(|sst| sst.name == name).unwrap();
+        let mut wrong = stored(backend.as_ref(), at).await;
+        let sst = wrong.sst.iter_mut().find(|sst| sst.name == name).unwrap();
         assert_eq!((sst.oldest, sst.newest), ((2, 0), (3, 0)));
         forge(&mut sst.oldest, &mut sst.newest);
         let key = checkpoint_key(at);
-        overwrite(backend.as_ref(), &key, sealed(&key, &forged)).await;
+        overwrite(backend.as_ref(), &key, forged(at, &wrong)).await;
 
         assert_eq!(behind.latest().await.unwrap().lsn(), at, "{what}");
         let new = open(Arc::clone(&backend)).await.unwrap();

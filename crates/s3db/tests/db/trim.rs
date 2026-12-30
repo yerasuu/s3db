@@ -2,8 +2,8 @@
 //! whoever is behind.
 
 use crate::checkpoint::{
-    another_checkpoint, has_all, hiding_ssts, key as checkpoint_key, listed, overwrite, put_row, remnant, stored,
-    with_two_checkpoints,
+    another_checkpoint, forged, has_all, hiding_ssts, key as checkpoint_key, listed, overwrite, put_row, remnant,
+    stored, with_two_checkpoints,
 };
 use crate::commit::{WAIT, one, read, with_table};
 use crate::flush::{insert, replace};
@@ -494,7 +494,7 @@ async fn nothing_is_trimmed_if_the_checkpoint_is_not_what_it_was() {
     let mut other = stored(backend.as_ref(), 8).await;
     other.keys_since += 1;
     let (sound, _) = backend.get(&checkpoint_key(8)).await.unwrap();
-    for body in [sealed(&checkpoint_key(8), &other), b"junk".to_vec(), Vec::new()] {
+    for body in [forged(8, &other), b"junk".to_vec(), Vec::new()] {
         overwrite(backend.as_ref(), &checkpoint_key(8), body).await;
         let error = database.trim().await.unwrap_err();
         assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
@@ -608,19 +608,14 @@ async fn nothing_is_trimmed_by_an_older_checkpoint_that_does_not_fit_the_log() {
     let mut more_flushed = sound.clone();
     more_flushed.flushed = 6;
     let before = records(backend.as_ref()).await.len();
-    for forged in [other_record, more_flushed] {
-        overwrite(
-            backend.as_ref(),
-            &checkpoint_key(7),
-            sealed(&checkpoint_key(7), &forged),
-        )
-        .await;
+    for wrong in [other_record, more_flushed] {
+        overwrite(backend.as_ref(), &checkpoint_key(7), forged(7, &wrong)).await;
         let error = database.trim().await.unwrap_err();
         assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
         assert_eq!(records(backend.as_ref()).await.len(), before);
         assert_eq!(listed(backend.as_ref()).await, [7, 8]);
     }
-    overwrite(backend.as_ref(), &checkpoint_key(7), sealed(&checkpoint_key(7), &sound)).await;
+    overwrite(backend.as_ref(), &checkpoint_key(7), forged(7, &sound)).await;
     assert_eq!(database.trim().await.unwrap(), 4);
 }
 

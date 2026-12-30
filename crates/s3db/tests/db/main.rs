@@ -13,6 +13,7 @@ mod commit;
 mod commit_faults;
 mod commit_processes;
 mod copies;
+mod damaged_checkpoints;
 mod death_matrix;
 mod deletes;
 mod destroy;

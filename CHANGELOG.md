@@ -170,6 +170,10 @@
   commits that the older one covers, and opening passes over a damaged one, with a warning, for the one before it and the
   log. It fails with `ErrorKind::Corrupt` if that doesn't show everything there was. The first `trim` of a database drops
   nothing, as there is one checkpoint alone, and from then on each drops the commits of the maintenance before.
+- **A checkpoint that was altered is found out also without encryption.** It ends with the SHA-256 of the rest, which
+  opening, `trim` and `s3db-inspect verify` check. One with, say, a table of another name was taken for sound. Whoever can
+  write to an unencrypted bucket can still forge one. Checkpoints stored by earlier builds of this unreleased version
+  count as damaged.
 - **`Database::trim` drops nothing while an object with flushed rows is missing or damaged.** It looks for every object
   under `sst/` that the database names, and reads the footer of those with rows of the commits that it is about to drop:
   the log may be the last thing that has them. It fails with `ErrorKind::Corrupt` and names the object. Lifecycle rules

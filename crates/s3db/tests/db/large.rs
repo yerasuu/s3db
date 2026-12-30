@@ -6,7 +6,7 @@ use crate::commit::{WAIT, one, read, with_table};
 use crate::commit_faults::{rival, through_store};
 use crate::flush::{has, insert, overwrite, replace};
 use crate::flush_faults::{Upload, Uploads};
-use crate::log::{Data, Edit, Sst, Txn, append, key, records, sealed};
+use crate::log::{Data, Edit, Sst, Txn, append, key, records};
 use crate::open::open;
 use crate::outcomes::{assert_not_stored, hold, unknown};
 use crate::sst::{Row, Wrong, blocks, forged, key as sst_key, named, row};
@@ -871,7 +871,7 @@ async fn a_large_transaction_that_does_not_fit_its_checkpoint_is_damage() {
         let mut forged = checkpoint::stored(backend.as_ref(), at).await;
         wrong(&mut forged, &data(backend.as_ref()).await[0]);
         let _ = backend.delete(&place).await.unwrap();
-        put(backend.as_ref(), &place, &sealed(&place, &forged)).await;
+        put(backend.as_ref(), &place, &checkpoint::forged(at, &forged)).await;
         let error = open(backend).await.unwrap_err();
         assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{what}: {error:#}");
     }

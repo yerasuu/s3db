@@ -450,7 +450,11 @@ async fn get(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[Str
     }
 
     let cipher = cipher_for(backend, encryption).await?;
-    let plain = cipher.open(key, &sealed).with_context(|| {
+    let part = match forms::is_checkpoint(key) {
+        true => forms::sealed_in_checkpoint(&sealed).with_context(|| format!("{key} is damaged"))?,
+        false => &sealed,
+    };
+    let plain = cipher.open(key, part).with_context(|| {
         // An SSTable of `s3db::lsm` never opens as one object, and by its name alone it can't be
         // told from an entry that ends the same.
         match key.ends_with(".sst") {
@@ -671,6 +675,11 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
                 // under a name of its own (section 4.3 of `docs/s3db-commit-log.md`).
                 Some(rest) if forms::root_of_data(key).is_some() => cipher
                     .open(&format!("{key}#remnant"), rest)
+                    .and_then(|plain| verify_log::whole(&plain))
+                    .map(|()| Checked::Whole),
+                _ if forms::is_checkpoint(key) => forms::sealed_in_checkpoint(&sealed)
+                    .context("not what was stored: it is damaged")
+                    .and_then(|sealed| cipher.open(key, sealed))
                     .and_then(|plain| verify_log::whole(&plain))
                     .map(|()| Checked::Whole),
                 _ => match cipher.open(key, &sealed) {

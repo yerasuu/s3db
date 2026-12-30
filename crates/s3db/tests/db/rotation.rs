@@ -310,6 +310,9 @@ async fn a_key_that_a_trimmed_database_never_used_can_be_forgotten() {
             (usage.checked, usage.still_encrypted_under_this_key),
             (4, if is_used { 4 } else { 0 })
         );
+        let checkpoints = scan_key_usage(bucket.db.as_ref(), &bucket.ring, &bucket.first_key, "app/main/ckpt/");
+        let checkpoints = checkpoints.await.unwrap();
+        assert_eq!((checkpoints.unreadable, checkpoints.checked), (Vec::new(), 2));
         let forgotten = forget_key(bucket.db.as_ref(), &bucket.ring, &bucket.first_key).await;
         match is_used {
             true => assert_eq!(ErrorKind::of(&forgotten.unwrap_err()), ErrorKind::Conflict),

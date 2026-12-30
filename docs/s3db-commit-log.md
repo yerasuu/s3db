@@ -315,6 +315,17 @@ No hay punto de control en 0: una base sin registros no tiene nada que guardar.
 Es función del prefijo del registro y de nada más: dos procesos que calculen el de `n` obtienen el mismo contenido
 (los bytes sellados difieren por el nonce).
 
+**El objeto acaba con el SHA-256 de todo lo que va delante, en claro**: `sellado ‖ digest`, 32 bytes. Si no coincide, el
+punto de control está dañado, y se sabe antes de abrirlo. Hace falta por dos cosas:
+
+- **Sin cifrado nada más lo dice.** Un registro lo comprueba `previous` y una SST, su `digest`, pero a un punto de control no
+  lo nombra nadie. Un byte cambiado en el nombre de una tabla o en `keys` dejaría uno que cumple todas las reglas.
+- **Con cifrado, que no abra no prueba nada**: puede estar sellado con una clave que este proceso no tiene. El digest no
+  depende de la clave, así que distingue eso de un daño (sección 8.2).
+
+No protege de quien escribe en el bucket a propósito y calcula otro digest. Sin cifrado nada lo hace: también podría
+rehacer el registro entero con su cadena.
+
 ### 4.6 Codificación
 
 Estructuras: mapa con los campos en el orden de esta tabla. `bin` es el tipo binario de MessagePack, no una lista de
@@ -353,6 +364,8 @@ exacta. Un campo opcional ausente se omite. `[a, b]` es una lista de longitud fi
 - **«El mismo contenido»** de dos puntos de control (sección 8.2) es que lo que hay dentro del sello, una vez abierto,
   sea igual byte a byte. Por eso importan el orden y que los enteros vayan en su forma más corta, como los escribe
   `rmp-serde`.
+- **Lo que va detrás del sello de un punto de control** (sección 4.5) es fijo: ninguna versión futura lo puede cambiar,
+  porque se mira antes que `requires`.
 - **Qué va en el dato autenticado**: la clave del objeto; en un resto, la clave y `#remnant`; en las SST, sección 4.7.
 - **Compresión**: `CompressionStrategy::None` en `FORMAT`, registros y restos; `auto(4096)` en puntos de control y SST.
   La cabecera del sello dice cuál se usó, así que se puede cambiar sin tocar el formato.
@@ -868,7 +881,7 @@ Cómo se valida el texto del cliente y se reduce a 16 bytes se fija en F3.
 1. Leer `FORMAT`.
 2. Listar `ckpt/` y tomar el mayor, `C`. Si no hay, `C = 0`, con el estado vacío. Lo que no tenga la forma exacta de la
    sección 2 no es un punto de control.
-3. `get ckpt/<C>`. Si ya no está, volver a 2. Si está dañado (no abre, no es válido, o es de otra base o de otra posición),
+3. `get ckpt/<C>`. Si ya no está, volver a 2. Si está dañado (no coincide su digest, no abre, no es válido, o es de otra base o de otra posición),
    se avisa con un `warn` de `tracing` y se sigue con el anterior, y si no hay ninguno, con `C = 0`. No se pierde nada: se
    recorta solo hasta lo que cubre el penúltimo (sección 8.3), y si faltara algo, lo dice un resto. Uno de un formato más
    nuevo no está dañado: `Config`, sin probar otro.
@@ -1242,8 +1255,8 @@ escrito que aclarar.
   un estado que ya no existe.
 - **Un punto de control dañado o borrado desde fuera** no impide abrir mientras quede el otro de los dos que se conservan
   (secciones 7.1 y 8.3), o el registro esté entero. Uno dañado lo cuenta `s3db-inspect verify`; uno borrado, no. Con los
-  dos perdidos y el registro recortado, abrir da `Corrupt`. Sin cifrado, uno cambiado que siga cumpliendo las reglas
-  (sección 4.6) y nombre bien su registro no se detecta.
+  dos perdidos y el registro recortado, abrir da `Corrupt`. Uno cambiado cuenta como dañado también sin cifrado, por su
+  digest (sección 4.5), salvo que quien lo cambió lo haya calculado otra vez.
 - **Una SST borrada desde fuera** se detecta al leer una fila que podría tener, y al recortar (sección 8.3), que se niega
   mientras falte. Si sus registros ya se recortaron, sus filas se han perdido: solo están en una copia de seguridad.
 - **Un objeto cambiado** no abre, con cifrado. Sin cifrado, `previous` detecta un registro cambiado si hay otro detrás.

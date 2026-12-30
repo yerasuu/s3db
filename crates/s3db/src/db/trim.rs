@@ -4,13 +4,13 @@
 //! This is the only thing that destroys what was committed. Whatever isn't as expected stops it.
 
 use super::bin::{Digest, Id};
-use super::checkpoint::{Checkpoint, PAGE_KEYS, warn_of_damage};
+use super::checkpoint::{Checkpoint, PAGE_KEYS, unseal, warn_of_damage};
 use super::format::decode;
 use super::forms::{REMNANT, root_of_data};
 use super::log::Log;
 use super::patience::{MAX_TURNS, answered, gave_up, insist, is_definitive, pause};
 use super::record::{Opened, Sst, is_remnant};
-use super::sst::{Live, open, open_as};
+use super::sst::{Live, open_as};
 use crate::backend::Cas;
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::error::{ErrorKind, check, is_corrupt};
@@ -40,7 +40,7 @@ pub(super) struct Remnant {
 
 /// The sealed part of `object`, and what it is sealed as, if it is what a trimmed record leaves at
 /// `key`.
-pub(crate) fn sealed_in_remnant<'a>(key: &str, object: &'a [u8]) -> Option<(String, &'a [u8])> {
+pub(super) fn sealed_in_remnant<'a>(key: &str, object: &'a [u8]) -> Option<(String, &'a [u8])> {
     let sealed = object.strip_prefix(REMNANT)?;
     root_of_data(key).map(|_| (format!("{key}#remnant"), sealed))
 }
@@ -260,7 +260,7 @@ impl Log {
             let key = self.root.checkpoint(known.lsn);
             let (stored, etag) = insist(&key, || self.backend.get_uncached(&key)).await?;
             if etag.is_some() {
-                let plain = open(self, &key, &key, &stored)?;
+                let plain = unseal(&self.cipher, &key, &stored)?;
                 check!(
                     Corrupt,
                     Digest::of(&plain) == known.content,

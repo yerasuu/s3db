@@ -1903,13 +1903,26 @@ async fn verify_tells_that_an_unencrypted_checkpoint_is_not_whole() {
     let clean = run(dir.path(), None, &["--unencrypted", "verify", ""]);
     assert!(clean.success, "{}{}", clean.stdout, clean.stderr);
 
-    let damaged = [healthy[..healthy.len() - 1].to_vec(), [&healthy[..], b"\x00"].concat()];
+    let shown = run(dir.path(), None, &["--unencrypted", "get", &key]);
+    assert!(shown.success && shown.stdout.contains("users"), "{}", shown.stderr);
+
+    // Still a whole value, with a table of another name.
+    let name = healthy.windows(5).position(|part| part == b"users").unwrap();
+    let mut renamed = healthy.clone();
+    renamed[name] ^= 1;
+    let damaged = [
+        healthy[..healthy.len() - 1].to_vec(),
+        [&healthy[..], b"\x00"].concat(),
+        renamed,
+    ];
     for object in damaged {
         store(dir.path(), &key, object).await;
         let out = run(dir.path(), None, &["--unencrypted", "verify", ""]);
         assert!(!out.success, "{}", out.stdout);
         assert!(out.stdout.contains(&format!("FAIL {key}: ")), "{}", out.stdout);
         assert!(out.stdout.contains("1 failed"), "{}", out.stdout);
+        let shown = run(dir.path(), None, &["--unencrypted", "get", &key]);
+        assert!(!shown.success && shown.stderr.contains("damaged"), "{}", shown.stderr);
     }
 }
 

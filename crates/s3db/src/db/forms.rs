@@ -5,6 +5,7 @@ use crate::msgpack;
 use rmp_serde::decode::Error;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
+use sha2::{Digest, Sha256};
 
 pub(super) const MAX_ROOT_PARTS: usize = 8;
 const MAX_ROOT_PART_LEN: usize = 64;
@@ -13,6 +14,12 @@ pub(super) const REMNANT: &[u8; 16] = b"s3db remnant 1\n\0";
 /// What a database has directly under its root. The root of another one there would put
 /// its objects among this one's records, or below an object of this one.
 const TAKEN: [&str; 5] = ["FORMAT", "log", "ckpt", "sst", "blob"];
+
+/// What a checkpoint ends with, in the clear: the SHA-256 of all that is before it.
+///
+/// Without encryption nothing else tells that a byte of it changed. With encryption, one that doesn't open may
+/// be sealed under a key that this process wasn't given, and only this tells that from damage.
+const CHECKPOINT_DIGEST: usize = 32;
 
 /// How many positions of the log share a directory. The remnants of trimmed records are
 /// never deleted, and MinIO keeps each object as a directory entry.
@@ -69,6 +76,17 @@ pub(super) fn root_of_data(key: &str) -> Option<&str> {
         _ => return None,
     };
     root_fault(root).is_none().then_some(root)
+}
+
+/// Whether `key` is that of a checkpoint of a database.
+pub(super) fn is_checkpoint(key: &str) -> bool {
+    root_of_data(key).is_some_and(|root| key[root.len()..].starts_with("/ckpt/"))
+}
+
+/// The sealed part of the checkpoint `object`. `None` if it isn't what was stored: it is damaged.
+pub(super) fn sealed_in_checkpoint(object: &[u8]) -> Option<&[u8]> {
+    let (sealed, digest) = object.split_last_chunk::<CHECKPOINT_DIGEST>()?;
+    (Sha256::digest(sealed).as_slice() == digest).then_some(sealed)
 }
 
 fn is_number(text: &str, digits: usize) -> bool {

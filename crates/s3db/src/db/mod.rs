@@ -102,7 +102,15 @@ use state::Shared;
 use std::sync::Arc;
 use std::time::Duration;
 use trim::Past;
-pub(crate) use trim::sealed_in_remnant;
+
+/// The sealed part of `object`, and what it is sealed as, if it is one of a database that has more than that: a
+/// checkpoint, or what a trimmed record leaves.
+pub(crate) fn sealed_in_object<'a>(key: &str, object: &'a [u8]) -> Option<(String, &'a [u8])> {
+    if forms::is_checkpoint(key) {
+        return forms::sealed_in_checkpoint(object).map(|sealed| (key.to_string(), sealed));
+    }
+    trim::sealed_in_remnant(key, object)
+}
 
 /// Whether `key` is that of an SSTable of this engine, which is only ever read by range.
 pub(crate) fn is_sst_key(key: &str) -> bool {
