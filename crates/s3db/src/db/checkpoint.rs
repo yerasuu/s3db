@@ -325,21 +325,16 @@ impl Log {
             if is_remnant(&stored) {
                 return Ok(Load::Trimmed(lsn));
             }
-            // One may have tens of thousands of rows, which take too long for the thread of the caller.
-            let opening = {
-                let (key, cipher, database) = (key.clone(), Arc::clone(&self.cipher), self.database);
-                tokio::task::spawn_blocking(move || {
-                    let record = Opened::new(&key, &stored, &cipher)?.record(database, lsn)?;
-                    anyhow::Ok((record, Digest::of(&stored)))
-                })
-            };
-            let (record, read) = opening.await.with_context(|| format!("opening {key}"))??;
+            // Not in a thread for what blocks: there may be none left until this ends, if those who wait for it
+            // have them all. So the thread of the caller is kept for one record at most.
+            tokio::task::yield_now().await;
+            let record = Opened::new(&key, &stored, &self.cipher)?.record(self.database, lsn)?;
             check!(
                 Corrupt,
                 last.is_none_or(|last| record.previous == last),
                 "{key} doesn't follow the record before it: one of them was replaced"
             );
-            last = Some(read);
+            last = Some(Digest::of(&stored));
             state.restore_rows(&key, record).await?;
         }
         check!(

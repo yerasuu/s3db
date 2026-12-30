@@ -52,10 +52,15 @@ pub async fn leave_behind(backend: &Arc<dyn Backend>, database: &Database, behin
 }
 
 /// The stalls of everything that goes over all the rows, with `rows` of them in memory, each with the
-/// longest time that is fine.
-async fn stalls(rows: usize) -> [(&'static str, Stall, Duration); 4] {
+/// longest time that is fine. They are committed `at_once`, up to some 40 000 in each record.
+async fn stalls(rows: usize, at_once: usize) -> [(&'static str, Stall, Duration); 4] {
     let (_dir, backend, database) = with_table().await;
-    fill(&database, 0..rows, "old").await;
+    let fill_all = async |value| {
+        for first in (0..rows).step_by(at_once) {
+            fill(&database, first..rows.min(first + at_once), value).await;
+        }
+    };
+    fill_all("old").await;
     let follower = open(Arc::clone(&backend)).await.unwrap();
     let behind = open(Arc::clone(&backend)).await.unwrap();
     let held = behind.snapshot();
@@ -66,7 +71,7 @@ async fn stalls(rows: usize) -> [(&'static str, Stall, Duration); 4] {
     let (latest, follow) = stall_of(follower.latest()).await;
     drop(latest.unwrap());
 
-    fill(&database, 0..rows, "new").await;
+    fill_all("new").await;
     leave_behind(&backend, &database, &behind).await;
     let (latest, jump) = stall_of(behind.latest()).await;
     let latest = latest.unwrap();
@@ -91,7 +96,7 @@ async fn stalls(rows: usize) -> [(&'static str, Stall, Duration); 4] {
 async fn the_thread_is_not_kept_while_many_rows_are_gone_over() {
     let mut least = [f64::INFINITY; 4];
     for round in 0..3 {
-        for (least, (what, stall, limit)) in least.iter_mut().zip(stalls(100_000).await) {
+        for (least, (what, stall, limit)) in least.iter_mut().zip(stalls(100_000, 1000).await) {
             println!("{round}, {what}: {stall:?}, up to {limit:?}");
             *least = least.min(stall.longest.as_secs_f64() / limit.as_secs_f64());
         }
@@ -288,7 +293,9 @@ async fn following_gets_past_a_flush_also_if_every_call_is_dropped_early() {
 #[tokio::test]
 #[ignore = "a measurement, not a test"]
 async fn how_long_the_thread_is_kept_with_many_rows() {
-    for (what, stall, _) in stalls(1_000_000).await {
-        println!("{what}: {stall:?}");
+    for at_once in [1000, 1_000_000] {
+        for (what, stall, _) in stalls(1_000_000, at_once).await {
+            println!("{at_once} at once, {what}: {stall:?}");
+        }
     }
 }
