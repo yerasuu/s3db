@@ -9,7 +9,8 @@
 //!   is, the next number is above all those in the logs, or a write queued then would be dropped
 //!   as older than what its key has been through.
 //! - `<SHA-256 of a key>.log`, only for keys with queued writes: one line for
-//!   each, with what it takes to recognise its value in the store.
+//!   each, with what it takes to recognise its value in the store. It is compacted as it grows, see [`compacted`]: it
+//!   can't wait for [`Order::forget`], which needs a directory that no other process has a queue in.
 
 use super::{Claim, PendingWrite, SpooledBackend, TABLE, WriteSpool};
 use crate::blocking;
@@ -28,6 +29,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const ORDER_DIR: &str = "order";
 const COUNTER: &str = "counter";
 const EXTENSION: &str = "log";
+/// Of the log that takes the place of one that is being compacted.
+const COMPACTED_EXTENSION: &str = "compact";
+/// A log is compacted when it reaches this length, and again each time it doubles, so that going over it costs no
+/// more than writing it did, also if there is nothing to take out.
+const COMPACTED_FROM: u64 = 16 * 1024;
 /// A number and its complement, which tells one that was written whole.
 const SLOT_LEN: usize = 16;
 /// Where [`CHECKED`] is.
@@ -126,6 +132,8 @@ enum Line {
     /// The queued write with this op id was delivered. 0.8.x passes over the line, as over any it
     /// can't read, so its `Settled` goes with it.
     Landed(String),
+    /// The queued write with this op id is out of its queue, for good: nobody is going to send it.
+    Cleared(String),
 }
 
 /// What is known of the writes to one key.
@@ -318,6 +326,7 @@ impl Order {
                 Line::Landed(op_id) => {
                     past.landed.insert(op_id);
                 }
+                Line::Cleared(_) => {}
             }
             at += 1;
         })?;
@@ -351,6 +360,11 @@ impl Order {
         self.append_if_left(key, [Line::Landed(op_id.to_string()), Line::Settled(order)])
     }
 
+    /// Records that the queued write `op_id` of `key` is out of its queue.
+    pub(super) fn cleared(&self, key: &str, op_id: &str) -> Result<()> {
+        self.append_if_left(key, [Line::Cleared(op_id.to_string())])
+    }
+
     fn append_if_left(&self, key: &str, lines: impl IntoIterator<Item = Line>) -> Result<()> {
         if !self.has_left(key)? {
             return Ok(());
@@ -374,19 +388,50 @@ impl Order {
             text.push(b'\n');
         }
         let is_new = !path.exists();
-        owner_only()
+        let len = owner_only()
             .append(true)
             .create(true)
             .open(&path)
             .and_then(|mut file| {
                 file.write_all(&text)?;
-                file.sync_data()
+                file.sync_data()?;
+                Ok(file.metadata()?.len())
             })
             .with_context(|| format!("writing {}", path.display()))?;
         if is_new {
             durable_dir::sync_dir(&self.dir()).with_context(|| format!("syncing the name of {}", path.display()))?;
         }
+        let doublings = |len: u64| (len / COMPACTED_FROM).checked_ilog2();
+        // The lines are written: what fails here leaves the log longer than it has to be, and nothing else.
+        if doublings(len) > doublings(len.saturating_sub(text.len() as u64))
+            && let Err(e) = self.compact(&path)
+        {
+            tracing::warn!(target: "s3db::spool", path = %path.display(), cause = %crate::redact::cause(e.as_ref()), "couldn't compact the order of queued writes");
+        }
         Ok(())
+    }
+
+    /// Puts what [`compacted`] leaves of the log at `path` in its place, in one step. With the lock held.
+    fn compact(&self, path: &Path) -> Result<()> {
+        let context = || format!("compacting {}", path.display());
+        let log = std::fs::read(path).with_context(context)?;
+        let kept = compacted(&log);
+        if kept.len() >= log.len() {
+            return Ok(());
+        }
+        let new = path.with_extension(COMPACTED_EXTENSION);
+        owner_only()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&new)
+            .and_then(|mut file| {
+                file.write_all(&kept)?;
+                file.sync_data()
+            })
+            .with_context(context)?;
+        std::fs::rename(&new, path).with_context(context)?;
+        durable_dir::sync_dir(&self.dir()).with_context(context)
     }
 
     /// Removes the logs of keys with nothing queued. Only once there is no queue but
@@ -419,6 +464,11 @@ impl Order {
         }
         for (stem, path) in logs {
             if !queued.contains(&stem) {
+                // What a process that died while compacting it left.
+                match std::fs::remove_file(path.with_extension(COMPACTED_EXTENSION)) {
+                    Err(e) if e.kind() != ErrorKind::NotFound => return Err(e).context("removing a compacted log"),
+                    _ => {}
+                }
                 std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
             }
         }
@@ -448,6 +498,135 @@ impl Order {
         }
         Ok(logs)
     }
+}
+
+/// `op_id` and what it was sent over, each over the next, down to where the last of the versions in `expected` that
+/// can be found on the way is.
+fn chain_down_to<'a>(
+    lefts: &BTreeMap<&'a str, (&'a [u8], &'a Left)>,
+    op_id: &'a str,
+    expected: &HashSet<&str>,
+) -> Vec<&'a str> {
+    let mut chain = Vec::new();
+    let mut unfound = expected.clone();
+    let mut needed = 0;
+    let mut next = lefts.get(op_id).map(|(_, left)| (op_id, *left));
+    while let Some((op_id, left)) = next {
+        chain.push(op_id);
+        let over = left.over.as_ref();
+        let here = [left.expected_etag.as_deref(), over.map(|(etag, _)| etag.as_str())];
+        for etag in here.into_iter().flatten() {
+            if unfound.remove(etag) {
+                needed = chain.len() - 1;
+            }
+        }
+        // Always an older one, so this ends even if the file was tampered with.
+        next = over
+            .and_then(|(_, below)| lefts.get(below.as_str()).map(|(_, under)| (below.as_str(), *under)))
+            .filter(|(_, under)| under.order < left.order && !unfound.is_empty());
+    }
+    chain.truncate(needed + 1);
+    chain
+}
+
+/// What is left of `log` without what no process can need any more, as whoever still queues a write can't be asked.
+/// The lines that stay are as they were, in the order they had.
+///
+/// A write goes only if it is out of its queue, so nobody is going to send it, and a write queued after it was
+/// delivered, so its value is no longer at the key and none has to go over it. Also kept: whatever has the highest
+/// number settled, and of what a write that stays was sent over, as much as it takes to get to the versions that the
+/// queued ones expect. One queued later that expects a version from further back is set aside, as it is once
+/// [`Order::forget`] has removed the log.
+///
+/// Of the numbers of changes that weren't queued only those count that no later one reaches. Numbers of queued writes
+/// only count by the highest.
+fn compacted(log: &[u8]) -> Vec<u8> {
+    let lines: Vec<(&[u8], Option<Line>)> = log
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| (line, serde_json::from_slice(line).ok()))
+        .collect();
+    // Each write with its last line, which is the one that counts.
+    let mut lefts: BTreeMap<&str, (&[u8], &Left)> = BTreeMap::new();
+    let (mut landed, mut cleared) = (HashSet::new(), HashSet::new());
+    let mut top_settled: Option<(u64, usize)> = None;
+    for (at, (raw, line)) in lines.iter().enumerate() {
+        match line {
+            Some(Line::Left(left)) => {
+                lefts.insert(&left.op_id, (raw, left));
+            }
+            Some(Line::Settled(order)) => top_settled = top_settled.max(Some((*order, at))),
+            Some(Line::Landed(op_id)) => {
+                landed.insert(op_id.as_str());
+            }
+            Some(Line::Cleared(op_id)) => {
+                cleared.insert(op_id.as_str());
+            }
+            None => {}
+        }
+    }
+    let delivered = lefts.iter().filter(|(op_id, _)| landed.contains(*op_id));
+    let top_landed = delivered.map(|(_, (_, left))| left.order).max();
+    // The writes that may still be sent, or whose value may be at the key.
+    let roots = lefts.iter().filter(|(op_id, (_, left))| {
+        !cleared.contains(*op_id)
+            || top_landed.is_none_or(|top| left.order >= top)
+            || top_settled.is_some_and(|(top, _)| left.order == top)
+    });
+    // What the queued ones expect to replace, which is how far down the others are of use. See [`Past::under`].
+    let expected: HashSet<&str> = lefts
+        .iter()
+        .filter(|(op_id, _)| !cleared.contains(*op_id))
+        .filter_map(|(_, (_, left))| left.expected_etag.as_deref())
+        .collect();
+    let mut kept: HashSet<&str> = HashSet::new();
+    for (&op_id, _) in roots {
+        kept.extend(chain_down_to(&lefts, op_id, &expected));
+    }
+
+    // From the end, to know what comes later.
+    let orders: HashSet<u64> = lefts.values().map(|(_, left)| left.order).collect();
+    let mut highest_later = None;
+    let mut settled_kept = HashSet::new();
+    for (at, (_, line)) in lines.iter().enumerate().rev() {
+        if let Some(Line::Settled(order)) = line
+            && !orders.contains(order)
+            && highest_later < Some(*order)
+        {
+            highest_later = Some(*order);
+            settled_kept.insert(at);
+        }
+    }
+    settled_kept.extend(top_settled.map(|(_, at)| at));
+
+    let mut told = HashSet::new();
+    let mut out = Vec::new();
+    for (at, (raw, line)) in lines.iter().enumerate() {
+        let raw = match line {
+            // Where its first line was, which says when it was queued.
+            Some(Line::Left(left)) => lefts
+                .get(left.op_id.as_str())
+                .filter(|_| kept.contains(left.op_id.as_str()) && told.insert((0, left.op_id.as_str())))
+                .map(|(last, _)| *last),
+            Some(Line::Settled(_)) => settled_kept.contains(&at).then_some(*raw),
+            Some(Line::Landed(op_id)) => {
+                let op_id = op_id.as_str();
+                let is_needed = kept.contains(op_id) || !lefts.contains_key(op_id) && !cleared.contains(op_id);
+                (is_needed && told.insert((1, op_id))).then_some(*raw)
+            }
+            Some(Line::Cleared(op_id)) => {
+                (kept.contains(op_id.as_str()) && told.insert((2, op_id.as_str()))).then_some(*raw)
+            }
+            // Cut short, or of a newer version.
+            None => Some(*raw),
+        };
+        if let Some(raw) = raw {
+            out.push(b'\n');
+            out.extend_from_slice(raw);
+            out.push(b'\n');
+        }
+    }
+    out
 }
 
 /// What is here tells the keys apart by a hash that can be guessed.
@@ -540,7 +719,7 @@ fn highest_in(path: &Path) -> Result<u64> {
         let number = match line {
             Line::Left(left) => left.order,
             Line::Settled(order) => order,
-            Line::Landed(_) => 0,
+            Line::Landed(_) | Line::Cleared(_) => 0,
         };
         highest = highest.max(number);
     })?;

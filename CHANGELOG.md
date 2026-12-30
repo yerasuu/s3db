@@ -161,6 +161,12 @@
 
 ### Memory
 
+- **The log that a spool keeps for a key in its `order` directory no longer grows with every write ever queued**
+  (CWE-770). It was only removed once no other process had a queue file in the directory, so next to a long-running one
+  it grew without end. From 16 KiB it is compacted, also each time it doubles. What no queued write needs goes: writes
+  that are out of their queue and whose value a later delivery replaced. A log whose key never has a write delivered
+  still grows.
+
 - **The `s3` and `r2` drivers no longer read an answer of any length that isn't an object.** Listings, the answers to
   batch deletes and the text of errors were read whole, so a broken or hostile endpoint could use up the memory of the
   process. Now it is 8 MiB at most for a page of a listing and a batch delete, and 1 MiB for anything else. Nor may the
