@@ -1,5 +1,5 @@
-//! `verify` of the log of a database of `s3db::db`: that no record is missing from it, and that
-//! what opens is a whole value.
+//! `verify` of the log of a database of `s3db::db`: that neither a record nor the `FORMAT` that
+//! they need is missing, and that what opens is a whole value.
 
 use crate::forms;
 use crate::msgpack;
@@ -17,6 +17,24 @@ pub(crate) struct Holes<'a> {
 impl<'a> Holes<'a> {
     pub(crate) fn new(prefix: &'a str) -> Self {
         Holes { prefix, log: None }
+    }
+
+    /// The `FORMAT` of the database that `key` is a record of, if it is gone, to be reported. It
+    /// is written before any record, and no database can be opened without it. Asked for at the
+    /// first record listed of each database, so it has to be called before [`Self::before`].
+    pub(crate) async fn lost_format(&self, backend: &dyn Backend, key: &str) -> Result<Option<String>> {
+        let Some((root, _)) = position(key) else {
+            return Ok(None);
+        };
+        if self.log.as_ref().is_some_and(|(of, _)| of == root) {
+            return Ok(None);
+        }
+        // By its name, since the prefix being verified may well leave it out.
+        let format = format!("{root}/FORMAT");
+        let (_, etag) = backend.get_uncached(&format).await?;
+        Ok(etag.is_none().then(|| {
+            format!("{format}: missing, and there are records of its database ({key}): restore it from a backup")
+        }))
     }
 
     /// What is missing before `key`, to be reported. Nothing is ever deleted from a log, and a
@@ -59,7 +77,13 @@ fn position(key: &str) -> Option<(&str, u64)> {
 
 /// Whether `key` is that of an object which opens to one MessagePack value.
 pub(crate) fn is_value(key: &str) -> bool {
-    forms::root_of_format(key).is_some() || position(key).is_some()
+    forms::root_of_format(key).is_some() || position(key).is_some() || is_checkpoint(key)
+}
+
+fn is_checkpoint(key: &str) -> bool {
+    forms::root_of_data(key)
+        .and_then(|root| key.strip_prefix(root))
+        .is_some_and(|rest| rest.starts_with("/ckpt/"))
 }
 
 /// Without encryption a damaged object opens like a healthy one, and one that was cut short is

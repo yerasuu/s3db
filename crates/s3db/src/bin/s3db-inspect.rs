@@ -72,7 +72,8 @@ commands:
                           (large stream-sealed objects are listed, not checked).
                           Reports a record missing from the log of a database of
                           s3db::db, but not the ones after the last record there is,
-                          and no other object that is missing
+                          and a FORMAT missing where there are records, but no other
+                          object that is missing
   rm <key> --yes          delete one object. Refused for one of a database of
                           s3db::db, which it would break. One called FORMAT is
                           opened to tell, and needs S3DB_PASSPHRASE
@@ -605,6 +606,7 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
     let mut failed = 0u64;
     let mut skipped = 0u64;
     let mut holes = 0u64;
+    let mut unformatted = 0u64;
     let mut log = verify_log::Holes::new(prefix);
     let mut after: Option<String> = None;
     loop {
@@ -622,6 +624,10 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
                 );
                 skipped += 1;
                 continue;
+            }
+            if let Some(lost) = log.lost_format(backend.as_ref(), key).await? {
+                println!("FAIL {}", printable(&lost));
+                unformatted += 1;
             }
             if let Some(hole) = log.before(backend.as_ref(), key).await? {
                 println!("FAIL {}", printable(&hole));
@@ -678,7 +684,10 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
     if holes > 0 {
         println!("{holes} hole(s) in the log of a database");
     }
-    if failed > 0 || holes > 0 {
+    if unformatted > 0 {
+        println!("{unformatted} database(s) without FORMAT");
+    }
+    if failed > 0 || holes > 0 || unformatted > 0 {
         // A nonzero exit so this is usable from a cron job or a CI step
         // without parsing the output.
         std::process::exit(1);

@@ -31,6 +31,8 @@
 - **`s3db-inspect verify` reports a record missing from the log of a database**, and exits with 1. It can't tell that
   the last records are gone, nor that an SST that the log names is. A `FORMAT`, a record or what a trimmed one leaves
   that opens but isn't a whole value is now a `FAIL` too, which without encryption was reported as healthy.
+- **`s3db-inspect verify` reports a database whose `FORMAT` is missing while it has records**, whatever part of its
+  log the prefix takes, and checks that a checkpoint is a whole value, as it does with the rest.
 - **`s3db-inspect get` says what an SST or a part of a large value is**, and to check it with `verify`, instead of
   failing to decrypt it as if it were damaged.
 - **New module `s3db::db`**, the engine that will take the place of the current one: a log of commits shared by every

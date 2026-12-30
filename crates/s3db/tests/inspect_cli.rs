@@ -344,6 +344,7 @@ async fn verify_opens_what_a_trimmed_record_leaves() {
     seeded(dir.path()).await;
     let bucket = backend(dir.path());
     let cipher = s3db::bootstrap::open_cipher(&bucket, PASSPHRASE).await.unwrap();
+    put_format(&bucket, &cipher, "app/main").await;
     let key = "app/main/log/0000000000000000/0001";
     let mut remnant = b"s3db remnant 1\n\0".to_vec();
     let sealed = cipher.seal(&format!("{key}#remnant"), b"\x80", s3db::CompressionStrategy::None);
@@ -1659,8 +1660,16 @@ async fn verify_checks_the_blocks_of_an_unencrypted_database_by_their_digests() 
     assert!(out.stdout.contains(&format!("FAIL {sst}: ")), "{}", out.stdout);
 }
 
-/// Records of a database at `root`, sealed as records are, at these positions.
+/// What a database with records can't be without.
+async fn put_format(bucket: &LocalBackend, cipher: &s3db::Cipher, root: &str) {
+    let key = format!("{root}/FORMAT");
+    let sealed = cipher.seal(&key, b"\x81\xa6format\x01", s3db::CompressionStrategy::None);
+    assert_eq!(bucket.put_cas(&key, sealed.unwrap(), None).await.unwrap(), Cas::Ok);
+}
+
+/// A database at `root` with records, sealed as records are, at these positions.
 async fn put_records(bucket: &LocalBackend, cipher: &s3db::Cipher, root: &str, positions: &[u64]) {
+    put_format(bucket, cipher, root).await;
     for lsn in positions {
         let key = format!("{root}/log/{:016}/{:04}", lsn / 10_000, lsn % 10_000);
         let sealed = cipher.seal(&key, b"\x80", s3db::CompressionStrategy::None).unwrap();
@@ -1802,6 +1811,7 @@ async fn verify_looks_into_what_a_trimmed_record_leaves() {
     let key = "app/log/0000000000000000/0001";
     let mut remnant = b"s3db remnant 1\n\0".to_vec();
     let cipher = s3db::bootstrap::open_cipher(&bucket, PASSPHRASE).await.unwrap();
+    put_format(&bucket, &cipher, "app").await;
     // A map that says it has a field, and ends there.
     let sealed = cipher.seal(&format!("{key}#remnant"), b"\x81", s3db::CompressionStrategy::None);
     remnant.extend(sealed.unwrap());
@@ -1810,4 +1820,66 @@ async fn verify_looks_into_what_a_trimmed_record_leaves() {
     let out = run(dir.path(), Some(PASSPHRASE), &["verify", "app/"]);
     assert!(!out.success, "{}", out.stdout);
     assert!(out.stdout.contains(&format!("FAIL {key}: ")), "{}", out.stdout);
+}
+
+/// Every process refuses to open such a database, so a clean `verify` would hide that it is lost.
+#[tokio::test]
+async fn verify_reports_a_database_without_its_format() {
+    let dir = tempfile::tempdir().unwrap();
+    flushed_database(dir.path(), s3db::Cipher::disabled()).await;
+    let prefixes = [
+        "",
+        "app/",
+        "app/main/",
+        "app/main/log/",
+        "app/main/log/0000000000000000/0002",
+    ];
+
+    // With its `FORMAT`, a prefix that leaves it out says nothing against it.
+    for prefix in prefixes {
+        let out = run(dir.path(), None, &["--unencrypted", "verify", prefix]);
+        assert!(out.success, "{prefix}: {}{}", out.stdout, out.stderr);
+    }
+
+    let deleted = redb(dir.path()).delete("app/main/FORMAT").await.unwrap();
+    assert_eq!(deleted.confirmed, 1);
+    for prefix in prefixes {
+        let out = run(dir.path(), None, &["--unencrypted", "verify", prefix]);
+        assert!(!out.success, "{prefix}: {}", out.stdout);
+        assert!(
+            out.stdout.contains("FAIL app/main/FORMAT: missing"),
+            "{prefix}: {}",
+            out.stdout
+        );
+        assert!(out.stdout.contains("0 failed to decrypt"), "{}", out.stdout);
+        assert!(out.stdout.contains("1 database(s) without FORMAT"), "{}", out.stdout);
+    }
+}
+
+#[tokio::test]
+async fn verify_tells_that_an_unencrypted_checkpoint_is_not_whole() {
+    use s3db::db::{Database, Options};
+    let dir = tempfile::tempdir().unwrap();
+    flushed_database(dir.path(), s3db::Cipher::disabled()).await;
+    let lsn = {
+        let cipher = s3db::Cipher::disabled().into();
+        let database = Database::open(redb(dir.path()), cipher, "app/main", Options::default())
+            .await
+            .unwrap();
+        database.checkpoint().await.unwrap()
+    };
+    let key = format!("app/main/ckpt/{lsn:020}");
+    let healthy = stored(dir.path(), &key).await;
+
+    let clean = run(dir.path(), None, &["--unencrypted", "verify", ""]);
+    assert!(clean.success, "{}{}", clean.stdout, clean.stderr);
+
+    let damaged = [healthy[..healthy.len() - 1].to_vec(), [&healthy[..], b"\x00"].concat()];
+    for object in damaged {
+        store(dir.path(), &key, object).await;
+        let out = run(dir.path(), None, &["--unencrypted", "verify", ""]);
+        assert!(!out.success, "{}", out.stdout);
+        assert!(out.stdout.contains(&format!("FAIL {key}: ")), "{}", out.stdout);
+        assert!(out.stdout.contains("1 failed"), "{}", out.stdout);
+    }
 }
