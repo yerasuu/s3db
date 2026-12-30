@@ -1735,3 +1735,41 @@ async fn verify_of_part_of_a_log_looks_for_holes_only_within_it() {
     let first = run(dir.path(), Some(PASSPHRASE), &["verify", "app/log/0000000000000000/"]);
     assert!(first.success, "{}", first.stdout);
 }
+
+/// Without encryption a record or a `FORMAT` that was cut short opens like any other.
+#[tokio::test]
+async fn verify_tells_that_an_unencrypted_record_or_format_is_not_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    flushed_database(dir.path(), s3db::Cipher::disabled()).await;
+
+    for key in ["app/main/FORMAT", "app/main/log/0000000000000000/0002"] {
+        let healthy = stored(dir.path(), key).await;
+        let damaged = [healthy[..healthy.len() - 1].to_vec(), [&healthy[..], b"\x00"].concat()];
+        for object in damaged {
+            store(dir.path(), key, object).await;
+            let out = run(dir.path(), None, &["--unencrypted", "verify", ""]);
+            assert!(!out.success, "{key}: {}", out.stdout);
+            assert!(out.stdout.contains(&format!("FAIL {key}: ")), "{key}: {}", out.stdout);
+            assert!(out.stdout.contains("1 failed"), "{key}: {}", out.stdout);
+        }
+        store(dir.path(), key, healthy).await;
+    }
+}
+
+#[tokio::test]
+async fn verify_looks_into_what_a_trimmed_record_leaves() {
+    let dir = tempfile::tempdir().unwrap();
+    seeded(dir.path()).await;
+    let bucket = backend(dir.path());
+    let key = "app/log/0000000000000000/0001";
+    let mut remnant = b"s3db remnant 1\n\0".to_vec();
+    let cipher = s3db::bootstrap::open_cipher(&bucket, PASSPHRASE).await.unwrap();
+    // A map that says it has a field, and ends there.
+    let sealed = cipher.seal(&format!("{key}#remnant"), b"\x81", s3db::CompressionStrategy::None);
+    remnant.extend(sealed.unwrap());
+    assert_eq!(bucket.put_cas(key, remnant, None).await.unwrap(), Cas::Ok);
+
+    let out = run(dir.path(), Some(PASSPHRASE), &["verify", "app/"]);
+    assert!(!out.success, "{}", out.stdout);
+    assert!(out.stdout.contains(&format!("FAIL {key}: ")), "{}", out.stdout);
+}

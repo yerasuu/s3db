@@ -1,8 +1,11 @@
-//! `verify` of the log of a database of `s3db::db`: that no record is missing from it.
+//! `verify` of the log of a database of `s3db::db`: that no record is missing from it, and that
+//! what opens is a whole value.
 
 use crate::forms;
-use anyhow::Result;
+use crate::msgpack;
+use anyhow::{Context, Result};
 use s3db::Backend;
+use serde::de::IgnoredAny;
 
 /// The holes in the logs among the keys of a listing, which have to be given in its order.
 pub(crate) struct Holes<'a> {
@@ -52,4 +55,17 @@ fn position(key: &str) -> Option<(&str, u64)> {
     let (directory, record) = key.strip_prefix(root)?.strip_prefix("/log/")?.split_once('/')?;
     let first = directory.parse::<u64>().ok()?.checked_mul(forms::LOG_DIRECTORY)?;
     Some((root, first.checked_add(record.parse().ok()?)?))
+}
+
+/// Whether `key` is that of an object which opens to one MessagePack value.
+pub(crate) fn is_value(key: &str) -> bool {
+    forms::root_of_format(key).is_some() || position(key).is_some()
+}
+
+/// Without encryption a damaged object opens like a healthy one, and one that was cut short is
+/// only told by decoding it.
+pub(crate) fn whole(plain: &[u8]) -> Result<()> {
+    msgpack::from_slice::<IgnoredAny>(plain)
+        .map(drop)
+        .context("not a whole MessagePack value: it is damaged")
 }

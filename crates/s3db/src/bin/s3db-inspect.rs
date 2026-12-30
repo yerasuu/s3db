@@ -616,10 +616,12 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
                 _ if is_database_sst => verify_sst::database(&cipher, key, &sealed),
                 // What a trimmed record leaves: a header in the clear, and the rest sealed
                 // under a name of its own (section 4.3 of `docs/s3db-commit-log.md`).
-                Some(rest) if forms::root_of_data(key).is_some() => {
-                    cipher.open(&format!("{key}#remnant"), rest).map(|_| Checked::Whole)
-                }
+                Some(rest) if forms::root_of_data(key).is_some() => cipher
+                    .open(&format!("{key}#remnant"), rest)
+                    .and_then(|plain| verify_log::whole(&plain))
+                    .map(|()| Checked::Whole),
                 _ => match cipher.open(key, &sealed) {
+                    Ok(plain) if verify_log::is_value(key) => verify_log::whole(&plain).map(|()| Checked::Whole),
                     Ok(_) => Ok(Checked::Whole),
                     // An SSTable seals its parts one by one, never the object as a whole.
                     Err(_) if key.ends_with(".sst") => verify_sst::table(&cipher, key, &sealed),
