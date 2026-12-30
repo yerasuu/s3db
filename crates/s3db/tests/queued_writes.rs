@@ -129,7 +129,7 @@ impl Backend for Fixed {
 }
 
 #[test]
-fn a_log_stays_locked_until_a_dropped_write_to_it_has_landed() {
+fn a_log_stays_locked_until_the_job_of_a_dropped_write_has_run() {
     let _alone = alone();
     let dir = tempfile::tempdir().unwrap();
     let bucket = local(&dir.path().join("bucket"));
@@ -155,9 +155,9 @@ fn a_log_stays_locked_until_a_dropped_write_to_it_has_landed() {
 
     stuck.release();
     let table = other.block_on(open()).unwrap();
-    for (key, value) in [(b"a", b"1"), (b"b", b"2")] {
-        assert_eq!(other.block_on(table.get(key)).unwrap(), Some(value.to_vec()));
-    }
+    assert_eq!(other.block_on(table.get(b"a")).unwrap(), Some(b"1".to_vec()));
+    // The job hadn't begun, so it wrote nothing: nobody may have it do so later, over what is written by then.
+    assert_eq!(other.block_on(table.get(b"b")).unwrap(), None);
 }
 
 fn files_set_aside(spool: &Path) -> Vec<PathBuf> {
