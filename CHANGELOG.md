@@ -278,9 +278,16 @@
 - **A database copied to another root of the bucket no longer opens there without encryption**, as it never did with it.
   `FORMAT` says which root it is of, and `Database::open`, `open_or_create`, `id_at` and `destroy` fail with
   `ErrorKind::Corrupt` at any other. Both would have been taken for the same database while each went its own way.
-  Copying one back to its root, in this bucket or in another, works as before; nothing makes a copy usable at another
-  root yet. `s3db-inspect verify` reports such a copy too. **Databases created by earlier builds of this unreleased
+  Copying one back to its root, in this bucket or in another, works as before, and `Database::adopt` makes another
+  database out of a copy. `s3db-inspect verify` reports such a copy too. **Databases created by earlier builds of this unreleased
   version can't be opened or destroyed any more**: delete everything below their root with the tools of the store.
+- **`Database::adopt` makes a database of its own out of a copy of another one**, with a new id and at a root of its own. The
+  copy can be at another root of the bucket, or at its own in a bucket apart. It is only read, so the original isn't harmed
+  if it is given by mistake, and no process that has either open can write to the new one. The new database has all the rows,
+  with their versions, and the idempotency keys. It checks first that the copy is whole (`ErrorKind::Corrupt` if not), and
+  until the call ends the new one can't be opened: cut short at any point, another call goes on.
+  `s3db-inspect adopt-database <copy> --copied-from <root> --into <new-root>` does the same. A database that isn't whole yet
+  has a `FORMAT` that builds before this one take for that of a newer version.
 - **`Database::trim` drops nothing while an object with flushed rows is missing or damaged.** It looks for every object
   under `sst/` that the database names, and reads whole, some 4 MiB at a time, those with rows of the commits that it is
   about to drop: the log may be the last thing that has them. It fails with `ErrorKind::Corrupt` and names the object. Lifecycle rules

@@ -1,6 +1,6 @@
 //! Reading the log, sections 7.1 and 7.2 of `docs/s3db-commit-log.md`.
 
-use super::ahead::{Ahead, Read};
+use super::ahead::{Ahead, Read, spare};
 use super::bin::{Digest, Id};
 use super::blocks::Blocks;
 use super::format::{FIRST_LSN, Place, has_ssts};
@@ -55,6 +55,26 @@ enum Next {
 }
 
 impl Log {
+    /// That of the `database` at `root`, without anything read yet. `kept` is for how many bytes of blocks.
+    pub(super) fn new(
+        (backend, cipher): (Arc<dyn Backend>, Arc<Cipher>),
+        root: Root,
+        database: Id,
+        state: Shared,
+        kept: usize,
+    ) -> Self {
+        Log {
+            backend,
+            cipher,
+            root,
+            database,
+            state: Arc::new(state),
+            past: Past::default(),
+            spare: spare(),
+            blocks: Blocks::new(kept),
+        }
+    }
+
     /// Where its `FORMAT` is.
     pub(super) fn place(&self) -> Place<'_> {
         Place {
@@ -86,7 +106,8 @@ impl Log {
         }
     }
 
-    async fn read_all(&self) -> Result<()> {
+    /// [`Self::read_whole`], whatever `FORMAT` says.
+    pub(super) async fn read_all(&self) -> Result<()> {
         self.start().await?;
         if self.state.applied() > 0 {
             return Ok(());

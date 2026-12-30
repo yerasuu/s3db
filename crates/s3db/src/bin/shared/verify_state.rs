@@ -20,6 +20,8 @@ use std::pin::pin;
 const VERSION: u32 = 1;
 /// What a record requires, and the format of `FORMAT`, in a database that is destroyed.
 const DESTROYED: u32 = 2;
+/// The format of `FORMAT` in a database that is being made out of a copy.
+const ADOPTING: u32 = 3;
 /// How many records are read at once. Each has little more than 1 MiB.
 const MAX_READS: usize = 16;
 /// How many times it starts again because others were doing the maintenance.
@@ -35,6 +37,18 @@ pub(crate) fn open_whole(cipher: &Cipher, key: &str, stored: &[u8]) -> Result<Ve
         bail!("it is of the database at {of:?}: it was copied from there");
     }
     Ok(plain)
+}
+
+/// An error if `plain`, what is inside the seal of `key`, is the `FORMAT` of a database that nobody ended making. What it
+/// lacks is reported too, as if it had been lost.
+pub(crate) fn is_made(key: &str, plain: &[u8]) -> Result<()> {
+    if forms::root_of_format(key).is_some() && forms::format_number(plain).is_ok_and(|format| format == ADOPTING) {
+        bail!(
+            "its database is being made out of a copy, and it isn't whole yet, so nothing that is missing below was \
+             lost: run `adopt-database` again to go on with it, or `destroy-database` to give it up"
+        );
+    }
+    Ok(())
 }
 
 /// `stored` without the digest that every object of a database ends with, which has to be right.

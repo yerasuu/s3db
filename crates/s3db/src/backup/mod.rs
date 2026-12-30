@@ -46,7 +46,7 @@
 //! database id as the original (section 11 of `docs/s3db-commit-log.md`): a process that
 //! still has the database open when an older copy is put back would write after a state that
 //! no longer exists, and nothing detects that the copy is older, or lacks the last commits.
-//! Nothing gives a copy a new id yet.
+//! [`crate::db::Database::adopt`] makes a database with an id of its own out of a copy.
 //!
 //! **Into an empty place, unless told otherwise.** A restore refuses a destination
 //! that already holds entries. [`OnExisting::Overwrite`] makes it write over a live

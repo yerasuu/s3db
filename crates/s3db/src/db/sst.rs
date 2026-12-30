@@ -210,16 +210,8 @@ pub(super) async fn build(
         let sealed = cipher
             .seal(&block_aad(key, blocks.len()), &plain, COMPRESSION)
             .with_context(|| format!("sealing {key}"))?;
-        let len = u32::try_from(sealed.len()).with_context(|| format!("a block of {key} is too large"))?;
-        object.extend_from_slice(&len.to_le_bytes());
-        blocks.push(Block {
-            first: first.place(),
-            last: block.last().unwrap_or(first).place(),
-            offset: object.len() as u64,
-            len,
-            digest: Digest::of(&sealed),
-        });
-        object.extend_from_slice(&sealed);
+        let ends = (first.place(), block.last().unwrap_or(first).place());
+        blocks.push(push_block(&mut object, &sealed, ends)?);
         tokio::task::yield_now().await;
         // Not before others had the thread, or the next one would build its block ahead of them.
         drop(turn);
@@ -231,6 +223,45 @@ pub(super) async fn build(
         rows: rows.len() as u64,
         blocks,
     };
+    let (footer, digest) = close(&mut object, index, &bloom, key, cipher).await?;
+    let sst = Sst {
+        name,
+        level: 0,
+        bytes: object.len() as u64,
+        footer,
+        digest,
+        rows: rows.len() as u64,
+        min: first.place(),
+        max: last.place(),
+        oldest,
+        newest,
+    };
+    Ok((object, sst))
+}
+
+/// Puts the block `sealed`, with the rows from `first` to `last`, behind the others of `object`.
+fn push_block(object: &mut Vec<u8>, sealed: &[u8], (first, last): (Place, Place)) -> Result<Block> {
+    let len = u32::try_from(sealed.len()).context("a block of an SST is too large")?;
+    object.extend_from_slice(&len.to_le_bytes());
+    let offset = object.len() as u64;
+    object.extend_from_slice(sealed);
+    Ok(Block {
+        first,
+        last,
+        offset,
+        len,
+        digest: Digest::of(sealed),
+    })
+}
+
+/// Puts the footer behind the blocks of `object`. Returns its length and its digest.
+async fn close(
+    object: &mut Vec<u8>,
+    index: Index,
+    bloom: &Bloom,
+    key: &str,
+    cipher: &Arc<Cipher>,
+) -> Result<(u32, Digest)> {
     let bloom = bloom.to_bytes();
     let (sealed, digest) = if bloom.len() + index.size() > SEALED_HERE {
         let (key, cipher) = (key.to_string(), Arc::clone(cipher));
@@ -246,19 +277,7 @@ pub(super) async fn build(
     object.extend_from_slice(&u64::from(footer).to_le_bytes());
     let tail_digest = Digest::of(&object[footer_start..]);
     object.extend(tail_digest.bytes());
-    let sst = Sst {
-        name,
-        level: 0,
-        bytes: object.len() as u64,
-        footer,
-        digest,
-        rows: rows.len() as u64,
-        min: first.place(),
-        max: last.place(),
-        oldest,
-        newest,
-    };
-    Ok((object, sst))
+    Ok((footer, digest))
 }
 
 /// How a record names the object with `rows` that [`build`] made.
@@ -627,6 +646,52 @@ impl Live {
         Ok(())
     }
 
+    /// The object as it is in another database, `to`, where its name is `name`: the same rows, sealed for that place.
+    /// Also what names it there. Every byte that it has in `log` is checked.
+    ///
+    /// Some [`MAX_CHECKED_BYTES`] are read at once, but the new object is put together in memory.
+    pub(super) async fn resealed(&self, log: &Log, to: &Log, name: SstName) -> Result<(Vec<u8>, Sst)> {
+        let (key, new_key) = (log.root.sst(&self.sst.name), to.root.sst(&name));
+        let footer = insist(&key, || self.read_footer(log)).await?;
+        let mut object = Vec::new();
+        let mut blocks = Vec::with_capacity(footer.blocks.len());
+        let mut next = 0;
+        while next < footer.blocks.len() {
+            let numbers = footer.run(next, usize::MAX, MAX_CHECKED_BYTES);
+            let first = std::mem::replace(&mut next, numbers.end);
+            let stored = insist(&key, || self.read_blocks(log, &key, &footer, numbers.clone())).await?;
+            for (number, (block, sealed)) in (first..).zip(stored.each()) {
+                check_digest(&key, sealed, block.digest)?;
+                let plain = open(log, &key, &block_aad(&key, number), sealed)?;
+                let sealed = to
+                    .cipher
+                    .seal(&block_aad(&new_key, number), &plain, COMPRESSION)
+                    .with_context(|| format!("sealing {new_key}"))?;
+                blocks.push(push_block(
+                    &mut object,
+                    &sealed,
+                    (block.first.clone(), block.last.clone()),
+                )?);
+                tokio::task::yield_now().await;
+            }
+        }
+        let index = Index {
+            format: VERSION,
+            database: to.database,
+            rows: self.sst.rows,
+            blocks,
+        };
+        let (footer, digest) = close(&mut object, index, &footer.bloom, &new_key, &to.cipher).await?;
+        let sst = Sst {
+            name,
+            bytes: object.len() as u64,
+            footer,
+            digest,
+            ..self.sst.clone()
+        };
+        Ok((object, sst))
+    }
+
     /// The blocks with these `numbers`, sealed and unchecked, in one request.
     async fn read_blocks<'a>(
         &self,
@@ -690,6 +755,13 @@ fn parts_of_footer<'a>(key: &str, plain: &'a [u8]) -> Result<(&'a [u8], Index)> 
 /// The database that the SST of `len` bytes at `key` says that it is of, for when nothing is left that names it. It
 /// goes by the footer alone. Asks once for each part: whoever needs it insists.
 pub(super) async fn database_of_sst(backend: &dyn Backend, cipher: &Cipher, key: &str, len: u64) -> Result<Id> {
+    let sealed = sealed_footer(backend, key, len).await?;
+    let plain = open_as(cipher, key, &footer_aad(key), &sealed)?;
+    Ok(parts_of_footer(key, &plain)?.1.database)
+}
+
+/// The footer of the SST of `len` bytes at `key`, sealed, without anything that names it.
+async fn sealed_footer(backend: &dyn Backend, key: &str, len: u64) -> Result<Vec<u8>> {
     let cut_short = || ErrorKind::Corrupt.tag(anyhow::anyhow!("{key} is cut short"));
     let tail = SST_TAIL_BYTES as u64;
     let footer_end = len.checked_sub(tail).ok_or_else(cut_short)?;
@@ -700,12 +772,30 @@ pub(super) async fn database_of_sst(backend: &dyn Backend, cipher: &Cipher, key:
         .checked_sub(footer_len)
         .filter(|_| footer_len <= u64::from(MAX_FOOTER_BYTES))
         .ok_or_else(cut_short)?;
-    let stored = backend.get_range(key, footer_start, len - footer_start).await?;
-    let Some(sealed) = before_digest(&stored).and_then(|footer| footer.split_last_chunk::<8>()) else {
+    let mut stored = backend.get_range(key, footer_start, len - footer_start).await?;
+    let Some((sealed, _)) = before_digest(&stored).and_then(|footer| footer.split_last_chunk::<8>()) else {
         fail!(Corrupt, "{key} isn't what was stored there: it is damaged");
     };
-    let plain = open_as(cipher, key, &footer_aad(key), sealed.0)?;
-    Ok(parts_of_footer(key, &plain)?.1.database)
+    let len = sealed.len();
+    stored.truncate(len);
+    Ok(stored)
+}
+
+/// What names the object `name` of `len` bytes in `log`, which has the rows that `like` says. An error if it has
+/// others.
+pub(super) async fn name_of_stored(log: &Log, name: SstName, len: u64, like: &Sst) -> Result<Sst> {
+    let key = log.root.sst(&name);
+    let sealed = insist(&key, || sealed_footer(log.backend.as_ref(), &key, len)).await?;
+    let sst = Sst {
+        name,
+        bytes: len,
+        footer: u32::try_from(sealed.len()).with_context(|| format!("the footer of {key} is too large"))?,
+        digest: Digest::of(&sealed),
+        ..like.clone()
+    };
+    let live = Live::new(sst.clone());
+    insist(&key, || live.read_footer(log)).await?;
+    Ok(sst)
 }
 
 /// Some blocks one right after another, as they are stored.

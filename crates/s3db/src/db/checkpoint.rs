@@ -204,6 +204,16 @@ impl Checkpoint {
         self.tables.len() + self.sst.len() + self.retired.len() + self.keys.len()
     }
 
+    /// [`Self::seal`], in a thread apart if it takes long.
+    pub(super) async fn sealed(self, key: &str, cipher: &Arc<Cipher>) -> Result<(Vec<u8>, Vec<u8>)> {
+        if self.len() <= SEALED_HERE {
+            return self.seal(key, cipher);
+        }
+        let (key, cipher) = (key.to_string(), Arc::clone(cipher));
+        let sealing = computed(move || self.seal(&key, &cipher));
+        sealing.await.context("sealing the checkpoint")?
+    }
+
     /// What goes inside the seal, and the object.
     fn seal(&self, key: &str, cipher: &Cipher) -> Result<(Vec<u8>, Vec<u8>)> {
         self.check(key)?;
@@ -286,13 +296,7 @@ impl Log {
         };
         let (lsn, flushed) = (checkpoint.applied, checkpoint.flushed);
         let key = self.root.checkpoint(lsn);
-        let (plain, sealed) = if checkpoint.len() > SEALED_HERE {
-            let (key, cipher) = (key.clone(), Arc::clone(&self.cipher));
-            let sealing = computed(move || checkpoint.seal(&key, &cipher));
-            sealing.await.context("sealing the checkpoint")??
-        } else {
-            checkpoint.seal(&key, &self.cipher)?
-        };
+        let (plain, sealed) = checkpoint.sealed(&key, &self.cipher).await?;
         // The etag of what is damaged there, and nothing else is ever replaced.
         let mut damaged: Option<String> = None;
         let mut turn = 0;

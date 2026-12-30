@@ -142,6 +142,16 @@ impl SstName {
         Ok(SstName(format!("{lsn:020}-{:?}.sst", Id::random()?)))
     }
 
+    /// The name of what this object is in the new `database` that is made out of a copy. Always the same one, so that
+    /// whoever goes on with that finds what is there. Not the old one: if the half was destroyed and another one begun
+    /// at that root, a request of the first that arrives late would take the place of an object of the second.
+    pub(super) fn in_copy(&self, database: Id) -> Self {
+        let digest = Digest::of(&[database.bytes().as_slice(), self.0.as_bytes()].concat()).bytes();
+        let lsn = self.0.split_once('-').map_or("", |(lsn, _)| lsn);
+        let id = digest.first_chunk::<16>().map_or(database, |half| Id::from(*half));
+        SstName(format!("{lsn}-{id:?}.sst"))
+    }
+
     pub(super) fn as_str(&self) -> &str {
         &self.0
     }

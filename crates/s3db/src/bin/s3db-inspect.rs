@@ -5,9 +5,9 @@
 //! equivalent of opening a `psql` shell. A caller migrating off a relational
 //! database gives that up on the day of the cutover; this gives it back.
 //!
-//! Read-only apart from `rm`, `destroy-database`, `rebind`, `migrate-bootstrap`,
+//! Read-only apart from `rm`, `destroy-database`, `adopt-database`, `rebind`, `migrate-bootstrap`,
 //! `repair-counters` and `compat apply`. `destroy-database` deletes a database of
-//! `s3db::db` and needs its id. The others need `--yes` or `--apply`: `rm` deletes an
+//! `s3db::db` and needs its id. `adopt-database` writes a new one at a root with nothing. The others need `--yes` or `--apply`: `rm` deletes an
 //! object, `rebind` writes one back re-sealed, `migrate-bootstrap` rewrites
 //! `.conf/encryption.json` and `repair-counters` writes version counters. `compat apply` runs the steps of
 //! [`s3db::compat::apply`], and deletes only with `--delete`. `hidden --probe` writes and
@@ -94,6 +94,11 @@ commands:
                           --leave-nothing deletes those too: only once no process
                           has it open, or its commits would be lost and damage a
                           new database there
+  adopt-database <copy> --copied-from <root> --into <new-root>
+                          make a database of s3db::db of its own, with a new id,
+                          at <new-root>, out of the objects at <copy>, which were
+                          copied there from the database at <root>. The copy is
+                          only read. If it is cut short, run it again
   rebind <key> --from <old-key> [--apply]
                           re-seal an object that was moved without being
                           re-sealed: opens it under <old-key> as AAD and
@@ -184,8 +189,9 @@ backend:
 
 environment:
   S3DB_PASSPHRASE         the bucket's passphrase, for every command that opens
-                          objects: get, schema, verify, destroy-database, rebind,
-                          migrate-bootstrap and compat apply. In a bucket with key rotation, that of
+                          objects: get, schema, verify, destroy-database,
+                          adopt-database, rebind, migrate-bootstrap and compat
+                          apply. In a bucket with key rotation, that of
                           the active key
   S3DB_RETIRED_PASSPHRASES
                           with key rotation, those of the retired keys the bucket
@@ -250,6 +256,7 @@ async fn run() -> Result<()> {
         "verify" => verify(&backend, encryption, operands).await,
         "rm" => rm(&backend, encryption, operands).await,
         "destroy-database" => destroy_database(&backend, encryption, operands).await,
+        "adopt-database" => adopt_database(&backend, encryption, operands).await,
         "rebind" => rebind(&backend, encryption, operands).await,
         "migrate-bootstrap" => migrate_bootstrap(&backend, operands).await,
         "repair-counters" => repair_counters(&backend, operands).await,
@@ -709,7 +716,7 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
                     .and_then(|plain| verify_log::whole(&plain))
                     .map(|()| Checked::Whole),
                 _ if verify_log::is_value(key) => open_value(&cipher, key, &sealed)
-                    .and_then(|plain| verify_log::whole(&plain))
+                    .and_then(|plain| verify_log::whole(&plain).and_then(|()| verify_state::is_made(key, &plain)))
                     .map(|()| Checked::Whole),
                 _ => match cipher.open(key, &sealed) {
                     Ok(_) => Ok(Checked::Whole),
@@ -807,6 +814,28 @@ async fn rm(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[Stri
         "delete {key}: attempted {}, confirmed {}",
         outcome.attempted, outcome.confirmed
     );
+    Ok(())
+}
+
+/// See [`Database::adopt`].
+async fn adopt_database(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[String]) -> Result<()> {
+    let copy = operand(operands, 0, "<copy>")?;
+    let (mut copied_from, mut into) = (None, None);
+    let mut flags = operands[1..].iter();
+    while let Some(flag) = flags.next() {
+        let value = match flag.as_str() {
+            "--copied-from" => &mut copied_from,
+            "--into" => &mut into,
+            other => bail!("adopt-database doesn't take {other:?}\n{USAGE}"),
+        };
+        *value = Some(flags.next().with_context(|| format!("{flag} needs a value"))?);
+    }
+    let copied_from = copied_from.context("adopt-database needs --copied-from, the root that the copy was made of")?;
+    let root = into.context("adopt-database needs --into, the root for the new database")?;
+    let cipher = Arc::new(cipher_for(backend, encryption).await?);
+    let id = Database::adopt(Arc::clone(backend), cipher, root, copy, copied_from).await?;
+    println!("database {id} is at {root:?}, with what {copy:?} has");
+    println!("{copy:?} stays as it was: delete it once it isn't needed any more");
     Ok(())
 }
 

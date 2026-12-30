@@ -38,7 +38,7 @@ una de ellas haría falta, el texto deja un parámetro sin valor.
 ## 2. Claves
 
 ```
-<raíz>/FORMAT                         se crea una vez; solo se reescribe al borrar la base (sección 9.1)
+<raíz>/FORMAT                         se crea una vez; solo se reescribe al borrar la base (sección 9.1) o al acabar de hacerla de una copia (9.2)
 <raíz>/log/<16 dígitos>/<4 dígitos>   un registro, o su resto, por posición
 <raíz>/ckpt/<20 dígitos>              punto de control tras esa posición
 <raíz>/sst/<20 dígitos>-<32 hex>.sst  filas ordenadas, inmutables: las SST y los datos de una transacción grande
@@ -157,17 +157,19 @@ registro no puede aplicarlo. La codificación exacta está en la [sección 4.6](
 | `root` | texto | la raíz en que se creó |
 | `key_window` | u64 | valor inicial: durante cuántas transacciones se recuerda una clave de idempotencia (sección 6.3) |
 | `retention` | u64 | valor inicial de `K`: durante cuántas transacciones, como mínimo, se guarda lo sustituido (sección 9) |
+| `origin` | opcional | solo en una base hecha de una copia (sección 9.2): el `database` de la copiada, su último LSN y el digest de ese registro |
 
-Los dos últimos son 1 como mínimo.
+`key_window` y `retention` son 1 como mínimo.
 
 **`root` tiene que ser la raíz en que se lee**, también en una base borrada; si no, `Corrupt`, y el error dice de cuál es.
 Con cifrado una copia en otra raíz no abre, porque la clave del objeto va en el sello. Sin cifrado abría como si fuera
 la original: dos registros distintos con el mismo `database`, y un `Unknown` de uno aclarado contra el otro. Solo lo
 lleva `FORMAT`, que se lee siempre antes que lo demás. **Lo que impide es usar la copia ahí, no restaurar**: devuelta a
-su raíz, en el mismo bucket o en otro, abre como siempre. Para abrirla en otra raíz hace falta escribirle un `FORMAT` con
-otro `database`, y todavía no hay nada que lo haga (sección 11).
+su raíz, en el mismo bucket o en otro, abre como siempre. Para seguir con ella en otra raíz hay
+que hacer una base nueva, con otro `database` (sección 9.2).
 
-Con `format` 2 dice otra cosa: que la base se está borrando o se borró (sección 9.1).
+Con `format` 2 dice otra cosa: que la base se está borrando o se borró (sección 9.1). Con `format` 3 lleva los mismos
+campos que con 1, `origin` siempre, y dice que la base se está haciendo de una copia y le falta algo: abrirla da `Refused`.
 
 Crear una base:
 
@@ -335,7 +337,7 @@ exacta. Un campo opcional ausente se omite. `[a, b]` es una lista de longitud fi
 
 | Objeto | Campos |
 |---|---|
-| `FORMAT` | `format` u32, `database` bin 16, `root` texto, `key_window` u64, `retention` u64 |
+| `FORMAT` | `format` u32 (1, o 3 mientras se hace de una copia), `database` bin 16, `root` texto, `key_window` u64, `retention` u64, `origin` opcional: `{database bin 16, lsn u64, digest bin 32}` |
 | `FORMAT` de una base borrada | `format` u32 (2), `database` bin 16, `root` texto, `end` u64 |
 | Cierre del registro | `requires` u32 (2), `database` bin 16, `lsn` u64, `id` bin 16, `previous` bin 32, todo ceros |
 | Registro | `requires` u32, `database` bin 16, `lsn` u64, `id` bin 16, `previous` bin 32, `txns`, `edits` |
@@ -1318,6 +1320,61 @@ entre esa lectura y la petición queda un margen.
   lee como ausente. Ahí no hace daño: no impide crear otra base. En `log/` nunca se deja una.
 - En un bucket con versiones, las antiguas siguen hasta que el almacén las quite.
 
+### 9.2 Hacer una base de una copia
+
+`Database::adopt(backend, cipher, raíz, copia, copiada_de)` hace en `raíz` una base nueva, con otro `database`, con todo lo
+que tiene la copia que hay en `copia`, sacada en su día de la base de `copiada_de`. Devuelve su `id`.
+
+**La copia solo se lee, y la base nueva se escribe en otra raíz.** No se le cambia el `id` donde está: cada objeto va
+sellado con su clave y lleva el `database`, así que habría que reescribirlos todos, y a medias no sería ni una ni otra. Y no
+hay forma de saber si lo que se señala es la copia o la original. Así da igual: a la original no le pasa nada.
+
+**Tres raíces distintas de dos en dos, salvo que la copia esté en la suya**, en otro bucket. `raíz` no puede ser la de la
+copia ni `copiada_de`, y si lo es, `InvalidInput`. Un proceso con la original aún abierta escribe en `copiada_de/log/`: si la
+nueva estuviera ahí, ocuparía una posición libre de su registro, con un `Ok`, y la dejaría con un hueco. Con otra raíz no
+comparten ninguna clave, y los que tuvieran abierta la copia tampoco escriben en la nueva.
+
+Las claves de la copia se leen como si estuvieran en `copiada_de`, que es lo que dicen sus objetos y, con cifrado, lo único
+con lo que abren. Si no es de ahí, `Corrupt`.
+
+1. **Leer la copia** como al abrirla (sección 7.1). Queda fijado `n`, el último registro, y `F`, hasta donde está vaciada.
+2. **Leer `<raíz>/FORMAT`.** `origin` es `{database, n, digest de n}` de la copia, que son los mismos solo si es la misma base
+   hasta el último byte.
+   - No está: seguir en el 3.
+   - `format` 3 con ese `origin`: lo dejó a medias otra llamada, o lo está haciendo. Seguir en el 5 con su `database`.
+   - `format` 1 con ese `origin`: está hecha. Contestar su `id`, que es lo que se pierde con la respuesta.
+   - Otra cosa: `Refused`. También si alguien ha escrito en la copia desde que se empezó: la nueva tendría algo de antes y
+     algo de después.
+3. **Ver que la copia está entera**, antes de escribir nada: que haya algo en cada posición de 1 a `F` (las demás ya se han
+   leído) y que se pueda leer el pie de cada SST y cada `data` que nombra. Si no, `Corrupt`.
+4. **Crear `FORMAT`** con `format` 3 y un `database` nuevo, si en la raíz se puede crear una base (sección 4.1).
+5. **Los objetos con filas**, dos a la vez. Se comprueba el digest de cada bloque y se sella para su sitio nuevo. El nombre
+   conserva los 20 dígitos y sus 32 hex son la mitad del SHA-256 del `database` nuevo y el nombre viejo: quien sigue lo
+   encuentra, y una petición de otro intento que llegue tarde no cae encima. Si ya está, se comprueba su pie y se sigue con él.
+6. **Un resto en cada posición de 1 a `F`**, con el `id` y el digest que tenía el registro, esté recortado en la copia o no.
+   Van de 32 en 32, y no se empieza una tanda sin acabar la anterior: quien sigue busca por bisección la última ocupada y
+   retrocede 32.
+7. **Los registros de `F+1` a `n`**, uno detrás de otro: el mismo `id` y las mismas transacciones, con el `database` nuevo,
+   `previous` del registro nuevo y el nombre nuevo de cada `data`. Un `tables` o un `candidates` pasa a `noop`: nombra
+   objetos de la copia, y nadie lo aplica otra vez, porque se abre desde un punto de control posterior.
+8. Si `F` es mayor que 0, **dos puntos de control**, en `n` y en `n+1`, donde va un registro sin cambios. Son el estado de
+   la copia con los nombres nuevos y sin `retired`: lo sustituido no se copia. Con uno solo, perderlo sería perder la base.
+9. **Abrirla entera** desde lo que se ha escrito, y entonces reescribir `FORMAT` con `format` 1, con `If-Match`.
+
+- **Todo se crea, nada se reemplaza**, salvo `FORMAT` al final. Al encontrar algo se compara por dentro con lo que se iba a
+  escribir y se sigue con lo que hay, que con cifrado tiene otros bytes: su digest es el que vale para lo que va detrás. Así
+  varias llamadas a la vez acaban en la misma base, y una petición que llega tarde no cambia nada.
+- **Muerte en cualquier petición.** Hasta el paso 9 no la abre nadie. La siguiente llamada con la misma copia sigue. Para
+  desistir, `destroy` con el `id` de la mitad que hay (`id_at` lo dice), que vale igual que para una entera.
+- **Una llamada que se queda atrás** de otra que acabó puede encontrar la base ya en uso, con registros recortados. Si algo
+  no es lo que esperaba, vuelve a mirar `FORMAT`, y si está hecha contesta su `id`. Como mucho deja un punto de control
+  viejo, que se borra en el siguiente recorte.
+- **`Unknown` de la original.** Contra la nueva, `settle` contesta los de las posiciones hasta `F`, porque el resto lleva el
+  mismo `id` y el mismo digest. En las demás el registro tiene ese `id` y otros bytes: sigue sin saberse, y nunca es un `false`.
+- **La copia se queda como está**, y sigue siendo la base que era. Se borra con `destroy` si está en su raíz, y si no, con
+  las herramientas del almacén.
+- **Si a la copia le faltan los últimos registros** no se nota, como al abrir (sección 11).
+
 ## 10. Errores
 
 | Error | ¿Se escribió? | ¿Puede escribirse después? | `ErrorKind` de hoy |
@@ -1356,11 +1413,11 @@ escrito que aclarar. Lo mismo si su ejecutor se apaga a mitad; fuera de un ejecu
   mira: aún no se escribe nada ahí.
 - **El último registro borrado desde fuera no se detecta**, salvo que un punto de control llegue hasta él: entonces
   abrir da `Corrupt` (paso 4) y `s3db-inspect verify` lo cuenta como un hueco. Sin él, la base parece terminar antes, y
-  el siguiente commit ocupa su sitio. Tampoco se detecta devolver el bucket entero a una copia anterior. Quien restaure
-  una copia tiene que crear una base nueva con otro `database`, o un proceso que siguiera abierto escribiría detrás de
-  un estado que ya no existe.
+  el siguiente commit ocupa su sitio. Tampoco se detecta devolver el bucket entero a una copia anterior. Un proceso
+  que siguiera abierto escribiría detrás de un estado que ya no existe: quien restaure una copia y no sepa que se han
+  cerrado todos tiene que hacer una base nueva de ella, con otro `database` y otra raíz (sección 9.2).
 - **Una copia en otra raíz del mismo bucket o de otro** se detecta por `FORMAT` (sección 4.1), con cifrado y sin él: no
-  se puede abrir, ni borrar con `destroy`. `s3db-inspect verify` la cuenta como un fallo de su `FORMAT`. Una copia en la
+  se puede abrir, ni borrar con `destroy`, y sí hacer otra base de ella (sección 9.2). `s3db-inspect verify` la cuenta como un fallo de su `FORMAT`. Una copia en la
   misma raíz de otro bucket no se distingue de la original.
 - **Un punto de control dañado o borrado desde fuera** no impide abrir mientras quede el otro de los dos que se conservan
   (secciones 7.1 y 8.3), o el registro esté entero. `s3db-inspect verify` cuenta uno dañado
@@ -1424,6 +1481,7 @@ anterior.
 | Abrir | 4 `GET`, 2 listados y un `GET` por registro desde `flushed`, y los que se piden de más como en la lectura al día. Por cada punto de control dañado, 1 `GET` y 1 listado más. Sin ningún registro, 1 listado más |
 | Recorte | 1 `GET` y 1 `PUT` por registro. Además, 1 `GET` de cada uno de los dos puntos de control, 1 del registro del más viejo, 1 listado, 1 borrado si hay anteriores, y como mucho unos 20 `GET` para encontrar dónde seguir y 32 de restos. Si hay algo que recortar, hasta 33 `GET` más para encontrar el primer registro, 1 listado de `sst/` por cada 1 000 objetos y, de cada SST con filas de esos registros, 1 `GET` del pie y 1 por cada 4 MiB: se descarga entera |
 | Borrar la base | Unos `2·log2(n)` `GET` para encontrar el final, 2 `GET` y 2 `PUT` para el cierre y `FORMAT`, y, por directorio listado, 1 `PUT` y 1 borrado de más. Con `destroy`, 1 `GET` y 1 `PUT` por registro sin recortar, y dos listados de `log/`. Con `destroy_leaving_nothing`, 1 `GET` y 1 borrado por cada 1 000 posiciones |
+| Hacer una base de una copia | Lo de abrir la copia y luego la nueva. Por posición hasta `F`, 1 `GET` y 1 `PUT`; por registro posterior, 1 `GET` y 1 `PUT`, uno tras otro. Por objeto con filas, 2 `GET` del pie, 1 por cada 4 MiB, 1 listado y 1 `PUT`. Además, 1 listado por cada 1 000 registros y unos 10 más |
 
 Un resto pesa del orden de 150 a 250 bytes con su sello, más lo que cueste su clave (cálculo, no medida).
 

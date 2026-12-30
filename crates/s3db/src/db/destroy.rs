@@ -9,9 +9,7 @@
 //!
 //! Each step finds what an earlier call did, so whoever dies halfway is followed by another call.
 
-use super::ahead;
 use super::bin::Id;
-use super::blocks::Blocks;
 use super::checkpoint::PAGE_KEYS;
 use super::format::{Destroyed, FIRST_LSN, Stored};
 use super::forms::root_of_data;
@@ -20,7 +18,6 @@ use super::log::Log;
 use super::patience::{MAX_TURNS, answered, gave_up, insist, is_definitive, pause};
 use super::record::{Fence, Opened, is_remnant};
 use super::state::Shared;
-use super::trim::Past;
 use crate::backend::{Backend, Cas, never_deleted};
 use crate::cipher::Cipher;
 use crate::error::{ErrorKind, check, fail, find, is_corrupt};
@@ -142,18 +139,9 @@ impl Demolition {
         root: Root,
         DatabaseId(database): DatabaseId,
     ) -> Self {
-        let log = Log {
-            backend,
-            cipher,
-            root,
-            database,
-            // Nothing is applied to it: a database that is too damaged to be read can go as well.
-            state: Arc::new(Shared::new(1, 1)),
-            past: Past::default(),
-            spare: ahead::spare(),
-            // It never looks for a row.
-            blocks: Blocks::new(0),
-        };
+        // Nothing is applied to it, as a database that is too damaged to be read can go as well, and it never looks
+        // for a row.
+        let log = Log::new((backend, cipher), root, database, Shared::new(1, 1), 0);
         Demolition {
             log,
             fences: Mutex::default(),
@@ -195,7 +183,8 @@ impl Demolition {
         );
         let end = match found {
             Some(Stored::Destroyed(Destroyed { end, .. })) => end,
-            Some(Stored::Live(_)) | None => {
+            // One that isn't whole yet can end like any other: whoever is making it finds out at the end.
+            Some(Stored::Live(_) | Stored::Adopting(_)) | None => {
                 self.lacks_format.store(found.is_none(), Ordering::Relaxed);
                 self.refuse_hidden().await?;
                 let end = self.fence().await?;
@@ -444,7 +433,7 @@ impl Demolition {
                     self.lacks_format.store(false, Ordering::Relaxed);
                     return Ok(end);
                 }
-                Some((Stored::Live(_), etag)) => Some(etag),
+                Some((Stored::Live(_) | Stored::Adopting(_), etag)) => Some(etag),
                 None => None,
             };
             let replace = self.log.backend.put_cas(&key, sealed.clone(), etag.as_deref());
@@ -536,7 +525,7 @@ impl Demolition {
     async fn look_marked(&self) -> Result<String> {
         match self.look().await? {
             Some((Stored::Destroyed(_), etag)) => Ok(etag),
-            Some((Stored::Live(_), _)) => fail!(
+            Some((Stored::Live(_) | Stored::Adopting(_), _)) => fail!(
                 Corrupt,
                 "{} was put back while the database was being destroyed: call this again",
                 self.log.root.format()
