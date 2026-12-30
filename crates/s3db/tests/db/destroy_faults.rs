@@ -1,7 +1,7 @@
 //! Destroying a database on a store that fails, by somebody who dies halfway, and while others write.
 //! The clock is paused.
 
-use crate::checkpoint::{has_all, put_row, with_checkpoint_in_memory};
+use crate::checkpoint::{has_all, key as checkpoint_key, put_row, with_checkpoint_in_memory};
 use crate::commit::{WAIT, one, with_table};
 use crate::destroy::{BOTH, assert_destroyed, destroy, fenced};
 use crate::log::key;
@@ -254,15 +254,40 @@ async fn one_that_goes_while_it_is_opened_does_not_open_empty() {
             store.next(Op::List, at, Fault::After(Box::pin(gone)));
             let opened = open(store.clone()).await;
             assert!(!store.has_faults(), "{at}");
-            match opened {
-                // It had read all that there was, before it went.
-                Ok(database) if at == "app/main/log/" => assert_eq!(database.snapshot().lsn(), 7),
-                // Its handle can't commit.
-                Ok(database) if remains == Remains::Fence => {
-                    assert_destroyed(database.create_table("x", WAIT).await);
+            assert_destroyed(opened);
+        }
+    }
+}
+
+/// Wherever the reading of the log is by then: what is gone of it isn't its end, nor is it damaged.
+#[tokio::test(start_paused = true)]
+async fn one_that_goes_while_it_is_opened_is_not_opened_in_part() {
+    for has_checkpoint in [false, true] {
+        for remains in BOTH {
+            let mut number = 1;
+            loop {
+                let (backend, database) = with_checkpoint_in_memory().await;
+                if !has_checkpoint {
+                    let gone = backend.delete(&checkpoint_key(7)).await.unwrap();
+                    gone.ensure_complete().unwrap();
                 }
-                opened => assert_destroyed(opened),
+                let id = database.id();
+                let store = Store::over(&backend);
+                let other = Arc::clone(&backend);
+                store.before_request(number, async move { destroy(&other, id, remains).await.unwrap() });
+                let opened = open(store.clone()).await;
+                if store.requests() < number {
+                    assert_eq!(opened.unwrap().snapshot().lsn(), 7);
+                    break;
+                }
+                if number == 1 && remains == Remains::Nothing {
+                    assert_eq!(ErrorKind::of(&opened.unwrap_err()), ErrorKind::NotFound);
+                } else {
+                    assert_destroyed(opened);
+                }
+                number += 1;
             }
+            assert!(number > 5, "{number}");
         }
     }
 }

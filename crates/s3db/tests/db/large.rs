@@ -822,8 +822,8 @@ async fn opening_from_a_checkpoint_knows_the_large_transactions_that_are_not_flu
     checkpoint::trim(backend.as_ref(), 1..=3).await;
     let store = Store::over(&backend);
     let opened = open(store.clone()).await.unwrap();
-    // `FORMAT`, the checkpoint, the records 4 to 8, that there is no more, and both listings: no object.
-    assert_eq!(store.requests(), 10);
+    // `FORMAT` twice, the checkpoint, the records 4 to 8, that there is no more, and both listings: no object.
+    assert_eq!(store.requests(), 11);
     let rows = [("a", None), ("k", Some("3")), ("only", Some("x"))];
     for _ in 0..2 {
         for (key, value) in rows {

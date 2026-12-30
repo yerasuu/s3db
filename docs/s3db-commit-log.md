@@ -807,9 +807,10 @@ Cómo se valida el texto del cliente y se reduce a 16 bytes se fija en F3.
 
 7. Si se acaba en 0, sin punto de control ni registros, listar `sst/`. Si hay algún objeto con la forma exacta de la
    sección 2, repetir los pasos 2 a 6: alguien pudo escribir entre tanto. Si se vuelve a acabar en 0, `Corrupt`: se
-   subió para una tabla, y crearla fue un registro, así que el registro entero se ha perdido. Si no hay ninguno, leer
-   `FORMAT` otra vez: si ya no está o es de otra base, la borraron entera entre tanto (sección 9.1), y es `Refused`, no
-   una base vacía.
+   subió para una tabla, y crearla fue un registro, así que el registro entero se ha perdido.
+8. **Leer `FORMAT` otra vez, siempre**, también si lo anterior acabó en `Corrupt`. Si dice que la base se borra, ya no
+   está, o es de otra base, la borraron entre tanto (sección 9.1), y es `Refused`: lo que faltaba no era el final del
+   registro ni un daño. Vale porque `FORMAT` lo dice antes de que se borre nada, y es lo último en irse.
 
 Volver a 2 tiene que dar un punto de control mayor que el anterior, y **si se vuelve por un resto en `m`, con
 `flushed ≥ m`**: los que no llegan se descartan sin leer sus registros. Si no lo da en 8 vueltas (sección 5.7),
@@ -1133,7 +1134,7 @@ anterior.
 | Commit con condiciones sobre filas vaciadas | Lo mismo que leerlas, y cada bloque una vez para todo el lote |
 | Vaciar | 1 `GET` que contesta «no está», 1 `PUT` por SST y 1 `PUT`. Por cada `data`, además, 1 `GET` del pie y los de sus bloques, varios por petición |
 | Punto de control | 1 `GET` que contesta «no está» y 1 `PUT`; si ya estaba, 1 `GET` más |
-| Abrir | 3 `GET`, 2 listados y un `GET` por registro desde `flushed`. Sin ningún registro, 1 listado y 1 `GET` más |
+| Abrir | 4 `GET`, 2 listados y un `GET` por registro desde `flushed`. Sin ningún registro, 1 listado más |
 | Recorte | 1 `GET` y 1 `PUT` por registro. Además, 1 `GET` del punto de control, 1 listado, 1 borrado si hay anteriores, y como mucho unos 20 `GET` para encontrar dónde seguir y 32 de restos |
 | Borrar la base | Unos `2·log2(n)` `GET` para encontrar el final, 2 `PUT` y, por directorio listado, 1 `PUT` y 1 borrado de más. Con `Fence`, 1 `GET` y 1 `PUT` por registro sin recortar. Con `Nothing`, 1 `GET` y 1 borrado por cada 1 000 posiciones |
 

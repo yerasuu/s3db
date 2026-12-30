@@ -444,8 +444,8 @@ async fn opening_from_a_checkpoint_reads_only_what_it_does_not_have() {
     put_row(&database, "later", "5").await;
     let store = Store::over(&backend);
     let opened = open(store.clone()).await.unwrap();
-    // `FORMAT`, the checkpoint, the records 5 to 8, that there is no more, and both listings.
-    assert_eq!(store.requests(), 9);
+    // `FORMAT` twice, the checkpoint, the records 5 to 8, that there is no more, and both listings.
+    assert_eq!(store.requests(), 10);
     has_all(&opened).await;
     assert_eq!(read(&opened.snapshot(), "t", "later").await.unwrap(), "5");
 
@@ -504,8 +504,8 @@ async fn a_trimmed_log_is_opened_and_written_to() {
     assert_eq!(listed(backend.as_ref()).await, [7, 9]);
     let store = Store::over(&backend);
     open(store.clone()).await.unwrap();
-    // `FORMAT`, the newest checkpoint, its record 9, that there is no more, and both listings.
-    assert_eq!(store.requests(), 6);
+    // `FORMAT` twice, the newest checkpoint, its record 9, that there is no more, and both listings.
+    assert_eq!(store.requests(), 7);
     for database in [&database, &opened, &open(backend).await.unwrap()] {
         has_all(database).await;
         assert_eq!(read(&database.snapshot(), "t", "more").await.unwrap(), "5");

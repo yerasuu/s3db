@@ -11,7 +11,7 @@ use super::state::Shared;
 use super::trim::Past;
 use crate::backend::Backend;
 use crate::cipher::Cipher;
-use crate::error::check;
+use crate::error::{ErrorKind, check, fail, is_corrupt};
 use anyhow::Result;
 use std::sync::Arc;
 
@@ -48,20 +48,33 @@ impl Log {
 
     /// Reads what there is of it, for a handle that is about to be given out.
     pub(super) async fn read_whole(&self) -> Result<()> {
+        let read = self.read_all().await;
+        if read.as_ref().is_err_and(|error| !is_corrupt(error)) {
+            return read;
+        }
+        // Of a database that is destroyed since `FORMAT` was read, what is gone looks like the end of the log,
+        // or like damage. `FORMAT` says so before anything of it is deleted, and is deleted last.
+        let is_there = self.place().still_has(self.database).await;
+        match (read, is_there) {
+            (_, Ok(false)) => fail!(
+                Refused,
+                "the database at {:?} was destroyed while it was being opened",
+                self.root.as_str()
+            ),
+            (Ok(()), Err(error)) => Err(error),
+            // That the store fails now, or that `FORMAT` is damaged as well, says less than the first error.
+            (Err(_), Err(gone)) if ErrorKind::of(&gone) == ErrorKind::Refused => Err(gone),
+            (read, _) => read,
+        }
+    }
+
+    async fn read_all(&self) -> Result<()> {
         self.start().await?;
         if self.state.applied() > 0 {
             return Ok(());
         }
         let ssts = self.root.ssts();
         if !insist(&ssts, || has_ssts(self.backend.as_ref(), &self.root)).await? {
-            // Nothing of a database that was destroyed since `FORMAT` was read looks the same as one
-            // that nobody has written to.
-            check!(
-                Refused,
-                self.place().still_has(self.database).await?,
-                "the database at {:?} was destroyed while it was being opened",
-                self.root.as_str()
-            );
             return Ok(());
         }
         // Somebody may have written to the database since that look, and then the log has it by now.
