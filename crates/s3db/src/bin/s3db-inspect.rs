@@ -949,19 +949,30 @@ async fn repair_counters(backend: &Arc<dyn Backend>, operands: &[String]) -> Res
     for key in &report.missing {
         println!("MISSING {}", printable(key));
     }
+    for (what, omitted) in [
+        ("DAMAGED", report.damaged.omitted()),
+        ("MISSING", report.missing.omitted()),
+    ] {
+        if omitted > 0 {
+            println!("{what} {omitted} more, not listed");
+        }
+    }
     if report.floor {
         println!("FLOOR the bucket's record of the highest version deleted");
     }
     for failure in &report.failures {
         println!("FAIL {}: {}", printable(&failure.key), printable(&failure.error));
     }
-    let found = report.damaged.len() + report.missing.len() + usize::from(report.floor);
+    if report.failures.omitted() > 0 {
+        println!("FAIL {} more, not listed", report.failures.omitted());
+    }
+    let found = report.damaged.total() + report.missing.total() + u64::from(report.floor);
     if apply {
-        println!("{found} counter(s) repaired, {} failed", report.failures.len());
+        println!("{found} counter(s) repaired, {} failed", report.failures.total());
     } else {
         println!(
             "{found} counter(s) to repair, {} couldn't be checked",
-            report.failures.len()
+            report.failures.total()
         );
         if found > 0 {
             println!("(dry run -- re-run with --apply)");

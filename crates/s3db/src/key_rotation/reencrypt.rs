@@ -4,6 +4,7 @@ use super::leftovers::is_leftover;
 use super::rewrites::Rewrites;
 use super::{ENCRYPTION_CONFIG_KEY, KeyRing, queue, set_aside, stored, stream_start};
 use crate::backend::{Backend, Cas};
+use crate::capped::Capped;
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::{MAX_UPDATE_ATTEMPTS, PurgeState, Tombstone, UPDATE_BASE_BACKOFF};
@@ -100,22 +101,22 @@ pub struct ReencryptReport {
     /// Objects written again under the active key.
     pub rewritten: u64,
     /// Objects left for another run, with what has to happen first.
-    pub skipped: Vec<(String, SkipReason)>,
+    pub skipped: Capped<(String, SkipReason)>,
     /// Objects no key in the ring opens: damaged, never sealed by this crate,
     /// or sealed with an AAD other than their own key. Also those that the store has
     /// and can't give, whatever key they need, as the `files` engine if the `.s3dbrev`
     /// of the object is damaged. Left as they are.
-    pub unreadable: Vec<String>,
+    pub unreadable: Capped<String>,
     /// Files with a write that the spool set aside (see [`crate::spool`]), sealed
     /// again under the active key. Not in the other counts, which are of objects.
     pub set_aside_rewritten: u64,
     /// Such files left for another run: [`SkipReason::TooLarge`] ones, also if they have more than
     /// a write of the queue can take ([`crate::SpooledBackend::with_max_queued_bytes`]), and
     /// [`SkipReason::Contended`] ones, changed or removed while they were read.
-    pub set_aside_skipped: Vec<(PathBuf, SkipReason)>,
+    pub set_aside_skipped: Capped<(PathBuf, SkipReason)>,
     /// Such files that no key in the ring opens, or that aren't in the form the
     /// spool gives them. Left as they are.
-    pub set_aside_unreadable: Vec<PathBuf>,
+    pub set_aside_unreadable: Capped<PathBuf>,
     /// Writes that were queued in the spool when this began, whatever key sealed them,
     /// or by its end in a file that couldn't be looked into before. They are left there,
     /// and may land under a retired key later: deliver them with
@@ -123,11 +124,11 @@ pub struct ReencryptReport {
     /// can't be read counts as one.
     pub queued: usize,
     /// The spool files that hold them.
-    pub queued_files: Vec<PathBuf>,
+    pub queued_files: Capped<PathBuf>,
     /// Spool files that couldn't be looked into, so they may hold more of those writes:
     /// another backend has them open, or they changed less than a minute ago. Stop
     /// whoever uses them, wait that minute and run this again.
-    pub unseen_files: Vec<PathBuf>,
+    pub unseen_files: Capped<PathBuf>,
 }
 
 impl ReencryptReport {
@@ -286,8 +287,8 @@ async fn go_over_and_queue(
         queued = later;
     }
     report.queued = queued.writes;
-    report.queued_files = queued.files;
-    report.unseen_files = queued.not_seen;
+    report.queued_files = Capped::of(queued.files);
+    report.unseen_files = Capped::of(queued.not_seen);
     Ok(report)
 }
 

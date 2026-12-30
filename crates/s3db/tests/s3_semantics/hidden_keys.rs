@@ -1317,7 +1317,7 @@ async fn a_scan_looks_at_every_object_of_a_hidden_database() {
     for (key, needing) in [(&first, 1), (&second, 2)] {
         let usage = scan_key_usage(s3.as_ref(), &ring, key, "").await.unwrap();
         assert_eq!(usage.still_encrypted_under_this_key, needing, "{usage:?}");
-        assert_eq!((usage.checked, usage.unreadable.len()), (3, 0), "{usage:?}");
+        assert_eq!((usage.checked, usage.unreadable.total()), (3, 0), "{usage:?}");
     }
     fake.store(record, b"damaged");
     let usage = scan_key_usage(s3.as_ref(), &ring, &first, "").await.unwrap();
@@ -1327,7 +1327,7 @@ async fn a_scan_looks_at_every_object_of_a_hidden_database() {
     fake.store("app/main/log/0000000000000000/0001", b"damaged");
     s3.delete("app/main/FORMAT").await.unwrap().ensure_complete().unwrap();
     let usage = scan_key_usage(s3.as_ref(), &ring, &first, "").await.unwrap();
-    assert_eq!(usage.unreadable.len(), 2, "{usage:?}");
+    assert_eq!(usage.unreadable.total(), 2, "{usage:?}");
 }
 
 #[tokio::test]
@@ -1433,8 +1433,8 @@ async fn a_scan_reports_the_records_that_a_deleted_object_hides() {
         assert_eq!(s3db::delete_object_cas(s3, above, &etag).await.unwrap(), Cas::Ok);
         assert_eq!(s3.get(above).await.unwrap().1, None);
         let usage = scan_key_usage(s3, &ring, &old, "").await.unwrap();
-        assert_eq!(usage.unreadable.len(), 1, "{above}: {usage:?}");
-        assert!(hidden.starts_with(&usage.unreadable[0]), "{above}: {usage:?}");
+        assert_eq!(usage.unreadable.total(), 1, "{above}: {usage:?}");
+        assert!(hidden.starts_with(&usage.unreadable.kept()[0]), "{above}: {usage:?}");
     }
 }
 

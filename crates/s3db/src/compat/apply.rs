@@ -463,7 +463,7 @@ async fn run_rewriting(
         Step::ResealOlderFormats => match reseal_older_formats(backend, cipher, options.max_object_bytes).await {
             Ok(resealed) => {
                 let changed = resealed.rewritten + resealed.set_aside_rewritten;
-                left_by_reseal(resealed).for_each(|left| unmigrated.push(left));
+                leave_resealed(resealed, unmigrated);
                 StepOutcome::Done { changed }
             }
             Err(error) => failed(&error),
@@ -621,48 +621,43 @@ async fn hash_indexes(
     StepOutcome::Done { changed }
 }
 
-fn left_by_reseal(resealed: ReencryptReport) -> impl Iterator<Item = Unmigrated> {
+/// What `resealed` left, each list with what it omitted, so that the total stays exact.
+fn leave_resealed(resealed: ReencryptReport, unmigrated: &mut Capped<Unmigrated>) {
     let file = |path: PathBuf| path.display().to_string();
-    let files_skipped = resealed.set_aside_skipped.into_iter();
-    let files_skipped = files_skipped.map(move |(path, reason)| (file(path), reason));
-    let skipped = resealed.skipped.into_iter().chain(files_skipped).map(|(key, reason)| {
-        let reason = match reason {
-            SkipReason::InTransaction => "part of an unfinished transaction",
-            SkipReason::PendingDelete => "its delete isn't confirmed: run the settle-deletes step on its collection",
-            SkipReason::HeldLease => "an LSM writer lease in use",
-            SkipReason::TooLarge => "larger than ApplyOptions::max_object_bytes",
-            SkipReason::Contended => "other writers kept changing it",
-            SkipReason::ExpiryClaimed => {
-                "an expiry sweep was deleting its entry: run ttl::expire_due on its collection, then this again"
-            }
-        };
-        (key, reason)
+    let left = |key: String, reason: &str| Unmigrated {
+        step: Step::ResealOlderFormats,
+        key,
+        reason: reason.to_string(),
+    };
+    let why_skipped = |reason| match reason {
+        SkipReason::InTransaction => "part of an unfinished transaction",
+        SkipReason::PendingDelete => "its delete isn't confirmed: run the settle-deletes step on its collection",
+        SkipReason::HeldLease => "an LSM writer lease in use",
+        SkipReason::TooLarge => "larger than ApplyOptions::max_object_bytes",
+        SkipReason::Contended => "other writers kept changing it",
+        SkipReason::ExpiryClaimed => {
+            "an expiry sweep was deleting its entry: run ttl::expire_due on its collection, then this again"
+        }
+    };
+    let unreadable = "the cipher doesn't open it, or the store can't give it or its version";
+    unmigrated.add(resealed.skipped, |(key, reason)| left(key, why_skipped(reason)));
+    unmigrated.add(resealed.set_aside_skipped, |(path, reason)| {
+        left(file(path), why_skipped(reason))
     });
-    let set_aside_unreadable = resealed.set_aside_unreadable.into_iter().map(file);
-    let unreadable = resealed.unreadable.into_iter().chain(set_aside_unreadable).map(|key| {
-        (
-            key,
-            "the cipher doesn't open it, or the store can't give it or its version",
-        )
-    });
-    let queued = resealed.queued_files.into_iter().map(move |path| {
-        (
+    unmigrated.add(resealed.unreadable, |key| left(key, unreadable));
+    unmigrated.add(resealed.set_aside_unreadable, |path| left(file(path), unreadable));
+    unmigrated.add(resealed.queued_files, |path| {
+        left(
             file(path),
             "a spool file with writes queued in an older format, or that can't be read: call \
              SpooledBackend::recover_pending, which delivers them or sets them aside, then run this again",
         )
     });
-    let unseen = resealed.unseen_files.into_iter().map(move |path| {
-        (
+    unmigrated.add(resealed.unseen_files, |path| {
+        left(
             file(path),
             "a spool file in use, or changed less than a minute ago, that may hold writes in an older format: \
              stop the application that has it open, wait a minute, then run this again",
         )
     });
-    let left = skipped.chain(unreadable).chain(queued).chain(unseen);
-    left.map(|(key, reason)| Unmigrated {
-        step: Step::ResealOlderFormats,
-        key,
-        reason: reason.to_string(),
-    })
 }

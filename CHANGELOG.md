@@ -50,7 +50,9 @@
   pages missed keys without a sign.
 - **The lists of reports are `Capped` instead of `Vec`**: `unreadable` of `SweepReport`, `GcReport` and `ReindexReport`,
   `failures` of `ExpiryReport`, `conflicts`, `skipped`, `missing` and `without_value` of `ReindexReport`,
-  `HashedCopyReport`, `RehashReport` and `UnhashedClearReport`, and `unmigrated` of `compat::ApplyReport`. They had an
+  `HashedCopyReport`, `RehashReport` and `UnhashedClearReport`, `unmigrated` of `compat::ApplyReport`, `skipped`,
+  `unreadable`, `set_aside_*`, `queued_files` and `unseen_files` of `ReencryptReport` and `KeyUsageReport`, and
+  `damaged`, `missing` and `failures` of `CounterReport`. They had an
   entry for each damaged or left object, however many there were, so a bucket with enough of them could use up the memory
   of every sweep. Now a list has the first 1000 (`kept()`, `iter()`) and the exact number of the others (`omitted()`).
   `is_empty()`, `total()` and the `is_complete()` of the report count them all. It isn't a slice, so that one that was cut

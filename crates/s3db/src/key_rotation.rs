@@ -75,6 +75,7 @@
 //! a [`KeyRing`]: they rewrite that file and have to re-sign what they wrote.
 
 use crate::backend::{Backend, Cas};
+use crate::capped::Capped;
 use crate::cipher::{Cipher, CipherAlgorithm, CompressionStrategy, KDF_VERSION, KEY_LEN, SALT_LEN};
 use crate::clock::now_ms;
 use crate::db::{find_database, hidden_objects};
@@ -699,25 +700,25 @@ pub struct KeyUsageReport {
     /// Where [`Backend::hides_nested_keys`], one that ends in `/` is a directory of a database of
     /// [`crate::db`], such as `app/main/log/`, whose objects the store leaves out of its listings
     /// because of an object at `app/main/log`. They may need the key. It isn't in `checked`.
-    pub unreadable: Vec<String>,
+    pub unreadable: Capped<String>,
     /// Files with a write that the spool set aside (see [`crate::spool`]) and this
     /// key sealed. Not counted in the fields above, which are about objects.
-    pub set_aside_under_this_key: Vec<PathBuf>,
+    pub set_aside_under_this_key: Capped<PathBuf>,
     /// Such files that no key in the ring opens, or that aren't in the form the
     /// spool gives them, or are too large to be read
     /// ([`crate::SpooledBackend::with_max_queued_bytes`]). The last two are here whatever prefix was scanned, as they
     /// don't say what their key is.
-    pub set_aside_unreadable: Vec<PathBuf>,
+    pub set_aside_unreadable: Capped<PathBuf>,
     /// Writes queued in the spool when it was looked at, whatever key sealed them: they
     /// may land at any time, and [`forget_key`] refuses over any of them. A spool file
     /// that can't be read counts as one, whatever prefix was scanned.
     pub queued: usize,
     /// The spool files that hold them.
-    pub queued_files: Vec<PathBuf>,
+    pub queued_files: Capped<PathBuf>,
     /// Spool files that couldn't be looked into, whatever prefix was scanned: another
     /// backend has them open, or they changed less than a minute ago. They may hold more
     /// of those writes, and [`forget_key`] refuses over any of them.
-    pub unseen_files: Vec<PathBuf>,
+    pub unseen_files: Capped<PathBuf>,
 }
 
 impl KeyUsageReport {
@@ -788,8 +789,8 @@ pub async fn scan_key_usage(
         queued = later;
     }
     report.queued = queued.writes;
-    report.queued_files = queued.files;
-    report.unseen_files = queued.not_seen;
+    report.queued_files = Capped::of(queued.files);
+    report.unseen_files = Capped::of(queued.not_seen);
     Ok(report)
 }
 
@@ -812,7 +813,9 @@ async fn usage_of_stored(
         let hidden = hidden_objects(backend, &ring.cipher()?, prefix, &objects).await?;
         objects.extend(hidden.objects);
         // Nothing can tell what is in them, so they count as what can't be opened does.
-        report.unreadable.extend(hidden.directories);
+        for directory in hidden.directories {
+            report.unreadable.push(directory);
+        }
     }
     for (key, size) in objects {
         if key == ENCRYPTION_CONFIG_KEY {
@@ -952,7 +955,7 @@ pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> 
     // Going over the bucket may take long, and a file may have turned up since.
     queue::ensure_empty(backend, key_id).await?;
     if !report.is_unused() {
-        let example = report.unreadable.first();
+        let example = report.unreadable.kept().first();
         // It refuses a bucket with a database, so it is no way out there.
         let (run_reencrypt, database) = match find_database(backend, &ring.cipher()?, hides).await? {
             Some(found) => (
@@ -966,18 +969,18 @@ pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> 
             None => ("run reencrypt; ", String::new()),
         };
         let mut set_aside = String::new();
-        if let Some(path) = report.set_aside_under_this_key.first() {
+        if let Some(path) = report.set_aside_under_this_key.kept().first() {
             set_aside = format!(
                 " Of the writes its spool set aside, {} are still encrypted under it ({run_reencrypt}{}, for one).",
-                report.set_aside_under_this_key.len(),
+                report.set_aside_under_this_key.total(),
                 path.display()
             );
         }
-        if let Some(path) = report.set_aside_unreadable.first() {
+        if let Some(path) = report.set_aside_unreadable.kept().first() {
             set_aside.push_str(&format!(
                 " Of the writes its spool set aside, {} can't be opened with any other key ({}, for one): move \
                  those files elsewhere if they no longer matter.",
-                report.set_aside_unreadable.len(),
+                report.set_aside_unreadable.total(),
                 path.display()
             ));
         }
@@ -988,7 +991,7 @@ pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> 
             report.checked,
             report.still_encrypted_under_this_key,
             if database.is_empty() { " (run reencrypt)" } else { "" },
-            report.unreadable.len(),
+            report.unreadable.total(),
             example.map(|key| format!(" ({key}, for one)")).unwrap_or_default(),
         );
     }

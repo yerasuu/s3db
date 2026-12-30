@@ -1,14 +1,18 @@
 //! Anybody who can write to a bucket can leave any number of objects in it that no pass can read. The report of a pass
 //! lists some of them and counts the rest, and the pass does its work all the same.
 
+#![allow(deprecated)] // the `files` engine
+
 use s3db::compat::{ApplyOptions, HashedIndex, Step, apply};
 use s3db::gc::{GcConfig, sweep};
+use s3db::key_rotation::{forget_key, get_or_create_keyring, reencrypt, rotate, scan_key_usage};
 use s3db::ordinal::encode_u64;
 use s3db::ttl::{ExpiryConfig, expire_due, set_expiry};
 use s3db::{
-    Backend, BatchOp, BatchOutcome, Blob, Capped, Cas, Cipher, Collection, IndexHasher, LocalEngine, LocalParams,
-    MIN_ORPHAN_PART_AGE, RedbBackend, SecondaryIndex, Segment, ShardedIndex, get_json, put_json,
+    Backend, BatchOp, BatchOutcome, Blob, Capped, Cas, Cipher, Collection, FilesBackend, IndexHasher, LocalEngine,
+    LocalParams, MIN_ORPHAN_PART_AGE, RedbBackend, SecondaryIndex, Segment, ShardedIndex, get_json, put_json,
 };
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -207,4 +211,42 @@ async fn what_a_report_omits_is_in_the_next_one() {
     b.delete_many(&listed).await.unwrap().ensure_complete().unwrap();
     let report = index.reindex(&b, &c, &NOTES, title).await.unwrap();
     assert_eq!((report.unreadable.total(), report.unreadable.omitted()), (3, 0));
+}
+
+#[tokio::test]
+async fn a_key_is_neither_unused_nor_forgotten_over_objects_that_are_not_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = bucket(dir.path());
+    let mut ring = get_or_create_keyring(&b, "first", &HashMap::new()).await.unwrap();
+    let old = ring.active_key_id().to_string();
+    rotate(&b, &mut ring, "second").await.unwrap();
+    damage(&b, |at| format!("notes/{at:05}.json")).await;
+
+    let usage = scan_key_usage(&b, &ring, &old, "").await.unwrap();
+    assert_capped(&usage.unreadable);
+    assert_eq!(usage.still_encrypted_under_this_key, 0);
+    assert!(!usage.is_unused());
+    let refused = forget_key(&b, &ring, &old).await.unwrap_err();
+    assert!(format!("{refused:#}").contains("1003 can't be read"), "{refused:#}");
+
+    let report = reencrypt(&b, &ring, u64::MAX).await.unwrap();
+    assert_capped(&report.unreadable);
+    assert!(!report.is_complete());
+}
+
+#[tokio::test]
+async fn a_counter_check_counts_the_keys_that_it_does_not_list() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("notes")).unwrap();
+    for at in 0..DAMAGED {
+        std::fs::write(dir.path().join(format!("notes/{at:05}")), "v").unwrap();
+    }
+    let b = FilesBackend::new(&LocalParams::new(dir.path().to_str().unwrap(), LocalEngine::Files));
+    let found = b.check_counters().await.unwrap();
+    assert_capped(&found.missing);
+    assert_eq!(found.missing.kept()[0], "notes/00000");
+    assert!(!found.is_clean());
+    // All of them are repaired, listed or not.
+    assert_capped(&b.repair_counters().await.unwrap().missing);
+    assert!(b.check_counters().await.unwrap().is_clean());
 }

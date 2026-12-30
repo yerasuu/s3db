@@ -315,13 +315,16 @@ async fn a_spool_file_in_use_elsewhere_blocks_forgetting() {
     );
     let usage = scan_key_usage(&backend, &ring, &old, "users/").await.unwrap();
     assert_eq!(
-        usage.unseen_files,
+        usage.unseen_files.kept(),
         std::slice::from_ref(&file),
         "it doesn't say which keys it holds"
     );
     assert!(!usage.is_unused());
     let report = reencrypt(&backend, &ring, NO_LIMIT).await.unwrap();
-    assert_eq!((report.queued, &report.unseen_files), (0, &vec![file]));
+    assert_eq!(
+        (report.queued, report.unseen_files.kept()),
+        (0, std::slice::from_ref(&file))
+    );
     assert!(!report.is_complete());
 
     // Its own file is no obstacle to the backend that has it open.
@@ -340,7 +343,7 @@ async fn a_spool_file_just_changed_blocks_forgetting() {
     let refused = forget_key(&backend, &ring, &old).await.unwrap_err();
     assert!(format!("{refused:#}").contains(&name), "{refused:#}");
     let report = reencrypt(&backend, &ring, NO_LIMIT).await.unwrap();
-    assert_eq!(report.unseen_files, std::slice::from_ref(&file));
+    assert_eq!(report.unseen_files.kept(), std::slice::from_ref(&file));
     assert!(!report.is_complete());
     assert_eq!(store.get(KEY).await.unwrap().1, None, "checking delivers nothing");
     // The way out when a key has to go whatever is lost.
@@ -476,7 +479,7 @@ async fn a_file_left_half_written_is_removed_unless_in_use() {
                 // Not deleted, but each may be what is left of a write.
                 let mut left = reencrypt(backend.as_ref(), &ring, NO_LIMIT).await.unwrap();
                 assert_eq!(left.set_aside_unreadable, theirs);
-                left.set_aside_unreadable.clear();
+                left.set_aside_unreadable = Default::default();
                 assert!(left.is_complete(), "{left:?}");
             }
         };
@@ -716,7 +719,7 @@ async fn a_write_that_shows_up_in_the_queue_during_a_reencrypt_counts() {
     let (report, ()) = tokio::join!(reencrypt(&backend, &ring, NO_LIMIT), let_go);
     let report = report.unwrap();
     assert!(!report.is_complete(), "{report:?}");
-    assert_eq!((report.queued, report.queued_files), (1, vec![file]));
+    assert_eq!((report.queued, report.queued_files.into_kept()), (1, vec![file]));
 }
 
 /// The run failed and says so, and the next one does what is left. Queued, the rewrite
@@ -759,9 +762,13 @@ async fn a_damaged_write_is_known_by_its_name_or_its_start() {
         let file = rejected.join(&name);
         std::fs::write(&file, text).unwrap();
         let usage = scan_key_usage(&backend, &ring, &old, "").await.unwrap();
-        assert_eq!(usage.set_aside_unreadable, std::slice::from_ref(&file), "{name}");
+        assert_eq!(usage.set_aside_unreadable.kept(), std::slice::from_ref(&file), "{name}");
         let report = reencrypt(&backend, &ring, NO_LIMIT).await.unwrap();
-        assert_eq!(report.set_aside_unreadable, std::slice::from_ref(&file), "{name}");
+        assert_eq!(
+            report.set_aside_unreadable.kept(),
+            std::slice::from_ref(&file),
+            "{name}"
+        );
         let refused = forget_key(&backend, &ring, &old).await.unwrap_err();
         assert!(format!("{refused:#}").contains(&name), "{refused:#}");
         std::fs::remove_file(file).unwrap();
