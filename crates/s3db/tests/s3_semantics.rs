@@ -795,13 +795,15 @@ async fn a_failed_probe_deletes_nothing_and_is_repeated() {
     assert!(fake.keys().is_empty());
 }
 
-/// `RequestTimeout` is a 400 about a slow connection, and the conditional calls
-/// get no retry from the SDK.
+/// `RequestTimeout` is a 400 about a slow connection and `BadDigest` about a body that
+/// arrived damaged, and the conditional calls get no retry from the SDK.
 #[tokio::test]
-async fn a_request_timeout_on_a_conditional_write_is_retried() {
-    let (fake, s3) = Fake::start(Endpoint::FailsOnce(400, "RequestTimeout")).await;
-    assert_eq!(retrying(s3).put_cas("k", b"v".to_vec(), None).await.unwrap(), Cas::Ok);
-    assert_eq!(fake.count("PUT k"), 2);
+async fn a_conditional_write_that_arrived_late_or_damaged_is_retried() {
+    for code in ["RequestTimeout", "BadDigest"] {
+        let (fake, s3) = Fake::start(Endpoint::FailsOnce(400, code)).await;
+        assert_eq!(retrying(s3).put_cas("k", b"v".to_vec(), None).await.unwrap(), Cas::Ok);
+        assert_eq!(fake.count("PUT k"), 2, "{code}");
+    }
 }
 
 #[tokio::test]

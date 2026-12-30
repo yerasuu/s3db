@@ -59,6 +59,12 @@ let r2 = R2Params::new("b", "account", "k", "s".to_string().into());
   with that error, so raise it for them.
 - The `local` engines have no such limit.
 
+Every upload carries a checksum of its body, so the store turns down one that was damaged on its way (`BadDigest`),
+nothing is stored, and it can be sent again: `RetryBackend` does so, and `put_stream` by itself. With `s3` it is the
+CRC32 of the AWS SDK. With `r2` it is a `Content-MD5`, the one that
+[Cloudflare documents](https://developers.cloudflare.com/r2/api/s3/api/) for `PutObject`, and `put_stream` reads the
+file twice for it, once to compute it and once to send it.
+
 ### `local` parameters and engines
 
 `bucket` is the directory. `engine` selects the on-disk format:

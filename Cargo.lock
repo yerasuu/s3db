@@ -1990,6 +1990,7 @@ dependencies = [
  "stateright",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "toml",
  "tower",
  "tracing",

@@ -94,6 +94,11 @@
 //! - R2 takes one write per second to the same key and answers `429` above
 //!   that, which [`crate::resilience::RetryBackend`] retries.
 //!
+//! Uploads carry a checksum, so that one damaged on its way is turned down instead of stored,
+//! and is sent again. It is the CRC32 of the SDK, or on R2 a `Content-MD5`, which is what its
+//! documentation has. As that goes before the body, [`Backend::put_stream`] reads the file twice
+//! there.
+//!
 //! An upload is a single `PutObject`, so [`Backend::put_stream`] stops at
 //! 5 GiB. Each attempt has a minute plus the time the file takes at 16 KiB/s,
 //! and once the file has been handed to the connection the answer has to come
@@ -128,6 +133,7 @@ mod body;
 mod clients;
 mod conditional_delete;
 mod conditional_put;
+mod content_md5;
 mod expected_etag;
 mod marker;
 mod resolver;
@@ -210,6 +216,8 @@ const MAX_SEGMENT_BYTES: usize = 255;
 /// The least that `max_get_bytes` can be: with room to spare for the largest objects that this
 /// crate reads whole without saying how long they are, the records of [`crate::db`] among them.
 const MIN_MAX_GET_BYTES: u64 = 32 * 1024 * 1024;
+/// What the store answers, with a 400, to a body that isn't the one its checksum is of.
+const BAD_DIGEST: &str = "BadDigest";
 /// Where [`S3Backend::conditional_delete`] and
 /// [`S3Backend::ensure_conditional_put`] put their objects.
 const DELETE_PROBE_PREFIX: &str = ".conf/s3-delete-probe";
@@ -227,6 +235,8 @@ pub struct S3Backend {
     /// [`Backend::hides_nested_keys`], once a probe has told.
     hides_nested_keys: OnceLock<bool>,
     max_get_bytes: u64,
+    /// Whether uploads carry a [`content_md5`], because the SDK adds no checksum to them.
+    sends_md5: bool,
 }
 
 /// Written out rather than derived: the client's own `Debug` is pages of SDK
@@ -286,11 +296,12 @@ impl S3Backend {
         // `aws-chunked` trailers on streamed uploads included. R2 lists no
         // per-request CRC32 as supported and has been reported to reject
         // uploads with one, so only what demands it (`DeleteObjects`) gets it.
+        // Uploads have a `Content-MD5` instead, which R2 does list.
         let base = aws_sdk_s3::Config::builder()
             .region(Region::new("auto"))
             .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
             .response_checksum_validation(ResponseChecksumValidation::WhenRequired);
-        Self::from_parts(
+        let backend = Self::from_parts(
             base,
             &cfg.bucket,
             &cfg.access_key_id,
@@ -299,7 +310,11 @@ impl S3Backend {
             true,
             false,
         )?
-        .limit_reads(cfg.max_get_bytes)
+        .limit_reads(cfg.max_get_bytes)?;
+        Ok(S3Backend {
+            sends_md5: true,
+            ..backend
+        })
     }
 
     /// Names the store behind this backend, the same from one run to the next,
@@ -436,6 +451,7 @@ impl S3Backend {
             conditional_delete: conditional_delete::ConditionalDelete::default(),
             hides_nested_keys: OnceLock::new(),
             max_get_bytes: MIN_MAX_GET_BYTES,
+            sends_md5: false,
         })
     }
 
@@ -484,13 +500,14 @@ impl S3Backend {
 
     /// `PutObject` on condition that `key` is still the version `expected_etag` names, or
     /// that nothing is there, not even a [`marker`].
-    async fn put_if(&self, key: &str, body: Bytes, expected_etag: Option<&str>) -> Result<Cas> {
+    async fn put_if(&self, key: &str, body: Bytes, md5: Option<&str>, expected_etag: Option<&str>) -> Result<Cas> {
         let body_len = body.len() as u64;
         let req = self
             .client()
             .put_object()
             .bucket(&self.bucket)
             .key(key)
+            .set_content_md5(md5.map(str::to_string))
             .body(ByteStream::from(body));
         let req = match expected_etag {
             Some(etag) => req.if_match(etag),
@@ -739,7 +756,12 @@ impl Backend for S3Backend {
             .await
             .with_context(|| format!("couldn't write {key} to S3"))?;
         let body = Bytes::from(body);
-        if self.put_if(key, body.clone(), expected_etag).await? == Cas::Ok {
+        let md5 = match self.sends_md5 {
+            true => Some(content_md5::of_bytes(&body).await?),
+            false => None,
+        };
+        let md5 = md5.as_deref();
+        if self.put_if(key, body.clone(), md5, expected_etag).await? == Cas::Ok {
             return Ok(Cas::Ok);
         }
         if expected_etag.is_some() || crate::backend::is_never_deleted() {
@@ -747,7 +769,7 @@ impl Backend for S3Backend {
         }
         // To every reader a marker is nothing, so a create can't conflict with one.
         match self.marker_at(key).await? {
-            Some(marker) => self.put_if(key, body, Some(&marker)).await,
+            Some(marker) => self.put_if(key, body, md5, Some(&marker)).await,
             None => Ok(Cas::Conflict),
         }
     }
@@ -983,6 +1005,10 @@ impl Backend for S3Backend {
         }
         let mut attempts_left = MAX_RETRY_ATTEMPTS;
         loop {
+            let md5 = match self.sends_md5 {
+                true => Some(content_md5::of_file(source, expected_len).await?),
+                false => None,
+            };
             // Streams the file straight off disk instead of reading it into a
             // `Vec` first — bounded memory regardless of `source`'s size.
             let body = blocking::upload_body(source.to_path_buf(), expected_len);
@@ -992,6 +1018,7 @@ impl Backend for S3Backend {
                 .put_object()
                 .bucket(&self.bucket)
                 .key(key)
+                .set_content_md5(md5)
                 .body(body)
                 .customize()
                 .config_override(
@@ -1003,20 +1030,25 @@ impl Backend for S3Backend {
             let limit = tokio::select! {
                 // An answer that arrives with the limit still counts.
                 biased;
-                sent = request.send() => {
-                    sent.map_err(|err| {
+                sent = request.send() => match sent {
+                    Ok(_) => break,
+                    // Damaged on its way, and nothing was stored. The SDK takes it for a fault of the request.
+                    Err(err) if err.code() == Some(BAD_DIGEST) && attempts_left > watch.attempts() => None,
+                    Err(err) => {
                         let clashes = is_in_the_way(&err);
                         let err = anyhow::Error::new(err).context(format!("uploading {key} to S3"));
-                        if clashes { crate::backend::clash(err) } else { err }
-                    })?;
-                    break;
-                }
-                limit = watch.unanswered() => limit,
+                        return Err(if clashes { crate::backend::clash(err) } else { err });
+                    }
+                },
+                limit = watch.unanswered() => Some(limit),
             };
             // The SDK would have retried a timeout of its own, but this one
-            // cancels its retry loop, so what it had left is carried over.
+            // cancels its retry loop, so what it had left is carried over. The
+            // same goes for an error that ended it.
             attempts_left = attempts_left.saturating_sub(watch.attempts());
-            if attempts_left == 0 {
+            if let Some(limit) = limit
+                && attempts_left == 0
+            {
                 crate::error::fail!(
                     Unconfirmed,
                     "uploading {key} to S3: it was sent in full and not answered in {limit:?}"
@@ -1276,8 +1308,9 @@ pub fn is_precondition_failed<E: ProvideErrorMetadata>(err: &SdkError<E, HttpRes
 /// is consumed into an `anyhow::Error` by `.with_context`/`.context`, since
 /// the status code only exists on the original `SdkError`.
 fn status_is_permanent<E: ProvideErrorMetadata>(err: &SdkError<E, HttpResponse>) -> bool {
-    // A 400, but about how slowly the request arrived, not what it said.
-    err.code() != Some("RequestTimeout") && raw_status(err).is_some_and(crate::backend::is_permanent_status)
+    // Each a 400, but about how the request arrived, too slowly or damaged, not what it said.
+    !matches!(err.code(), Some("RequestTimeout" | BAD_DIGEST))
+        && raw_status(err).is_some_and(crate::backend::is_permanent_status)
 }
 
 /// Tags `result`'s error as [`crate::backend::permanent`] when `permanent`

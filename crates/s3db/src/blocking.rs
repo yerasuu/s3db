@@ -18,7 +18,7 @@
 mod stream;
 
 #[cfg(feature = "streaming")]
-pub(crate) use stream::{FileWriter, copy_to, upload_body};
+pub(crate) use stream::{FileWriter, copy_to, fold_file, upload_body};
 
 use std::collections::VecDeque;
 use std::io;

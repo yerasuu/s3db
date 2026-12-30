@@ -6,7 +6,7 @@ use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
@@ -40,6 +40,35 @@ pub(crate) async fn copy_to(file: File, dest: &mut (dyn AsyncWrite + Send + Unpi
         }
         dest.write_all(&part).await?;
     }
+}
+
+/// What `add` makes of `sum` with each part of the first `len` bytes of the file at `path`, in order. It runs along with
+/// the read, so it may take its time too.
+pub(crate) async fn fold_file<T: Send + 'static>(
+    path: &Path,
+    len: u64,
+    mut sum: T,
+    add: impl Fn(&mut T, &[u8]) + Copy + Send + 'static,
+) -> io::Result<T> {
+    let file = Arc::new(on_path(path, File::open).await?);
+    let mut left = len;
+    while left > 0 {
+        let file = Arc::clone(&file);
+        let (added, read) = run_io(move || {
+            let mut part = Vec::with_capacity(left.min(PART as u64) as usize);
+            file.as_ref().take(left.min(PART as u64)).read_to_end(&mut part)?;
+            add(&mut sum, &part);
+            Ok((sum, part.len() as u64))
+        })
+        .await?;
+        sum = added;
+        // Shorter than it was. Whoever sends it notices.
+        if read == 0 {
+            break;
+        }
+        left = left.saturating_sub(read);
+    }
+    Ok(sum)
 }
 
 /// Writes to a file. As with `tokio::fs::File`, what a write says is that its bytes were

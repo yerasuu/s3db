@@ -25,6 +25,16 @@
   `400 XMinioParentIsObject` for `par/kid` while `par` is stored. `put_stream` now fails with `ErrorKind::Refused`, and
   `Blob::put` no longer leaves the parts of a blob whose manifest was turned down this way.
 
+### R2
+
+- **Uploads to R2 carry a `Content-MD5`**, so that one damaged on its way is turned down instead of stored. They had no
+  checksum, as the CRC32 that the AWS SDK adds isn't one that R2 documents. `put_stream` reads the file twice for it.
+
+### Damaged uploads
+
+- **A write that a store turns down as damaged on its way (`BadDigest`) is sent again**, by `RetryBackend` and by
+  `put_stream`, on S3 as well as on R2. It was taken for a request that can never succeed.
+
 ### Several runtimes
 
 - **An S3 or R2 backend used from several tokio runtimes no longer waits on the connections of one that nobody drives.**
