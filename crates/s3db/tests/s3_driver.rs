@@ -5,6 +5,7 @@
 use s3db::ErrorKind;
 use s3db::{Backend, BackendConfig, Cas, DeleteOutcome, RetryBackend, S3Params, build_backend};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -46,6 +47,7 @@ enum Behaviour {
 struct Stub {
     behaviour: Behaviour,
     seen: Mutex<Vec<Seen>>,
+    connections: AtomicUsize,
     object: Mutex<Option<Vec<u8>>>,
     /// Those that a probe of the driver has written, and how often.
     probes: Mutex<HashMap<String, usize>>,
@@ -67,6 +69,7 @@ impl Stub {
         let stub = Arc::new(Stub {
             behaviour,
             seen: Mutex::new(Vec::new()),
+            connections: AtomicUsize::new(0),
             object: Mutex::new(object.map(<[u8]>::to_vec)),
             probes: Mutex::default(),
             arrived: Semaphore::new(0),
@@ -75,6 +78,7 @@ impl Stub {
         let accepting = Arc::clone(&stub);
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
+                accepting.connections.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(Arc::clone(&accepting).serve(socket));
             }
         });
@@ -531,6 +535,29 @@ fn a_runtime_that_nobody_drives_does_not_hold_up_the_requests_of_others() {
         }
     }
     assert!(stub.count("GET") >= 6);
+}
+
+/// However many there are, each goes on with the connections it has.
+#[test]
+fn many_runtimes_that_take_turns_keep_their_connections() {
+    const RUNTIMES: usize = 40;
+    let server = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (stub, s3) = server.block_on(Stub::start(Behaviour::NoEtag, None));
+    let runtimes: Vec<_> = (0..RUNTIMES).map(|_| runtime()).collect();
+    for _ in 0..3 {
+        for runtime in &runtimes {
+            runtime.block_on(async {
+                s3.list_page("", None, 1).await.unwrap_err();
+                // For the task of the connection to give it back.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            });
+        }
+    }
+    assert_eq!(stub.connections.load(Ordering::SeqCst), RUNTIMES);
 }
 
 /// Nor does one that was finding out what the endpoint does when it stopped.
