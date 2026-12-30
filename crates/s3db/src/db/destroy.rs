@@ -26,8 +26,10 @@ use crate::error::{ErrorKind, check, fail, find, is_corrupt};
 use crate::nesting::{is_witness, list_whole};
 use crate::payload::delete_unchanged;
 use anyhow::{Context, Result};
+use futures::future::try_join_all;
 use std::collections::BTreeSet;
 use std::fmt;
+use std::ops::Range;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -93,6 +95,9 @@ pub enum Remains {
 /// How far behind the log, or behind another one, an object that can't be opened still counts as one of its
 /// records: damaged, and with those before it lost. Each position up to it gets a fence.
 const MAX_LOST: u64 = 1000;
+
+/// How many fences are put at once.
+const MAX_FENCES: usize = 16;
 
 /// What is at a position of the log.
 enum Taken {
@@ -307,17 +312,10 @@ impl Demolition {
             }
         }
         // There are some behind it if one was lost or damaged. The handles go on from the last one.
-        let records = self.log.root.records();
-        let mut listed = Vec::new();
-        let mut from = Some(self.log.root.log(last));
-        while let Some(after) = from {
-            let page = insist(&records, || {
-                self.log.backend.list_page(&records, Some(&after), PAGE_KEYS)
-            })
+        let root = &self.log.root;
+        let mut listed = self
+            .positions(&root.records(), root.log(last), |key| root.record_of(key))
             .await?;
-            listed.extend(page.entries.iter().filter_map(|(key, _)| self.log.root.record_of(key)));
-            from = page.next_after;
-        }
         let mut unknown = Vec::new();
         while let Some(lsn) = listed.pop() {
             match self.at(lsn).await? {
@@ -330,16 +328,38 @@ impl Demolition {
                 Some(Taken::Fence) | None => {}
             }
         }
+        // There was a record where a checkpoint is of, and it can be the last thing that tells.
+        let (prefix, after) = (root.checkpoints(), root.checkpoint(last));
+        let checkpoints = self.positions(&prefix, after, |key| root.checkpoint_of(key)).await?;
+        unknown.extend(checkpoints);
+        unknown.sort_unstable();
         let mut strays = Vec::new();
-        for lsn in unknown.into_iter().rev() {
-            match lsn - last <= MAX_LOST {
-                true => last = lsn,
+        for lsn in unknown {
+            match lsn.saturating_sub(last) <= MAX_LOST {
+                true => last = last.max(lsn),
                 // Nobody can go on from the last position that there is.
                 false if lsn < u64::MAX - 1 => strays.push(lsn),
                 false => {}
             }
         }
         Ok(End { last, strays })
+    }
+
+    /// The positions that the keys under `prefix` after `after` are of, in order.
+    async fn positions(
+        &self,
+        prefix: &str,
+        after: String,
+        position_of: impl Fn(&str) -> Option<u64>,
+    ) -> Result<Vec<u64>> {
+        let mut found = Vec::new();
+        let mut from = Some(after);
+        while let Some(after) = from {
+            let page = insist(prefix, || self.log.backend.list_page(prefix, Some(&after), PAGE_KEYS)).await?;
+            found.extend(page.entries.iter().filter_map(|(key, _)| position_of(key)));
+            from = page.next_after;
+        }
+        Ok(found)
     }
 
     async fn has_record(&self, lsn: u64) -> Result<bool> {
@@ -508,26 +528,68 @@ impl Demolition {
         }
     }
 
-    /// Leaves a remnant of each record before the fence at `end`.
+    /// Leaves a remnant of each record before the fence at `end`, and a fence where there is none.
     async fn trim_all(&self, end: u64) -> Result<()> {
-        const WAY_OUT: &str = "not every position of the log can be kept taken: only `Remains::Nothing` can end this";
-        // The first one to go in `delete_records`. The others may be gone wherever a look at some of
-        // them, as trimming does, doesn't tell.
-        check!(
-            Corrupt,
-            self.at(FIRST_LSN).await?.is_some(),
-            "{} is missing: {WAY_OUT}",
-            self.log.root.log(FIRST_LSN)
-        );
-        self.log.trim_to(end).await.context(WAY_OUT).map(drop)
+        // It can be gone too, and then somebody may have gone past it.
+        let end = match self.at(end).await? {
+            Some(Taken::Fence) => end,
+            _ => self.fence().await?,
+        };
+        // Trimming stops at a position that is free.
+        self.fill(end).await?;
+        self.log.trim_to(end).await.map_err(|error| match is_corrupt(&error) {
+            true => error
+                .context("a record can't be read, to keep what identifies it: only `Remains::Nothing` can end this"),
+            false => error,
+        })?;
+        // It goes by a look at some of the positions if they were trimmed before, and others may be free by now.
+        self.fill(end).await
+    }
+
+    /// Sees that every position up to `end` is taken, and puts a fence at those that aren't.
+    async fn fill(&self, end: u64) -> Result<()> {
+        let records = self.log.root.records();
+        let mut next = FIRST_LSN;
+        let mut from = Some(records.clone());
+        while let Some(after) = from.filter(|_| next <= end) {
+            let page = insist(&records, || {
+                self.log.backend.list_page(&records, Some(&after), PAGE_KEYS)
+            })
+            .await?;
+            let listed = page.entries.iter().filter_map(|(key, _)| self.log.root.record_of(key));
+            for lsn in listed.filter(|lsn| (FIRST_LSN..=end).contains(lsn)) {
+                self.take_all(next..lsn).await?;
+                next = lsn + 1;
+            }
+            from = page.next_after;
+        }
+        // Also what a listing leaves out is only asked for by name.
+        self.take_all(next..end + 1).await
+    }
+
+    /// Puts a fence at each of `positions`, unless there is something.
+    async fn take_all(&self, mut positions: Range<u64>) -> Result<()> {
+        loop {
+            let some: Vec<u64> = positions.by_ref().take(MAX_FENCES).collect();
+            if some.is_empty() {
+                return Ok(());
+            }
+            try_join_all(some.into_iter().map(|lsn| self.take_or_trim(lsn))).await?;
+        }
+    }
+
+    /// [`Self::take`], but what a handle that was behind wrote there meanwhile goes too.
+    async fn take_or_trim(&self, lsn: u64) -> Result<()> {
+        if let Taken::Record = self.take(lsn).await? {
+            self.log.trim_record(lsn).await?;
+        }
+        Ok(())
     }
 
     /// Deletes the log up to the fence at `end`, which goes last: until then it turns down the handles
     /// that know all of the log. By name, so what a listing leaves out goes too.
     async fn delete_records(&self, end: u64) -> Result<()> {
-        // Alone, so that without it others may be missing, and with it none is. See `trim_all`.
-        self.delete(&[self.log.root.log(FIRST_LSN)]).await?;
-        let mut next = FIRST_LSN + 1;
+        let mut next = FIRST_LSN;
         while next <= end {
             let last = end.min(next.saturating_add(PAGE_KEYS as u64 - 1));
             let keys: Vec<String> = (next..=last).map(|lsn| self.log.root.log(lsn)).collect();

@@ -146,8 +146,8 @@ Use `Fence` unless you are sure that every process has closed the database. With
 behind can also damage a new database at that root. After a `Fence`, calling it with `Nothing` deletes the rest.
 
 - Commits that others make meanwhile are stored before the end and destroyed with the rest, or fail with `Refused`.
-- A damaged database can be destroyed too. If records of its log are missing or can't be read, `Fence` ends as `Corrupt`,
-  with the database closed for good, and `Nothing` goes on.
+- A damaged database can be destroyed too. If a record of its log can't be read, `Fence` ends as `Corrupt`, with the
+  database closed for good, and `Nothing` goes on. Records that are missing don't matter.
 - Old versions stay in a bucket that keeps them.
 - From a terminal, `s3db-inspect destroy-database`: see [command line tools](command-line-tools.md).
 

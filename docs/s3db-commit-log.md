@@ -802,8 +802,9 @@ Cómo se valida el texto del cliente y se reduce a 16 bytes se fija en F3.
 5. Desde `C+1`, leer y aplicar hasta la primera posición que no está. Un resto: volver a 2.
 6. Listar `log/` detrás de esa posición, hasta la primera clave con la forma exacta de la sección 2. Si hay alguna y la
    posición sigue vacía, falta un registro: `Corrupt`. Lo que no tenga esa forma no cuenta: quien va a borrar la base
-   deja ahí un momento un objeto para comprobar el listado (sección 9.1), y puede morirse antes de quitarlo. «Esa posición» es la que se vio vacía: mientras se lista, el confirmador del mismo manejador puede ocuparla
-   y seguir, y entonces no falta nada.
+   deja ahí un momento un objeto para comprobar el listado (sección 9.1), y puede morirse antes de quitarlo. «Esa
+   posición» es la que se vio vacía: mientras se lista, el confirmador del mismo manejador puede ocuparla y seguir, y
+   entonces no falta nada.
 
 7. Si se acaba en 0, sin punto de control ni registros, listar `sst/`. Si hay algún objeto con la forma exacta de la
    sección 2, repetir los pasos 2 a 6: alguien pudo escribir entre tanto. Si se vuelve a acabar en 0, `Corrupt`: se
@@ -997,9 +998,10 @@ se toman por la que se quería borrar. Si no coincide, `InvalidInput`, sin tocar
    crea otra ahí (`Refused`).
 4. **Borrar** lo que haya en `ckpt/`, `sst/` y `blob/`, solo los nombres con la forma exacta de la sección 2.
 5. Según `Remains`:
-   - `Fence`: sustituir cada registro por su resto, como en la sección 8.3. Los cierres y `FORMAT` se quedan para
+   - `Fence`: poner un cierre en cada posición que esté libre hasta `end`, sustituir cada registro por su resto, como en la
+     sección 8.3, y volver a mirar que no falte ninguna antes de contestar `Ok`. Los cierres y `FORMAT` se quedan para
      siempre.
-   - `Nothing`: borrar `log/<1>`, después el resto del registro de menor a mayor, **por su nombre** y no por un listado;
+   - `Nothing`: borrar el registro de menor a mayor, **por su nombre** y no por un listado;
      volver a listar los cuatro directorios por si algo llegó tarde; y borrar `FORMAT`, lo último, con condición.
 
 **El cierre** es un objeto de `log/` con los campos comunes a todo registro y ninguno más, y `requires` 2. Una versión que
@@ -1016,7 +1018,8 @@ luego el listado de lo que haya detrás. Un cierre no cuenta, porque nadie sigue
 que no abre puede ser uno dañado con otros perdidos delante, o algo ajeno en cualquier posición, y no se distinguen. A 1 000
 posiciones o menos del último cuenta como registro, y se cierran también los huecos que tenga delante. Más lejos no, para
 no poner un cierre en cada posición hasta él, pero se pone uno justo detrás: si era un registro, quien lo leyó tampoco sigue.
-`Nothing` lo borra con lo demás; `Fence` lo deja.
+`Nothing` lo borra con lo demás; `Fence` lo deja. Un punto de control posterior cuenta igual: en su posición hubo un
+registro, y puede ser lo único que quede para saberlo.
 
 **Qué ve quien mira a medias.** Hasta el paso 3, la base entera, o un error. Desde el 3, siempre `Refused`. Nunca una base
 vacía ni con menos filas: `FORMAT` es lo último en irse. Repetir la llamada con el mismo `id` sigue donde se quedó,
@@ -1044,9 +1047,12 @@ queda un margen.
 - **Lo que se estaba subiendo** puede llegar después del paso 4: una SST o un punto de control que nadie nombra. Con
   `Fence`, repetir la llamada lo borra.
 - **Una base dañada** se puede borrar: no se aplica ningún registro. Pero dejar un resto exige abrir el registro para
-  sacar su `id`, así que con uno dañado o perdido `Fence` acaba en `Corrupt`, con la base ya cerrada, y solo `Nothing`
-  termina. También si una llamada con `Nothing` empezó a borrar el registro: por eso `log/<1>` se va primero, y sin él
-  `Fence` no promete nada.
+  sacar su `id`, así que con uno dañado `Fence` acaba en `Corrupt`, con la base ya cerrada, y solo `Nothing` termina.
+- **Una posición libre** en medio (un registro perdido, un resto borrado desde fuera, o una llamada con `Nothing` que
+  empezó a borrar el registro) recibe un cierre con `Fence`. Las libres se ven en un listado de `log/`, y cada una se
+  comprueba por su nombre al ocuparla. Si la que falta es la del cierre, el registro se vuelve a cerrar como en el paso
+  2. No basta con mirar algunas, como hace el recorte para saber por dónde seguir. Un registro que alguien atrasado
+  escribió ahí después de terminar una llamada puede quedarse sin recortar en la siguiente; `Nothing` lo borra siempre.
 - **Lo que el almacén no lista** (MinIO, un objeto en `<raíz>/sst`, o la marca de uno borrado). Antes del paso 2, y en cada
   listado, se pone un objeto al final del directorio y se mira que salga. Si no sale, `Refused`, nombrando lo que lo
   tapa.
@@ -1146,7 +1152,7 @@ anterior.
 | Punto de control | 1 `GET` que contesta «no está» y 1 `PUT`; si ya estaba, 1 `GET` más |
 | Abrir | 4 `GET`, 2 listados y un `GET` por registro desde `flushed`. Sin ningún registro, 1 listado más |
 | Recorte | 1 `GET` y 1 `PUT` por registro. Además, 1 `GET` del punto de control, 1 listado, 1 borrado si hay anteriores, y como mucho unos 20 `GET` para encontrar dónde seguir y 32 de restos |
-| Borrar la base | Unos `2·log2(n)` `GET` para encontrar el final, 2 `GET` y 2 `PUT` para el cierre y `FORMAT`, y, por directorio listado, 1 `PUT` y 1 borrado de más. Con `Fence`, 1 `GET` y 1 `PUT` por registro sin recortar. Con `Nothing`, 1 `GET` y 1 borrado por cada 1 000 posiciones |
+| Borrar la base | Unos `2·log2(n)` `GET` para encontrar el final, 2 `GET` y 2 `PUT` para el cierre y `FORMAT`, y, por directorio listado, 1 `PUT` y 1 borrado de más. Con `Fence`, 1 `GET` y 1 `PUT` por registro sin recortar, y dos listados de `log/`. Con `Nothing`, 1 `GET` y 1 borrado por cada 1 000 posiciones |
 
 Un resto pesa del orden de 100 a 200 bytes con su sello, más lo que cueste su clave (cálculo, no medida).
 

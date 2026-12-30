@@ -169,7 +169,7 @@ impl Log {
     }
 
     /// Leaves a remnant at the position `lsn`. `false` if there was one already.
-    async fn trim_record(&self, lsn: u64) -> Result<bool> {
+    pub(super) async fn trim_record(&self, lsn: u64) -> Result<bool> {
         let key = self.root.log(lsn);
         // The remnant, the version of the record that it takes the place of, and what came of it.
         let mut sent: Option<(Vec<u8>, String, anyhow::Error)> = None;

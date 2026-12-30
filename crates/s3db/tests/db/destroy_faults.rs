@@ -3,8 +3,8 @@
 
 use crate::checkpoint::{has_all, key as checkpoint_key, put_row, with_checkpoint_in_memory};
 use crate::commit::{WAIT, one, read, with_table};
-use crate::destroy::{BOTH, assert_destroyed, destroy, fenced};
-use crate::log::key;
+use crate::destroy::{BOTH, assert_destroyed, destroy, fenced, is_fence};
+use crate::log::{HEADER, key};
 use crate::open::{create, open};
 use crate::outcomes::unknown;
 use crate::store::{Dying, Fault, Op, Store, objects, put};
@@ -111,24 +111,80 @@ async fn only_a_record_shows_that_another_one_is_lost() {
     assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
 }
 
-/// Then some positions are free already, and saying that all stay taken would be wrong.
+/// Then the positions are free already, and get a fence of their own.
 #[tokio::test(start_paused = true)]
-async fn what_began_to_leave_nothing_can_not_end_with_a_fence() {
+async fn what_began_to_leave_nothing_can_end_with_a_fence() {
     let (backend, database) = with_checkpoint_in_memory().await;
     let store = Store::over(&backend);
     for _ in 0..8 {
-        store.next(Op::Delete, &key(2), Fault::Fail);
+        store.next(Op::Delete, FORMAT, Fault::Fail);
     }
     let through: Arc<dyn Backend> = store.clone();
     let error = destroy(&through, database.id(), Remains::Nothing).await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");
-    assert!(backend.get(&key(1)).await.unwrap().1.is_none());
-    // The fence is the last one to go.
+    assert_eq!(backend.list_prefix("").await.unwrap().len(), 1);
+    // That is what `Remains::Nothing` can't keep from happening.
+    for value in ["lost", "as well"] {
+        put_row(&database, "k", value).await;
+    }
+    destroy(&backend, database.id(), Remains::Fence).await.unwrap();
     assert_destroyed(database.commit(one("t", "k", "late"), WAIT).await);
-    let error = destroy(&backend, database.id(), Remains::Fence).await.unwrap_err();
-    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+    are_taken(&backend, 10).await;
     destroy(&backend, database.id(), Remains::Nothing).await.unwrap();
     assert_eq!(objects(backend.as_ref()).await, []);
+}
+
+/// What is at each position up to `end` is what a destroyed database leaves there.
+async fn are_taken(backend: &Arc<dyn Backend>, end: u64) {
+    for lsn in 1..=end {
+        let (body, etag) = backend.get(&key(lsn)).await.unwrap();
+        assert!(etag.is_some(), "position {lsn} is free");
+        assert!(body.starts_with(HEADER) || is_fence(&key(lsn), &body), "{lsn}");
+    }
+}
+
+/// More of them than are looked at to find where trimming goes on.
+#[tokio::test(start_paused = true)]
+async fn a_position_that_was_lost_is_taken_again() {
+    let (backend, database) = with_checkpoint_in_memory().await;
+    for nth in 0..53 {
+        put_row(&database, "k", &nth.to_string()).await;
+    }
+    destroy(&backend, database.id(), Remains::Fence).await.unwrap();
+    are_taken(&backend, 61).await;
+    for lost in [1, 5, 6, 40, 61] {
+        backend.delete(&key(lost)).await.unwrap().ensure_complete().unwrap();
+    }
+    destroy(&backend, database.id(), Remains::Fence).await.unwrap();
+    are_taken(&backend, 61).await;
+    assert_destroyed(database.commit(one("t", "k", "late"), WAIT).await);
+}
+
+/// A handle that is behind gets there first. What it wrote goes as well.
+#[tokio::test(start_paused = true)]
+async fn a_commit_in_the_place_of_a_lost_one_is_destroyed() {
+    let (backend, database) = with_checkpoint_in_memory().await;
+    // Without the checkpoint, so that it reads the log and stops there.
+    let rest = backend.get(&key(3)).await.unwrap().0;
+    let checkpoint = backend.get(&checkpoint_key(7)).await.unwrap().0;
+    for gone in [checkpoint_key(7), key(3), key(4), key(5), key(6), key(7)] {
+        backend.delete(&gone).await.unwrap().ensure_complete().unwrap();
+    }
+    let behind = open(Arc::clone(&backend)).await.unwrap();
+    assert_eq!(behind.snapshot().lsn(), 2);
+    put(backend.as_ref(), &checkpoint_key(7), &checkpoint).await;
+    put(backend.as_ref(), &key(4), &rest).await;
+    let store = Store::over(&backend);
+    let commit = async move { put_row(&behind, "k", "lost").await };
+    store.next(Op::Put, &key(3), Fault::After(Box::pin(commit)));
+    let through: Arc<dyn Backend> = store.clone();
+    let error = destroy(&through, database.id(), Remains::Fence).await.unwrap_err();
+    // The one at 4 is of another position.
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+    backend.delete(&key(4)).await.unwrap().ensure_complete().unwrap();
+    destroy(&through, database.id(), Remains::Fence).await.unwrap();
+    assert!(!store.has_faults());
+    are_taken(&backend, 5).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -402,7 +458,11 @@ async fn a_fence_does_not_stay_after_an_error_either() {
 #[tokio::test(start_paused = true)]
 async fn a_call_that_is_late_leaves_a_new_database_alone() {
     // The last one looks for the end of the log, and finds position 5 free by then.
-    for (op, at, fence) in [(Op::Delete, key(1), 8), (Op::Delete, key(2), 8), (Op::Get, key(8), 5)] {
+    for (op, at, fence) in [
+        (Op::Delete, key(1), 8),
+        (Op::Delete, checkpoint_key(7), 8),
+        (Op::Get, key(8), 5),
+    ] {
         let (backend, database) = with_checkpoint_in_memory().await;
         let id = database.id();
         let store = Store::over(&backend);

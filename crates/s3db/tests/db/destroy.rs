@@ -63,6 +63,11 @@ async fn decoded<T: serde::de::DeserializeOwned + Serialize>(backend: &dyn Backe
     found
 }
 
+pub fn is_fence(key: &str, body: &[u8]) -> bool {
+    let plain = cipher().open(key, body).unwrap();
+    rmp_serde::from_slice::<Fence>(&plain).is_ok_and(|fence| fence.requires == 2)
+}
+
 /// Which positions have a remnant, and that all the others up to the last one have a fence.
 pub async fn fenced(backend: &dyn Backend) -> (u64, u64) {
     let listed = backend.list_prefix("app/main/").await.unwrap();
@@ -287,25 +292,45 @@ async fn an_empty_database_is_destroyed_too() {
     }
 }
 
-/// It can't be opened, and its remnants would need what can't be read.
+/// It can't be opened, and the remnant of a record would need what can't be read.
 #[tokio::test]
 async fn a_damaged_database_can_only_go_whole() {
-    let damages: [(&str, u64); 3] = [("damaged", 3), ("lost", 1), ("lost", 3)];
-    for (what, lsn) in damages {
-        let (_dir, backend, database) = with_checkpoint().await;
-        let id = database.id();
-        backend.delete(&key(lsn)).await.unwrap().ensure_complete().unwrap();
-        if what == "damaged" {
-            put(backend.as_ref(), &key(lsn), b"not a record").await;
+    let (_dir, backend, database) = with_checkpoint().await;
+    let id = database.id();
+    backend.delete(&key(3)).await.unwrap().ensure_complete().unwrap();
+    put(backend.as_ref(), &key(3), b"not a record").await;
+    let error = destroy(&backend, id, Remains::Fence).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+    assert!(format!("{error:#}").contains("Remains::Nothing"), "{error:#}");
+    assert_destroyed(open(Arc::clone(&backend)).await);
+    assert_destroyed(database.commit(one("t", "k", "v"), WAIT).await);
+    destroy(&backend, id, Remains::Nothing).await.unwrap();
+    assert_eq!(objects(backend.as_ref()).await, []);
+}
+
+/// A position that was lost gets a fence, as there is nothing to make a remnant of.
+#[tokio::test]
+async fn a_database_that_lost_records_is_destroyed() {
+    for lost in [&[1][..], &[3], &[6, 7], &[1, 2, 3, 4, 5, 6, 7]] {
+        for remains in BOTH {
+            let (_dir, backend, database) = with_checkpoint().await;
+            for lsn in lost {
+                backend.delete(&key(*lsn)).await.unwrap().ensure_complete().unwrap();
+            }
+            destroy(&backend, database.id(), remains).await.unwrap();
+            if remains == Remains::Nothing {
+                assert_eq!(objects(backend.as_ref()).await, [], "{lost:?}");
+                continue;
+            }
+            assert_destroyed(open(Arc::clone(&backend)).await);
+            for lsn in lost {
+                let (body, etag) = backend.get(&key(*lsn)).await.unwrap();
+                assert!(etag.is_some() && is_fence(&key(*lsn), &body), "{lost:?} {lsn}");
+            }
+            // Whoever knows the whole log can't go on, whatever is missing in it: if that is all of it, the
+            // checkpoint says how far it went.
+            assert_destroyed(database.commit(one("t", "k", "v"), WAIT).await);
         }
-        let error = destroy(&backend, id, Remains::Fence).await.unwrap_err();
-        assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{what} {lsn}: {error:#}");
-        assert!(format!("{error:#}").contains("Remains::Nothing"), "{error:#}");
-        assert_destroyed(open(Arc::clone(&backend)).await);
-        // Whoever knows the whole log can't go on, whatever is missing in it.
-        assert_destroyed(database.commit(one("t", "k", "v"), WAIT).await);
-        destroy(&backend, id, Remains::Nothing).await.unwrap();
-        assert_eq!(objects(backend.as_ref()).await, [], "{what} {lsn}");
     }
 }
 

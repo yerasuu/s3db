@@ -366,7 +366,7 @@ impl Database {
     /// - `Refused`: the store turned a request down, or leaves some of the objects out of its listings
     ///   because there is another one above them. The text says which one to delete.
     /// - `Corrupt`: `FORMAT` is missing, damaged or sealed under another key, and nothing was changed. Or
-    ///   a record is missing or damaged, and only [`Remains::Nothing`] can go on.
+    ///   a record is damaged, and only [`Remains::Nothing`] can go on.
     /// - `Config`: a newer version of this crate made the database, or `backend` is the `files` engine.
     /// - `Unconfirmed`: the store kept failing.
     pub async fn destroy(
