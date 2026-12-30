@@ -44,8 +44,9 @@ table.release_lease().await;
   and from then on the store accepts no flush or compaction of an earlier one. That writer keeps acknowledging rows
   into its own log until its next `flush`, `compact` or `renew_lease`, which fails with `ErrorKind::Conflict`. The rows
   it had not flushed are not in the table: get them with `Table::read_log` (see [The local log](#the-local-log)).
-- Keys are at most 4 KiB and ordered as bytes. Defaults: flush threshold 4 MiB (`with_flush_threshold_bytes`); a
-  table is due for compaction at 4 SSTables.
+- Keys are at most 4 KiB and ordered as bytes. Defaults: flush threshold 4 MiB (`with_flush_threshold_bytes`), at most
+  64 MiB of rows that aren't flushed ([see below](#rows-that-arent-flushed)); a table is due for compaction at 4
+  SSTables.
 - `TableConfig::new` takes a `Cipher` by value (clone it).
 - One scan is one point in time, whatever is written or flushed meanwhile. Two calls are two moments, and so are a
   table and its secondary index.
@@ -68,7 +69,8 @@ let value = reader.get(b"k1").await?;
 `Table::open` and `SecondaryLsmIndex::open` ask for an `Acknowledge`. It applies to `put`, `put_typed` and `delete`,
 isn't stored, and can be another one the next time.
 
-**`Acknowledge::InLocalLog`**: `Ok` means that the write is in the log on this machine's disk. It makes no request.
+**`Acknowledge::InLocalLog`**: `Ok` means that the write is in the log on this machine's disk. It makes no request
+unless [there is no room](#rows-that-arent-flushed) for more rows.
 **Losing the machine or its disk loses every row not flushed yet**, though its write returned `Ok`. For rows you can
 produce again, or can afford to lose since the last flush.
 
@@ -107,6 +109,22 @@ too: an earlier one had taken them), they are in the bucket.
 `flush_even_if_small` (false; turn it on so readers aren't left behind a quiet table). `flush`, `compact`,
 `should_flush` and `should_compact` can also be called directly. With `Acknowledge::InBucket` a flush is due as soon as
 there is anything to publish.
+
+### Rows that aren't flushed
+
+They are held in memory, and `flush_threshold_bytes` only says when a flush is due. What bounds them is
+`TableConfig::max_unflushed_bytes` (`with_max_unflushed_bytes`): 64 MiB if not set, or four times the threshold if that
+is more. It counts keys, values, about a hundred bytes for each row, and the rows that a flush is publishing.
+
+- A write that finds that much taken first flushes, or waits for the flush under way. So writes that are faster than the
+  flushes slow down to their pace, and a table that nobody flushes flushes by itself.
+- If that flush fails, so does the write, with `ErrorKind::Overloaded`: it is neither in the log nor in the table. Try
+  again later. The rows acknowledged before stay where they were. If the manifest is full, only a compaction helps:
+  `maintenance::tick` does it.
+- Deleting a row that isn't flushed always works.
+- Rows can go beyond the limit by one, however large, and a log with more of them still opens.
+
+Raise it for a table that has to go on taking writes for long while the bucket can't be reached.
 
 ## Typed tables
 
@@ -190,7 +208,8 @@ its first bytes, and an older copy of the whole file. A log begun by v0.7.x or o
 
 Reading a log takes the memory of the rows left in it and of its largest record, however long the log is, damaged or
 not: searching past damage reads whole only what starts like a record. Only a flush
-makes those rows fewer: with `InLocalLog`, see to it that somebody flushes when `Table::should_flush` says so.
+makes those rows fewer: with `InLocalLog`, see to it that somebody flushes when `Table::should_flush` says so. The log
+keeps every version of a row that is written again and again until then, so on disk it can be much longer than that.
 
 The WAL takes one writable handle at a time: a second `Table::open` on the same `wal_path`, in this process or another,
 fails until the first is dropped. The lock is an advisory one on a `<wal_path>.lock` file, which is left in place on

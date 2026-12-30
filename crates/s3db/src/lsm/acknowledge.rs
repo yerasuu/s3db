@@ -16,7 +16,9 @@ pub enum Acknowledge {
     /// or the machine before the next flush loses it**, and nobody else sees it
     /// until then.
     ///
-    /// Makes no request, so it is as fast as the disk. For rows that can be
+    /// Makes no request, so it is as fast as the disk, unless nobody flushes in time: a write
+    /// that finds [`TableConfig::max_unflushed_bytes`](super::TableConfig::max_unflushed_bytes)
+    /// taken flushes first. For rows that can be
     /// produced again, or whose loss since the last flush is acceptable.
     InLocalLog,
     /// The write is in the bucket and the manifest lists it: every reader sees it,
@@ -68,6 +70,8 @@ pub(super) struct Progress {
     /// How many flushes have begun, those that failed before taking any row included.
     attempts: u64,
     failure: Option<Failure>,
+    /// How many there have been.
+    failures: u64,
     /// The manifest names a later writer: it takes none from this one any more.
     shut_out: bool,
 }
@@ -120,6 +124,7 @@ impl Progress {
         if attempt != self.attempts {
             return;
         }
+        self.failures += 1;
         self.failure = Some(Failure {
             attempt,
             cause: format!("{error:#}"),
@@ -136,6 +141,18 @@ impl Progress {
     pub(super) fn failure_of(&self, ticket: Ticket) -> Option<anyhow::Error> {
         let failure = self.failure.as_ref()?;
         (failure.attempt > ticket.attempts).then(|| anyhow::anyhow!("{}", failure.cause))
+    }
+
+    /// For a write that waits for a flush, whichever it is, to have room: [`Self::failure_since`]
+    /// tells whether it has failed.
+    pub(super) fn failures(&self) -> u64 {
+        self.failures
+    }
+
+    /// Why the last flush failed, if there were `failures` before it did.
+    pub(super) fn failure_since(&self, failures: u64) -> Option<anyhow::Error> {
+        let last = self.failure.as_ref().filter(|last| last.attempt == self.attempts)?;
+        (self.failures > failures).then(|| anyhow::anyhow!("{}", last.cause))
     }
 
     /// `cause` as the answer to a write that is in the log and that no flush is known to

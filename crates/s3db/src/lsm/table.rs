@@ -38,6 +38,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 /// Not load-bearing beyond "a reasonable default": [`TableConfig::with_flush_threshold_bytes`]
 /// overrides it per table.
 const DEFAULT_FLUSH_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
+/// The least that [`TableConfig::max_unflushed_bytes`] is if it isn't given.
+const DEFAULT_MAX_UNFLUSHED_BYTES: usize = 64 * 1024 * 1024;
+/// And how many times the threshold it is if that is more: with less, a table that has a large
+/// one would have its writes wait before a flush is even due.
+const DEFAULT_MAX_UNFLUSHED_THRESHOLDS: usize = 4;
 /// Rows per SSTable block. Small enough that a targeted `get_range` (phase
 /// 2) fetches a modest amount of wasted surrounding data, large enough that
 /// the block index and per-block framing overhead stay a small fraction of
@@ -74,7 +79,22 @@ pub struct TableConfig {
     /// per-table, since two tables sharing one WAL file would interleave
     /// their records with no way to tell them apart on replay.
     pub wal_path: PathBuf,
+    /// How much there has to be to flush for [`Table::should_flush`] to say so. It holds back
+    /// no write: [`Self::max_unflushed_bytes`] does.
     pub flush_threshold_bytes: usize,
+    /// How much memory the rows that aren't flushed may take, those that a flush is
+    /// publishing included. Each counts its key, its value and about a hundred bytes more.
+    ///
+    /// A write that finds this much taken has the rows flushed before it is logged, or waits
+    /// for the flush under way. If that fails, so does the write, with
+    /// [`ErrorKind::Overloaded`] and nothing logged. Writes logged before keep their place, and
+    /// stay as acknowledged as they were. The rows can go beyond it by the last one to get in,
+    /// and rows that the log had when the table was opened are all there. Deleting a row that
+    /// isn't flushed always gets in.
+    ///
+    /// `None` (the default): 64 MiB, or four times [`Self::flush_threshold_bytes`] if that is
+    /// more. [`Table::open`] refuses `Some(0)`.
+    pub max_unflushed_bytes: Option<usize>,
     /// Rows a block of an SSTable holds at most. Large rows make it fewer: a
     /// block is also cut at about 1 MiB.
     pub rows_per_block: usize,
@@ -106,6 +126,7 @@ impl TableConfig {
             root: root.into(),
             wal_path,
             flush_threshold_bytes: DEFAULT_FLUSH_THRESHOLD_BYTES,
+            max_unflushed_bytes: None,
             rows_per_block: DEFAULT_ROWS_PER_BLOCK,
             schema: None,
             accept_lost_records: false,
@@ -122,6 +143,21 @@ impl TableConfig {
     pub fn with_flush_threshold_bytes(mut self, bytes: usize) -> Self {
         self.flush_threshold_bytes = bytes;
         self
+    }
+
+    /// Sets [`Self::max_unflushed_bytes`].
+    #[must_use]
+    pub fn with_max_unflushed_bytes(mut self, bytes: usize) -> Self {
+        self.max_unflushed_bytes = Some(bytes);
+        self
+    }
+
+    fn unflushed_limit(&self) -> usize {
+        self.max_unflushed_bytes.unwrap_or_else(|| {
+            self.flush_threshold_bytes
+                .saturating_mul(DEFAULT_MAX_UNFLUSHED_THRESHOLDS)
+                .max(DEFAULT_MAX_UNFLUSHED_BYTES)
+        })
     }
 
     pub fn with_rows_per_block(mut self, rows: usize) -> Self {
@@ -198,6 +234,14 @@ struct Drained {
     number: u64,
 }
 
+/// What became of a write that was to be logged.
+enum Logged {
+    Done(Ticket),
+    /// Nothing was: there are too many rows waiting for a flush. The write is given back, with
+    /// [`Progress::failures`] by then.
+    NoRoom(LsmKey, MemValue, u64),
+}
+
 /// What a scan merges, all of it from one moment.
 struct Snapshot {
     manifest: Manifest,
@@ -217,6 +261,20 @@ impl State {
         older.chain(self.memtable.range(start, end)).collect()
     }
 
+    fn held_bytes(&self) -> usize {
+        let flushing = self.flushing.as_ref().map_or(0, |flushing| flushing.held_bytes());
+        self.memtable.held_bytes() + flushing
+    }
+
+    /// Whether the write can go in with a `limit` to what is held.
+    ///
+    /// The delete of an unflushed row always can: of one that no flush can encode, it is the way
+    /// out for a table that they all fail for. It is one more entry if a flush has the row, but
+    /// there can only be one for each of those.
+    fn has_room(&self, key: &[u8], value: &MemValue, limit: usize) -> bool {
+        self.held_bytes() < limit || (*value == MemValue::Tombstone && self.get(key).is_some())
+    }
+
     /// Puts rows a flush never published back in the memtable, except those a
     /// newer write superseded.
     fn restore_flushing(&mut self) {
@@ -233,6 +291,8 @@ pub struct Table {
     cipher: Cipher,
     root: String,
     flush_threshold_bytes: usize,
+    /// See [`TableConfig::max_unflushed_bytes`].
+    unflushed_limit: usize,
     rows_per_block: usize,
     schema: Option<Schema>,
     /// `None` in a read-only table: there is nothing to log, and creating a
@@ -370,6 +430,12 @@ impl Table {
             "{}: rows_per_block is 0, so this table could never flush",
             config.root
         );
+        crate::error::check!(
+            InvalidInput,
+            config.max_unflushed_bytes != Some(0),
+            "{}: max_unflushed_bytes is 0, so this table could never take a row",
+            config.root
+        );
         validate_table_root(&config.root)?;
         // It would look guarded while nothing kept a second writer off this root.
         if let WriterAccess::Leased(lease) = &access {
@@ -421,11 +487,13 @@ impl Table {
                 MemValue::Tombstone => memtable.delete(key),
             }
         }
+        let unflushed_limit = config.unflushed_limit();
         Ok(Table {
             backend: config.backend,
             cipher: config.cipher,
             root: config.root,
             flush_threshold_bytes: config.flush_threshold_bytes,
+            unflushed_limit,
             rows_per_block: config.rows_per_block,
             schema: config.schema,
             log: Arc::new(Mutex::new(Some(recovered.wal))),
@@ -530,11 +598,13 @@ impl Table {
     /// can be is decided entirely by how often the writer flushes — see
     /// [`super::LsmMaintenanceConfig::flush_even_if_small`].
     pub async fn open_read_only(config: TableConfig) -> Result<Self> {
+        let unflushed_limit = config.unflushed_limit();
         Ok(Table {
             backend: config.backend,
             cipher: config.cipher,
             root: config.root,
             flush_threshold_bytes: config.flush_threshold_bytes,
+            unflushed_limit,
             rows_per_block: config.rows_per_block,
             schema: config.schema,
             log: Arc::default(),
@@ -722,7 +792,10 @@ impl Table {
     ///
     /// # Errors
     ///
-    /// Besides a failed append, when `key` is longer than 4 KiB, whether or not
+    /// [`ErrorKind::Overloaded`], with nothing logged, if the rows that aren't flushed take
+    /// [`TableConfig::max_unflushed_bytes`] and flushing them fails.
+    ///
+    /// Besides a failed append, also when `key` is longer than 4 KiB, whether or not
     /// it is already stored: an older version took those, and they can still be
     /// read and deleted.
     ///
@@ -760,7 +833,7 @@ impl Table {
         self.ensure_writable()?;
         let pulse = Pulse::new();
         let write = async {
-            let ticket = self.log_write(&pulse, key, value).await?;
+            let ticket = self.log_once_there_is_room(&pulse, key, value).await?;
             match self.acknowledge {
                 Acknowledge::InLocalLog => Ok(()),
                 Acknowledge::InBucket => self.wait_published(&pulse, ticket).await,
@@ -769,10 +842,71 @@ impl Table {
         pulse.follow(write).await
     }
 
-    async fn log_write(&self, pulse: &Arc<Pulse>, key: LsmKey, value: MemValue) -> Result<Ticket> {
+    /// Logs the write, after a flush if there is no room for its row.
+    async fn log_once_there_is_room(&self, pulse: &Arc<Pulse>, mut key: LsmKey, mut value: MemValue) -> Result<Ticket> {
+        loop {
+            let failures = match self.log_write(pulse, key, value).await? {
+                Logged::Done(ticket) => return Ok(ticket),
+                Logged::NoRoom(refused_key, refused_value, failures) => {
+                    (key, value) = (refused_key, refused_value);
+                    failures
+                }
+            };
+            self.make_room(pulse, failures).await?;
+        }
+    }
+
+    /// Flushes, unless somebody has meanwhile. Of all the writes that wait here the first does
+    /// it, and if it fails the others fail with it, instead of each trying again after all the
+    /// ones before it. `failures` is from when this one found no room.
+    async fn make_room(&self, pulse: &Arc<Pulse>, failures: u64) -> Result<()> {
+        let _turn = self.flush_turns.acquire(pulse).await;
+        {
+            let state = lock(&self.state);
+            if state.held_bytes() < self.unflushed_limit {
+                return Ok(());
+            }
+            if let Some(cause) = state.progress.failure_since(failures) {
+                return Err(self.no_room(cause));
+            }
+        }
+        match self.flush_alone(pulse).await {
+            Ok(_) => Ok(()),
+            Err(cause) => {
+                // If this handle may no longer write, there won't be room later either.
+                self.ensure_writable()?;
+                // It put together what an earlier one had left and what replaced some of it.
+                if lock(&self.state).held_bytes() < self.unflushed_limit {
+                    return Ok(());
+                }
+                Err(self.no_room(cause))
+            }
+        }
+    }
+
+    fn no_room(&self, cause: anyhow::Error) -> anyhow::Error {
+        ErrorKind::Overloaded.context(
+            cause,
+            format!(
+                "{}: the write was not taken: the rows that aren't flushed take {} bytes, the most that are held \
+                 (TableConfig::max_unflushed_bytes), and flushing them failed",
+                self.root, self.unflushed_limit
+            ),
+        )
+    }
+
+    async fn log_write(&self, pulse: &Arc<Pulse>, key: LsmKey, value: MemValue) -> Result<Logged> {
         let _turn = self.log_turns.acquire(pulse).await;
         let state = Arc::clone(&self.state);
+        let limit = self.unflushed_limit;
         let logged = self.with_log(move |wal| {
+            {
+                // With the log locked, as whatever adds rows has it: nobody else takes the room.
+                let state = lock(&state);
+                if !state.has_room(&key, &value, limit) {
+                    return Ok(Logged::NoRoom(key, value, state.progress.failures()));
+                }
+            }
             match &value {
                 MemValue::Put(bytes) => here(wal.append_put(&key, bytes))?,
                 MemValue::Tombstone => here(wal.append_delete(&key))?,
@@ -782,7 +916,7 @@ impl Table {
                 MemValue::Put(bytes) => state.memtable.put(key, bytes),
                 MemValue::Tombstone => state.memtable.delete(key),
             }
-            Ok(state.progress.ticket())
+            Ok(Logged::Done(state.progress.ticket()))
         });
         logged.await.map_err(|error| self.unlogged(error))
     }
@@ -1185,7 +1319,8 @@ impl Table {
         state.memtable.is_empty() && self.left_unpublished(&state).is_none()
     }
 
-    /// `true` once the unflushed rows reach [`TableConfig::flush_threshold_bytes`]. With
+    /// `true` once the unflushed rows reach [`TableConfig::flush_threshold_bytes`], or
+    /// [`TableConfig::max_unflushed_bytes`] if that is sooner. With
     /// [`Acknowledge::InBucket`], as soon as there is any: all there can be is what a
     /// failed write or an earlier process left, or writes under way that share the flush.
     pub async fn should_flush(&self) -> bool {
@@ -1193,8 +1328,10 @@ impl Table {
             return !self.is_empty().await;
         }
         let state = lock(&self.state);
-        let left_unpublished = self.left_unpublished(&state).map_or(0, Memtable::approx_bytes);
-        state.memtable.approx_bytes() + left_unpublished >= self.flush_threshold_bytes
+        let left_unpublished = self.left_unpublished(&state);
+        let bytes = state.memtable.approx_bytes() + left_unpublished.map_or(0, Memtable::approx_bytes);
+        let held = state.memtable.held_bytes() + left_unpublished.map_or(0, Memtable::held_bytes);
+        bytes >= self.flush_threshold_bytes || held >= self.unflushed_limit
     }
 
     /// Serializes the entire current memtable into one SSTable object,

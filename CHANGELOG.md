@@ -727,6 +727,14 @@
 
 ### LSM tables
 
+- **The rows of a `lsm::Table` that aren't flushed no longer take any amount of memory** (CWE-770). `flush_threshold_bytes`
+  only said when a flush was due, so writes faster than the flushes, a bucket that turned them down, or a table that
+  nobody flushed used up the memory of the process. Now a write that finds 64 MiB of them, or four times the threshold if
+  that is more, flushes first or waits for the flush under way. **If that fails, the write fails with
+  `ErrorKind::Overloaded`** and nothing logged, also with `Acknowledge::InLocalLog`, which used to go on for as long as
+  there was memory: try it again later. No acknowledged row is lost or changes its place, and deleting one that isn't
+  flushed always works. The new `TableConfig::max_unflushed_bytes` (`with_max_unflushed_bytes`) sets another limit: raise
+  it for a table that has to take writes for long without the bucket.
 - **The log of a table stays locked until the last write to it has ended**, also if that one was cancelled. If a `put`,
   `delete` or `flush` was dropped before the disk was done with it, as by a timeout, and then the `Table` was too, the lock
   was given up with the write still to come. Another handle could open the log in between, and the late write went into
