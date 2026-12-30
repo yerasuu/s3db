@@ -18,27 +18,22 @@
 //! sync if that is still there. It needs no sync of its own: a dead process leaves it to
 //! the others all the same, and after a power loss all there is to read is on disk.
 
-use crate::durable_dir;
+use crate::{blocking, durable_dir};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::Duration;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// All the permits of a queue, which a writer takes. A reader takes one.
 const WHOLE: u32 = 1 << 20;
 /// How many queues there can be before looking for those that nobody is in any more.
 const QUEUES: usize = 1024;
-/// How long to leave a file that another process has locked before trying again.
-const NAP: Duration = Duration::from_millis(5);
 /// All there is in the lock file of a key whose last change may not be on disk. A zero, as
 /// that is also what some file systems leave of a file that the power went during.
 const UNSYNCED: &[u8] = &[0];
-/// Closes when the nap under way ends.
-static NAPPING: Mutex<Option<watch::Receiver<()>>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -173,37 +168,12 @@ impl Turn {
             Mode::Exclusive => "taking an exclusive lock",
         };
         while !try_lock(&file, self.mode).with_context(context)? {
-            nap().await?;
+            blocking::nap()
+                .await
+                .context("starting a thread to time the wait for a lock")?;
         }
         Ok(KeyLock { file, turn: self })
     }
-}
-
-/// Waits for the end of the nap that everybody in this process who waits is in.
-///
-/// It is timed by a thread of its own. The runtime may have no timer, and a nap on its
-/// blocking pool would hold up whoever has the lock.
-async fn nap() -> Result<()> {
-    let mut nap = {
-        let mut napping = NAPPING.lock().unwrap_or_else(PoisonError::into_inner);
-        match napping.as_ref().filter(|nap| nap.has_changed().is_ok()) {
-            Some(nap) => nap.clone(),
-            None => {
-                let (ends, nap) = watch::channel(());
-                std::thread::Builder::new()
-                    .name("s3db-lock-wait".into())
-                    .spawn(move || {
-                        std::thread::sleep(NAP);
-                        drop(ends);
-                    })
-                    .context("starting a thread to time the wait for a lock")?;
-                napping.insert(nap).clone()
-            }
-        }
-    };
-    // Nothing is ever sent, so this only returns once it is closed.
-    let _ = nap.changed().await;
-    Ok(())
 }
 
 fn try_lock(file: &File, mode: Mode) -> std::io::Result<bool> {

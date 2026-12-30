@@ -1,34 +1,19 @@
-//! Files that are too large to be read or written in one job, a part in each.
+//! Files that are too large to be read in one job, a part in each.
 
-use super::{on_path, run_io};
+use super::{PART, on_path, read_part, run_io};
 use aws_sdk_s3::primitives::{ByteStream, SdkBody};
 use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
-
-/// How much of a file a job reads or writes. A part that has to be rescued takes some time to
-/// begin, so there mustn't be too many.
-const PART: usize = 256 * 1024;
 
 /// `Sync` because the body of a request has to be.
 type Job<T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + Sync>>;
-
-/// The next part of `file`, of `limit` bytes at most. Empty at its end.
-async fn read_part(file: Arc<File>, limit: u64) -> io::Result<Vec<u8>> {
-    run_io(move || {
-        let limit = limit.min(PART as u64);
-        let mut part = Vec::with_capacity(limit as usize);
-        file.as_ref().take(limit).read_to_end(&mut part)?;
-        Ok(part)
-    })
-    .await
-}
 
 /// Passes on what is left of `file`, and flushes `dest`.
 pub(crate) async fn copy_to(file: File, dest: &mut (dyn AsyncWrite + Send + Unpin)) -> io::Result<()> {
@@ -69,70 +54,6 @@ pub(crate) async fn fold_file<T: Send + 'static>(
         left = left.saturating_sub(read);
     }
     Ok(sum)
-}
-
-/// Writes to a file. As with `tokio::fs::File`, what a write says is that its bytes were
-/// taken: whether they got to the file, only the next call or a flush does.
-pub(crate) struct FileWriter {
-    file: Arc<File>,
-    /// What has been taken for the next job, up to [`PART`].
-    taken: Vec<u8>,
-    writing: Option<Job<()>>,
-}
-
-impl FileWriter {
-    pub(crate) fn new(file: File) -> Self {
-        FileWriter {
-            file: Arc::new(file),
-            taken: Vec::new(),
-            writing: None,
-        }
-    }
-
-    /// Waits for the write that is under way.
-    fn poll_written(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let Some(writing) = &mut self.writing else {
-            return Poll::Ready(Ok(()));
-        };
-        let written = ready!(writing.as_mut().poll(cx));
-        self.writing = None;
-        Poll::Ready(written)
-    }
-
-    /// Begins to write what has been taken. Only with no other write under way.
-    fn begin_write(&mut self) {
-        let (file, part) = (Arc::clone(&self.file), std::mem::take(&mut self.taken));
-        self.writing = Some(Box::pin(run_io(move || file.as_ref().write_all(&part))));
-    }
-}
-
-impl AsyncWrite for FileWriter {
-    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
-        if self.taken.len() >= PART {
-            ready!(self.poll_written(cx))?;
-            self.begin_write();
-        }
-        // Also what gets the job going, and tells of its error early.
-        if let Poll::Ready(written) = self.poll_written(cx) {
-            written?;
-        }
-        let taken = bytes.len().min(PART - self.taken.len());
-        self.taken.extend_from_slice(&bytes[..taken]);
-        Poll::Ready(Ok(taken))
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(self.poll_written(cx))?;
-        if self.taken.is_empty() {
-            return Poll::Ready(Ok(()));
-        }
-        self.begin_write();
-        self.poll_written(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll_flush(cx)
-    }
 }
 
 /// The first `len` bytes of the file at `path`, read as they are sent and again for every

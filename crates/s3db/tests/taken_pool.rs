@@ -145,6 +145,30 @@ fn a_directory_is_migrated() {
     });
 }
 
+/// More than are rescued at once, each of which reads its files while it has the thread that writes the database.
+#[test]
+fn many_directories_are_migrated_at_once() {
+    const DIRECTORIES: usize = 40;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let of = move |at: usize| root.join(at.to_string());
+    let keys = || (0..5).map(|key| format!("k{key}")).collect::<Vec<_>>();
+    let roots = of.clone();
+    runtime(4).block_on(async {
+        for at in 0..DIRECTORIES {
+            let files = local(&roots(at), LocalEngine::Files);
+            for key in keys() {
+                assert_eq!(files.put_cas(&key, b"v".to_vec(), None).await.unwrap(), Cas::Ok);
+            }
+        }
+    });
+    let migrated = from_all_threads(DIRECTORIES, async move |at| {
+        let redb = RedbBackend::new(&params(&of(at), LocalEngine::Redb));
+        redb.migrate_files(keys()).await.unwrap()
+    });
+    assert_eq!(migrated, [5; DIRECTORIES]);
+}
+
 #[test]
 fn the_caches_on_disk_return() {
     let dir = tempfile::tempdir().unwrap();
@@ -348,6 +372,31 @@ mod streaming {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
+    /// Doesn't wait for its threads when dropped, or a test that fails for one that is stuck wouldn't end.
+    struct Background(Option<Runtime>);
+
+    impl Background {
+        fn new(runtime: Runtime) -> Self {
+            Background(Some(runtime))
+        }
+    }
+
+    impl std::ops::Deref for Background {
+        type Target = Runtime;
+
+        fn deref(&self) -> &Runtime {
+            self.0.as_ref().unwrap()
+        }
+    }
+
+    impl Drop for Background {
+        fn drop(&mut self) {
+            if let Some(runtime) = self.0.take() {
+                runtime.shutdown_background();
+            }
+        }
+    }
+
     /// Of more than one part, with something else in each.
     fn body() -> Vec<u8> {
         (0..700_001u32).map(|at| (at / 251) as u8).collect()
@@ -448,6 +497,79 @@ mod streaming {
         from_the_only_thread(async move || assert_streams(db.as_ref(), &root).await);
     }
 
+    /// More than are rescued at once. Whoever is to read them may be waiting for something else of ours.
+    #[test]
+    fn downloads_into_pipes_that_nobody_reads_take_no_thread() {
+        const PIPES: usize = 40;
+        for engine in ENGINES {
+            let dir = tempfile::tempdir().unwrap();
+            let db = local(&dir.path().join("bucket"), engine);
+            let full = Background::new(runtime(1));
+            // More than a pipe holds.
+            let stored = full.block_on(db.put_cas("k", body(), None));
+            assert_eq!(stored.unwrap(), Cas::Ok);
+            let paths: Vec<_> = (0..PIPES).map(|at| dir.path().join(format!("pipe-{at}"))).collect();
+            let made = std::process::Command::new("mkfifo").args(&paths).status().unwrap();
+            assert!(made.success());
+            let _gate = take_the_thread(full.handle());
+            let start = |path: &std::path::PathBuf| {
+                let (db, path) = (db.clone(), path.clone());
+                full.spawn(async move { db.get_stream("k", &path).await })
+            };
+            let (unopened, unread) = paths.split_at(PIPES / 2);
+            let mut downloads: Vec<_> = paths.iter().map(start).collect();
+            let (sender, opened) = mpsc::channel();
+            let to_open = unread.to_vec();
+            std::thread::spawn(move || {
+                for path in to_open {
+                    let mut pipe = std::fs::File::open(path).unwrap();
+                    let mut first = [0];
+                    pipe.read_exact(&mut first).unwrap();
+                    sender.send((pipe, first)).unwrap();
+                }
+            });
+            let pipes: Vec<_> = std::iter::from_fn(|| opened.recv_timeout(PATIENCE).ok()).collect();
+            assert_eq!(
+                pipes.len(),
+                unread.len(),
+                "{engine:?}: no thread is left for the others"
+            );
+            let read = full.block_on(async { tokio::time::timeout(PATIENCE, db.get("k")).await });
+            assert!(read.expect("no thread is left").unwrap().0 == body());
+
+            // Each has everything, in whatever order they are read.
+            for (mut pipe, first) in pipes.into_iter().rev() {
+                let mut received = first.to_vec();
+                pipe.read_to_end(&mut received).unwrap();
+                assert!(received == body(), "{engine:?}");
+            }
+            for path in unopened.iter().rev() {
+                assert!(std::fs::read(path).unwrap() == body(), "{engine:?}");
+            }
+            for download in downloads.drain(..) {
+                full.block_on(download).unwrap().unwrap();
+            }
+        }
+    }
+
+    /// Nor does one go on once its call was dropped: whoever opens the pipe later gets nothing of it.
+    #[test]
+    fn a_dropped_download_into_a_pipe_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = local(&dir.path().join("bucket"), LocalEngine::Files);
+        let runtime = Background::new(runtime(1));
+        assert_eq!(runtime.block_on(db.put_cas("k", body(), None)).unwrap(), Cas::Ok);
+        let pipe = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status().unwrap();
+        assert!(made.success());
+        let limited = async { tokio::time::timeout(Duration::from_millis(200), db.get_stream("k", &pipe)).await };
+        assert!(runtime.block_on(limited).is_err());
+        // Its only thread is free.
+        let (sender, ended) = mpsc::channel();
+        runtime.spawn_blocking(move || sender.send(()));
+        ended.recv_timeout(PATIENCE).expect("the download still has the thread");
+    }
+
     /// The pool gets its thread back while a rescued job is under way: that must hold up a paused clock as one of the
     /// pool does, or every time limit is over at once.
     #[test]
@@ -466,18 +588,19 @@ mod streaming {
         let stored = paused.block_on(db.put_cas("k", b"v".to_vec(), None));
         assert_eq!(stored.unwrap(), Cas::Ok);
         let gate = take_the_thread(paused.handle());
-        let reading = pipe.clone();
-        let reader = std::thread::spawn(move || {
+        let source = pipe.clone();
+        let writer = std::thread::spawn(move || {
             // By then the job waits for somebody to open the other end.
             std::thread::sleep(Duration::from_millis(500));
             drop(gate);
             std::thread::sleep(Duration::from_millis(500));
-            std::fs::read(reading).unwrap()
+            std::fs::write(source, b"piped").unwrap();
         });
-        let limited = async { tokio::time::timeout(Duration::from_secs(3600), db.get_stream("k", &pipe)).await };
+        let limited = async { tokio::time::timeout(Duration::from_secs(3600), db.put_stream("k", &pipe)).await };
         let ended = paused.block_on(limited);
         assert!(ended.is_ok(), "the clock went on");
         ended.unwrap().unwrap();
-        assert_eq!(reader.join().unwrap(), b"v");
+        writer.join().unwrap();
+        assert_eq!(paused.block_on(db.get("k")).unwrap().0, b"piped");
     }
 }

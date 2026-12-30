@@ -753,10 +753,17 @@ impl Backend for RedbBackend {
         let writing = || format!("writing {}", dest.display());
         let download = Download::begin(dest, None).await.with_context(writing)?;
         let mut file = download.file().with_context(writing)?;
-        blocking::run(move || std::io::Write::write_all(&mut file, &body))
-            .await
-            .context("redb download task panicked")?
-            .with_context(writing)?;
+        if download.is_staged() {
+            blocking::run(move || std::io::Write::write_all(&mut file, &body))
+                .await
+                .context("redb download task panicked")?
+                .with_context(writing)?;
+        } else {
+            use tokio::io::AsyncWriteExt;
+            let mut file = blocking::FileWriter::new(file);
+            file.write_all(&body).await.with_context(writing)?;
+            file.flush().await.with_context(writing)?;
+        }
         download.finish().with_context(writing)
     }
 

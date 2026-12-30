@@ -89,8 +89,7 @@ impl Download {
     /// Opens `dest` itself, so that it is the kernel that finds where it leads. A dropped
     /// call may still truncate it or go on writing, and a failed one leaves part of a body.
     async fn straight_to(dest: &Path, permissions: Option<Permissions>) -> io::Result<Self> {
-        // Opening a pipe can block.
-        let file = blocking::on_path(dest, File::create).await?;
+        let file = blocking::create(dest).await?;
         // Before the body is in it. Those of a pipe or a device aren't the object's to set.
         if let Some(permissions) = permissions
             && file.metadata()?.is_file()
@@ -105,7 +104,8 @@ impl Download {
         })
     }
 
-    /// A handle to write the body with. What it writes after this is dropped goes to a
+    /// A handle to write the body with. Unless [`Self::is_staged`], only by [`blocking::FileWriter`],
+    /// since it may be a pipe that is full for as long as its reader likes. What it writes after this is dropped goes to a
     /// file that no longer has a name.
     pub(crate) fn file(&self) -> io::Result<File> {
         self.file.try_clone()

@@ -24,8 +24,12 @@
 //! - `reseal_nonce` -- the computed nonce that lets a resealed object be told
 //!   from any other.
 //! - `stream` -- the separate, large-object streaming format.
+//!
+//! Apart from those, `blocking` runs what reads and writes files.
 
 mod algorithm;
+#[doc(hidden)]
+pub mod blocking;
 mod cipher;
 mod compression;
 mod kdf;

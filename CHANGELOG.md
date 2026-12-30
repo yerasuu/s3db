@@ -138,6 +138,12 @@
   answer, once for each. Each runtime now has connections of its own, which it keeps for as long as it uses the backend
   every 90 seconds, up to 512 runtimes. Nor does a
   write or a conditional delete wait more than 5 seconds for another one that is finding out what the endpoint does.
+- **`ThrottledBackend` no longer loses a permit to a call left halfway in a runtime that nobody drives any more**, as one
+  of a single thread is once its `block_on` returns. The call kept it for good, also if it was only waiting for one, so
+  with enough of them every other call hung. One that was the trial of an open circuit breaker had all the others turned
+  down for good. Now those that wait get the permit within about a second.
+- **Nor does `WriteCoalescer::write_confirmed` wait for good for a task of such a runtime.** Another call for the key goes
+  on with it. Those whose value was already being sent get `ErrorKind::Unconfirmed`.
 
 ### Key rotation
 
@@ -497,6 +503,11 @@
   downloads of files had nowhere to do their work, and nobody returned. What the pool doesn't begin within some 20 ms now
   runs on a thread of s3db's own, 16 at most and none while nothing waits. What still needs the pool is in the wiki, under
   "Calling from tokio's blocking threads".
+- **`Cipher::seal_stream` and `Cipher::open_stream` no longer hang then either.** They read and wrote their files on that
+  pool alone.
+- **Nor do many `RedbBackend::migrate_files` at once, or downloads into pipes that nobody reads.** 16 of either took up all
+  of s3db's own threads, and nothing else went on. A download into a pipe that isn't open for reading, or is full, now
+  waits without a thread, and ends when its call is dropped.
 - **Nor does a new connection to an S3 or R2 endpoint fail then.** Its host was looked up on that pool alone, so with
   every thread taken the connection timed out after 10 seconds. The connections that a backend opens at once now share
   one lookup.

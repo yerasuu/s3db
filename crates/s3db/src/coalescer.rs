@@ -15,57 +15,107 @@
 
 use crate::backend::{Backend, Cas};
 use crate::error::ErrorKind;
+use crate::pulse::{self, Pulse, Watched};
 use anyhow::Result;
 use std::collections::HashMap;
+use std::future::poll_fn;
+use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Poll, Waker};
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
+
+type Caller = oneshot::Sender<Result<Cas>>;
 
 /// The [`WriteCoalescer::write_confirmed`] calls that one `put_cas` will answer.
 struct Batch {
     /// Of the last of them.
     value: Vec<u8>,
-    waiting: Vec<oneshot::Sender<Result<Cas>>>,
+    waiting: Vec<Caller>,
 }
 
-impl Batch {
-    fn answer(self, outcome: &Result<Cas>) {
-        for caller in self.waiting {
-            let outcome = match outcome {
-                Ok(cas) => Ok(*cas),
-                // An error can't be cloned, and each caller has to get its own.
-                Err(error) => Err(ErrorKind::of(error).tag(anyhow::anyhow!("{error:#}"))),
-            };
-            // One that is no longer waiting was cancelled.
-            let _ = caller.send(outcome);
-        }
+fn answer(callers: Vec<Caller>, outcome: &Result<Cas>) {
+    for caller in callers {
+        let outcome = match outcome {
+            Ok(cas) => Ok(*cas),
+            // An error can't be cloned, and each caller has to get its own.
+            Err(error) => Err(ErrorKind::of(error).tag(anyhow::anyhow!("{error:#}"))),
+        };
+        // One that is no longer waiting was cancelled.
+        let _ = caller.send(outcome);
     }
 }
 
-/// Takes the key away from a task that ends without having done so itself, because its
-/// runtime is shutting down or the backend panicked. Its callers then get an error, and
-/// the next write starts another task instead of waiting for that one for good.
-struct Confirming<'a> {
-    coalescer: &'a WriteCoalescer,
-    key: &'a str,
-    done: bool,
+/// The confirmed writes of one key.
+#[derive(Default)]
+struct Writes {
+    /// What the next `put_cas` will carry.
+    next: Option<Batch>,
+    /// Those that the one under way will answer. Here and not with its task, which may stop
+    /// for good with them: an error tells them more than nothing.
+    storing: Vec<Caller>,
+    /// The task that stores them, a single one for each key, or two of them would conflict with
+    /// one another. `None` if it is for one of the callers to start it.
+    task: Option<Arc<Pulse>>,
 }
 
-impl Drop for Confirming<'_> {
+impl Writes {
+    fn are_of(&self, task: &Arc<Pulse>) -> bool {
+        self.task.as_ref().is_some_and(|current| Arc::ptr_eq(current, task))
+    }
+}
+
+/// A task that stores the writes of a key. Dropped before that is done, because its
+/// runtime is shutting down or the backend panicked, it takes the key away: its callers then
+/// get an error, and the next write starts another task instead of waiting for that one for good.
+struct Storing {
+    coalescer: Arc<WriteCoalescer>,
+    key: String,
+    task: Arc<Pulse>,
+}
+
+impl Drop for Storing {
     fn drop(&mut self) {
-        if !self.done {
-            self.coalescer.confirming().remove(self.key);
-        }
+        let mut unanswered = self.coalescer.unanswered.lock();
+        let of_key = unanswered.by_key.get(&self.key);
+        let is_current = of_key.is_some_and(|writes| writes.are_of(&self.task));
+        let left = if is_current {
+            unanswered.by_key.remove(&self.key)
+        } else {
+            None
+        };
+        drop(unanswered);
+        // Only now, as it wakes the callers.
+        drop(left);
+    }
+}
+
+/// The writes that aren't answered yet. Apart from the store, which must not stay open for whoever looks after these.
+#[derive(Default)]
+struct Unanswered {
+    writes: Mutex<AllWrites>,
+    /// Told when a task was found that nobody goes on with.
+    stopped: Notify,
+}
+
+#[derive(Default)]
+struct AllWrites {
+    by_key: HashMap<String, Writes>,
+    is_watched: bool,
+}
+
+impl Unanswered {
+    /// Every critical section leaves the map consistent, so one that panicked
+    /// is no reason to fail the other keys' writes.
+    fn lock(&self) -> MutexGuard<'_, AllWrites> {
+        self.writes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 pub struct WriteCoalescer {
     inner: Arc<dyn Backend>,
     flush_interval: Duration,
-    /// The keys that a task is storing confirmed writes of, with those that its next
-    /// `put_cas` will carry. A single task for each key, or two of them would conflict
-    /// with one another.
-    confirming: Mutex<HashMap<String, Option<Batch>>>,
+    unanswered: Arc<Unanswered>,
 }
 
 impl std::fmt::Debug for WriteCoalescer {
@@ -86,14 +136,8 @@ impl WriteCoalescer {
         Arc::new(WriteCoalescer {
             inner,
             flush_interval,
-            confirming: Mutex::new(HashMap::new()),
+            unanswered: Arc::default(),
         })
-    }
-
-    /// Every critical section leaves the map consistent, so one that panicked
-    /// is no reason to fail the other keys' writes.
-    fn confirming(&self) -> MutexGuard<'_, HashMap<String, Option<Batch>>> {
-        self.confirming.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Stores `value` at `key` and returns once that is settled, after `flush_interval`
@@ -121,65 +165,145 @@ impl WriteCoalescer {
     /// only the reply lost, but nothing writes it afterwards. The same goes for a call that is cancelled, except that its value may
     /// still be on its way.
     pub async fn write_confirmed(self: &Arc<Self>, key: String, value: Vec<u8>) -> Result<Cas> {
-        let (answer, answered) = oneshot::channel();
-        let is_running = {
-            let mut confirming = self.confirming();
-            let is_running = confirming.contains_key(&key);
-            let batch = confirming.entry(key.clone()).or_default().get_or_insert_with(|| Batch {
+        let (caller, mut answered) = oneshot::channel();
+        {
+            let mut unanswered = self.unanswered.lock();
+            let next = &mut unanswered.by_key.entry(key.clone()).or_default().next;
+            let batch = next.get_or_insert_with(|| Batch {
                 value: Vec::new(),
                 waiting: Vec::new(),
             });
             batch.value = value;
-            batch.waiting.push(answer);
-            is_running
-        };
-        if !is_running {
-            let this = Arc::clone(self);
-            let key = key.clone();
-            // A task of its own, so that a caller that is cancelled doesn't take with it
-            // the writes of the others.
-            tokio::spawn(async move { this.confirm(&key).await });
+            batch.waiting.push(caller);
         }
-        match answered.await {
-            Ok(outcome) => outcome,
-            Err(_) => crate::error::fail!(
-                Unconfirmed,
-                "coalescer: the task storing {key} ended early, so the write may not have been stored"
-            ),
+        loop {
+            let mut stopped = pin!(self.unanswered.stopped.notified());
+            // Before looking, or a task that stops in between would go unnoticed.
+            stopped.as_mut().enable();
+            self.start(&key);
+            tokio::select! {
+                biased;
+                outcome = &mut answered => return match outcome {
+                    Ok(outcome) => outcome,
+                    Err(_) => crate::error::fail!(
+                        Unconfirmed,
+                        "coalescer: the task storing {key} ended early, so the write may not have been stored"
+                    ),
+                },
+                () = stopped => {}
+            }
         }
     }
 
-    /// Stores the confirmed writes of `key`, batch after batch, until there are none.
-    async fn confirm(&self, key: &str) {
-        let mut confirming = Confirming {
-            coalescer: self,
-            key,
-            done: false,
+    /// Starts a task to store the writes of `key`, if there are some that have none.
+    fn start(self: &Arc<Self>, key: &str) {
+        let task = Pulse::new();
+        {
+            let mut unanswered = self.unanswered.lock();
+            match unanswered.by_key.get_mut(key) {
+                Some(writes) if writes.task.is_none() => writes.task = Some(Arc::clone(&task)),
+                _ => return,
+            }
+            // Whoever waits for it may be in another runtime than the task, which goes on only for as
+            // long as its own is driven.
+            if !unanswered.is_watched {
+                unanswered.is_watched = pulse::watch(self.unanswered.clone());
+            }
+        }
+        let storing = Storing {
+            coalescer: Arc::clone(self),
+            key: key.to_string(),
+            task,
         };
+        // A task of its own, so that a caller that is cancelled doesn't take with it
+        // the writes of the others.
+        tokio::spawn(async move { storing.run().await });
+    }
+}
+
+impl Storing {
+    async fn run(&self) {
+        let mut store = pin!(self.store());
+        let current = poll_fn(|context| {
+            // Its runtime may be driven again after another task has taken its place. Going on would
+            // store what its callers were told isn't stored any more.
+            match self.coalescer.unanswered.lock().by_key.get(&self.key) {
+                Some(writes) if writes.are_of(&self.task) => {}
+                _ => return Poll::Ready(()),
+            }
+            store.as_mut().poll(context)
+        });
+        self.task.follow(current).await;
+    }
+
+    /// Stores the confirmed writes of the key, batch after batch, until there are none.
+    async fn store(&self) {
+        let WriteCoalescer {
+            inner,
+            flush_interval,
+            unanswered,
+        } = &*self.coalescer;
         loop {
             // Before the wait, so that whatever others store during it is a conflict. Not
             // from a cache, whose etag may already be an old one.
-            let current = self.inner.get_uncached(key).await;
+            let current = inner.get_uncached(&self.key).await;
             if current.is_ok() {
-                tokio::time::sleep(self.flush_interval).await;
+                tokio::time::sleep(*flush_interval).await;
             }
-            let batch = self.confirming().get_mut(key).and_then(Option::take);
-            if let Some(mut batch) = batch {
-                let outcome = match current {
-                    Ok((_, etag)) => {
-                        let value = std::mem::take(&mut batch.value);
-                        self.inner.put_cas(key, value, etag.as_deref()).await
-                    }
-                    Err(error) => Err(error),
-                };
-                batch.answer(&outcome);
+            let value = unanswered.lock().by_key.get_mut(&self.key).and_then(|writes| {
+                let batch = writes.next.take()?;
+                writes.storing = batch.waiting;
+                Some(batch.value)
+            });
+            let outcome = match (current, value) {
+                (Ok((_, etag)), Some(value)) => inner.put_cas(&self.key, value, etag.as_deref()).await,
+                (Err(error), _) => Err(error),
+                (Ok(_), None) => return,
+            };
+            let mut unanswered = unanswered.lock();
+            let Some(of_key) = unanswered.by_key.get_mut(&self.key) else {
+                return;
+            };
+            let callers = std::mem::take(&mut of_key.storing);
+            let is_done = of_key.next.is_none();
+            if is_done {
+                unanswered.by_key.remove(&self.key);
             }
-            let mut keys = self.confirming();
-            if keys.get(key).is_none_or(Option::is_none) {
-                keys.remove(key);
-                confirming.done = true;
+            drop(unanswered);
+            answer(callers, &outcome);
+            if is_done {
                 return;
             }
         }
+    }
+}
+
+impl Watched for Unanswered {
+    fn look(&self) -> bool {
+        let (mut wakers, mut unknown) = (Vec::new(), Vec::new());
+        let mut has_stopped = false;
+        let mut all = self.lock();
+        all.by_key.retain(|_, writes| {
+            if !writes.task.as_ref().is_some_and(|task| task.has_stopped(&mut wakers)) {
+                return true;
+            }
+            has_stopped = true;
+            writes.task = None;
+            // Whether that was stored isn't known, and its value is with the task.
+            unknown.append(&mut writes.storing);
+            // The others are for one of the callers to go on with, in its own runtime.
+            let batch = writes.next.as_ref();
+            batch.is_some_and(|batch| batch.waiting.iter().any(|caller| !caller.is_closed()))
+        });
+        all.is_watched = all.by_key.values().any(|writes| writes.task.is_some());
+        let is_watched = all.is_watched;
+        drop(all);
+        // With nothing locked, as all of these wake somebody.
+        drop(unknown);
+        wakers.into_iter().for_each(Waker::wake);
+        if has_stopped {
+            self.stopped.notify_waiters();
+        }
+        is_watched
     }
 }
