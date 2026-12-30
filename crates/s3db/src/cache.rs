@@ -44,11 +44,11 @@
 
 use crate::backend::{Backend, Cas, DeleteOutcome};
 use crate::blocking;
-use crate::redb_file::{self, Handle, Lease, SIDE_FILE_CACHE_BYTES};
+use crate::redb_file::{self, Handle, Lease, SIDE_FILE_CACHE_BYTES, Unsynced};
 use anyhow::{Context, Result};
 use redb::{ConcurrencyMode, Database, ReadableDatabase, ReadableTable, TableDefinition};
 use std::fs::File;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -93,7 +93,8 @@ pub enum CacheBacking {
     Disk { dir: PathBuf },
     /// Same eviction/TTL bookkeeping as `Disk`, but the bytes live as rows in
     /// one `s3db-cache.redb` file instead of one file each, with some 8 MiB of it in
-    /// memory. If a read or write of that file fails, the cache starts again empty. The option once a
+    /// memory. The file is never synced, as nothing reads it once the process ends. If a read or write of it
+    /// fails, or gives back other bytes than were stored, the cache starts again empty. The option once a
     /// cache is sized past a few thousand entries, where a file per object
     /// (and removing them all at the end) stops being free. No CAS/version
     /// logic -- a cache has nothing to compare-and-swap against, unlike
@@ -506,13 +507,25 @@ fn ensure_dir(dir: &Path) -> Result<()> {
         .with_context(|| format!("creating {}", dir.display()))
 }
 
+/// Where an object is in the file, and what it takes to know it again. This part is in memory, so whatever
+/// becomes of the file, no other bytes pass for those of the object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Row {
+    number: u64,
+    sum: u64,
+}
+
 /// The file of a [`CacheBacking::Redb`], created by the first insert.
+///
+/// It is never synced: it is in a directory of this instance alone, and a cache only goes by the index it has
+/// in memory, so no other process ever takes a row from it, and after a crash the next one starts empty.
 struct RedbCache {
     /// Shared with the blocking task that writes the row, so a caller
     /// that stops waiting can't leave a row no entry knows about.
-    index: Arc<Mutex<Index<u64>>>,
+    index: Arc<Mutex<Index<Row>>>,
     db: Handle<Box<Database>>,
     next_row: AtomicU64,
+    sums: RandomState,
     /// Last, so that the file is closed before its directory goes.
     dir: Arc<InstanceDir>,
 }
@@ -535,16 +548,36 @@ impl RedbCache {
                     }
                     Ok(()) | Err(_) => {}
                 }
+                let opening = || format!("opening {}", path.display());
+                let file = File::options().read(true).write(true).create_new(true).open(&path);
+                let file = Unsynced::new(file.with_context(opening)?);
                 let db = redb_file::builder(ConcurrencyMode::ExclusiveWriter, SIDE_FILE_CACHE_BYTES)
-                    .create(&path)
-                    .with_context(|| format!("opening {}", path.display()))?;
+                    .create_with_backend(file)
+                    .with_context(opening)?;
                 Ok(Box::new(db))
             })
             .await
     }
 
-    async fn read(&self, row: u64) -> Result<Option<Vec<u8>>> {
-        self.lease().await?.run(move |db| read_row(db, row)).await
+    async fn read(&self, row: Row) -> Result<Option<Vec<u8>>> {
+        let sums = self.sums.clone();
+        let read = move |db: &Database| {
+            let body = read_row(db, row.number)?;
+            if body.as_ref().is_some_and(|body| sums.hash_one(body) != row.sum) {
+                anyhow::bail!("the file of the cache gave back other bytes than were stored");
+            }
+            Ok(body)
+        };
+        let done = self.lease().await?.run(move |db| read(db)).await;
+        self.give_up_if_failed(done).await
+    }
+
+    /// After any error: with one row lost there is no telling what else is, and the store has it all.
+    async fn give_up_if_failed<T>(&self, done: Result<T>) -> Result<T> {
+        if done.is_err() {
+            self.db.give_up().await;
+        }
+        done
     }
 
     /// Stores the bytes and then their entry, unless a later write of the key made them old.
@@ -556,9 +589,13 @@ impl RedbCache {
         etag: Option<String>,
         max_bytes: Option<usize>,
     ) -> Result<()> {
-        let index = Arc::clone(&self.index);
-        let row = self.next_row.fetch_add(1, Ordering::Relaxed);
+        let (index, sums) = (Arc::clone(&self.index), self.sums.clone());
+        let number = self.next_row.fetch_add(1, Ordering::Relaxed);
         let insert = move |db: &Database| {
+            let row = Row {
+                number,
+                sum: sums.hash_one(&bytes),
+            };
             let mut dead = std::mem::take(&mut lock(&index).dead);
             let written = write_row(db, row, &bytes, &dead);
             let mut index = lock(&index);
@@ -571,19 +608,20 @@ impl RedbCache {
             }
             written
         };
-        self.lease().await?.run(|db| insert(db)).await
+        let done = self.lease().await?.run(|db| insert(db)).await;
+        self.give_up_if_failed(done).await
     }
 }
 
 /// Stores `body` as `row` and deletes `dead`, in one transaction so a churny
 /// cache doesn't serialize an insert and its evictions against each other.
-fn write_row(db: &Database, row: u64, body: &[u8], dead: &[u64]) -> Result<()> {
+fn write_row(db: &Database, row: Row, body: &[u8], dead: &[Row]) -> Result<()> {
     let write_txn = db.begin_write().context("beginning cache write transaction")?;
     {
         let mut table = write_txn.open_table(CACHE_TABLE).context("opening cache table")?;
-        table.insert(row, body).context("writing cache entry")?;
+        table.insert(row.number, body).context("writing cache entry")?;
         for row in dead {
-            table.remove(row).context("removing evicted cache entry")?;
+            table.remove(row.number).context("removing evicted cache entry")?;
         }
     }
     write_txn.commit().context("committing cache write")
@@ -609,7 +647,7 @@ enum Store {
         dir: Option<Arc<InstanceDir>>,
     },
     Redb {
-        index: Arc<Mutex<Index<u64>>>,
+        index: Arc<Mutex<Index<Row>>>,
         cache: Option<RedbCache>,
     },
 }
@@ -640,6 +678,7 @@ impl Store {
                     index: Arc::clone(&index),
                     db: Handle::default(),
                     next_row: AtomicU64::new(0),
+                    sums: RandomState::new(),
                     dir: Arc::new(dir),
                 });
                 Store::Redb { index, cache }

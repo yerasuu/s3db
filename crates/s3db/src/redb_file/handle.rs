@@ -82,6 +82,13 @@ impl<T: Deref<Target = Database> + Send + Sync + 'static> Handle<T> {
         Lease::of(slot.downgrade())
     }
 
+    /// Has the next [`Self::lease`] open it again, for a file that isn't to be trusted any more though it answers.
+    pub(crate) async fn give_up(&self) {
+        if let Some(opened) = &self.slot.read().await.opened {
+            opened.failed.store(true, Ordering::Release);
+        }
+    }
+
     /// The database, for the last thing to be done with it. `None` if it isn't open, doesn't work,
     /// or a job that nobody waits for has it: that one closes it.
     pub(crate) fn into_working(self) -> Option<T> {
@@ -113,7 +120,7 @@ impl<T> Slot<T> {
         drop(self.opened.take());
         self.opened = Some(Opened::new(open()?));
         if self.was_open {
-            tracing::warn!(target: "s3db::redb_file", database = std::any::type_name::<T>(), "opened a database again, after a read or write of its file failed");
+            tracing::warn!(target: "s3db::redb_file", database = std::any::type_name::<T>(), "opened a database again, after its file failed");
         }
         self.was_open = true;
         Ok(())

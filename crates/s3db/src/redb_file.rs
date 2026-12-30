@@ -5,9 +5,11 @@
 
 mod handle;
 mod kept;
+mod unsynced;
 
 pub(crate) use handle::{Handle, Lease, SameFile};
 pub(crate) use kept::KeptFile;
+pub(crate) use unsynced::Unsynced;
 
 use crate::error::ErrorKind;
 use anyhow::{Context, Result};

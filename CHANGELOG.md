@@ -411,6 +411,9 @@
   failed left every later one failing, so nothing was cached until the process ended. It now starts again with a new, empty
   file, which also gives back the room of the old one.
 - **It also keeps at most 8 MiB of its file in memory**, and not up to 1 GiB.
+- **Nor does it wait for the disk with each object it stores.** Each took a sync or two, for a file that nothing reads once
+  the process ends. What is read from the file is now checked, and an object that isn't what was stored is read from the
+  store again, with the cache starting empty.
 
 ### Retries
 

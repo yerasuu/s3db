@@ -119,3 +119,26 @@ async fn any_failure_child() {
     let left = std::fs::read_dir(root.join("cache")).unwrap();
     assert_eq!(left.filter(|entry| entry.as_ref().unwrap().path().is_dir()).count(), 0);
 }
+
+#[test]
+fn it_never_waits_for_the_disk() {
+    run_failing("cache::no_sync_child");
+}
+
+/// Nothing in the file outlives the process, so nothing has to be on disk.
+#[tokio::test]
+#[ignore = "run by it_never_waits_for_the_disk"]
+async fn no_sync_child() {
+    let Some(root) = failing_root() else { return };
+    let store = store(&root).await;
+    fail(CACHE, "sync", EIO, 0, FOREVER);
+    let cached = cached(&root, &store);
+    read_all(&cached, "first").await;
+    let before = store.gets.load(Ordering::SeqCst);
+    read_all(&cached, "second").await;
+    assert_eq!(
+        store.gets.load(Ordering::SeqCst),
+        before,
+        "a sync was asked for, and failed"
+    );
+}
