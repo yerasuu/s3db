@@ -995,6 +995,20 @@ dicen los registros, y el manejador pudo verlo hace semanas. Si es otro, `Corrup
 posterior: se busca y se carga ese, como en la sección 7.1, y se recorta con él. Si no lo hay, `Corrupt`, y no se toca
 ningún registro.
 
+**Antes de destruir nada se miran las SST que nombra `C`**, si queda algún registro por recortar. Es lo último que tiene
+sus filas además del registro, y nada impide que alguien las borre desde fuera, por ejemplo una regla de ciclo de vida
+del bucket. Si alguna falta o está dañada, `Corrupt` con su clave, y no se toca nada:
+
+- **Las que tienen filas de los registros que se van a recortar** (`oldest` no pasa del último y `newest` llega al
+  primero): se lee el pie del almacén, no el que esté en memoria, y se comprueba como al leer una fila, con su `digest`,
+  que da el registro. Los bloques no se leen: uno dañado con el pie intacto no se detecta aquí.
+- **Las demás**, cuyos registros ya no existen, solo tienen que estar, según un listado de `sst/`; la que no salga se
+  comprueba por su nombre, porque algunos almacenes esconden claves. Recortar no empeora lo que les pase, pero si una se
+  ha borrado, lo que la borró puede ir a por las otras, y entonces el registro es lo que salva sus filas.
+
+Así el coste no crece con la base, salvo un listado por cada 1 000 objetos, y no hace falta recordar qué se comprobó.
+Las reglas de ciclo de vida no se pueden consultar: `Backend` no las da.
+
 1. Para cada LSN `m ≤ flushed(C)` que aún sea un registro: sustituirlo por su resto con `If-Match` del etag leído. Si
    no coincide, se vuelve a leer: tiene que ser ya un resto. Si es un registro o no hay nada, `Corrupt`, y se para.
    Antes de sustituirlo hay que abrirlo, para sacar su `id`: uno que no abre, o que es de otro sitio, también para.
@@ -1174,6 +1188,8 @@ escrito que aclarar.
   el siguiente commit ocupa su sitio. Tampoco se detecta devolver el bucket entero a una copia anterior. Quien restaure
   una copia tiene que crear una base nueva con otro `database`, o un proceso que siguiera abierto escribiría detrás de
   un estado que ya no existe.
+- **Una SST borrada desde fuera** se detecta al leer una fila que podría tener, y al recortar (sección 8.3), que se niega
+  mientras falte. Si sus registros ya se recortaron, sus filas se han perdido: solo están en una copia de seguridad.
 - **Un objeto cambiado** no abre, con cifrado. Sin cifrado, `previous` detecta un registro cambiado si hay otro detrás.
   Una SST o un `data` cambiados se detectan también sin cifrado, por los `digest`, mientras el registro o el punto de
   control que los nombra sea de fiar.
@@ -1225,7 +1241,7 @@ anterior.
 | Vaciar | 1 `GET` que contesta «no está», 1 `PUT` por SST y 1 `PUT`. Por cada `data`, además, 1 `GET` del pie y los de sus bloques, varios por petición |
 | Punto de control | 1 `GET` que contesta «no está» y 1 `PUT`; si ya estaba, 1 `GET` más |
 | Abrir | 4 `GET`, 2 listados y un `GET` por registro desde `flushed`. Sin ningún registro, 1 listado más |
-| Recorte | 1 `GET` y 1 `PUT` por registro. Además, 1 `GET` del punto de control, 1 listado, 1 borrado si hay anteriores, y como mucho unos 20 `GET` para encontrar dónde seguir y 32 de restos |
+| Recorte | 1 `GET` y 1 `PUT` por registro. Además, 1 `GET` del punto de control, 1 listado, 1 borrado si hay anteriores, y como mucho unos 20 `GET` para encontrar dónde seguir y 32 de restos. Si hay algo que recortar, 1 listado de `sst/` por cada 1 000 objetos y 1 `GET` del pie de cada SST con filas de esos registros |
 | Borrar la base | Unos `2·log2(n)` `GET` para encontrar el final, 2 `GET` y 2 `PUT` para el cierre y `FORMAT`, y, por directorio listado, 1 `PUT` y 1 borrado de más. Con `destroy`, 1 `GET` y 1 `PUT` por registro sin recortar, y dos listados de `log/`. Con `destroy_leaving_nothing`, 1 `GET` y 1 borrado por cada 1 000 posiciones |
 
 Un resto pesa del orden de 100 a 200 bytes con su sello, más lo que cueste su clave (cálculo, no medida).

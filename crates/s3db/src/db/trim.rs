@@ -4,24 +4,27 @@
 //! This is the only thing that destroys what was committed. Whatever isn't as expected stops it.
 
 use super::bin::{Digest, Id};
-use super::checkpoint::PAGE_KEYS;
+use super::checkpoint::{Checkpoint, PAGE_KEYS};
 use super::format::decode;
 use super::forms::{REMNANT, root_of_data};
 use super::log::Log;
 use super::patience::{MAX_TURNS, answered, gave_up, insist, is_definitive, pause};
-use super::record::{Opened, is_remnant};
-use super::sst::{open, open_as};
+use super::record::{Opened, Sst, is_remnant};
+use super::sst::{Live, open, open_as};
 use crate::backend::Cas;
 use crate::cipher::{Cipher, CompressionStrategy};
-use crate::error::check;
+use crate::error::{ErrorKind, check};
 use anyhow::{Context, Result};
 use futures::future::try_join_all;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// How many records are trimmed at once. No later one is until all of these are, so whoever goes on
 /// from where another one died finds what is left within as many positions.
 const MAX_TRIMS: u64 = 16;
+/// How many footers of SSTs are read at once.
+const MAX_FOOTERS: usize = 16;
 
 /// What is sealed of a remnant, behind [`REMNANT`].
 #[derive(Serialize, Deserialize)]
@@ -88,7 +91,7 @@ impl Past {
 }
 
 pub(super) fn missing(key: &str) -> anyhow::Error {
-    crate::error::ErrorKind::Corrupt.tag(anyhow::anyhow!(
+    ErrorKind::Corrupt.tag(anyhow::anyhow!(
         "{key} is missing, and nothing of a log is ever deleted: restore it from a backup"
     ))
 }
@@ -107,14 +110,67 @@ impl Log {
         let Some(checkpoint) = self.checkpoint_to_go_by().await? else {
             return Ok(0);
         };
-        let trimmed = self.trim_to(checkpoint.flushed).await?;
-        self.delete_checkpoints_before(checkpoint.lsn).await?;
+        let (next, end) = (self.first_untrimmed(checkpoint.flushed).await?, checkpoint.flushed);
+        if next <= end {
+            self.check_ssts(&checkpoint.sst, next, end).await?;
+        }
+        let trimmed = self.trim_between(next, end).await?;
+        self.delete_checkpoints_before(checkpoint.applied).await?;
         Ok(trimmed)
+    }
+
+    /// An error unless all of `ssts` are there, and those with rows of the records from `next` to `end`, which
+    /// are about to be nowhere else, are the ones that were stored.
+    ///
+    /// The others are only looked for in a listing, which costs next to nothing. Their records are gone, but
+    /// whatever deletes them, such as a lifecycle rule, may get to the rest: then the log is what has the rows.
+    async fn check_ssts(&self, ssts: &[Sst], next: u64, end: u64) -> Result<()> {
+        let mut unseen: HashSet<String> = ssts.iter().map(|sst| self.root.sst(&sst.name)).collect();
+        let prefix = self.root.ssts();
+        let mut from = Some(prefix.clone());
+        while let Some(after) = from.filter(|_| !unseen.is_empty()) {
+            let page = insist(&prefix, || self.backend.list_page(&prefix, Some(&after), PAGE_KEYS)).await?;
+            for (key, _) in &page.entries {
+                unseen.remove(key);
+            }
+            from = page.next_after;
+        }
+        // Also what isn't listed is asked for by its name, as some stores leave keys out.
+        let has_rows = |sst: &Sst| sst.oldest.0 <= end && sst.newest.0 >= next;
+        let to_read = ssts.iter();
+        let to_read = to_read.filter(|sst| has_rows(sst) || unseen.contains(&self.root.sst(&sst.name)));
+        for some in to_read.collect::<Vec<_>>().chunks(MAX_FOOTERS) {
+            try_join_all(some.iter().map(|sst| self.check_sst(sst))).await?;
+        }
+        Ok(())
+    }
+
+    /// An error unless the footer of `sst` is in the store, and is the one that the log names.
+    async fn check_sst(&self, sst: &Sst) -> Result<()> {
+        let key = self.root.sst(&sst.name);
+        // Not the one that the state has: that one may have been read long ago.
+        let live = Live::new(sst.clone());
+        let read = insist(&key, || live.read_footer(self)).await;
+        read.map(drop).map_err(|error| match ErrorKind::of(&error) {
+            ErrorKind::NotFound | ErrorKind::Corrupt => ErrorKind::Corrupt.context(
+                error,
+                format!(
+                    "nothing was trimmed: {key}, which has rows of the database, is missing or damaged. Restore it \
+                     from a backup, and see that no lifecycle rule of the bucket deletes objects of the database"
+                ),
+            ),
+            _ => error,
+        })
     }
 
     /// Trims the records up to the position `end`, which nobody may need any more. How many it trimmed.
     pub(super) async fn trim_to(&self, end: u64) -> Result<u64> {
-        let mut next = self.first_untrimmed(end).await?;
+        let next = self.first_untrimmed(end).await?;
+        self.trim_between(next, end).await
+    }
+
+    /// Trims the records from `next`, which [`Self::first_untrimmed`] gave, to `end`. How many it trimmed.
+    async fn trim_between(&self, mut next: u64, end: u64) -> Result<u64> {
         let mut trimmed = 0;
         while next <= end {
             let last = end.min(next.saturating_add(MAX_TRIMS - 1));
@@ -129,7 +185,7 @@ impl Log {
 
     /// The newest checkpoint that this handle knows of. `None` if there is none, or none that makes
     /// any record needless. It is read again, as what it says is about to be nowhere else.
-    async fn checkpoint_to_go_by(&self) -> Result<Option<Stored>> {
+    async fn checkpoint_to_go_by(&self) -> Result<Option<Checkpoint>> {
         loop {
             let known = self.past.lock().checkpoint;
             let Some(known) = known.filter(|known| known.flushed > 0) else {
@@ -138,12 +194,13 @@ impl Log {
             let key = self.root.checkpoint(known.lsn);
             let (stored, etag) = insist(&key, || self.backend.get_uncached(&key)).await?;
             if etag.is_some() {
+                let plain = open(self, &key, &key, &stored)?;
                 check!(
                     Corrupt,
-                    Digest::of(&open(self, &key, &key, &stored)?) == known.content,
+                    Digest::of(&plain) == known.content,
                     "{key} doesn't say what it did when it was stored: it was replaced, and nothing was trimmed"
                 );
-                return Ok(Some(known));
+                return Checkpoint::decode(&key, &plain, self.database, known.lsn).map(Some);
             }
             // Others only delete it once there is a later one, which has as much. Finding it makes it
             // the newest known, so this ends.

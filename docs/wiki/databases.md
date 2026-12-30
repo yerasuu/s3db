@@ -113,6 +113,13 @@ database.trim().await?;                         // drops the commits that nobody
 - In that order: a checkpoint is worth more right after a flush, and `trim` goes by the last checkpoint.
 - None of them stops the commits. Several processes at once are fine, and so is dying or giving up halfway: call them
   again. No row is lost, and there is nothing to repair.
+- `trim` fails with `Corrupt`, and drops nothing, while an object under `sst/` that the database needs is missing or
+  damaged: the log may be the last thing that has its rows. The error names the object. Restore it from a backup, or from
+  an old version if the bucket keeps them, and call `trim` again.
+- **Check that no lifecycle rule of the bucket expires objects under the root.** Once the log is trimmed, the objects under
+  `sst/` are the only ones with the rows, however old they are. A rule for the whole bucket, or for a prefix above the
+  root, counts too. `s3db` can't see the rules, so nothing warns of them before an object is gone. One that only aborts
+  incomplete multipart uploads, or that expires noncurrent versions, is fine.
 - `trim` leaves an object of some 200 bytes for each commit, for good. It keeps the position taken, so that a write that
   arrives late can't get in. **Don't delete them** other than [with the whole database](#delete-a-database).
 - A process that was stopped for long finds its commits trimmed and goes on from the checkpoint. What it had sent ends at

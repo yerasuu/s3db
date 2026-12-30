@@ -100,6 +100,10 @@
   lost. Each commit leaves an object of some 200 bytes for good, so that no write that arrives late takes its place. A
   handle that is behind, or that was stopped with a commit on its way, goes on from the checkpoint, and `settle` still
   tells whether a trimmed commit is stored.
+- **`Database::trim` drops nothing while an object with flushed rows is missing or damaged.** It looks for every object
+  under `sst/` that the database names, and reads the footer of those with rows of the commits that it is about to drop:
+  the log may be the last thing that has them. It fails with `ErrorKind::Corrupt` and names the object. Lifecycle rules
+  that expire objects must not cover the root of a database, and `s3db` can't see them.
 - **A database that lost its log doesn't open as an empty one** if `flush` or a large batch had stored any object under
   `sst/`: `Database::open` and `open_or_create` fail with `ErrorKind::Corrupt`, also with `FORMAT` gone, and nothing is
   created over what is left. `Database::destroy` is the way to delete one, but not with both `FORMAT` and the whole log

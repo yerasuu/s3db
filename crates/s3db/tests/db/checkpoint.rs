@@ -126,11 +126,12 @@ pub async fn overwrite(backend: &dyn Backend, key: &str, body: Vec<u8>) {
     assert_eq!(backend.put_cas(key, body, etag.as_deref()).await.unwrap(), Cas::Ok);
 }
 
-/// A store that leaves out of its listings the checkpoints before or after some positions.
+/// A store that leaves out of its listings the checkpoints before or after some positions, or the SSTs.
 #[derive(Debug)]
 struct Hiding {
     inner: Arc<dyn Backend>,
     shown: std::ops::Range<u64>,
+    shows_ssts: bool,
     listings: Mutex<usize>,
 }
 
@@ -138,6 +139,16 @@ fn showing(inner: &Arc<dyn Backend>, shown: std::ops::Range<u64>) -> Arc<Hiding>
     Arc::new(Hiding {
         inner: Arc::clone(inner),
         shown,
+        shows_ssts: true,
+        listings: Mutex::default(),
+    })
+}
+
+pub fn hiding_ssts(inner: &Arc<dyn Backend>) -> Arc<dyn Backend> {
+    Arc::new(Hiding {
+        inner: Arc::clone(inner),
+        shown: 0..u64::MAX,
+        shows_ssts: false,
         listings: Mutex::default(),
     })
 }
@@ -169,6 +180,9 @@ impl Backend for Hiding {
         if prefix == PREFIX {
             *self.listings.lock().unwrap() += 1;
             listed.retain(|(key, _)| self.shown.contains(&key[PREFIX.len()..].parse().unwrap()));
+        }
+        if !self.shows_ssts {
+            listed.retain(|(key, _)| !key.ends_with(".sst"));
         }
         Ok(listed)
     }

@@ -409,7 +409,8 @@ impl Live {
         }
     }
 
-    async fn read_footer(&self, log: &Log) -> Result<Footer> {
+    /// As it is in the store now, which [`Self::footer`] doesn't tell.
+    pub(super) async fn read_footer(&self, log: &Log) -> Result<Footer> {
         let Sst {
             name, bytes, footer, ..
         } = &self.sst;

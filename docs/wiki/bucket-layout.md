@@ -58,6 +58,10 @@ data, or lets a late write take a position that was taken. To delete a whole dat
 | `<root>/sst/<20 digits>-<32 hex>.sst` | rows that were flushed, or those of a batch over 64 KiB |
 | `<root>/blob/` | reserved |
 
+**An expiry rule loses rows for good here.** Objects under `sst/` are never rewritten and stay in use for as long as the
+database exists, so the oldest ones expire first, and by then `trim` has dropped the commits that had the same rows.
+`trim` refuses to go on once it finds one missing, but it can't bring it back.
+
 With encryption, table names, keys and values are inside the sealed objects. How many commits there were, their sizes and
 when they were stored are visible.
 

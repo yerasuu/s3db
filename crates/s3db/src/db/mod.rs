@@ -576,7 +576,8 @@ impl Database {
     /// [`ErrorKind`](crate::ErrorKind):
     ///
     /// - `Corrupt`: a commit that was to be trimmed, or the checkpoint, is damaged, missing or isn't the
-    ///   one that was there. Nothing after it is trimmed.
+    ///   one that was there. Nothing after it is trimmed. Or an object with flushed rows is missing or
+    ///   damaged: then nothing is, as the log may be the last thing that has them. The text names it.
     /// - `Unconfirmed`: the store kept failing, or didn't delete an old checkpoint.
     /// - `Refused`: it turned a request down.
     /// - `Config`: a newer version of this crate wrote the checkpoint that took the place of the one

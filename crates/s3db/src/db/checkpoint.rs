@@ -89,7 +89,7 @@ struct Header {
 
 impl Checkpoint {
     /// The one of `database` at `lsn`, from what is inside the seal of the object `key`.
-    fn decode(key: &str, plain: &[u8], database: Id, lsn: u64) -> Result<Self> {
+    pub(super) fn decode(key: &str, plain: &[u8], database: Id, lsn: u64) -> Result<Self> {
         check_header(key, plain, database)?;
         let checkpoint: Checkpoint = decode(key, plain)?;
         check!(

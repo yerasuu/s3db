@@ -1,13 +1,16 @@
 //! Trimming the log: what it leaves, what it needs before it destroys anything, and what becomes of
 //! whoever is behind.
 
-use crate::checkpoint::{has_all, key as checkpoint_key, listed, overwrite, put_row, remnant, stored, with_checkpoint};
+use crate::checkpoint::{
+    has_all, hiding_ssts, key as checkpoint_key, listed, overwrite, put_row, remnant, stored, with_checkpoint,
+};
 use crate::commit::{WAIT, one, read, with_table};
 use crate::flush::{insert, replace};
 use crate::large::padded;
 use crate::log::{HEADER, key, next, records, sealed};
 use crate::open::open;
 use crate::outcomes::{assert_not_stored, hold, unknown};
+use crate::sst::{key as sst_key, named};
 use crate::store::{Fault, Op, Store, cipher, objects, put};
 use s3db::db::{Batch, Database, Unknown};
 use s3db::{Backend, Cas, ErrorKind};
@@ -207,10 +210,10 @@ async fn a_trim_goes_on_where_another_one_stopped() {
         let before = store.requests();
         assert_eq!(opened.trim().await.unwrap(), 3 + 39);
         assert_eq!(trimmed(backend.as_ref()).await, 151);
-        // The checkpoint, the search, a read of each from 16 before what it found, the writes and
-        // the listing of the checkpoints.
+        // The checkpoint, the search, a read of each from 16 before what it found, the writes, the
+        // listing of the checkpoints, and that of the SSTs with the footer of the only one.
         let requests = store.requests() - before;
-        assert!(requests < 1 + 5 + 39 + 32 + 42 + 2, "{requests}");
+        assert!(requests < 1 + 5 + 39 + 32 + 42 + 2 + 2, "{requests}");
         // This one knows by now.
         let before = store.requests();
         assert_eq!(opened.trim().await.unwrap(), 0);
@@ -487,6 +490,70 @@ async fn nothing_is_trimmed_if_the_checkpoint_is_not_what_it_was() {
     assert_eq!(records(backend.as_ref()).await.len(), 7);
     put(backend.as_ref(), &checkpoint_key(7), &sound).await;
     assert_eq!(database.trim().await.unwrap(), 4);
+}
+
+/// The records are the last thing that has its rows.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_trimmed_while_an_sst_is_not_what_it_was() {
+    type Damage = fn(&[u8]) -> Option<Vec<u8>>;
+    let cases: [(&str, Damage); 5] = [
+        ("missing", |_| None),
+        ("empty", |_| Some(Vec::new())),
+        ("cut short", |sound| Some(sound[..sound.len() - 9].to_vec())),
+        ("with another byte in its footer", |sound| {
+            let mut body = sound.to_vec();
+            let at = body.len() - 20;
+            body[at] ^= 1;
+            Some(body)
+        }),
+        ("replaced", |sound| Some(vec![b'x'; sound.len()])),
+    ];
+    let (_dir, backend, database) = with_checkpoint().await;
+    let at = sst_key(&named(backend.as_ref()).await[0].name);
+    let (sound, _) = backend.get(&at).await.unwrap();
+    // It has read the footer by now, and that says nothing of what is there.
+    has_all(&database).await;
+    for (what, damage) in cases {
+        match damage(&sound) {
+            None => drop(backend.delete(&at).await.unwrap()),
+            Some(body) => overwrite(backend.as_ref(), &at, body).await,
+        }
+        let before = objects(backend.as_ref()).await;
+        for database in [&database, &open(Arc::clone(&backend)).await.unwrap()] {
+            let error = database.trim().await.unwrap_err();
+            assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{what}: {error:#}");
+            let text = format!("{error:#}");
+            assert!(text.contains(&at) && text.contains("nothing was trimmed"), "{text}");
+        }
+        assert_eq!(objects(backend.as_ref()).await, before, "{what}");
+        let _ = backend.delete(&at).await.unwrap();
+        put(backend.as_ref(), &at, &sound).await;
+    }
+    assert_eq!(database.trim().await.unwrap(), 4);
+    has_all(&open(backend).await.unwrap()).await;
+}
+
+/// Its records are gone, but whatever deleted it may be about to delete the others.
+#[tokio::test(start_paused = true)]
+async fn an_older_sst_that_is_lost_stops_the_next_trim() {
+    let (_dir, backend, database) = with_checkpoint().await;
+    assert_eq!(database.trim().await.unwrap(), 4);
+    let at = sst_key(&named(backend.as_ref()).await[0].name);
+    let (sound, _) = backend.get(&at).await.unwrap();
+    put_row(&database, "more", "5").await;
+    assert!(database.flush(WAIT).await.unwrap());
+    database.checkpoint().await.unwrap();
+    let _ = backend.delete(&at).await.unwrap();
+    let error = database.trim().await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+    assert!(format!("{error:#}").contains(&at), "{error:#}");
+    assert_eq!(trimmed(backend.as_ref()).await, 4);
+
+    // One that is there and isn't listed is no reason to stop.
+    put(backend.as_ref(), &at, &sound).await;
+    let hiding = open(hiding_ssts(&backend)).await.unwrap();
+    assert_eq!(hiding.trim().await.unwrap(), 4);
+    has_all(&open(backend).await.unwrap()).await;
 }
 
 /// What it was to be the remnant of can't be told, so it stops, and what is there stays there.
