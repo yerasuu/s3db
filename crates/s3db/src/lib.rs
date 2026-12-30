@@ -36,6 +36,7 @@ pub mod backend;
 pub mod backup;
 pub mod batch_loader;
 pub mod blob;
+mod blocking;
 pub mod bootstrap;
 pub mod cache;
 pub mod cipher;

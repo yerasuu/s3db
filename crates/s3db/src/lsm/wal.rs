@@ -86,7 +86,7 @@
 //! here reads or removes again.
 //!
 //! The renames and removals of those two files are plain blocking calls, not
-//! `tokio::fs` ones: a `tokio::fs` operation still runs after its future is
+//! [`crate::blocking`] ones: such a job still runs after its future is
 //! dropped, so one from a cancelled flush could land on a *later* rotation's
 //! file. They touch only directory entries, so they don't hold a worker up.
 //!
@@ -103,15 +103,16 @@ use super::LsmKey;
 use super::manifest::Generation;
 use super::memtable::MemValue;
 use super::table::LogContents;
+use crate::blocking;
 use crate::cipher::{Cipher, CompressionStrategy, EncryptionMode};
 use crate::durable_dir;
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
-use std::fs::{DirBuilder, TryLockError};
+use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use tokio::fs::{self, OpenOptions};
-use tokio::io::AsyncWriteExt;
+use std::sync::Arc;
+use tokio::sync::Mutex;
 
 const TAG_PUT: u8 = 0;
 const TAG_DELETE: u8 = 1;
@@ -168,13 +169,15 @@ fn dir_of(path: &Path) -> &Path {
 /// Makes the names created, renamed and removed in `dir` so far durable.
 #[cfg(unix)]
 async fn sync_dir(dir: &Path) -> Result<()> {
-    let opened = fs::File::open(dir)
-        .await
-        .with_context(|| format!("opening {} to sync it", dir.display()))?;
-    opened
-        .sync_all()
-        .await
-        .with_context(|| format!("syncing {}", dir.display()))
+    let owned = dir.to_path_buf();
+    blocking::run(move || {
+        let opened = File::open(&owned).with_context(|| format!("opening {} to sync it", owned.display()))?;
+        opened
+            .sync_all()
+            .with_context(|| format!("syncing {}", owned.display()))
+    })
+    .await
+    .with_context(|| format!("syncing {}", dir.display()))?
 }
 
 /// Only Unix can open a directory to sync it.
@@ -186,7 +189,7 @@ async fn sync_dir(_dir: &Path) -> Result<()> {
 /// Creates `dir` and its missing parents, durably.
 async fn create_dir_synced(dir: &Path) -> Result<()> {
     let owned = dir.to_path_buf();
-    tokio::task::spawn_blocking(move || durable_dir::create_dir(&owned, &DirBuilder::new()))
+    blocking::run(move || durable_dir::create_dir(&owned, &DirBuilder::new()))
         .await
         .context("creating the WAL's directory panicked")?
         .with_context(|| format!("creating {}", dir.display()))
@@ -196,7 +199,7 @@ async fn create_dir_synced(dir: &Path) -> Result<()> {
 /// anything is created or moved there.
 pub(super) async fn require_sync(path: &Path) -> Result<()> {
     let dir = dir_of(path).to_path_buf();
-    tokio::task::spawn_blocking(move || durable_dir::require_sync(&dir))
+    blocking::run(move || durable_dir::require_sync(&dir))
         .await
         .context("checking the WAL's directory panicked")?
 }
@@ -209,7 +212,7 @@ pub(super) async fn require_sync(path: &Path) -> Result<()> {
 /// The sibling is never removed, since whoever is about to lock it would then
 /// hold a file nobody else can find.
 #[derive(Debug)]
-pub(super) struct WalLock(std::fs::File);
+pub(super) struct WalLock(File);
 
 impl WalLock {
     /// Creates `path`'s missing parent directories on the way. Fails instead of
@@ -220,7 +223,7 @@ impl WalLock {
         let mut lock_path = path.as_os_str().to_owned();
         lock_path.push(".lock");
         let lock_path = PathBuf::from(lock_path);
-        let mut options = std::fs::OpenOptions::new();
+        let mut options = OpenOptions::new();
         options.create(true).truncate(false).write(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
@@ -264,13 +267,12 @@ impl Drop for WalLock {
 /// if there's no such file, which is by far the common case (most flushes
 /// complete normally). A file damaged at its end is kept under another name,
 /// which a warning gives.
-pub async fn heal_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Result<Option<(fs::File, u64)>> {
+pub async fn heal_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Result<()> {
     let Some(folded) = fold_rotating_wal(path, cipher, aad).await? else {
-        return Ok(None);
+        return Ok(());
     };
     sync_dir(dir_of(path)).await?;
-    retire_folded(path, folded.lost).await?;
-    Ok(Some((folded.file, folded.len)))
+    retire_folded(path, folded.lost).await
 }
 
 /// Gets the rotated file out of the way once [`fold_rotating_wal`]'s result is
@@ -288,16 +290,19 @@ async fn retire_folded(path: &Path, lost: Lost) -> Result<()> {
         return Ok(());
     }
     // Whatever damaged it may also have left it unsynced, a restore for one.
-    OpenOptions::new()
-        .read(true)
-        // Windows only syncs a file open for writing.
-        .write(cfg!(windows))
-        .open(&rotating)
-        .await
-        .with_context(|| format!("opening {} to sync it", rotating.display()))?
-        .sync_all()
-        .await
-        .with_context(|| format!("syncing {}", rotating.display()))?;
+    let damaged = rotating.clone();
+    blocking::run(move || {
+        OpenOptions::new()
+            .read(true)
+            // Windows only syncs a file open for writing.
+            .write(cfg!(windows))
+            .open(&damaged)
+            .with_context(|| format!("opening {} to sync it", damaged.display()))?
+            .sync_all()
+            .with_context(|| format!("syncing {}", damaged.display()))
+    })
+    .await
+    .context("syncing a damaged log panicked")??;
     let kept = unused_damaged_path(path)?;
     std::fs::rename(&rotating, &kept)
         .with_context(|| format!("keeping {} as {}", rotating.display(), kept.display()))?;
@@ -316,9 +321,9 @@ async fn retire_folded(path: &Path, lost: Lost) -> Result<()> {
 
 /// What [`fold_rotating_wal`] put at the log's path.
 struct FoldedLog {
-    file: fs::File,
+    file: File,
     /// Another handle on `file`, see [`Wal::head`].
-    head: std::fs::File,
+    head: File,
     len: u64,
     header: Option<Header>,
     lost: Lost,
@@ -342,12 +347,12 @@ struct Lost {
 /// `path` is replaced, so a caller can't be cancelled before it gets them.
 async fn fold_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Result<Option<FoldedLog>> {
     let rotating = rotating_path(path);
-    let old_bytes = match fs::read(&rotating).await {
+    let old_bytes = match blocking::read(&rotating).await {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("reading {}", rotating.display())),
     };
-    let current_bytes = match fs::read(path).await {
+    let current_bytes = match blocking::read(path).await {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
@@ -381,20 +386,21 @@ async fn fold_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Result<Op
         .tempfile_in(dir)
         .with_context(|| format!("creating temp file in {}", dir.display()))?;
     let tmp_path = tmp.into_temp_path();
-    let mut file = OpenOptions::new()
-        .append(true)
-        .open(&tmp_path)
-        .await
-        .with_context(|| format!("reopening {}", tmp_path.display()))?;
-    file.write_all(&combined)
-        .await
-        .with_context(|| format!("writing {}", tmp_path.display()))?;
-    file.flush()
-        .await
-        .with_context(|| format!("writing {}", tmp_path.display()))?;
-    file.sync_all()
-        .await
-        .with_context(|| format!("syncing {}", tmp_path.display()))?;
+    let len = combined.len() as u64;
+    let unnamed = tmp_path.to_path_buf();
+    let file = blocking::run(move || {
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&unnamed)
+            .with_context(|| format!("reopening {}", unnamed.display()))?;
+        file.write_all(&combined)
+            .with_context(|| format!("writing {}", unnamed.display()))?;
+        file.sync_all()
+            .with_context(|| format!("syncing {}", unnamed.display()))?;
+        anyhow::Ok(file)
+    })
+    .await
+    .context("folding a log panicked")??;
     let head = open_head(&tmp_path)?;
     tmp_path
         .persist(path)
@@ -403,7 +409,7 @@ async fn fold_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Result<Op
     Ok(Some(FoldedLog {
         file,
         head,
-        len: combined.len() as u64,
+        len,
         header,
         lost: Lost {
             bytes: old_bytes.len() - older.intact_len,
@@ -421,7 +427,7 @@ async fn log_files(path: &Path) -> Result<(WalLock, Vec<(PathBuf, Vec<u8>)>)> {
     // An error and not an empty log: it would pass for having nothing to recover.
     let mut found = false;
     for file in &files {
-        found |= fs::try_exists(file)
+        found |= blocking::on_path(file, |file| file.try_exists())
             .await
             .with_context(|| format!("looking for WAL {}", file.display()))?;
     }
@@ -429,7 +435,7 @@ async fn log_files(path: &Path) -> Result<(WalLock, Vec<(PathBuf, Vec<u8>)>)> {
     let lock = WalLock::acquire(path).await?;
     let mut read = Vec::with_capacity(files.len());
     for file in files {
-        match fs::read(&file).await {
+        match blocking::read(&file).await {
             Ok(bytes) => read.push((file, bytes)),
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(e).with_context(|| format!("reading WAL {}", file.display())),
@@ -443,12 +449,12 @@ async fn log_files(path: &Path) -> Result<(WalLock, Vec<(PathBuf, Vec<u8>)>)> {
 pub(super) async fn check_log(path: &Path, cipher: &Cipher, aad: &str, accept_lost: bool) -> Result<()> {
     // Folded in only after the table is claimed, too late to refuse this.
     let rotating = rotating_path(path);
-    match fs::read(&rotating).await {
+    match blocking::read(&rotating).await {
         Ok(bytes) => ensure_not_in_the_clear(&rotating, &bytes, cipher, aad)?,
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| format!("reading WAL {}", rotating.display())),
     }
-    let bytes = match fs::read(path).await {
+    let bytes = match blocking::read(path).await {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e).with_context(|| format!("reading WAL {}", path.display())),
@@ -548,12 +554,30 @@ pub(super) async fn read_log(path: &Path, cipher: &Cipher, aad: &str) -> Result<
 /// approached this would never have fit the flush threshold either.
 const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
 
+/// The file of a log, for one job at a time. An append goes on after its future is dropped,
+/// and has the file until it ends: whatever comes next, such as cutting off what it left,
+/// waits for that.
+struct LogFile(Arc<Mutex<File>>);
+
+impl LogFile {
+    fn new(file: File) -> Self {
+        LogFile(Arc::new(Mutex::new(file)))
+    }
+
+    async fn with<T: Send + 'static>(&self, work: impl FnOnce(&mut File) -> T + Send + 'static) -> Result<T> {
+        let mut file = Arc::clone(&self.0).lock_owned().await;
+        blocking::run(move || work(&mut file))
+            .await
+            .context("the last operation on a log panicked")
+    }
+}
+
 pub struct Wal {
     path: PathBuf,
-    file: fs::File,
+    file: LogFile,
     /// `file` again, to rewrite its header with: on Unix, one that is open for
     /// appending writes at the end wherever it is told to.
-    head: std::fs::File,
+    head: File,
     /// `None` in a log an older version began, which goes on without numbers. In
     /// an empty one, the header its first append writes.
     header: Option<Header>,
@@ -604,8 +628,8 @@ fn read_header(log: &[u8], cipher: &Cipher, aad: &str) -> Option<(Header, usize)
 }
 
 /// A handle that can write over the start of the log at `path`.
-fn open_head(path: &Path) -> Result<std::fs::File> {
-    std::fs::OpenOptions::new()
+fn open_head(path: &Path) -> Result<File> {
+    OpenOptions::new()
         .write(true)
         .open(path)
         .with_context(|| format!("opening WAL {} to count its records", path.display()))
@@ -653,12 +677,11 @@ impl Wal {
         // size still describe this table's write activity, and there is no
         // reason for any other account on the machine to read it.
         #[cfg(unix)]
-        options.mode(0o600);
-        let file = options
-            .open(&path)
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = blocking::on_path(&path, move |path| options.open(path))
             .await
             .with_context(|| format!("opening WAL {}", path.display()))?;
-        let bytes = fs::read(&path)
+        let bytes = blocking::read(&path)
             .await
             .with_context(|| format!("reading WAL {}", path.display()))?;
         let DecodedLog {
@@ -692,7 +715,7 @@ impl Wal {
         let head = open_head(&path)?;
         let mut wal = Wal {
             path,
-            file,
+            file: LogFile::new(file),
             head,
             header,
             cipher,
@@ -751,24 +774,19 @@ impl Wal {
         self.ensure_dir_synced().await?;
         self.discard_unfinished_append().await?;
         self.append_unfinished = true;
+        let len = frame.len() as u64;
+        let path = self.path.clone();
         self.file
-            .write_all(&frame)
-            .await
-            .with_context(|| format!("appending to WAL {}", self.path.display()))?;
-        // `write_all` returns once the bytes are handed to the blocking pool,
-        // and `sync_all` keeps that write's error for the *next* write --
-        // without this flush, a full disk would acknowledge a lost row.
-        self.file
-            .flush()
-            .await
-            .with_context(|| format!("appending to WAL {}", self.path.display()))?;
-        // Durability before this call returns is the entire point of a
-        // WAL -- an ack that hasn't hit disk yet isn't a real ack.
-        self.file
-            .sync_all()
-            .await
-            .with_context(|| format!("syncing WAL {}", self.path.display()))?;
-        self.intact_len += frame.len() as u64;
+            .with(move |file| {
+                file.write_all(&frame)
+                    .with_context(|| format!("appending to WAL {}", path.display()))?;
+                // Durability before this call returns is the entire point of a
+                // WAL -- an ack that hasn't hit disk yet isn't a real ack.
+                file.sync_all()
+                    .with_context(|| format!("syncing WAL {}", path.display()))
+            })
+            .await??;
+        self.intact_len += len;
         self.append_unfinished = false;
         if let Some(header) = &mut self.header {
             header.numbered += 1;
@@ -828,10 +846,7 @@ impl Wal {
         if !self.append_unfinished {
             return Ok(());
         }
-        // Waits for the abandoned write to land, so it can't do so after the
-        // truncation. Its own error was already reported or nobody waits for
-        // it, and its bytes are being discarded either way.
-        let _ = self.file.flush().await;
+        // The abandoned append can't land after this: see `LogFile`.
         self.truncate_to_intact().await?;
         self.append_unfinished = false;
         Ok(())
@@ -846,14 +861,15 @@ impl Wal {
     }
 
     async fn truncate_to_intact(&self) -> Result<()> {
+        let (path, len) = (self.path.clone(), self.intact_len);
         self.file
-            .set_len(self.intact_len)
-            .await
-            .with_context(|| format!("truncating WAL {}", self.path.display()))?;
-        self.file
-            .sync_all()
-            .await
-            .with_context(|| format!("syncing WAL {}", self.path.display()))
+            .with(move |file| {
+                file.set_len(len)
+                    .with_context(|| format!("truncating WAL {}", path.display()))?;
+                file.sync_all()
+                    .with_context(|| format!("syncing WAL {}", path.display()))
+            })
+            .await?
     }
 
     /// Truncates the log to empty -- called once a flush has durably
@@ -863,8 +879,8 @@ impl Wal {
     /// reopen needed.
     pub async fn reset(&mut self) -> Result<()> {
         self.file
-            .set_len(0)
-            .await
+            .with(|file| file.set_len(0))
+            .await?
             .with_context(|| format!("truncating WAL {}", self.path.display()))?;
         self.intact_len = 0;
         self.header = Some(Header::default());
@@ -886,7 +902,7 @@ impl Wal {
         // Folding takes the count from the file.
         self.write_header()?;
         if let Some(folded) = fold_rotating_wal(&self.path, &self.cipher, &self.aad).await? {
-            self.file = folded.file;
+            self.file = LogFile::new(folded.file);
             self.head = folded.head;
             self.intact_len = folded.len;
             self.header = folded.header;
@@ -898,7 +914,7 @@ impl Wal {
         self.dir_unsynced = true;
         std::fs::rename(&self.path, &rotating)
             .with_context(|| format!("rotating WAL {} -> {}", self.path.display(), rotating.display()))?;
-        let mut options = std::fs::OpenOptions::new();
+        let mut options = OpenOptions::new();
         options.create(true).append(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
@@ -906,7 +922,7 @@ impl Wal {
             .open(&self.path)
             .with_context(|| format!("reopening WAL {}", self.path.display()))?;
         self.head = open_head(&self.path)?;
-        self.file = fs::File::from_std(file);
+        self.file = LogFile::new(file);
         self.intact_len = 0;
         self.header = Some(Header::default());
         self.ensure_dir_synced().await?;

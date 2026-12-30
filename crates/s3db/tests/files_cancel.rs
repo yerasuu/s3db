@@ -2,7 +2,8 @@
 //!
 //! What runs on the blocking pool goes on after its future is dropped. One blocking
 //! thread, taken by a gate, is what a busy pool looks like, and makes the interleaving the
-//! same every time.
+//! same every time. A step that waits that long would be run on a thread of the library's own,
+//! so those are taken as well, see [`take_all_rescue_threads`].
 
 #![allow(deprecated)]
 
@@ -15,11 +16,15 @@ use s3db::{
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
+#[cfg(all(unix, feature = "streaming"))]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Waker};
 use std::time::Duration;
+#[cfg(all(unix, feature = "streaming"))]
+use std::time::Instant;
 use tokio::runtime::{Builder, Runtime};
 
 const KEY: &str = "n/k";
@@ -48,10 +53,57 @@ impl Abandoned {
     }
 }
 
+/// Leaves the library no thread of its own to run what the pool doesn't get to, until this
+/// process ends: each has a download into a pipe that nobody reads.
+#[cfg(all(unix, feature = "streaming"))]
+fn take_all_rescue_threads() {
+    /// More than there can be.
+    const DOWNLOADS: usize = 64;
+    static TAKEN: OnceLock<Runtime> = OnceLock::new();
+    TAKEN.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status().unwrap();
+        assert!(made.success());
+        let root = dir.path().join("bucket").to_string_lossy().into_owned();
+        let db = Arc::new(LocalBackend::new(&LocalParams::new(root, LocalEngine::Redb)));
+        let full = Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        assert_eq!(full.block_on(db.put_cas(KEY, b"v".to_vec(), None)).unwrap(), Cas::Ok);
+        full.spawn_blocking(|| {
+            loop {
+                std::thread::park();
+            }
+        });
+        for _ in 0..DOWNLOADS {
+            let (db, pipe) = (Arc::clone(&db), pipe.clone());
+            full.spawn(async move { db.get_stream(KEY, &pipe).await });
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        // Until a call gets none any more.
+        while full
+            .block_on(async { tokio::time::timeout(Duration::from_secs(1), db.get(KEY)).await })
+            .is_ok()
+        {
+            assert!(Instant::now() < deadline, "there is always another thread");
+        }
+        full
+    });
+}
+
+/// There the step may run before its time, which makes for a weaker test and not a wrong one.
+#[cfg(not(all(unix, feature = "streaming")))]
+fn take_all_rescue_threads() {}
+
 /// Drops `call` when its `step`th blocking operation has been queued and not begun, and
 /// hands that to `meanwhile`, which has [`HEAD_START`] to do something before it runs: it
 /// may be waiting for a lock that the operation has. `false` if the call ended first.
 fn drop_at(slow: &Runtime, mut call: Call, step: usize, meanwhile: impl FnOnce(Abandoned) + Send) -> bool {
+    take_all_rescue_threads();
     let _in_runtime = slow.enter();
     let mut context = Context::from_waker(Waker::noop());
     for at in 0..MAX_STEPS {

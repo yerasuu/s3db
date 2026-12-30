@@ -2,6 +2,7 @@
 //! delivered. See the notes of [`super`].
 
 use super::{Claim, SpooledBackend, file_claim, open_if_unlocked, pending_in, pending_one, restore_modified};
+use crate::blocking;
 use anyhow::Result;
 use redb::Database;
 use std::path::{Path, PathBuf};
@@ -63,7 +64,7 @@ impl SpooledBackend {
                     queued.add(&path, outcome);
                 }
                 // Drained by a sweep since it was listed.
-                Err(_) if matches!(tokio::fs::try_exists(&path).await, Ok(false)) => {}
+                Err(_) if matches!(blocking::on_path(&path, |path| path.try_exists()).await, Ok(false)) => {}
                 Err(e) => {
                     restore_modified(&path, modified).await;
                     queued.add(&path, Err(e));

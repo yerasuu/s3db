@@ -305,6 +305,11 @@
   can still be missing from a listing, and what a process of 0.8.1 or older leaves isn't noticed.
 - **A bucket on a file system that refuses to sync directories, such as an SMB share, takes no more writes**: see
   [Breaking changes](#breaking-changes). Reading one logs a warning, "the file system refuses to sync a directory".
+- **Calls no longer hang when they take up all of tokio's blocking threads.** With every thread of that pool inside
+  `Handle::block_on` on a call to s3db, the local drivers, the cache, the spool, the LSM tables' logs and the uploads and
+  downloads of files had nowhere to do their work, and nobody returned. What the pool doesn't begin within some 20 ms now
+  runs on a thread of s3db's own, 16 at most and none while nothing waits. What still needs the pool is in the wiki, under
+  "Calling from tokio's blocking threads".
 
 ### Retries
 

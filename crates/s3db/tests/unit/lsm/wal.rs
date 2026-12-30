@@ -1,4 +1,5 @@
 use super::*;
+use tokio::io::AsyncWriteExt;
 
 /// One cipher and one AAD for every test here — the frames are sealed now
 /// (see the module doc), so a test that wants to read a WAL back has to
@@ -16,7 +17,7 @@ async fn open_log(path: PathBuf, cipher: Cipher, aad: String) -> Result<Wal> {
 
 /// The rows a log describes, without cutting off its torn tail.
 async fn replay(path: &Path, cipher: &Cipher, aad: &str) -> Result<BTreeMap<LsmKey, MemValue>> {
-    Ok(decode_log(path, &fs::read(path).await?, cipher, aad)?.rows)
+    Ok(decode_log(path, &tokio::fs::read(path).await?, cipher, aad)?.rows)
 }
 
 /// Simulates a crash mid-append: the file ends with a record that declares

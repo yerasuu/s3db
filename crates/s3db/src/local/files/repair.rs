@@ -5,6 +5,7 @@ use super::{
     DB_FILENAME, FILE_TIME_STEP, FLOOR_KEY, FilesBackend, REV_SUFFIX, clock_version, holds_object, in_one_step,
     is_reserved, locks, read_rev, relative_key, replace_file, visit_files, with_suffix,
 };
+use crate::blocking;
 use crate::error::is_corrupt;
 use crate::local::MAX_VERSION;
 use anyhow::{Context, Result};
@@ -100,7 +101,7 @@ impl FilesBackend {
     async fn go_over_counters(&self, mode: Mode) -> Result<CounterReport> {
         self.check_directory().await?;
         let root = self.root.clone();
-        let Found { suspects, highest } = tokio::task::spawn_blocking(move || find(&root))
+        let Found { suspects, highest } = blocking::run(move || find(&root))
             .await
             .context("version counter scan panicked")??;
         let mut report = CounterReport {

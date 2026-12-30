@@ -1,3 +1,5 @@
+#[cfg(feature = "streaming")]
+use crate::blocking;
 use crate::config::BackendConfig;
 use crate::error::ErrorKind;
 #[cfg(feature = "streaming")]
@@ -7,8 +9,6 @@ use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::io::AsyncWrite;
-#[cfg(feature = "streaming")]
-use tokio::io::AsyncWriteExt;
 
 /// Wraps an error a driver already knows, from its own HTTP status code,
 /// will never succeed no matter how many times it's retried (bad request,
@@ -523,13 +523,10 @@ pub(crate) async fn get_stream_through_file<B: Backend + ?Sized>(
     backend.get_stream(key, temp.path()).await?;
     // By path, not through `temp`'s own handle: an implementation may have
     // replaced the file rather than written into it.
-    let mut file = tokio::fs::File::open(temp.path())
+    let file = blocking::on_path(temp.path(), std::fs::File::open)
         .await
         .with_context(|| format!("opening the downloaded copy of {key}"))?;
-    tokio::io::copy(&mut file, dest)
-        .await
-        .with_context(|| format!("passing on the body of {key}"))?;
-    dest.flush()
+    blocking::copy_to(file, dest)
         .await
         .with_context(|| format!("passing on the body of {key}"))
 }

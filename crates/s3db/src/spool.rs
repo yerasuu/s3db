@@ -195,6 +195,7 @@
 //! and for files written before owners were named, which any backend adopts.
 
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage};
+use crate::blocking;
 use crate::bootstrap::ENCRYPTION_META_KEY;
 use crate::collection::Collection;
 use crate::durable_dir;
@@ -399,7 +400,7 @@ impl WriteSpool {
                 let stem = self.owned_name(&random_op_id()?);
                 let path = self.root.join(format!("{stem}.{DB_EXTENSION}"));
                 let root = self.root.clone();
-                tokio::task::spawn_blocking(move || -> Result<(PathBuf, Arc<Database>)> {
+                blocking::run(move || -> Result<(PathBuf, Arc<Database>)> {
                     // Before creating a database that nobody would use.
                     durable_dir::require_sync(&root)?;
                     durable_dir::create_dir(&root, &std::fs::DirBuilder::new())
@@ -441,7 +442,7 @@ impl WriteSpool {
             order: 0,
             accepted: true,
         };
-        tokio::task::spawn_blocking(move || -> Result<()> {
+        blocking::run(move || -> Result<()> {
             let others = size_of_others(&root, &own)?;
             let write_txn = db.begin_write().context("beginning spool write transaction")?;
             // Inside the transaction, so that `Order::forget` never misses a write that has
@@ -490,7 +491,7 @@ impl WriteSpool {
         let is_own = self.own.get().is_some_and(|(_, own)| Arc::ptr_eq(own, db));
         let queued_bytes = is_own.then(|| Arc::clone(&self.queued_bytes));
         let db = Arc::clone(db);
-        tokio::task::spawn_blocking(move || -> Result<()> {
+        blocking::run(move || -> Result<()> {
             let write_txn = db.begin_write().context("beginning spool write transaction")?;
             let size = {
                 let mut table = write_txn.open_table(TABLE).context("opening spool table")?;
@@ -508,50 +509,61 @@ impl WriteSpool {
         .context("spool clear task panicked")?
     }
 
-    /// A file with no owner in its name may be anyone's: it was written by
-    /// an earlier version, or by a backend that can't name its store. Those
-    /// are replayed as they always were.
-    fn may_adopt(&self, path: &Path) -> bool {
-        may_be_adopted(self.owner.as_deref(), path)
-    }
-
     /// Sibling spool files under `root` old enough to be adopted — see
     /// [`MIN_ORPHAN_AGE`] —, each with its modification time; the younger ones
     /// are added to `skipped`. Whether a candidate is actually abandoned is only
     /// known once opening it succeeds.
     async fn orphan_candidates(&self, skipped: &mut Vec<PathBuf>) -> Result<Vec<(PathBuf, SystemTime)>> {
         let own = self.own.get().map(|(path, _)| path.clone());
-        let mut entries = match tokio::fs::read_dir(&self.root).await {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e).with_context(|| format!("listing {}", self.root.display())),
-        };
-        let mut out = Vec::new();
-        while let Some(entry) = entries
-            .next_entry()
-            .await
-            .with_context(|| format!("listing {}", self.root.display()))?
-        {
-            let path = entry.path();
-            if Some(&path) == own.as_ref() || !self.may_adopt(&path) {
-                continue;
-            }
-            let old_enough = entry
-                .metadata()
-                .await
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .filter(|modified| modified.elapsed().is_ok_and(|age| age >= MIN_ORPHAN_AGE));
-            match old_enough {
-                Some(modified) => out.push((path, modified)),
-                None => skipped.push(path),
-            }
-        }
-        Ok(out)
+        let (root, owner) = (self.root.clone(), self.owner.clone());
+        let (found, young) = blocking::run(move || {
+            let mut young = Vec::new();
+            let found = list_orphans(&root, owner.as_deref(), own.as_deref(), &mut young);
+            (found, young)
+        })
+        .await
+        .context("spool listing task panicked")?;
+        skipped.extend(young);
+        found
     }
 }
 
-/// Whether `path` is a spool file that a backend of `owner` may take over.
+/// See [`WriteSpool::orphan_candidates`]. `young` has those it saw, also after an error.
+fn list_orphans(
+    root: &Path,
+    owner: Option<&str>,
+    own: Option<&Path>,
+    young: &mut Vec<PathBuf>,
+) -> Result<Vec<(PathBuf, SystemTime)>> {
+    let listing = || format!("listing {}", root.display());
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(listing),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(listing)?;
+        let path = entry.path();
+        if Some(path.as_path()) == own || !may_be_adopted(owner, &path) {
+            continue;
+        }
+        let old_enough = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .filter(|modified| modified.elapsed().is_ok_and(|age| age >= MIN_ORPHAN_AGE));
+        match old_enough {
+            Some(modified) => out.push((path, modified)),
+            None => young.push(path),
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `path` is a spool file that a backend of `owner` may take over. One with no
+/// owner in its name may be anyone's: it was written by an earlier version, or by a
+/// backend that can't name its store. Those are replayed as they always were.
 fn may_be_adopted(owner: Option<&str>, path: &Path) -> bool {
     let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
     path.extension().is_some_and(|extension| extension == DB_EXTENSION)
@@ -613,7 +625,7 @@ struct Scan {
 }
 
 async fn pending_in(db: Arc<Database>) -> Result<Scan> {
-    tokio::task::spawn_blocking(move || -> Result<Scan> {
+    blocking::run(move || -> Result<Scan> {
         let read_txn = db.begin_read().context("beginning spool read transaction")?;
         let table = match read_txn.open_table(TABLE) {
             Ok(table) => table,
@@ -640,7 +652,7 @@ async fn pending_in(db: Arc<Database>) -> Result<Scan> {
 }
 
 async fn pending_one(db: Arc<Database>, op_id: String) -> Result<Option<PendingWrite>> {
-    tokio::task::spawn_blocking(move || -> Result<Option<PendingWrite>> {
+    blocking::run(move || -> Result<Option<PendingWrite>> {
         let read_txn = db.begin_read().context("beginning spool read transaction")?;
         let table = match read_txn.open_table(TABLE) {
             Ok(table) => table,
@@ -661,7 +673,7 @@ async fn pending_one(db: Arc<Database>, op_id: String) -> Result<Option<PendingW
 /// `None` when another owner still holds `path` open — a live process's
 /// spool, not an orphan.
 async fn open_if_unlocked(path: PathBuf) -> Result<Option<Arc<Database>>> {
-    tokio::task::spawn_blocking(move || match Database::open(&path) {
+    blocking::run(move || match Database::open(&path) {
         Ok(db) => Ok(Some(Arc::new(db))),
         Err(DatabaseError::DatabaseAlreadyOpen) => Ok(None),
         Err(e) => Err(e).with_context(|| format!("opening orphaned spool {}", path.display())),
@@ -673,7 +685,7 @@ async fn open_if_unlocked(path: PathBuf) -> Result<Option<Arc<Database>>> {
 /// `redb` can panic while closing a damaged file, so the last handle is dropped
 /// where that turns into an error for this file alone.
 async fn close(db: Arc<Database>) -> Result<()> {
-    tokio::task::spawn_blocking(move || drop(db))
+    blocking::run(move || drop(db))
         .await
         .context("closing the spool file panicked, it is damaged")
 }
@@ -683,11 +695,9 @@ async fn close(db: Arc<Database>) -> Result<()> {
 /// old enough already, so this exposes no owner that [`MIN_ORPHAN_AGE`] protects.
 async fn restore_modified(path: &Path, modified: SystemTime) {
     let file = path.to_path_buf();
-    let restored =
-        tokio::task::spawn_blocking(move || std::fs::File::options().write(true).open(file)?.set_modified(modified))
-            .await
-            .map_err(std::io::Error::other)
-            .flatten();
+    let restored = blocking::run(move || std::fs::File::options().write(true).open(file)?.set_modified(modified))
+        .await
+        .flatten();
     match restored {
         // Drained and removed.
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -1017,7 +1027,7 @@ impl SpooledBackend {
         let replayed = self.replay(Arc::clone(&db), has_unseen, report).await;
         close(db).await?;
         if replayed? == 0 {
-            tokio::fs::remove_file(path)
+            blocking::on_path(path, std::fs::remove_file)
                 .await
                 .with_context(|| format!("removing drained spool {}", path.display()))?;
         }

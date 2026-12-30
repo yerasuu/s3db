@@ -17,7 +17,7 @@
 //!
 //! `redb::Database` is safe to share across threads but its own operations
 //! are synchronous — every method here runs its actual redb call inside
-//! [`tokio::task::spawn_blocking`] so a contended write transaction (redb
+//! [`crate::blocking`] so a contended write transaction (redb
 //! serializes its own writers internally) stalls a blocking-pool thread,
 //! never the async runtime.
 //!
@@ -44,6 +44,7 @@ use super::shared_database::SharedDatabase;
 use super::{DB_FILENAME, MAX_VERSION, clock_version, files, next_version};
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome};
 use crate::backend::{Backend, Cas, DeleteOutcome, at_second_key, permanent, second_key_of};
+use crate::blocking;
 use crate::config::LocalParams;
 #[cfg(feature = "streaming")]
 use crate::download::Download;
@@ -226,7 +227,7 @@ impl RedbBackend {
         self.db
             .get_or_try_init(|| async {
                 let root = self.root.clone();
-                tokio::task::spawn_blocking(move || {
+                blocking::run(move || {
                     let path = root.join(DB_FILENAME);
                     let is_missing = || std::fs::metadata(&path).map_or(true, |found| found.len() == 0);
                     let syncs = durable_dir::require_sync(&root);
@@ -312,7 +313,7 @@ impl RedbBackend {
         etag_floor: u64,
     ) -> Result<usize> {
         let db = self.open_to_write(FilesData::Migrating).await?.clone();
-        tokio::task::spawn_blocking(move || load(&db, etag_floor, entries.into_iter().map(Ok)))
+        blocking::run(move || load(&db, etag_floor, entries.into_iter().map(Ok)))
             .await
             .context("redb bulk-load task panicked")?
     }
@@ -397,7 +398,7 @@ impl Backend for RedbBackend {
         let db = self.database().await?.clone();
         let key = key.to_string();
         let second = second_key_of(&key);
-        tokio::task::spawn_blocking(move || {
+        blocking::run(move || {
             let read_txn = db.begin_read().context("beginning redb read transaction")?;
             let table = match read_txn.open_table(TABLE) {
                 Ok(table) => table,
@@ -425,7 +426,7 @@ impl Backend for RedbBackend {
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
         let db = self.database().await?.clone();
         let key = key.to_string();
-        tokio::task::spawn_blocking(move || {
+        blocking::run(move || {
             let read_txn = db.begin_read().context("beginning redb read transaction")?;
             let table = match read_txn.open_table(TABLE) {
                 Ok(table) => table,
@@ -457,7 +458,7 @@ impl Backend for RedbBackend {
         let key = key.to_string();
         let expected_etag = expected_etag.map(str::to_string);
         let second = second_key_of(&key).filter(|_| expected_etag.is_none());
-        tokio::task::spawn_blocking(move || {
+        blocking::run(move || {
             let write_txn = db.begin_write().context("beginning redb write transaction")?;
             let outcome = {
                 let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
@@ -495,7 +496,7 @@ impl Backend for RedbBackend {
         let db = self.writable_database().await?.clone();
         let key = key.to_string();
         let key_for_log = key.clone();
-        let result = tokio::task::spawn_blocking(move || -> Result<()> {
+        let result = blocking::run(move || -> Result<()> {
             let write_txn = db.begin_write().context("beginning redb write transaction")?;
             {
                 let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
@@ -526,7 +527,7 @@ impl Backend for RedbBackend {
         let db = self.writable_database().await?.clone();
         let key = key.to_string();
         let expected_etag = expected_etag.to_string();
-        tokio::task::spawn_blocking(move || {
+        blocking::run(move || {
             let write_txn = db.begin_write().context("beginning redb write transaction")?;
             let outcome = {
                 let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
@@ -564,7 +565,7 @@ impl Backend for RedbBackend {
         // any number of keys, so the whole batch commits (or, on an error,
         // fails) as a single real transaction -- strictly stronger than the
         // "best-effort, per-key" contract this method documents elsewhere.
-        let result = tokio::task::spawn_blocking(move || -> Result<usize> {
+        let result = blocking::run(move || -> Result<usize> {
             let write_txn = db.begin_write().context("beginning redb write transaction")?;
             let mut confirmed = 0;
             {
@@ -599,7 +600,7 @@ impl Backend for RedbBackend {
         let db = self.database().await?.clone();
         let prefix = prefix.to_string();
         let after = after.map(str::to_string);
-        tokio::task::spawn_blocking(move || {
+        blocking::run(move || {
             let read_txn = db.begin_read().context("beginning redb read transaction")?;
             let table = match read_txn.open_table(TABLE) {
                 Ok(table) => table,
@@ -643,7 +644,7 @@ impl Backend for RedbBackend {
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
         let db = self.database().await?.clone();
         let prefix = prefix.to_string();
-        tokio::task::spawn_blocking(move || {
+        blocking::run(move || {
             let read_txn = db.begin_read().context("beginning redb read transaction")?;
             let table = match read_txn.open_table(TABLE) {
                 Ok(table) => table,
@@ -680,12 +681,12 @@ impl Backend for RedbBackend {
         // local-mode design doc): a caller that genuinely needs bounded
         // memory for very large blobs on `Local` should stay on the
         // `Files` engine.
-        let body = tokio::fs::read(source)
+        let body = blocking::read(source)
             .await
             .with_context(|| format!("reading {}", source.display()))?;
         let db = self.writable_database().await?.clone();
         let key = key.to_string();
-        tokio::task::spawn_blocking(move || -> Result<()> {
+        blocking::run(move || -> Result<()> {
             let write_txn = db.begin_write().context("beginning redb write transaction")?;
             {
                 let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
@@ -714,7 +715,7 @@ impl Backend for RedbBackend {
         let writing = || format!("writing {}", dest.display());
         let download = Download::begin(dest, None).await.with_context(writing)?;
         let mut file = download.file().with_context(writing)?;
-        tokio::task::spawn_blocking(move || std::io::Write::write_all(&mut file, &body))
+        blocking::run(move || std::io::Write::write_all(&mut file, &body))
             .await
             .context("redb download task panicked")?
             .with_context(writing)?;
@@ -749,7 +750,7 @@ impl AtomicBackend for RedbBackend {
     /// nothing" [`AtomicBackend`] promises.
     async fn commit_batch(&self, ops: Vec<BatchOp>) -> Result<BatchOutcome> {
         let db = self.writable_database().await?.clone();
-        tokio::task::spawn_blocking(move || -> Result<BatchOutcome> {
+        blocking::run(move || -> Result<BatchOutcome> {
             let write_txn = db.begin_write().context("beginning redb write transaction")?;
             let outcome = {
                 let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
@@ -815,7 +816,7 @@ impl RangeBackend for RedbBackend {
     async fn range(&self, start_key: &str, end_key: &str) -> Result<Vec<(String, Vec<u8>)>> {
         let db = self.database().await?.clone();
         let (start, end) = (start_key.to_string(), end_key.to_string());
-        tokio::task::spawn_blocking(move || {
+        blocking::run(move || {
             let read_txn = db.begin_read().context("beginning redb read transaction")?;
             let table = match read_txn.open_table(TABLE) {
                 Ok(table) => table,

@@ -136,6 +136,8 @@ pub(crate) use conditional_delete::is_probe_body as is_delete_probe_body;
 pub(crate) use conditional_put::is_probe_body as is_put_probe_body;
 
 use crate::backend::{Backend, Cas, DeleteOutcome, is_permanent};
+#[cfg(feature = "streaming")]
+use crate::blocking;
 use crate::config::{R2Params, S3Params};
 #[cfg(feature = "streaming")]
 use crate::download::Download;
@@ -945,7 +947,7 @@ impl Backend for S3Backend {
 
     #[cfg(feature = "streaming")]
     async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
-        let expected_len = tokio::fs::metadata(source)
+        let expected_len = blocking::on_path(source, std::fs::metadata)
             .await
             .with_context(|| format!("checking size of {}", source.display()))?
             .len();
@@ -961,9 +963,7 @@ impl Backend for S3Backend {
         loop {
             // Streams the file straight off disk instead of reading it into a
             // `Vec` first — bounded memory regardless of `source`'s size.
-            let body = ByteStream::from_path(source)
-                .await
-                .with_context(|| format!("opening {} for upload", source.display()))?;
+            let body = blocking::upload_body(source.to_path_buf(), expected_len);
             let watch = upload::Watch::new(expected_len);
             let request = self
                 .client()
@@ -1035,7 +1035,7 @@ impl Backend for S3Backend {
         let object = self.start_download(key).await?;
         let creating = || format!("creating {}", dest.display());
         let download = Download::begin(dest, None).await.with_context(creating)?;
-        let mut file = tokio::fs::File::from_std(download.file().with_context(creating)?);
+        let mut file = blocking::FileWriter::new(download.file().with_context(creating)?);
         copy_body(key, object, &mut file, dest.display()).await?;
         download.finish().with_context(|| format!("writing {}", dest.display()))
     }
@@ -1083,10 +1083,9 @@ async fn copy_body(
              S3 declared {expected_len} (connection cut off midway)"
         );
     }
-    // `tokio::fs::File::poll_write` returns once the write is spawned on the
-    // blocking pool, not once it lands — without this, the last `write_all`
-    // above can still be in flight when this returns, racing whatever reads
-    // the file next (e.g. `Cipher::open_stream`).
+    // `FileWriter::poll_write` returns once the bytes are taken, not once they land
+    // — without this, the last `write_all` above can still be in flight when this
+    // returns, racing whatever reads the file next (e.g. `Cipher::open_stream`).
     dest.flush().await.with_context(|| format!("writing {dest_name}"))
 }
 

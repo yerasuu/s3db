@@ -43,6 +43,7 @@
 //! [`Backend::get_uncached`].
 
 use crate::backend::{Backend, Cas, DeleteOutcome};
+use crate::blocking;
 use anyhow::{Context, Result};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use std::fs::File;
@@ -609,7 +610,7 @@ impl Store {
             Store::Memory { index } => with_index(index, |index| index.lookup(key)),
             Store::Disk { index, .. } => {
                 let (path, etag) = with_index(index, |index| index.lookup(key))?;
-                match tokio::fs::read(&**path).await {
+                match blocking::read(&path).await {
                     Ok(bytes) => Some((bytes, etag)),
                     Err(_) => {
                         // Cleared by hand or by a tmp reaper: a miss.
@@ -623,7 +624,7 @@ impl Store {
             Store::Redb { index, db, .. } => {
                 let db = db.clone()?;
                 let (row, etag) = lock(index).lookup(key)?;
-                match tokio::task::spawn_blocking(move || read_row(&db, row)).await {
+                match blocking::run(move || read_row(&db, row)).await {
                     Ok(Ok(Some(bytes))) => Some((bytes, etag)),
                     // Unreadable, or replaced and deleted since the lookup.
                     _ => {
@@ -657,7 +658,7 @@ impl Store {
                     return;
                 }
                 let dir = dir.path().to_path_buf();
-                match tokio::task::spawn_blocking(move || write_body(&dir, &bytes)).await {
+                match blocking::run(move || write_body(&dir, &bytes)).await {
                     Ok(Ok(path)) => with_index(index, |index| {
                         index.insert(key, &ticket, Arc::new(path), size, etag, max_bytes);
                     }),
@@ -677,7 +678,7 @@ impl Store {
                 let index = Arc::clone(index);
                 let row = next_row.fetch_add(1, Ordering::Relaxed);
                 let owned_key = key.to_string();
-                let task = tokio::task::spawn_blocking(move || {
+                let task = blocking::run(move || {
                     let dead = std::mem::take(&mut lock(&index).dead);
                     let written = write_row(&db, row, &bytes, &dead);
                     let mut index = lock(&index);

@@ -68,6 +68,7 @@ use crate::backend::{
     Backend, Cas, DeleteOutcome, ListPage, at_second_key, clash, clash_for_good, displaced, is_refused, permanent,
     refused, second_key_of,
 };
+use crate::blocking;
 use crate::bootstrap::ENCRYPTION_META_KEY;
 use crate::config::LocalParams;
 #[cfg(feature = "streaming")]
@@ -80,12 +81,11 @@ use locks::{KeyLock, Mode, Queues, Turn};
 use redb::{DatabaseError, ReadOnlyDatabase};
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use tokio::fs;
 
 pub use repair::{CounterFailure, CounterReport};
 
@@ -246,7 +246,6 @@ fn refuse_redb_data(root: &Path) -> Result<()> {
 }
 
 fn is_redb_file(path: &Path) -> Result<bool> {
-    use std::io::Read;
     // Anything but a file (a directory holding keys, say) is no database.
     if !path.is_file() {
         return Ok(false);
@@ -287,7 +286,7 @@ impl FilesBackend {
     /// running process, whose writes would then go to the stale tree.
     async fn check_directory(&self) -> Result<()> {
         let root = self.root.clone();
-        tokio::task::spawn_blocking(move || refuse_redb_data(&root))
+        blocking::run(move || refuse_redb_data(&root))
             .await
             .context("directory check task panicked")?
     }
@@ -298,7 +297,7 @@ impl FilesBackend {
         let root = self.root.clone();
         let data_path = self.data_path(key);
         let syncing = self.syncing.clone();
-        tokio::task::spawn_blocking(move || {
+        blocking::run(move || {
             refuse_redb_data(&root)?;
             // The root for the floor. A directory below it can be on another file system.
             syncing.require(&root)?;
@@ -339,7 +338,7 @@ impl FilesBackend {
             return Ok((Vec::new(), None));
         };
         let data_path = self.data_path(key);
-        let bytes = match fs::read(&data_path).await {
+        let bytes = match blocking::read(&data_path).await {
             Ok(b) => b,
             // A directory holds other keys: this one was deleted, or its
             // creation failed on it, which leaves the lock file read above.
@@ -643,7 +642,7 @@ impl FilesBackend {
     /// key known to have no counter, with its lock held.
     async fn stored_unnumbered_etag(&self, key: &str) -> Result<Option<String>> {
         let path = self.data_path(key);
-        match fs::read(&path).await {
+        match blocking::read(&path).await {
             Ok(body) => Ok(Some(unnumbered_etag(&body))),
             Err(e) if is_absent(&e) || e.kind() == std::io::ErrorKind::IsADirectory => Ok(None),
             Err(e) => Err(path_error(e, &path, "reading")),
@@ -715,7 +714,7 @@ impl FilesBackend {
             None => self.floor_from_the_rest().await?,
         };
         let root = self.root.clone();
-        let lost = tokio::task::spawn_blocking(move || highest_lost(&root))
+        let lost = blocking::run(move || highest_lost(&root))
             .await
             .context("lost version scan panicked")??;
         Ok(floor.max(lost))
@@ -737,7 +736,7 @@ impl FilesBackend {
     /// of the clock. After those, all there is to go by is the versions still stored.
     async fn floor_from_the_rest(&self) -> Result<u64> {
         let root = self.root.clone();
-        let highest = tokio::task::spawn_blocking(move || highest_counter(&root))
+        let highest = blocking::run(move || highest_counter(&root))
             .await
             .context("version counter scan panicked")??;
         let written = version_when_written(&self.rev_path(FLOOR_KEY)).await?;
@@ -959,7 +958,7 @@ fn is_absent(error: &std::io::Error) -> bool {
 
 /// What is at `path`, `None` if nothing is, see [`is_absent`].
 async fn metadata(path: &Path) -> Result<Option<std::fs::Metadata>> {
-    match fs::metadata(path).await {
+    match blocking::on_path(path, std::fs::metadata).await {
         Ok(metadata) => Ok(Some(metadata)),
         Err(e) if is_absent(&e) => Ok(None),
         Err(e) => Err(path_error(e, path, "checking")),
@@ -982,7 +981,7 @@ fn path_error(error: std::io::Error, path: &Path, doing: &str) -> anyhow::Error 
 /// Reads the decimal counter in `path`, or `None` if it doesn't exist yet. One
 /// that isn't a number is damage, not a failure of the disk: no retry reads it.
 async fn read_rev(path: &Path) -> Result<Option<u64>> {
-    match fs::read(path).await {
+    match blocking::read(path).await {
         Ok(bytes) => {
             let counter = std::str::from_utf8(&bytes)
                 .map_err(anyhow::Error::new)
@@ -1033,11 +1032,11 @@ fn fsync_dir(dir: &Path) -> Result<()> {
 /// Runs `change`, which has to own the lock it is made under, whole or not at all,
 /// whatever becomes of the caller.
 ///
-/// A `tokio::fs` call goes on after its future is dropped. Were the lock the future's,
-/// dropping that would let go of it with the call still to come, and a file could be
+/// A job in [`blocking`] goes on after its future is dropped. Were the lock the future's,
+/// dropping that would let go of it with the job still to come, and a file could be
 /// removed that somebody else had just stored under the lock.
 async fn in_one_step<T: Send + 'static>(change: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(change)
+    blocking::run(change)
         .await
         .context("a change to the files didn't get to its end")?
 }
@@ -1126,35 +1125,35 @@ impl Backend for FilesBackend {
     }
 
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
-        use tokio::io::{AsyncReadExt, AsyncSeekExt};
         validate_key(key)?;
         self.check_directory().await?;
         let Some(lock_file) = self.lock_existing(key, Mode::Shared).await? else {
             crate::error::fail!(NotFound, "{key} doesn't exist in local storage");
         };
         let data_path = self.data_path(key);
-        let mut file = fs::File::open(&data_path)
-            .await
-            .with_context(|| format!("opening {}", data_path.display()))?;
-        let size = file
-            .metadata()
-            .await
-            .with_context(|| format!("checking the size of {}", data_path.display()))?
-            .len();
-        // Before allocating: an absurd `len` would abort the process.
-        if offset.checked_add(len).is_none_or(|end| end > size) {
-            crate::error::fail!(
-                InvalidInput,
-                "{key}: {len} bytes at offset {offset} are past the end of its {size} bytes"
-            );
-        }
-        file.seek(std::io::SeekFrom::Start(offset))
-            .await
-            .with_context(|| format!("seeking {} to offset {offset}", data_path.display()))?;
-        let mut buf = vec![0u8; usize::try_from(len).context("range too large for this platform")?];
-        file.read_exact(&mut buf)
-            .await
-            .with_context(|| format!("reading {len} bytes at offset {offset} of {}", data_path.display()))?;
+        let key = key.to_string();
+        let buf = blocking::run(move || {
+            let mut file = File::open(&data_path).with_context(|| format!("opening {}", data_path.display()))?;
+            let size = file
+                .metadata()
+                .with_context(|| format!("checking the size of {}", data_path.display()))?
+                .len();
+            // Before allocating: an absurd `len` would abort the process.
+            if offset.checked_add(len).is_none_or(|end| end > size) {
+                crate::error::fail!(
+                    InvalidInput,
+                    "{key}: {len} bytes at offset {offset} are past the end of its {size} bytes"
+                );
+            }
+            file.seek(SeekFrom::Start(offset))
+                .with_context(|| format!("seeking {} to offset {offset}", data_path.display()))?;
+            let mut buf = vec![0u8; usize::try_from(len).context("range too large for this platform")?];
+            file.read_exact(&mut buf)
+                .with_context(|| format!("reading {len} bytes at offset {offset} of {}", data_path.display()))?;
+            Ok(buf)
+        })
+        .await
+        .context("reading a range panicked")??;
         drop(lock_file);
         Ok(buf)
     }
@@ -1313,8 +1312,8 @@ impl Backend for FilesBackend {
             crate::error::fail!(NotFound, "{key} doesn't exist in local storage");
         };
         let data_path = self.data_path(key);
-        let mut source = match fs::File::open(&data_path).await {
-            Ok(file) => file.into_std().await,
+        let mut source = match blocking::on_path(&data_path, File::open).await {
+            Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 crate::error::fail!(NotFound, "{key} doesn't exist in local storage")
             }
@@ -1344,14 +1343,13 @@ impl Backend for FilesBackend {
 
     #[cfg(feature = "streaming")]
     async fn get_stream_to(&self, key: &str, dest: &mut (dyn tokio::io::AsyncWrite + Send + Unpin)) -> Result<()> {
-        use tokio::io::AsyncWriteExt;
         validate_key(key)?;
         self.check_directory().await?;
         let Some(lock_file) = self.lock_existing(key, Mode::Shared).await? else {
             crate::error::fail!(NotFound, "{key} doesn't exist in local storage");
         };
         let data_path = self.data_path(key);
-        let mut file = match fs::File::open(&data_path).await {
+        let file = match blocking::on_path(&data_path, File::open).await {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 crate::error::fail!(NotFound, "{key} doesn't exist in local storage")
@@ -1362,10 +1360,7 @@ impl Backend for FilesBackend {
         // would block every writer of this key. A write replaces the file
         // rather than changing it, so the open handle keeps one version whole.
         drop(lock_file);
-        tokio::io::copy(&mut file, dest)
-            .await
-            .with_context(|| format!("passing on the body of {key}"))?;
-        dest.flush()
+        blocking::copy_to(file, dest)
             .await
             .with_context(|| format!("passing on the body of {key}"))
     }
@@ -1416,31 +1411,30 @@ fn walk_dir<'a>(
         if out.len() >= scan.cap {
             return Ok(());
         }
-        let mut entries = match fs::read_dir(dir).await {
-            Ok(entries) => entries,
-            // No key has this directory's path in front of it.
-            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => return Ok(()),
-            Err(e) => return Err(e).with_context(|| format!("listing {}", dir.display())),
-        };
+        let entries = blocking::on_path(dir, |dir| {
+            let entries = match std::fs::read_dir(dir) {
+                // No key has this directory's path in front of it.
+                Err(e) if matches!(e.kind(), NotFound | NotADirectory) => return Ok(Vec::new()),
+                entries => entries?,
+            };
+            entries
+                .map(|entry| {
+                    let entry = entry?;
+                    Ok((entry.path(), entry.file_type()?))
+                })
+                .collect()
+        });
+        let entries = entries.await.with_context(|| format!("listing {}", dir.display()))?;
         let mut counters = HashSet::new();
         // A directory sorts by its path and a `/`, the start of every key in
         // it: that puts `a.json` before what is in `a/`, as in a flat namespace.
         let mut found = Vec::new();
-        while let Some(entry) = entries
-            .next_entry()
-            .await
-            .with_context(|| format!("listing {}", dir.display()))?
-        {
-            let path = entry.path();
+        for (path, file_type) in entries {
             let key = relative_key(&path, scan.root);
-            let file_type = entry
-                .file_type()
-                .await
-                .with_context(|| format!("checking type of {}", path.display()))?;
             if file_type.is_dir() {
                 let below = format!("{key}/");
                 if scan.wants_dir(&below) {
-                    found.push((below, true, entry));
+                    found.push((below, true, path));
                 }
                 continue;
             }
@@ -1448,28 +1442,28 @@ fn walk_dir<'a>(
                 counters.insert(counted.to_string());
             }
             if scan.wants_key(&key) {
-                found.push((key, false, entry));
+                found.push((key, false, path));
             }
         }
         found.sort_unstable_by(|(a, ..), (b, ..)| a.cmp(b));
         let mut unsynced = false;
-        for (key, is_dir, entry) in found {
+        for (key, is_dir, path) in found {
             if out.len() >= scan.cap {
                 break;
             }
             if is_dir {
-                walk_dir(&entry.path(), scan, out).await?;
+                walk_dir(&path, scan, out).await?;
                 continue;
             }
             // An object an older version stored under a reserved name has a
             // counter, unlike a sidecar or a crashed write's temp file.
-            let reserved = key == DB_FILENAME || entry.file_name().to_str().is_some_and(is_reserved);
+            let reserved =
+                key == DB_FILENAME || path.file_name().and_then(|name| name.to_str()).is_some_and(is_reserved);
             if reserved && !counters.contains(&key) {
                 continue;
             }
-            let path = entry.path();
             // Together, since most of the time goes in getting to a thread that may block.
-            let (size, looks_unsynced) = tokio::task::spawn_blocking(move || {
+            let (size, looks_unsynced) = blocking::run(move || {
                 let size = std::fs::symlink_metadata(&path).map_or(0, |found| found.len());
                 (size, locks::looks_unsynced(&with_suffix(&path, LOCK_SUFFIX)))
             })

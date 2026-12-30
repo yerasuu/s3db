@@ -3,6 +3,7 @@
 
 use super::{FilesData, RedbBackend, load};
 use crate::backend::Backend;
+use crate::blocking;
 use crate::config::{LocalEngine, LocalParams};
 use crate::local::FilesBackend;
 use anyhow::{Context, Result, bail};
@@ -40,7 +41,7 @@ impl RedbBackend {
         let etag_floor = files.etag_floor().await.context("reading the etag floor")?;
         let db = self.open_to_write(FilesData::Migrating).await?.clone();
         let runtime = Handle::current();
-        let (loaded, read) = tokio::task::spawn_blocking(move || -> Result<(usize, Vec<Read>)> {
+        let (loaded, read) = blocking::run(move || -> Result<(usize, Vec<Read>)> {
             let mut read = Vec::with_capacity(keys.len());
             // Lazy: each object is read as the transaction asks for it.
             let entries = keys.into_iter().map(|key| {

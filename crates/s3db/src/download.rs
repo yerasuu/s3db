@@ -1,6 +1,6 @@
 //! A download into a file that leaves it alone until the whole object is there.
 //!
-//! A `tokio::fs` call goes on after its future is dropped. Were the destination the one
+//! A job in [`crate::blocking`] goes on after its future is dropped. Were the destination the one
 //! opened or written, a call that timed out could still truncate or overwrite what a retry
 //! had put there. So the body goes to a new file next to it, and the only thing that ever
 //! touches the destination is a rename made from the future itself, which a dropped call
@@ -9,6 +9,7 @@
 //! What a rename can't replace is written to directly, without any of that: a pipe, a
 //! device, an open descriptor under its `/proc` name, a file that is a mount point.
 
+use crate::blocking;
 use std::fs::{File, Metadata, Permissions};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -89,8 +90,8 @@ impl Download {
     /// Opens `dest` itself, so that it is the kernel that finds where it leads. A dropped
     /// call may still truncate it or go on writing, and a failed one leaves part of a body.
     async fn straight_to(dest: &Path, permissions: Option<Permissions>) -> io::Result<Self> {
-        // Opening a pipe can block, hence `tokio`.
-        let file = tokio::fs::File::create(dest).await?.into_std().await;
+        // Opening a pipe can block.
+        let file = blocking::on_path(dest, File::create).await?;
         // Before the body is in it. Those of a pipe or a device aren't the object's to set.
         if let Some(permissions) = permissions
             && file.metadata()?.is_file()

@@ -12,6 +12,7 @@
 //!   each, with what it takes to recognise its value in the store.
 
 use super::{PendingWrite, SpooledBackend, TABLE, WriteSpool};
+use crate::blocking;
 use crate::durable_dir;
 use anyhow::{Context, Result, bail};
 use redb::{Database, ReadableTable};
@@ -550,7 +551,7 @@ impl WriteSpool {
         work: impl FnOnce(&Order) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let order = self.order.clone();
-        tokio::task::spawn_blocking(move || work(&order))
+        blocking::run(move || work(&order))
             .await
             .context("ordering the writes of a spool panicked")?
     }

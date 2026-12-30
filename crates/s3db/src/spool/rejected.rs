@@ -2,14 +2,14 @@
 //! file of its own, waiting for a person. See the notes of [`super`].
 
 use super::{MIN_ORPHAN_AGE, OP_ID_LEN, SpooledBackend, WriteSpool};
+use crate::blocking;
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, Metadata};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use tokio::io::AsyncReadExt;
 
 /// Directory under the spool's root for the writes that no sweep will deliver.
 const REJECTED_DIR: &str = "rejected";
@@ -77,7 +77,7 @@ impl RejectedFile {
     /// it was: whoever runs the rewrite may not be who has to read the file.
     pub(crate) async fn replace_body(mut self, body: &[u8]) -> Result<bool> {
         self.write.body = BASE64.encode(body);
-        tokio::task::spawn_blocking(move || {
+        blocking::run(move || {
             let unchanged = || match std::fs::read(&self.path) {
                 Ok(raw) => Ok(raw == self.raw),
                 Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
@@ -233,7 +233,7 @@ impl WriteSpool {
         let dir = root.join(REJECTED_DIR);
         let path = dir.join(format!("{}.{EXTENSION}", self.owned_name(op_id)));
         let store_name = self.owner.clone();
-        tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+        blocking::run(move || -> Result<PathBuf> {
             let write = RejectedWrite {
                 store: store_name,
                 key: pending.key,
@@ -261,8 +261,8 @@ impl SpooledBackend {
     /// depends on this.
     pub(crate) async fn remove_unfinished_files(&self) {
         let dir = self.spool.root.join(REJECTED_DIR);
-        let removed = tokio::task::spawn_blocking(move || remove_unfinished(&dir)).await;
-        if let Err(e) = removed.map_err(std::io::Error::other).flatten() {
+        let removed = blocking::run(move || remove_unfinished(&dir)).await;
+        if let Err(e) = removed.flatten() {
             tracing::warn!(target: "s3db::spool", error = %e, "couldn't look for unfinished files");
         }
     }
@@ -273,40 +273,16 @@ impl SpooledBackend {
     /// are left out, as they are sealed under keys that say nothing about this bucket's.
     pub(crate) async fn rejected_files(&self) -> Result<Vec<(PathBuf, u64)>> {
         let dir = self.spool.root.join(REJECTED_DIR);
-        let listing = || format!("listing {}", dir.display());
-        let mut entries = match tokio::fs::read_dir(&dir).await {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e).with_context(listing),
-        };
-        let mut files = Vec::new();
-        while let Some(entry) = entries.next_entry().await.with_context(listing)? {
-            let path = entry.path();
-            if is_unfinished(&path) || self.spool.is_named_for_another(&path) {
-                continue;
-            }
-            let looked = async {
-                // Not the entry's own, which is the link's if it is one.
-                let metadata = tokio::fs::metadata(&path).await?;
-                let may_be_one =
-                    metadata.is_file() && (has_extension(&path) || has_op_id(&path) || starts_as_write(&path).await?);
-                std::io::Result::Ok(may_be_one.then_some(metadata.len()))
-            };
-            match looked.await {
-                Ok(Some(size)) => files.push((path, size)),
-                Ok(None) => not_a_write(&path),
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-            }
-        }
-        files.sort();
-        Ok(files)
+        let owner = self.spool.owner.clone();
+        blocking::run(move || list_rejected(&dir, owner.as_deref()))
+            .await
+            .context("listing the writes set aside panicked")?
     }
 
     /// What is in one of [`Self::rejected_files`]. As with the spool's own files, a
     /// write that names no store counts as this one's.
     pub(crate) async fn read_rejected(&self, path: &Path) -> Result<Rejected> {
-        let raw = match tokio::fs::read(path).await {
+        let raw = match blocking::read(path).await {
             Ok(raw) => raw,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Rejected::Nothing),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
@@ -333,11 +309,41 @@ impl SpooledBackend {
     }
 }
 
-impl WriteSpool {
-    fn is_named_for_another(&self, path: &Path) -> bool {
-        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-        crate::s3::spool_owner_in(name).is_some_and(|owner| self.owner.as_deref() != Some(owner))
+/// See [`SpooledBackend::rejected_files`].
+fn list_rejected(dir: &Path, owner: Option<&str>) -> Result<Vec<(PathBuf, u64)>> {
+    let listing = || format!("listing {}", dir.display());
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(listing),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let path = entry.with_context(listing)?.path();
+        if is_unfinished(&path) || is_named_for_another(owner, &path) {
+            continue;
+        }
+        let looked = || {
+            // Not the entry's own, which is the link's if it is one.
+            let metadata = std::fs::metadata(&path)?;
+            let may_be_one =
+                metadata.is_file() && (has_extension(&path) || has_op_id(&path) || starts_as_write(&path)?);
+            std::io::Result::Ok(may_be_one.then_some(metadata.len()))
+        };
+        match looked() {
+            Ok(Some(size)) => files.push((path, size)),
+            Ok(None) => not_a_write(&path),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        }
     }
+    files.sort();
+    Ok(files)
+}
+
+fn is_named_for_another(owner: Option<&str>, path: &Path) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    crate::s3::spool_owner_in(name).is_some_and(|named| owner != Some(named))
 }
 
 fn has_extension(path: &Path) -> bool {
@@ -347,10 +353,9 @@ fn has_extension(path: &Path) -> bool {
 
 /// Whether the file may be a write, whole or not, so that a large one that isn't,
 /// whatever it is, doesn't get read whole.
-async fn starts_as_write(path: &Path) -> std::io::Result<bool> {
+fn starts_as_write(path: &Path) -> std::io::Result<bool> {
     let mut start = Vec::new();
-    let file = tokio::fs::File::open(path).await?;
-    file.take(START_LEN).read_to_end(&mut start).await?;
+    File::open(path)?.take(START_LEN).read_to_end(&mut start)?;
     Ok(start.trim_ascii_start().starts_with(b"{") || holds_part_of_write(&start))
 }
 
