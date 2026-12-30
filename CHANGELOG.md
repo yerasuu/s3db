@@ -163,7 +163,8 @@
   - A `delete` is no longer refused for those 31 minutes over a `put_cas` that replaced a version or a `delete_cas`: neither
     can bring the key back.
 - **Nor does a creation without an answer bring back what was deleted after it** (CWE-367). Nothing is refused for it: a
-  delete of such a key leaves the 20 bytes of a marker, on AWS S3 too, which reads as no object. Only where the creation
+  delete of such a key leaves the 20 bytes of a marker, on AWS S3 too, which reads as no object. So do the removals above
+  that find nothing at the key. Only where the creation
   was over a marker and the endpoint has no conditional deletes, `delete_object_cas` and what uses it fail with
   `ErrorKind::Conflict` meanwhile. So do `Database::destroy_leaving_nothing` after a commit without an answer, and
   `forget_key` after any write without one, which could be sealed under the key.

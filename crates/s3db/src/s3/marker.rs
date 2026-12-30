@@ -11,8 +11,8 @@
 //! that delete would be a plain one too, however late it lands, and take whatever was
 //! created by then.
 
-use super::{Listed, S3Backend, content_md5, is_not_found, status_is_permanent, tag_if};
-use crate::backend::Cas;
+use super::{Listed, Removal, S3Backend, content_md5, is_not_found, status_is_permanent, tag_if};
+use crate::backend::{Cas, delete_marking};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
@@ -29,7 +29,7 @@ const ETAG: &str = "f6b911fa0dc14f103fcf3414121ac5ea";
 const CONCURRENT_LOOKS: usize = 16;
 
 /// How often a key that others are writing is looked at again to leave a marker there.
-const MAX_MARKS: usize = 5;
+pub(super) const MAX_MARKS: usize = 5;
 
 /// What a key has.
 pub(super) enum Version {
@@ -129,6 +129,26 @@ impl S3Backend {
             }
         }
         crate::error::fail!(Unconfirmed, "{key} wasn't deleted: others kept writing it")
+    }
+
+    /// Sees that no creation without an answer stores a value at `key`, where a read has just found none, but perhaps the
+    /// marker that `marker` is the etag of. `false` if the key has changed since. Without such a creation it does
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`super::Unanswered::removal`], among others.
+    pub(super) async fn keep_absent(&self, key: &str, marker: Option<&str>) -> Result<bool> {
+        let kept = match (self.unanswered.removal(key)?, marker) {
+            (Removal::LeavingMarker, None) => {
+                self.ensure_conditional_put().await?;
+                self.put_marker(key, None).await
+            }
+            // This one waits for a marker, which has to go, and on condition: somebody may be creating the key over it.
+            (Removal::LeavingNothing, Some(etag)) => delete_marking(self, key, etag).await,
+            _ => return Ok(true),
+        };
+        Ok(kept.with_context(|| format!("keeping {key} deleted"))? == Cas::Ok)
     }
 
     /// Needs no note if it gets no answer: landing late, it only takes the place of the version that was to be deleted,

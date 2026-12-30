@@ -8,8 +8,8 @@ use s3db::backup::{
 use s3db::db::{Batch, Database, NewDatabase, Options};
 use s3db::key_rotation::{forget_key, get_or_create_keyring, reencrypt, rotate};
 use s3db::{
-    Backend, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, ErrorKind, MultiIndex, RetryBackend, S3Backend,
-    S3Params, SecondaryIndex, Segment, delete_object_cas, object_exists,
+    Backend, Blob, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, ErrorKind, MultiIndex, RetryBackend,
+    S3Backend, S3Params, SecondaryIndex, Segment, delete_object_cas, object_exists,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
@@ -482,6 +482,90 @@ async fn deleting_what_never_got_there_keeps_it_from_landing() {
     s3.delete("docs/a.json").await.unwrap().ensure_complete().unwrap();
     store.land();
     assert_eq!(docs.get::<u32>(&s3, &cipher(), "a").await.unwrap().0, None);
+}
+
+/// The same, removed by calls that send no delete if they find nothing.
+#[tokio::test]
+async fn removing_what_never_got_there_keeps_it_from_landing() {
+    const DOCS: Collection = Collection::new("docs");
+    const BLOBS: Blob = Blob::new("media");
+    for key in ["docs/a.json", "media/a.json", "idx/email/a.json"] {
+        let (store, s3) = Store::start(Endpoint::default()).await;
+        let cipher = cipher();
+        store.next(&format!("PUT {key}"), Mishap::Late);
+        let created = match key {
+            "docs/a.json" => DOCS.put(&s3, &cipher, "a", &1u32, None).await.map(drop),
+            "media/a.json" => BLOBS.put(&s3, &cipher, "a", b"v", None).await.map(drop),
+            _ => BY_EMAIL.claim_once(&s3, &cipher, "a", &1u32).await.map(drop),
+        };
+        assert!(created.is_err(), "{key}");
+        // Whoever only reads leaves nothing there.
+        assert_eq!(s3.get(key).await.unwrap().1, None);
+        assert_eq!(store.stored(key), None);
+        match key {
+            "docs/a.json" => drop(DOCS.delete(&s3, &cipher, "a").await.unwrap()),
+            "media/a.json" => drop(BLOBS.delete(&s3, &cipher, "a").await.unwrap()),
+            _ => assert!(BY_EMAIL.release_if_held_by(&s3, &cipher, "a", &1u32).await.unwrap()),
+        }
+        store.land();
+        assert_eq!(s3.get(key).await.unwrap().1, None, "{key}");
+        assert_eq!(store.stored(key).unwrap(), MARKER, "{key}");
+    }
+}
+
+/// It gets there between the read that finds nothing and the marker.
+#[tokio::test]
+async fn an_entry_that_lands_while_it_is_being_removed_is_removed() {
+    let (store, s3) = Store::start(Endpoint::default()).await;
+    let docs = Collection::new("docs");
+    let cipher = cipher();
+    store.next("PUT docs/a.json", Mishap::Late);
+    assert!(docs.put(&s3, &cipher, "a", &1u32, None).await.is_err());
+    let sealed = store.late.lock().unwrap()[0].body.clone();
+    // The answer to the marker, as if the entry were there by then.
+    store.next("PUT docs/a.json", Mishap::Fails(412));
+    let landing = Arc::clone(&store);
+    let land = async move {
+        while !landing.mishaps.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        landing
+            .objects
+            .lock()
+            .unwrap()
+            .insert("docs/a.json".to_string(), sealed);
+    };
+    let removal = async { tokio::join!(docs.delete(&s3, &cipher, "a"), land) };
+    let (deleted, ()) = tokio::time::timeout(Duration::from_secs(30), removal).await.unwrap();
+    deleted.unwrap();
+    assert_eq!(docs.get::<u32>(&s3, &cipher, "a").await.unwrap().0, None);
+}
+
+/// That creation waits for a marker, so the one that is there has to go.
+#[tokio::test]
+async fn removing_what_is_to_land_over_a_marker_takes_the_marker_away() {
+    for ignores_delete_conditions in [false, true] {
+        let endpoint = Endpoint {
+            ignores_delete_conditions,
+            ..Endpoint::default()
+        };
+        let (store, s3) = Store::start(endpoint).await;
+        let docs = Collection::new("docs");
+        let key = "docs/a.json";
+        store.objects.lock().unwrap().insert(key.to_string(), MARKER.to_vec());
+        store.next("PUT docs/a.json", Mishap::Fails(412));
+        store.next("PUT docs/a.json", Mishap::Late);
+        assert!(docs.put(&s3, &cipher(), "a", &1u32, None).await.is_err());
+
+        let deleted = docs.delete(&s3, &cipher(), "a").await;
+        if ignores_delete_conditions {
+            assert_refused(&deleted.unwrap_err(), key);
+            continue;
+        }
+        deleted.unwrap();
+        store.land();
+        assert_eq!(store.stored(key), None);
+    }
 }
 
 #[tokio::test]
