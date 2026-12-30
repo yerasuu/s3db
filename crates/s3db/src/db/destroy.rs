@@ -22,14 +22,14 @@ use super::state::Shared;
 use super::trim::Past;
 use crate::backend::{Backend, Cas, never_deleted};
 use crate::cipher::Cipher;
-use crate::error::{ErrorKind, check, fail};
+use crate::error::{ErrorKind, check, fail, find, is_corrupt};
 use crate::nesting::{is_witness, list_whole};
 use crate::payload::delete_unchanged;
 use anyhow::{Context, Result};
+use std::collections::BTreeSet;
 use std::fmt;
-use std::ops::RangeInclusive;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// How many times a directory is listed before the store is taken for one that hides what is there.
 const MAX_LOOKS: u32 = 4;
@@ -96,8 +96,29 @@ enum Taken {
     Record,
 }
 
+/// Another call has destroyed the database whole by now, which ends this one as well: there may be a new one in
+/// its place, with objects of the same names.
+#[derive(Debug)]
+struct Gone;
+
+impl fmt::Display for Gone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("another call has destroyed the database whole")
+    }
+}
+
+impl std::error::Error for Gone {}
+
+fn gone() -> anyhow::Error {
+    ErrorKind::NotFound.tag(anyhow::Error::new(Gone))
+}
+
 /// A database to be destroyed, or halfway there.
-pub(super) struct Demolition(Log);
+pub(super) struct Demolition {
+    log: Log,
+    /// The positions that this call has asked to put a fence at, whatever came of it.
+    fences: Mutex<BTreeSet<u64>>,
+}
 
 impl Demolition {
     pub(super) fn new(
@@ -106,7 +127,7 @@ impl Demolition {
         root: Root,
         DatabaseId(database): DatabaseId,
     ) -> Self {
-        Demolition(Log {
+        let log = Log {
             backend,
             cipher,
             root,
@@ -115,49 +136,72 @@ impl Demolition {
             state: Arc::new(Shared::new(1, 1)),
             past: Past::default(),
             blocks: Blocks::default(),
-        })
+        };
+        Demolition {
+            log,
+            fences: Mutex::default(),
+        }
     }
 
     pub(super) async fn run(&self, remains: Remains) -> Result<()> {
-        let end = match self.0.place().stored().await? {
-            None => return Err(self.0.place().absence().await?),
+        let Err(error) = self.destroy(remains).await else {
+            return Ok(());
+        };
+        let has_ended = find::<Gone>(&error).is_some();
+        if !has_ended && (self.fences().is_empty() || !self.is_gone().await) {
+            return Err(error);
+        }
+        // Whatever kept this call from going on, nobody else knows of its fences any more: they would be what is
+        // left of a database that can't be opened.
+        let is_clean = self.take_back().await;
+        if has_ended { is_clean } else { Err(error) }
+    }
+
+    /// Whether `FORMAT` is known not to be of the database any more.
+    async fn is_gone(&self) -> bool {
+        let found = self.log.place().stored().await;
+        found.is_ok_and(|found| found.is_none_or(|(stored, _)| stored.database() != self.log.database))
+    }
+
+    async fn destroy(&self, remains: Remains) -> Result<()> {
+        let end = match self.log.place().stored().await? {
+            None => return Err(self.log.place().absence().await?),
             Some((stored, _)) => {
                 check!(
                     InvalidInput,
-                    stored.database() == self.0.database,
+                    stored.database() == self.log.database,
                     "the database at {:?} isn't the one with the id given: nothing was changed",
-                    self.0.root.as_str()
+                    self.log.root.as_str()
                 );
                 match stored {
                     Stored::Destroyed(Destroyed { end, .. }) => end,
                     Stored::Live(_) => {
                         self.refuse_hidden().await?;
-                        let fences = self.fence().await?;
-                        match self.mark(*fences.end()).await? {
-                            Some(end) => end,
-                            None => return self.take_back(fences).await,
-                        }
+                        let end = self.fence().await?;
+                        self.mark(end).await?
                     }
                 }
             }
         };
-        let [log, others @ ..] = self.0.root.directories();
+        let [log, others @ ..] = self.log.root.directories();
         for directory in &others {
-            if !self.empty(directory).await? {
-                return Ok(());
-            }
+            self.empty(directory).await?;
         }
         match remains {
-            Remains::Fence => self.trim_all(end).await,
-            Remains::Nothing => {
-                if !self.delete_records(end).await? {
-                    return Ok(());
+            Remains::Fence => {
+                let trimmed = self.trim_all(end).await;
+                // What another call deletes meanwhile looks like damage, and nobody keeps its position then.
+                if trimmed.as_ref().err().is_none_or(is_corrupt) {
+                    self.marked().await?;
                 }
+                trimmed
+            }
+            Remains::Nothing => {
+                self.delete_records(end).await?;
                 // What handles that were on their way left since, or behind the fence of another call.
                 for directory in std::iter::once(&log).chain(&others) {
-                    if !self.empty(directory).await? || !self.delete_witnesses(directory).await? {
-                        return Ok(());
-                    }
+                    self.empty(directory).await?;
+                    self.delete_witnesses(directory).await?;
                 }
                 self.delete_format().await
             }
@@ -166,7 +210,7 @@ impl Demolition {
 
     /// Before anything is changed: what the store doesn't list would be left behind for good.
     async fn refuse_hidden(&self) -> Result<()> {
-        for directory in self.0.root.directories() {
+        for directory in self.log.root.directories() {
             // Past every key of a database, as only whether the listing gets to its end matters.
             let after = format!("{directory}~");
             self.list(&directory, Some(&after)).await?;
@@ -175,7 +219,7 @@ impl Demolition {
     }
 
     async fn list(&self, directory: &str, after: Option<&str>) -> Result<Vec<String>> {
-        let backend = self.0.backend.as_ref();
+        let backend = self.log.backend.as_ref();
         for turn in 0..MAX_LOOKS {
             if let Some(keys) = insist(directory, || list_whole(backend, directory, after)).await? {
                 return Ok(keys);
@@ -191,14 +235,13 @@ impl Demolition {
         )
     }
 
-    /// Takes the end of the log, so that nobody writes to it any more. Returns the positions that may have a
-    /// fence, all together.
+    /// Takes the end of the log, so that nobody writes to it any more. Returns the position of the last fence.
     ///
     /// One that is lost to a writer isn't followed by the next one: whoever writes all the time would
     /// always get there first. It goes some positions ahead instead, and then back over those that are
     /// still free. Until then the log has a gap, so a call that dies here leaves a database that
     /// can't be opened, or one that goes on as if nothing had happened.
-    async fn fence(&self) -> Result<RangeInclusive<u64>> {
+    async fn fence(&self) -> Result<u64> {
         let mut end = self.first_free().await?;
         let mut step = 1;
         while let Taken::Record = self.take(end).await? {
@@ -207,15 +250,15 @@ impl Demolition {
         }
         for lsn in (FIRST_LSN..end).rev() {
             if let Taken::Record = self.take(lsn).await? {
-                return Ok(lsn + 1..=end);
+                break;
             }
         }
-        Ok(FIRST_LSN..=end)
+        Ok(end)
     }
 
     fn after(&self, lsn: u64, step: u64) -> Result<u64> {
         let next = lsn.checked_add(step).filter(|next| *next < u64::MAX);
-        next.with_context(|| format!("{} has records past the end of any log", self.0.root.as_str()))
+        next.with_context(|| format!("{} has records past the end of any log", self.log.root.as_str()))
             .map_err(|error| ErrorKind::Corrupt.tag(error))
     }
 
@@ -234,12 +277,15 @@ impl Demolition {
             }
         }
         // There are some behind it if one was lost. The handles go on from the last one.
-        let records = self.0.root.records();
+        let records = self.log.root.records();
         let mut last = None;
-        let mut from = Some(self.0.root.log(free));
+        let mut from = Some(self.log.root.log(free));
         while let Some(after) = from {
-            let page = insist(&records, || self.0.backend.list_page(&records, Some(&after), PAGE_KEYS)).await?;
-            let listed = page.entries.iter().filter_map(|(key, _)| self.0.root.record_of(key));
+            let page = insist(&records, || {
+                self.log.backend.list_page(&records, Some(&after), PAGE_KEYS)
+            })
+            .await?;
+            let listed = page.entries.iter().filter_map(|(key, _)| self.log.root.record_of(key));
             last = listed.chain(last).max();
             from = page.next_after;
         }
@@ -247,8 +293,8 @@ impl Demolition {
     }
 
     async fn is_taken(&self, lsn: u64) -> Result<bool> {
-        let key = self.0.root.log(lsn);
-        let (_, etag) = insist(&key, || self.0.backend.get_uncached(&key)).await?;
+        let key = self.log.root.log(lsn);
+        let (_, etag) = insist(&key, || self.log.backend.get_uncached(&key)).await?;
         Ok(etag.is_some())
     }
 
@@ -259,9 +305,10 @@ impl Demolition {
             cipher,
             database,
             ..
-        } = &self.0;
-        let key = self.0.root.log(lsn);
+        } = &self.log;
+        let key = self.log.root.log(lsn);
         let sealed = Fence::new(*database, lsn)?.seal(&key, cipher)?;
+        self.fences().insert(lsn);
         let mut turn = 0;
         loop {
             // As for a commit: a record leaves a remnant behind, never a deleted object.
@@ -287,22 +334,27 @@ impl Demolition {
         }
     }
 
+    fn fences(&self) -> MutexGuard<'_, BTreeSet<u64>> {
+        // Each change of it is a single insertion.
+        self.fences.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Has `FORMAT` say that the database is destroyed, with a fence at `end`. Returns the position that
-    /// it says, which is that of whoever got there first, or `None` if another call has ended by now.
-    async fn mark(&self, end: u64) -> Result<Option<u64>> {
-        let key = self.0.root.format();
-        let sealed = Destroyed::new(self.0.database, end).seal(&key, &self.0.cipher)?;
+    /// it says, which is that of whoever got there first.
+    async fn mark(&self, end: u64) -> Result<u64> {
+        let key = self.log.root.format();
+        let sealed = Destroyed::new(self.log.database, end).seal(&key, &self.log.cipher)?;
         let mut turn = 0;
         loop {
-            let etag = match self.0.place().stored().await? {
-                Some((stored, _)) if stored.database() != self.0.database => return Ok(None),
-                None => return Ok(None),
-                Some((Stored::Destroyed(Destroyed { end, .. }), _)) => return Ok(Some(end)),
+            let etag = match self.log.place().stored().await? {
+                Some((stored, _)) if stored.database() != self.log.database => return Err(gone()),
+                None => return Err(gone()),
+                Some((Stored::Destroyed(Destroyed { end, .. }), _)) => return Ok(end),
                 Some((Stored::Live(_), etag)) => etag,
             };
-            let replace = self.0.backend.put_cas(&key, sealed.clone(), Some(&etag));
+            let replace = self.log.backend.put_cas(&key, sealed.clone(), Some(&etag));
             let error = match answered(replace, sealed.len()).await {
-                Ok(Cas::Ok) => return Ok(Some(end)),
+                Ok(Cas::Ok) => return Ok(end),
                 Ok(Cas::Conflict) => anyhow::anyhow!("the store says that {key} changed, and it is the same"),
                 Err(error) if is_definitive(&error) => return Err(error),
                 Err(error) => error,
@@ -315,16 +367,16 @@ impl Demolition {
         }
     }
 
-    /// Deletes the fences at `positions`, some of them put when another call had deleted the whole database
-    /// already: they would be what is left of one that nobody can open or destroy.
-    async fn take_back(&self, positions: RangeInclusive<u64>) -> Result<()> {
+    /// Deletes the fences of this call, once another one has deleted the whole database.
+    async fn take_back(&self) -> Result<()> {
         let Log {
             backend,
             cipher,
             database,
             root,
             ..
-        } = &self.0;
+        } = &self.log;
+        let positions = std::mem::take(&mut *self.fences());
         for lsn in positions {
             let key = root.log(lsn);
             let (stored, etag) = insist(&key, || backend.get_uncached(&key)).await?;
@@ -338,51 +390,47 @@ impl Demolition {
     }
 
     /// Deletes the objects of the database under `directory`, and nothing else that may be there: the
-    /// SSTables of an `s3db::lsm` table can be. `false` as for [`Self::delete`].
-    async fn empty(&self, directory: &str) -> Result<bool> {
-        let root = self.0.root.as_str();
+    /// SSTables of an `s3db::lsm` table can be.
+    async fn empty(&self, directory: &str) -> Result<()> {
+        let root = self.log.root.as_str();
         let mut keys = self.list(directory, None).await?;
         keys.retain(|key| root_of_data(key) == Some(root));
         for some in keys.chunks(PAGE_KEYS) {
-            if !self.delete(some).await? {
-                return Ok(false);
-            }
+            self.delete(some).await?;
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Deletes what [`list_whole`] leaves under `directory` if it dies, or if its delete fails: in `log/` or
-    /// `ckpt/` no new database could be created next to it. `false` as for [`Self::delete`].
-    async fn delete_witnesses(&self, directory: &str) -> Result<bool> {
-        let listed = insist(directory, || self.0.backend.list_prefix(directory)).await?;
+    /// `ckpt/` no new database could be created next to it.
+    async fn delete_witnesses(&self, directory: &str) -> Result<()> {
+        let listed = insist(directory, || self.log.backend.list_prefix(directory)).await?;
         let witnesses: Vec<String> = listed
             .into_iter()
             .map(|(key, _)| key)
             .filter(|key| is_witness(key))
             .collect();
-        Ok(witnesses.is_empty() || self.delete(&witnesses).await?)
-    }
-
-    /// Deletes `keys`. `false`, and nothing is deleted, if another call has destroyed the database whole
-    /// by now: there may be a new one, with objects of the same names.
-    async fn delete(&self, keys: &[String]) -> Result<bool> {
-        if self.marked().await?.is_none() {
-            return Ok(false);
+        if witnesses.is_empty() {
+            return Ok(());
         }
-        insist(self.0.root.as_str(), || async {
-            self.0.backend.delete_many(keys).await?.ensure_complete()
-        })
-        .await?;
-        Ok(true)
+        self.delete(&witnesses).await
     }
 
-    /// The version of `FORMAT`, if it still says that this database is destroyed.
-    async fn marked(&self) -> Result<Option<String>> {
-        let stored = self.0.place().stored().await?;
-        Ok(stored.and_then(|(stored, etag)| match stored {
-            Stored::Destroyed(gone) if gone.database == self.0.database => Some(etag),
-            Stored::Destroyed(_) | Stored::Live(_) => None,
-        }))
+    /// Deletes `keys`, unless the database is [`Gone`].
+    async fn delete(&self, keys: &[String]) -> Result<()> {
+        self.marked().await?;
+        insist(self.log.root.as_str(), || async {
+            self.log.backend.delete_many(keys).await?.ensure_complete()
+        })
+        .await
+    }
+
+    /// The version of `FORMAT`, which still says that this database is destroyed unless it is [`Gone`].
+    async fn marked(&self) -> Result<String> {
+        match self.log.place().stored().await? {
+            Some((Stored::Destroyed(Destroyed { database, .. }), etag)) if database == self.log.database => Ok(etag),
+            _ => Err(gone()),
+        }
     }
 
     /// Leaves a remnant of each record before the fence at `end`.
@@ -394,38 +442,34 @@ impl Demolition {
             Corrupt,
             self.is_taken(FIRST_LSN).await?,
             "{} is missing: {WAY_OUT}",
-            self.0.root.log(FIRST_LSN)
+            self.log.root.log(FIRST_LSN)
         );
-        self.0.trim_to(end).await.context(WAY_OUT).map(drop)
+        self.log.trim_to(end).await.context(WAY_OUT).map(drop)
     }
 
     /// Deletes the log up to the fence at `end`, which goes last: until then it turns down the handles
-    /// that know all of the log. By name, so what a listing leaves out goes too. `false` as for
-    /// [`Self::delete`].
-    async fn delete_records(&self, end: u64) -> Result<bool> {
+    /// that know all of the log. By name, so what a listing leaves out goes too.
+    async fn delete_records(&self, end: u64) -> Result<()> {
         // Alone, so that without it others may be missing, and with it none is. See `trim_all`.
-        if !self.delete(&[self.0.root.log(FIRST_LSN)]).await? {
-            return Ok(false);
-        }
+        self.delete(&[self.log.root.log(FIRST_LSN)]).await?;
         let mut next = FIRST_LSN + 1;
         while next <= end {
             let last = end.min(next.saturating_add(PAGE_KEYS as u64 - 1));
-            let keys: Vec<String> = (next..=last).map(|lsn| self.0.root.log(lsn)).collect();
-            if !self.delete(&keys).await? {
-                return Ok(false);
-            }
+            let keys: Vec<String> = (next..=last).map(|lsn| self.log.root.log(lsn)).collect();
+            self.delete(&keys).await?;
             next = last + 1;
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Only the version that says that the database is destroyed: a new one may be there by the time
     /// that a late request arrives.
     async fn delete_format(&self) -> Result<()> {
-        let key = self.0.root.format();
+        let key = self.log.root.format();
         let mut turn = 0;
-        while let Some(etag) = self.marked().await? {
-            let error = match delete_unchanged(self.0.backend.as_ref(), &key, &etag).await {
+        loop {
+            let etag = self.marked().await?;
+            let error = match delete_unchanged(self.log.backend.as_ref(), &key, &etag).await {
                 Ok(Cas::Ok) => return Ok(()),
                 Ok(Cas::Conflict) => anyhow::anyhow!("the store says that {key} changed, and it is the same"),
                 Err(error) if is_definitive(&error) => return Err(error),
@@ -437,6 +481,5 @@ impl Demolition {
             }
             pause(turn - 1).await;
         }
-        Ok(())
     }
 }

@@ -13,6 +13,7 @@ use s3db::{Backend, Cas, ErrorKind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tokio::sync::Notify;
 
 const FORMAT: &str = "app/main/FORMAT";
 
@@ -330,4 +331,68 @@ async fn several_calls_at_once_do_as_one() {
         ended.unwrap();
     }
     assert_eq!(fenced(backend.as_ref()).await.0, 7);
+}
+
+/// Its fence lands once the other call has emptied the log, which then ends before this one deletes
+/// anything.
+#[tokio::test(start_paused = true)]
+async fn a_fence_that_lands_behind_another_call_does_not_stay() {
+    for remains in BOTH {
+        let (backend, database) = with_checkpoint_in_memory().await;
+        let id = database.id();
+        let (store, others) = (Store::over(&backend), Store::over(&backend));
+        let (is_last, may_end, has_ended) = (
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
+        );
+        let (last, end) = (Arc::clone(&is_last), Arc::clone(&may_end));
+        let gate = async move {
+            last.notify_one();
+            end.notified().await;
+        };
+        others.next(Op::Delete, FORMAT, Fault::After(Box::pin(gate)));
+        let (then, ended) = (Arc::clone(&store), Arc::clone(&has_ended));
+        let meanwhile = async move {
+            tokio::spawn(async move {
+                let through: Arc<dyn Backend> = others;
+                destroy(&through, id, Remains::Nothing).await.unwrap();
+                ended.notify_one();
+            });
+            is_last.notified().await;
+            // This one finds in `FORMAT` where the other one ended the log, and lists the checkpoints next.
+            let end = async move {
+                may_end.notify_one();
+                has_ended.notified().await;
+            };
+            then.next(Op::List, "app/main/ckpt/", Fault::After(Box::pin(end)));
+        };
+        store.next(Op::Put, &key(8), Fault::After(Box::pin(meanwhile)));
+        let through: Arc<dyn Backend> = store.clone();
+        destroy(&through, id, remains).await.unwrap();
+        assert!(!store.has_faults());
+        assert_eq!(backend.list_prefix("").await.unwrap(), [], "{remains:?}");
+    }
+}
+
+/// It never learns that its fence is there.
+#[tokio::test(start_paused = true)]
+async fn a_fence_does_not_stay_after_an_error_either() {
+    for remains in BOTH {
+        let (backend, database) = with_checkpoint_in_memory().await;
+        let id = database.id();
+        let store = Store::over(&backend);
+        let (then, other) = (Arc::clone(&store), Arc::clone(&backend));
+        let meanwhile = async move {
+            destroy(&other, id, Remains::Nothing).await.unwrap();
+            then.next(Op::Get, &key(8), Fault::Refuse);
+        };
+        let fault = Fault::Then(Box::pin(meanwhile), Box::new(Fault::LandThenFail));
+        store.next(Op::Put, &key(8), fault);
+        let through: Arc<dyn Backend> = store.clone();
+        let error = destroy(&through, id, remains).await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
+        assert!(!store.has_faults());
+        assert_eq!(backend.list_prefix("").await.unwrap(), [], "{remains:?}");
+    }
 }

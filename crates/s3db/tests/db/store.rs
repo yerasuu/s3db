@@ -36,6 +36,8 @@ pub enum Fault {
     Strand,
     /// Runs first, then the request goes through: another process in between.
     After(BoxFuture<'static, ()>),
+    /// The same, and then this happens to the request.
+    Then(BoxFuture<'static, ()>, Box<Fault>),
     /// The request goes through, and its reply comes once this has run.
     ReplyAfter(BoxFuture<'static, ()>),
     /// Nothing is applied and the reply is a conflict: S3 answers so to a request that overlaps
@@ -167,8 +169,16 @@ impl Store {
     }
 
     async fn run<T>(&self, op: Op, key: &str, request: impl Future<Output = Result<T>> + Send) -> Result<T> {
-        let fault = self.hit(op, key);
+        let fault = Self::reached(self.hit(op, key)).await;
         Self::apply(fault, op, key, request).await
+    }
+
+    async fn reached(fault: Option<Fault>) -> Option<Fault> {
+        let Some(Fault::Then(other, fault)) = fault else {
+            return fault;
+        };
+        other.await;
+        Some(*fault)
     }
 
     async fn apply<T>(
@@ -194,8 +204,8 @@ impl Store {
                 other.await;
                 reply
             }
-            Some(Fault::AlterThenFail(_) | Fault::Twice | Fault::Strand | Fault::Conflict) => {
-                panic!("{op:?} is no write")
+            Some(Fault::AlterThenFail(_) | Fault::Twice | Fault::Strand | Fault::Conflict | Fault::Then(..)) => {
+                panic!("not for {op:?}")
             }
         }
     }
@@ -216,7 +226,7 @@ impl Backend for Store {
     }
 
     async fn put_cas(&self, key: &str, mut body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
-        match self.hit(Op::Put, key) {
+        match Self::reached(self.hit(Op::Put, key)).await {
             Some(Fault::AlterThenFail(alter)) => {
                 alter(&mut body);
                 let _ = self.inner.put_cas(key, body, expected_etag).await?;

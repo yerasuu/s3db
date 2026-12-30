@@ -1013,7 +1013,9 @@ cierra. No importa que haya varios cierres, ni que dos llamadas pongan el suyo.
 
 **Qué ve quien mira a medias.** Hasta el paso 3, la base entera, o un error. Desde el 3, siempre `Refused`. Nunca una base
 vacía ni con menos filas: `FORMAT` es lo último en irse. Repetir la llamada con el mismo `id` sigue donde se quedó,
-también si la anterior fue de otro proceso. Varias a la vez no se estorban.
+también si la anterior fue de otro proceso. Varias a la vez no se estorban: la que ha puesto cierres y encuentra que
+`FORMAT` ya no es el de la base, porque otra acabó antes, los quita, también si iba a terminar con un error. Si no, quedarían
+en una raíz sin `FORMAT`.
 
 **Quien tiene la base abierta.**
 
