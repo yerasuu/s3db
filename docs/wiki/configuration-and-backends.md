@@ -228,7 +228,9 @@ it is to go; `GcReport::tombstones_in_doubt` says what to do if it is to stay.
 - The credentials need `s3:ListBucket` besides read, write and delete; without it every read of an absent key fails.
 - Whoever writes needs to write and delete under `.conf/s3-delete-probe/`: see [Conditional writes](#conditional-writes).
 - Keys of at most 1024 bytes; keys with characters XML 1.0 can't carry are refused.
-- `put_stream` uploads with one `PutObject`, so it stops at 5 GiB.
+- `put_stream` uploads with one `PutObject`, so it stops at 5 GiB. It asks what is there first, with one `HEAD`, and uploads
+  on condition that it hasn't changed. If others write the key meanwhile it uploads again, so it still replaces whatever
+  is there.
 
 ### R2
 
@@ -414,7 +416,7 @@ one that checks them only against writes that are over: of several made at the s
 MEGA S4 was [measured](../measurements-s3.md) to do that with both headers, and **s3db 0.8.1 and earlier lose data on
 such a server** when writers meet at a key.
 
-The `s3`/`r2` drivers check both on the first conditional write of each backend. They create a small object under
+The `s3`/`r2` drivers check both on the first conditional write or `put_stream` of each backend. They create a small object under
 `.conf/s3-delete-probe/`, try to create it again and to replace it under a wrong etag; then four writers at once try to
 create another object, and four to replace the first one. Both objects are removed. That is 17 requests (11 `PUT`, 4
 `HEAD`, 2 `DELETE`), about eight round trips, once per backend; writes that come meanwhile wait for it.
@@ -423,7 +425,7 @@ create another object, and four to replace the first one. Both objects are remov
   fails with `ErrorKind::Refused` and writes nothing. There is no setting to go on regardless. Use a server, or a
   version of it, that supports both headers, and build the backend again. The error says which header it was, and
   whether it was ignored or only failed for writes made at the same time. Reads, listings, plain deletes and
-  `put_stream` work as before.
+  `put_stream` work as before, the last one without a condition.
 - **If the check itself fails** (no answer to one of its writes, denied access), so does that write, and the next one
   checks again.
 - **The credentials of whoever writes need write access to that prefix**, however few others they are limited to. Without
@@ -438,6 +440,41 @@ create another object, and four to replace the first one. Both objects are remov
 
 What it can't see: a server that only seldom accepts two writes at the same time, or only through different machines of
 its own, and several servers behind one endpoint that differ.
+
+## Requests without an answer
+
+A request that times out, or whose connection breaks, may still be on its way: S3 and R2 can carry it out up to 31 minutes
+later, over whatever the key has by then. That is so even if the call returned `Ok`, because another attempt was
+answered. A conditional write does no harm like that. For the rest, the `s3`/`r2` drivers remember the keys and keep
+what comes next from being undone:
+
+| Got no answer | Until it can't land any more, through the same backend |
+|---|---|
+| `delete`, `delete_many` | **Writes of those keys are refused**: `put_cas`, `put_stream` and all that uses them. Deleting them again works |
+| `put_cas` that creates a key | Nothing is refused. A delete of the key leaves [a marker](#conditional-deletes), on any endpoint, so that the creation finds it taken |
+| The same, over the marker of a deleted object | A conditional delete is refused where it could only leave a marker (R2, MinIO). `delete` works |
+| `put_cas` that replaces a version, `delete_cas` | Nothing |
+| `put_stream` | The same as a `put_cas`, as it goes with a condition too. On an endpoint that doesn't honour those, every write and delete of the key is refused |
+| A commit of `s3db::db` | Nothing, but `Database::destroy_leaving_nothing` is refused |
+| Any write | `forget_key` is refused: the write may be sealed under the key |
+
+- What is refused fails with `ErrorKind::Conflict`, and nothing is sent. The error has the key, the reason and the seconds
+  left. If one key of a `delete_many` is refused, none is deleted. Reads and other keys always go on.
+- **This affects availability after network errors.** A key that was deleted with `delete` while the network failed can
+  stay without a value for up to 31 minutes. For a key that is soon written again, delete with
+  `delete_object_cas`, as the entries of a `Collection` are: it never keeps anybody from writing.
+  The same goes for `SecondaryIndex::release` and `MultiIndex::remove`, which are plain deletes: that value, or that
+  member, can't be claimed or added again meanwhile. `SecondaryIndex::release_if_held_by` deletes on condition.
+- Only when it isn't known what became of the request. If there was no connection (a name that doesn't resolve, a refused
+  or timed out connection), if the store answered with an error, or if an upload broke before its end, nothing is
+  remembered. A `502`, a `504` or a `520` to `524` is of a proxy that got no answer either, so it counts as none.
+- A call dropped before its answer counts as one without.
+- The keys take 64 MiB of memory at most, over a hundred thousand of them. With no room, `delete`, `delete_many` and a
+  `put_stream` without a condition fail with `ErrorKind::Overloaded` before they are sent. No key is ever forgotten.
+- **Other processes, other backend objects for the bucket and a process that was restarted don't know of those requests.**
+  After a network failure, wait 31 minutes before writing from there the keys that were being deleted.
+- A condition goes by the etag. Where that is a hash of the body, as on S3, the very same bytes written again are the
+  same version, and a late replacement or conditional delete can still take them. Sealed objects never repeat.
 
 ## Conditional deletes
 

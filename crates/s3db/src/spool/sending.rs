@@ -15,6 +15,7 @@
 use super::pulse::{self, Pulse, Waiting};
 use super::{Claim, Claims, PendingWrite, WRITING, WriteSpool, random_op_id};
 use crate::error::{check, fail};
+use crate::landing::time_left;
 use anyhow::{Context as _, Result};
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -29,10 +30,6 @@ use tokio::runtime::Handle;
 const MAX_GIVEN_UP_BYTES: usize = 256 * 1024 * 1024;
 /// What a change takes besides its bodies and keys, by far.
 const CHANGE_OVERHEAD: usize = 16 * 1024;
-/// How long after its runtime was shut down a change may still be applied. S3 and R2 take a request until their clock is
-/// 15 minutes past the time it was signed with, which was before. That time is of this machine's clock, which may be as
-/// much ahead as they allow, another 15 minutes. One that got there in time doesn't take as long as the minute on top.
-const MAY_STILL_LAND: Duration = Duration::from_secs(31 * 60);
 
 /// What is known of a change to the store before it is sent.
 pub(super) struct Change {
@@ -121,11 +118,6 @@ impl CutOffs {
         });
         of_keys.max_by_key(|(_, left)| *left)
     }
-}
-
-/// For how long a change that was cut off `at` that moment may still land. `None` if it can't any more.
-fn time_left(at: Instant) -> Option<Duration> {
-    MAY_STILL_LAND.checked_sub(at.elapsed())
 }
 
 /// A change that was given up and hasn't ended.

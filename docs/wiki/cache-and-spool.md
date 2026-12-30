@@ -115,6 +115,9 @@ minutes. Until then these fail with `ErrorKind::Conflict` through that backend, 
 - A `delete`, a `put_stream` or a batch with a delete of a key that a conditional write (`put_cas`, `delete_cas`, a sweep)
   was cut off at: a creation would bring the key back. Other conditional writes of it work.
 
+The `s3` and `r2` drivers do much the same, with or without this stack, for requests that got no answer because the network
+failed: see [Requests without an answer](configuration-and-backends.md#requests-without-an-answer).
+
 Reads and other keys go on as always. Another process, or another backend object for the same bucket (one made after a
 restart too), doesn't know of them and isn't kept from writing. So wait for the writes to end before shutting down, or
 for those 31 minutes before you change the same keys or forget a key from there.

@@ -69,6 +69,7 @@ mod history_times;
 pub mod index;
 pub mod index_hash;
 pub mod key_rotation;
+mod landing;
 pub mod lsm;
 pub mod maintenance;
 pub mod metrics;

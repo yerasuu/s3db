@@ -261,6 +261,8 @@ tokio::task_local! {
     static BEFORE_CREATING: ();
     /// Set while [`for_database`] is calling into the driver.
     static FOR_DATABASE: ();
+    /// Set while [`before_forgetting`] is calling into the driver.
+    static BEFORE_FORGETTING: ();
     /// Set while [`never_deleted`] is calling into the driver.
     static NEVER_DELETED: ();
     /// Set while [`marking_deleted`] is calling into the driver, to `true` once it asked.
@@ -323,6 +325,20 @@ pub(crate) async fn for_database<F: Future>(read: F) -> F::Output {
 /// Whether the read being run comes from [`for_database`].
 pub(crate) fn is_for_database() -> bool {
     FOR_DATABASE.try_with(|()| ()).is_ok()
+}
+
+/// Runs `read`, the read before a data key is forgotten, so that a driver fails instead of answering while something it
+/// sent may still be stored: it may be sealed under that key.
+///
+/// Not a method of [`Backend`], as in [`before_creating`]. If a decorator from outside
+/// this crate runs the call in another task, the driver doesn't see this and answers.
+pub(crate) async fn before_forgetting<F: Future>(read: F) -> F::Output {
+    BEFORE_FORGETTING.scope((), read).await
+}
+
+/// Whether the read being run comes from [`before_forgetting`].
+pub(crate) fn is_before_forgetting() -> bool {
+    BEFORE_FORGETTING.try_with(|()| ()).is_ok()
 }
 
 /// Runs `create`, which creates a key that nobody ever deletes, so that a driver which

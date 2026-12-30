@@ -133,6 +133,26 @@
   of another entry: a sweep could then delete or expire the wrong one. Rename the file, or move it out of the bucket.
   `s3db-local-migrate` stops at the first one.
 
+- **A `delete` without an answer keeps its key from being written for up to 31 minutes, with the `s3` and `r2` drivers**
+  (CWE-367). A `delete` or `delete_many` that timed out or lost its connection may still be carried out by the store, also
+  when a retry succeeded. It then took a later write of the key, whose writer had been told that it was stored. Now
+  `put_cas`, `put_stream` and all that uses them fail for those keys with `ErrorKind::Conflict` and nothing sent, until it
+  can't land any more; the error has the key and the seconds left. **This affects availability after network errors**: for
+  keys that are written again soon, use `delete_object_cas`, which blocks nothing, as the entries of a `Collection` do.
+  Deleting again, reads and other keys work. Nothing is blocked if no connection was made or the store answered.
+- **Nor does a creation without an answer bring back what was deleted after it** (CWE-367). Nothing is refused for it: a
+  delete of such a key leaves the 20 bytes of a marker, on AWS S3 too, which reads as no object. Only where the creation
+  was over a marker and the endpoint has no conditional deletes, `delete_object_cas` and what uses it fail with
+  `ErrorKind::Conflict` meanwhile. So do `Database::destroy_leaving_nothing` after a commit without an answer, and
+  `forget_key` after any write without one, which could be sealed under the key.
+- **`put_stream` of the `s3` and `r2` drivers uploads with a condition.** One without an answer could land over a later write
+  or upload. It now takes a `HEAD` more, and the first one of a backend checks the endpoint as the first `put_cas` does (17
+  requests, once, with write and delete access to `.conf/s3-delete-probe/`). It still replaces whatever is there. On an
+  endpoint without conditional writes it goes without one, and if it gets no answer, every change of the key is refused
+  for up to 31 minutes.
+- Other processes, other backend objects and restarts don't know of requests without an answer. The wiki has
+  [the whole table](docs/wiki/configuration-and-backends.md#requests-without-an-answer).
+
 ### Security
 
 - **Opening a crafted object no longer takes up to 128 MiB for a small one** (CWE-409). A zstd frame says how large a

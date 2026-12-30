@@ -28,7 +28,7 @@ enum Behaviour {
     /// The first conditional write takes effect, then its connection drops
     /// before the reply; everything after that is answered.
     LoseFirstWriteReply,
-    /// Requests are read and never answered.
+    /// Requests are read and never answered, but for a `HEAD`.
     NeverReply,
     /// `GET` sends its headers and half the body, then waits for `release`.
     PauseInResponseBody,
@@ -128,7 +128,7 @@ impl Stub {
             }
             let earlier_writes = self.count("PUT") + self.count("DELETE");
             self.seen.lock().unwrap().push(request.clone());
-            if self.behaviour == Behaviour::NeverReply {
+            if self.behaviour == Behaviour::NeverReply && request.method != "HEAD" {
                 self.stop_here().await;
             }
             let stored = self.object.lock().unwrap().clone();
@@ -163,10 +163,13 @@ impl Stub {
                     format!("HTTP/1.1 200 OK\r\nETag: {ETAG}\r\nContent-Length: 0\r\n\r\n")
                 }
                 // A streamed upload is stored in `aws-chunked` framing.
+                "HEAD" if stored.is_none() => status_line_only(404),
                 "HEAD" => {
                     let seen = self.seen.lock().unwrap();
-                    let put = seen.iter().rfind(|r| r.method == "PUT").unwrap();
-                    let len = header(&put.head, "x-amz-decoded-content-length").unwrap_or(put.body.len());
+                    let put = seen.iter().rfind(|r| r.method == "PUT");
+                    let len = put.map_or(0, |put| {
+                        header(&put.head, "x-amz-decoded-content-length").unwrap_or(put.body.len())
+                    });
                     format!("HTTP/1.1 200 OK\r\nETag: {ETAG}\r\nContent-Length: {len}\r\n\r\n")
                 }
                 "DELETE" if stored.is_none() => status(404, "Not Found", "NoSuchKey"),
@@ -225,6 +228,11 @@ fn status(code: u16, reason: &str, error: &str) -> String {
         "HTTP/1.1 {code} {reason}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     )
+}
+
+/// For a `HEAD`, whose answer has no body.
+fn status_line_only(code: u16) -> String {
+    format!("HTTP/1.1 {code} x\r\nContent-Length: 0\r\n\r\n")
 }
 
 fn retrying(backend: Arc<dyn Backend>) -> RetryBackend {
@@ -381,7 +389,9 @@ async fn an_upload_sent_in_full_and_not_answered_is_retried_within_minutes() {
     second.expect("still waiting for the first answer").unwrap().forget();
     stub.release.add_permits(10);
     call.await.unwrap().unwrap();
-    assert_eq!(stub.count("PUT"), 2);
+    // The first one is carried out after all, and if that is before the second, the file goes once more over it.
+    let sent = stub.count("PUT");
+    assert!((2..=3).contains(&sent), "{sent}");
 }
 
 #[cfg(feature = "streaming")]

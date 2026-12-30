@@ -78,6 +78,10 @@ getrandom = "0.4.4"
 # For the S3 driver to limit how much of an answer the SDK reads, and to see when a
 # streamed upload has been read to its end. Already in the tree through the AWS SDK.
 http-body = "1.1.0"
+# Only for the type of the error of a request that found no connection: that one was never sent, so the S3 driver has
+# nothing to fear from it. It has to be the version that the SDK's client has, or the error isn't recognized
+# (`tests/unanswered.rs` tells).
+hyper-util = { version = "0.1.22", default-features = false, features = ["client-legacy"] }
 
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

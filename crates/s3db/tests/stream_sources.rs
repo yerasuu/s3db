@@ -223,7 +223,12 @@ fn answer(mut socket: TcpStream, uploads: &Mutex<Vec<bool>>, stored: &Mutex<u64>
             .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))?;
         value.trim().parse().ok()
     };
-    let response = if head.starts_with("put") {
+    let response = if head.contains("/.conf/s3-delete-probe/") {
+        // The driver's check for conditional writes, which isn't passed: the uploads go without any.
+        let length = number("content-length").unwrap_or(0);
+        std::io::copy(&mut (&socket).take(length), &mut std::io::sink()).ok()?;
+        "HTTP/1.1 200 OK\r\nETag: \"1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+    } else if head.starts_with("put") {
         let at = {
             let mut uploads = uploads.lock().unwrap();
             uploads.push(false);

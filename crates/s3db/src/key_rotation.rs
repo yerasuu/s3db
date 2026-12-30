@@ -74,7 +74,7 @@
 //! access to the bucket. That is also why [`rotate`] and [`forget_key`] take
 //! a [`KeyRing`]: they rewrite that file and have to re-sign what they wrote.
 
-use crate::backend::{Backend, Cas};
+use crate::backend::{Backend, Cas, before_forgetting};
 use crate::capped::Capped;
 use crate::cipher::{Cipher, CipherAlgorithm, CompressionStrategy, KDF_VERSION, KEY_LEN, SALT_LEN};
 use crate::clock::now_ms;
@@ -920,7 +920,7 @@ pub(crate) async fn stream_start(backend: &dyn Backend, key: &str) -> Option<Vec
 /// that is in the bucket.
 ///
 /// [`ErrorKind::Conflict`], changing nothing, for 31 minutes after a runtime was shut down with a write of `backend` on
-/// its way: the store may still apply it.
+/// its way, or, with the `s3` and `r2` drivers, after a write got no answer: the store may still apply it.
 ///
 /// Any other error is of the store. The removal isn't queued in the spool, so the key doesn't
 /// go later, but it may be gone already if only the answer was lost: call this again.
@@ -930,6 +930,7 @@ pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> 
         return Ok(());
     }
     queue::ensure_empty(backend, key_id).await?;
+    ensure_none_on_its_way(backend, key_id).await?;
     // What goes by a listing can't answer for what the listing leaves out.
     let hides = backend.hides_nested_keys().await.with_context(|| {
         format!("not forgetting {key_id}: couldn't tell whether the store lists every object that may need it")
@@ -957,6 +958,7 @@ pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> 
     let report = usage_of_stored(backend, ring, key_id, "", hides).await?;
     // Going over the bucket may take long, and a file may have turned up since.
     queue::ensure_empty(backend, key_id).await?;
+    ensure_none_on_its_way(backend, key_id).await?;
     if !report.is_unused() {
         let example = report.unreadable.kept().first();
         // It refuses a bucket with a database, so it is no way out there.
@@ -999,6 +1001,15 @@ pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> 
         );
     }
     forget_key_unchecked(backend, ring, key_id).await
+}
+
+/// Fails while the driver knows of a write that the store may still carry out. No listing shows it, and it may be sealed
+/// under the key.
+async fn ensure_none_on_its_way(backend: &dyn Backend, key_id: &str) -> Result<()> {
+    before_forgetting(backend.get_uncached(ENCRYPTION_CONFIG_KEY))
+        .await
+        .with_context(|| format!("not forgetting {key_id}"))?;
+    Ok(())
 }
 
 /// [`forget_key`] without looking at a single object or file. **Whatever still

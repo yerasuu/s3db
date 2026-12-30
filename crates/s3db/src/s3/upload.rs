@@ -98,14 +98,19 @@ impl Intercept for Watch {
         _: &RuntimeComponents,
         _: &mut ConfigBag,
     ) -> Result<(), BoxError> {
-        self.current.send_modify(|attempt| {
-            attempt.number += 1;
-            attempt.phase = Phase::Sending;
-        });
         let request = context.request_mut();
         // The header rather than the file's size: checksums and their framing
         // are part of what is sent.
-        let left = request.headers().get("content-length").and_then(|len| len.parse().ok());
+        let left = request
+            .headers()
+            .get("content-length")
+            .and_then(|len| len.parse::<u64>().ok());
+        self.current.send_modify(|attempt| {
+            attempt.number += 1;
+            attempt.phase = Phase::Sending;
+            // Nobody reads a body of no bytes, so there is nothing to tell by.
+            attempt.was_sent |= left == Some(0);
+        });
         let inner = std::mem::replace(request.body_mut(), SdkBody::taken());
         *request.body_mut() = SdkBody::from_body_1_x(WatchedBody {
             inner,

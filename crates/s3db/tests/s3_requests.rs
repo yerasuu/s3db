@@ -256,8 +256,13 @@ async fn a_write_to_a_key_too_long_for_s3_is_never_sent() {
 #[cfg(feature = "streaming")]
 #[tokio::test]
 async fn an_upload_that_ends_up_short_is_unconfirmed() {
-    // The upload is acknowledged, and the object asked for after it is a byte long.
-    let (backend, _) = server(|n| (200, if n == 0 { String::new() } else { "x".to_string() })).await;
+    // Nothing is there, the upload is acknowledged, and the object asked for after it is a byte long.
+    let (backend, _) = server(|n| match n {
+        0 => (404, String::new()),
+        1 => (200, String::new()),
+        _ => (200, "x".to_string()),
+    })
+    .await;
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source");
     std::fs::write(&source, b"four").unwrap();
@@ -268,12 +273,23 @@ async fn an_upload_that_ends_up_short_is_unconfirmed() {
 #[cfg(feature = "streaming")]
 #[tokio::test]
 async fn an_upload_that_always_arrives_damaged_is_given_up_on() {
-    let (backend, seen) = server(|_| (400, "<Error><Code>BadDigest</Code></Error>".to_string())).await;
+    // Before each attempt it looks at what is there.
+    let (backend, seen) = server(|n| match n % 2 {
+        0 => (404, String::new()),
+        _ => (400, "<Error><Code>BadDigest</Code></Error>".to_string()),
+    })
+    .await;
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source");
     std::fs::write(&source, b"four").unwrap();
     assert!(backend.put_stream("k", &source).await.is_err());
-    assert_eq!(seen.lock().unwrap().len(), 4);
+    let sent = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(line, _)| line.starts_with("PUT"))
+        .count();
+    assert_eq!(sent, 4);
 }
 
 #[cfg(feature = "streaming")]

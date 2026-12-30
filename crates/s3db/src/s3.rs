@@ -16,8 +16,8 @@
 //! and 2 `DELETE`. If either attempt is stored, or more than one of the writers wins (twice,
 //! for a creation), every `put_cas` fails with [`ErrorKind::Refused`] and writes nothing. If
 //! the endpoint can't be asked, or a write of a race gets no answer, that one write fails and
-//! the next one asks again. Reads never ask, nor does
-//! [`Backend::put_stream`], which has no condition. The credentials need write access to
+//! the next one asks again. Reads never ask. [`Backend::put_stream`] does, and goes without a condition
+//! if it can't have one. The credentials need write access to
 //! that prefix, and delete access or the object stays there.
 //!
 //! [`Backend::delete_cas`] is `DeleteObject` with `If-Match`, which AWS S3
@@ -61,6 +61,15 @@
 //! the error is [`ErrorKind::Unconfirmed`]. When a request fails after others of the same
 //! call (one carries 1000 keys at most), there is no error: [`DeleteOutcome`] counts what
 //! was confirmed, and the rest as unconfirmed.
+//!
+//! # Requests without an answer
+//!
+//! One that timed out, or whose connection broke, may still be carried out up to 31 minutes later, whatever a retry was
+//! told. A conditional write does no harm then, and an upload is one: it goes with the version that a `HEAD` has just
+//! seen. For the rest this driver remembers the keys, and what such a request could undo isn't sent: after a plain delete,
+//! a write of the key fails with [`ErrorKind::Conflict`] until then. After a creation nothing is refused, but a delete
+//! leaves a [marker](#markers), on any endpoint, which keeps the key taken. Neither other processes nor other
+//! [`S3Backend`]s know of any of that.
 //!
 //! # Markers
 //!
@@ -157,6 +166,7 @@ mod listing;
 mod marker;
 mod probing;
 mod resolver;
+mod unanswered;
 #[cfg(feature = "streaming")]
 mod upload;
 
@@ -193,19 +203,19 @@ use aws_smithy_runtime_api::client::result::SdkError;
 use bytes::Bytes;
 use conditional_delete::Verdict;
 #[cfg(feature = "streaming")]
+use marker::Version;
+#[cfg(feature = "streaming")]
 use md5::Md5;
 use sha2::{Digest, Sha256};
 #[cfg(feature = "streaming")]
 use std::path::Path;
-#[cfg(not(feature = "streaming"))]
-use std::sync::OnceLock;
 #[cfg(feature = "streaming")]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "streaming")]
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 #[cfg(feature = "streaming")]
 use tokio::io::{AsyncWrite, AsyncWriteExt};
+use unanswered::{Flight, Kind, Removal, Unanswered};
 
 /// Default region: many S3-compatibles ignore it, but the SDK requires one.
 const DEFAULT_REGION: &str = "us-east-1";
@@ -238,6 +248,9 @@ const DELETE_BATCH_SIZE: usize = 1000;
 /// The most one `PutObject` carries, on S3 and on R2 alike.
 #[cfg(feature = "streaming")]
 const MAX_SINGLE_PUT_BYTES: u64 = 5 << 30;
+/// How often an upload is tried again because others wrote its key meanwhile, before it goes without a condition.
+#[cfg(feature = "streaming")]
+const MAX_UPLOAD_CONFLICTS: u32 = 3;
 /// The longest key S3 and R2 take, in bytes of UTF-8.
 const MAX_KEY_BYTES: usize = 1024;
 /// The longest part of a key between slashes that RustFS and MinIO take, each
@@ -266,6 +279,7 @@ pub struct S3Backend {
     /// Whether uploads and batch deletes carry a [`content_md5`], as the checksums of the SDK aren't for this store,
     /// and downloads are checked against the ETag, as those have none.
     uses_md5: bool,
+    unanswered: Unanswered,
 }
 
 /// Written out rather than derived: the client's own `Debug` is pages of SDK
@@ -471,6 +485,7 @@ impl S3Backend {
             max_get_bytes: MIN_MAX_GET_BYTES,
             max_list_bytes: MIN_MAX_LIST_BYTES,
             uses_md5: false,
+            unanswered: Unanswered::default(),
         })
     }
 
@@ -525,8 +540,30 @@ impl S3Backend {
     }
 
     /// `PutObject` on condition that `key` is still the version `expected_etag` names, or
-    /// that nothing is there, not even a [`marker`].
-    async fn put_if(&self, key: &str, body: Bytes, md5: Option<&str>, expected_etag: Option<&str>) -> Result<Cas> {
+    /// that nothing is there, not even a [`marker`]. `kind` is what it is if it gets no answer.
+    async fn put_if(
+        &self,
+        key: &str,
+        body: Bytes,
+        md5: Option<&str>,
+        expected_etag: Option<&str>,
+        kind: Kind,
+    ) -> Result<Cas> {
+        // This late, as the check of the endpoint takes a while.
+        self.unanswered.ensure_would_stay(key)?;
+        let flight = self.unanswered.begin(Arc::new([key.to_string()]), kind, || true)?;
+        self.send_put(key, body, md5, expected_etag, Some(&flight)).await
+    }
+
+    /// [`Self::put_if`] by itself, for a write that `flight` follows or that does no harm however late it lands.
+    async fn send_put(
+        &self,
+        key: &str,
+        body: Bytes,
+        md5: Option<&str>,
+        expected_etag: Option<&str>,
+        flight: Option<&Flight>,
+    ) -> Result<Cas> {
         let body_len = body.len() as u64;
         let req = self
             .client()
@@ -539,7 +576,10 @@ impl S3Backend {
             Some(etag) => req.if_match(etag),
             None => req.if_none_match("*"),
         };
-        let req = req.customize().config_override(Self::conditional_call(body_len));
+        let mut req = req.customize().config_override(Self::conditional_call(body_len));
+        if let Some(flight) = flight {
+            req = req.interceptor(flight.attempts());
+        }
         match req.send().await {
             Ok(_) => Ok(Cas::Ok),
             Err(err) if is_precondition_failed(&err) => Ok(Cas::Conflict),
@@ -581,6 +621,8 @@ impl S3Backend {
             .set_objects(Some(objects))
             .build()
             .context("building the delete request")?;
+        let named: Arc<[String]> = keys.iter().map(|key| key.to_string()).collect();
+        let flight = self.unanswered.begin(named, Kind::Delete, || true)?;
         let attempts = attempts::Attempts::default();
         let mut req = self
             .client()
@@ -588,7 +630,8 @@ impl S3Backend {
             .bucket(&self.bucket)
             .delete(delete)
             .customize()
-            .interceptor(attempts.clone());
+            .interceptor(attempts.clone())
+            .interceptor(flight.attempts());
         if self.uses_md5 {
             req = req.interceptor(content_md5::InsteadOfCrc32);
         }
@@ -602,6 +645,31 @@ impl S3Backend {
                 true => crate::backend::permanent(err),
                 false => err,
             }
+        })
+    }
+
+    /// [`Backend::delete`] of a key that a creation without an answer could bring back otherwise.
+    async fn delete_leaving_marker(&self, key: &str) -> DeleteOutcome {
+        let marked = self.mark_whatever_is_there(key).await;
+        if let Err(error) = &marked {
+            if !is_permanent(error) {
+                crate::backend::report_transient_delete(key);
+            }
+            tracing::warn!(target: "s3db::s3", key = %crate::redact::key(key), cause = %crate::redact::cause(error.as_ref()), "couldn't delete object from S3");
+        }
+        DeleteOutcome::new(1, usize::from(marked.is_ok()))
+    }
+
+    /// The condition that an upload to `key` can have, and what it is if it gets no answer. An upload replaces whatever
+    /// is there, but with the condition that it is still what this has just seen, one that lands late does nothing.
+    /// Without any where the endpoint has none that can be used.
+    #[cfg(feature = "streaming")]
+    async fn upload_condition(&self, key: &str) -> Result<(Condition, Kind)> {
+        Ok(match self.version_at(key).await? {
+            Version::Absent => (Condition::IfAbsent, Kind::Create),
+            Version::Marker(etag) => (Condition::IfVersion(etag), Kind::CreateOverMarker),
+            Version::Object(Some(etag)) => (Condition::IfVersion(etag), Kind::Replace),
+            Version::Object(None) => (Condition::Always, Kind::Store),
         })
     }
 
@@ -678,6 +746,9 @@ impl Backend for S3Backend {
     }
 
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        if crate::backend::is_before_forgetting() {
+            self.unanswered.ensure_nothing_to_store()?;
+        }
         let limit = crate::backend::get_limit(self.max_get_bytes);
         let (body, etag) = self.read(key, limit).await?;
         if etag.is_some() {
@@ -777,6 +848,7 @@ impl Backend for S3Backend {
             // Only a new key: one stored before this was checked stays writable.
             None => ensure_listable(key)?,
         }
+        self.unanswered.ensure_would_stay(key)?;
         self.ensure_conditional_put()
             .await
             .with_context(|| format!("couldn't write {key} to S3"))?;
@@ -786,7 +858,12 @@ impl Backend for S3Backend {
             false => None,
         };
         let md5 = md5.as_deref();
-        if self.put_if(key, body.clone(), md5, expected_etag).await? == Cas::Ok {
+        let kind = match expected_etag {
+            Some(_) => Kind::Replace,
+            None if crate::backend::is_never_deleted() => Kind::CreateForGood,
+            None => Kind::Create,
+        };
+        if self.put_if(key, body.clone(), md5, expected_etag, kind).await? == Cas::Ok {
             return Ok(Cas::Ok);
         }
         if expected_etag.is_some() || crate::backend::is_never_deleted() {
@@ -794,13 +871,20 @@ impl Backend for S3Backend {
         }
         // To every reader a marker is nothing, so a create can't conflict with one.
         match self.marker_at(key).await? {
-            Some(marker) => self.put_if(key, body, md5, Some(&marker)).await,
+            Some(marker) => self.put_if(key, body, md5, Some(&marker), Kind::CreateOverMarker).await,
             None => Ok(Cas::Conflict),
         }
     }
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        if self.unanswered.removal(key)? == Removal::LeavingMarker {
+            return Ok(self.delete_leaving_marker(key).await);
+        }
+        let flight = self
+            .unanswered
+            .begin(Arc::new([key.to_string()]), Kind::Delete, || true)?;
         let req = self.client().delete_object().bucket(&self.bucket).key(key).customize();
+        let req = req.interceptor(flight.attempts());
         match Self::leave_retries_above(req).send().await {
             Ok(_) => Ok(DeleteOutcome {
                 attempted: 1,
@@ -831,9 +915,16 @@ impl Backend for S3Backend {
         // no conditional delete, and `delete_unchanged` would go on to a plain one.
         let may_mark = crate::backend::may_mark_deleted();
         expected_etag::ensure_one_version(key, expected_etag)?;
+        let removal = self.unanswered.removal(key)?;
+        // Before asking for a verdict, which would have no say in it.
+        if removal == Removal::LeavingMarker {
+            return self.mark_deleted(key, expected_etag).await;
+        }
         let verdict = match self.conditional_delete().await {
             // Not allowed to probe. A marker is right on any endpoint.
-            Err(error) if may_mark && is_permanent(&error) => return self.mark_deleted(key, expected_etag).await,
+            Err(error) if may_mark && removal == Removal::Any && is_permanent(&error) => {
+                return self.mark_deleted(key, expected_etag).await;
+            }
             known => known?,
         };
         let shortcoming = match verdict {
@@ -846,6 +937,9 @@ impl Backend for S3Backend {
         };
         if let Some(shortcoming) = shortcoming {
             if may_mark {
+                if removal == Removal::LeavingNothing {
+                    return Err(self.unanswered.needs_marker_gone(key));
+                }
                 return self.mark_deleted(key, expected_etag).await;
             }
             return Err(crate::backend::permanent(anyhow::anyhow!(
@@ -886,10 +980,23 @@ impl Backend for S3Backend {
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         // The batch request names its keys in XML; one XML can't carry would
         // get the whole batch rejected, so it goes on its own, in the URL.
-        let (batched, single): (Vec<&String>, Vec<&String>) = keys.iter().partition(|key| xml_can_carry(key));
+        // So does one that needs a marker in its place. If any can't be deleted now, none is.
+        let mut batched = Vec::with_capacity(keys.len());
+        let mut single = Vec::new();
+        for key in keys {
+            let is_batched = self.unanswered.removal(key)? != Removal::LeavingMarker && xml_can_carry(key);
+            if is_batched { &mut batched } else { &mut single }.push(key);
+        }
         let mut outcome = DeleteOutcome::default();
         for key in single {
-            let one = self.delete(key).await?;
+            let one = match self.delete(key).await {
+                // Turned down since the look above, and others are deleted already.
+                Err(error) if outcome.attempted > 0 => {
+                    tracing::warn!(target: "s3db::s3", key = %crate::redact::key(key), cause = %crate::redact::cause(error.as_ref()), "couldn't delete object from S3");
+                    DeleteOutcome::new(1, 0)
+                }
+                one => one?,
+            };
             outcome.attempted += one.attempted;
             outcome.confirmed += one.confirmed;
         }
@@ -1042,10 +1149,24 @@ impl Backend for S3Backend {
         }
         // Set by the body, which then fails before its last part: the store never has the whole of it.
         let changed = Arc::new(AtomicBool::new(false));
-        // Whether an attempt that ended without telling may have stored the file.
+        // Whether an attempt before the last one may have stored the file, without telling.
         let mut may_have_landed = false;
         let mut attempts_left = MAX_RETRY_ATTEMPTS;
+        self.unanswered.ensure_would_stay(key)?;
+        // Also if it can't be told: the upload goes on as it can, and is noted if it gets no answer.
+        let honours_conditions = self.ensure_conditional_put().await.is_ok();
+        let mut conflicts = 0;
         loop {
+            // Each time: an attempt without an answer may be what is there now.
+            let (condition, kind) = match honours_conditions && conflicts < MAX_UPLOAD_CONFLICTS {
+                true => match self.upload_condition(key).await {
+                    Err(error) if may_have_landed => {
+                        return Err(crate::resilience::in_doubt(&format!("the upload of {key}"), &error));
+                    }
+                    condition => condition.with_context(|| format!("uploading {key} to S3"))?,
+                },
+                false => (Condition::Always, Kind::Store),
+            };
             let md5 = match self.uses_md5 {
                 true => Some(
                     content_md5::of_file(Arc::clone(&file), expected_len)
@@ -1058,20 +1179,31 @@ impl Backend for S3Backend {
             // `Vec` first — bounded memory regardless of `source`'s size.
             let body = blocking::upload_body(Arc::clone(&file), expected_len, Arc::clone(&changed));
             let watch = upload::Watch::new(expected_len);
+            let sent = watch.clone();
+            let flight = self
+                .unanswered
+                .begin(Arc::new([key.to_string()]), kind, move || sent.was_sent())?;
             let request = self
                 .client()
                 .put_object()
                 .bucket(&self.bucket)
                 .key(key)
                 .set_content_md5(md5)
-                .body(body)
+                .body(body);
+            let request = match &condition {
+                Condition::Always => request,
+                Condition::IfAbsent => request.if_none_match("*"),
+                Condition::IfVersion(etag) => request.if_match(etag),
+            };
+            let request = request
                 .customize()
                 .config_override(
                     aws_sdk_s3::Config::builder()
                         .retry_config(RetryConfig::standard().with_max_attempts(attempts_left))
                         .timeout_config(call_timeouts(expected_len, attempts_left)),
                 )
-                .interceptor(watch.clone());
+                .interceptor(watch.clone())
+                .interceptor(flight.attempts());
             let limit = tokio::select! {
                 // An answer that arrives with the limit still counts.
                 biased;
@@ -1083,6 +1215,18 @@ impl Backend for S3Backend {
                             crate::error::fail!(Unconfirmed, "an earlier attempt may have stored it: {error:#}");
                         }
                         return Err(error);
+                    }
+                    // Somebody else has written the key since it was looked at, or an earlier attempt did.
+                    Err(err)
+                        if condition != Condition::Always
+                            && (is_precondition_failed(&err)
+                                || condition != Condition::IfAbsent && is_not_found(&err)) =>
+                    {
+                        conflicts += 1;
+                        may_have_landed |= watch.attempts() > 1;
+                        // It was answered, so it doesn't use up what there is for those that aren't.
+                        attempts_left = (attempts_left.saturating_sub(watch.attempts())).max(1);
+                        continue;
                     }
                     // Damaged on its way, and nothing was stored. The SDK takes it for a fault of the request.
                     Err(err) if err.code() == Some(BAD_DIGEST) && attempts_left > watch.attempts() => None,
@@ -1169,6 +1313,15 @@ impl Backend for S3Backend {
             Copied::Damaged => Err(damaged(key)),
         }
     }
+}
+
+/// What has to be at a key for an upload to be stored.
+#[cfg(feature = "streaming")]
+#[derive(PartialEq)]
+enum Condition {
+    Always,
+    IfAbsent,
+    IfVersion(String),
 }
 
 #[cfg(feature = "streaming")]

@@ -4,13 +4,17 @@
 //! does honour `If-Match`. So the version read is replaced instead, by a body that this
 //! driver takes for no object at all, everywhere.
 //!
+//! One is also left on any endpoint when a key is deleted while a creation of it may still land, see
+//! [`super::unanswered`]: it keeps the key taken.
+//!
 //! A marker stays until something is created over it, and nobody deletes it afterwards:
 //! that delete would be a plain one too, however late it lands, and take whatever was
 //! created by then.
 
-use super::{Listed, S3Backend, is_not_found, status_is_permanent, tag_if};
-use crate::backend::Backend;
+use super::{Listed, S3Backend, content_md5, is_not_found, status_is_permanent, tag_if};
+use crate::backend::Cas;
 use anyhow::{Context, Result};
+use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 
 /// Shorter than anything sealed can be, so that a listing already tells almost every other
@@ -24,6 +28,18 @@ const ETAG: &str = "f6b911fa0dc14f103fcf3414121ac5ea";
 /// Bodies read at once to find out about the objects of a page.
 const CONCURRENT_LOOKS: usize = 16;
 
+/// How often a key that others are writing is looked at again to leave a marker there.
+const MAX_MARKS: usize = 5;
+
+/// What a key has.
+pub(super) enum Version {
+    Absent,
+    /// With its etag.
+    Marker(String),
+    /// With its etag, if the endpoint told.
+    Object(Option<String>),
+}
+
 pub(super) fn has_size(size: Option<i64>) -> bool {
     size.and_then(|size| usize::try_from(size).ok()) == Some(BODY.len())
 }
@@ -35,10 +51,17 @@ fn has_etag(etag: Option<&str>) -> bool {
 impl S3Backend {
     /// The etag of the marker at `key`, if that is what is there.
     pub(super) async fn marker_at(&self, key: &str) -> Result<Option<String>> {
+        Ok(match self.version_at(key).await? {
+            Version::Marker(etag) => Some(etag),
+            Version::Absent | Version::Object(_) => None,
+        })
+    }
+
+    pub(super) async fn version_at(&self, key: &str) -> Result<Version> {
         let req = self.client().head_object().bucket(&self.bucket).key(key).customize();
         let head = match Self::leave_retries_above(req).send().await {
             Ok(head) => head,
-            Err(err) if is_not_found(&err) => return Ok(None),
+            Err(err) if is_not_found(&err) => return Ok(Version::Absent),
             Err(err) => {
                 let permanent = status_is_permanent(&err);
                 return tag_if(
@@ -47,15 +70,20 @@ impl S3Backend {
                 );
             }
         };
+        let etag = head.e_tag().map(str::to_string);
         if !has_size(head.content_length()) {
-            return Ok(None);
+            return Ok(Version::Object(etag));
         }
-        if has_etag(head.e_tag()) {
-            return Ok(head.e_tag().map(str::to_string));
+        if has_etag(etag.as_deref()) {
+            return Ok(etag.map_or(Version::Absent, Version::Marker));
         }
         // Something larger, if it has been written meanwhile, is no marker, however much there is of it.
         let (body, etag) = self.read(key, BODY.len() as u64).await?;
-        Ok(etag.filter(|_| body.as_deref() == Some(BODY)))
+        Ok(match etag {
+            None => Version::Absent,
+            Some(etag) if body.as_deref() == Some(BODY) => Version::Marker(etag),
+            Some(etag) => Version::Object(Some(etag)),
+        })
     }
 
     /// The keys and sizes of what a page has, without those of markers.
@@ -72,10 +100,45 @@ impl S3Backend {
             .await
     }
 
-    /// [`Backend::delete_cas`] that leaves a marker behind.
-    pub(super) async fn mark_deleted(&self, key: &str, expected_etag: &str) -> Result<crate::backend::Cas> {
-        self.put_cas(key, BODY.to_vec(), Some(expected_etag))
-            .await
-            .with_context(|| format!("deleting {key}"))
+    /// [`crate::Backend::delete_cas`] that leaves a marker behind.
+    pub(super) async fn mark_deleted(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        let marked = async {
+            self.ensure_conditional_put().await?;
+            self.put_marker(key, Some(expected_etag)).await
+        };
+        marked.await.with_context(|| format!("deleting {key}"))
+    }
+
+    /// Leaves a marker at `key`, whatever is there and also if nothing is. A creation that got no answer finds the key
+    /// taken by it then, however late it lands.
+    ///
+    /// # Errors
+    ///
+    /// Also if others kept writing the key.
+    pub(super) async fn mark_whatever_is_there(&self, key: &str) -> Result<()> {
+        self.ensure_conditional_put().await?;
+        for _ in 0..MAX_MARKS {
+            let stored = match self.version_at(key).await? {
+                Version::Marker(_) => return Ok(()),
+                Version::Absent => None,
+                Version::Object(Some(etag)) => Some(etag),
+                Version::Object(None) => crate::error::fail!(Unconfirmed, "S3 didn't tell the etag of {key}"),
+            };
+            if self.put_marker(key, stored.as_deref()).await? == Cas::Ok {
+                return Ok(());
+            }
+        }
+        crate::error::fail!(Unconfirmed, "{key} wasn't deleted: others kept writing it")
+    }
+
+    /// Needs no note if it gets no answer: landing late, it only takes the place of the version that was to be deleted,
+    /// or of nothing.
+    async fn put_marker(&self, key: &str, expected_etag: Option<&str>) -> Result<Cas> {
+        let body = Bytes::from_static(BODY);
+        let md5 = match self.uses_md5 {
+            true => Some(content_md5::of_bytes(&body).await?),
+            false => None,
+        };
+        self.send_put(key, body, md5.as_deref(), expected_etag, None).await
     }
 }
