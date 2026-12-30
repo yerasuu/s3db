@@ -18,6 +18,17 @@
   the object in memory there: raise it if you stream larger ones. With `files` the streams have no limit.
   `s3db-local-migrate` still moves objects of any size.
 
+- **`Backend::list_prefix` of the `s3` and `r2` drivers fails once its keys take more than 1 GiB of memory**, with
+  `ErrorKind::Refused`: some 8 million keys of 100 bytes. It gathered as many as the server listed, which could be without
+  end. A listing is never cut short. The new `max_list_bytes` of `S3Params` and `R2Params` changes the limit, from 32 MiB
+  up. Raise it if you list more than that at once, or to run `reencrypt` or `scan_key_usage` on such a bucket.
+  `list_page` isn't limited.
+- **A listing of the `s3` and `r2` drivers that doesn't advance is an error**, `ErrorKind::Refused`: a key that is at or
+  before one already listed or before the start of the page, or over 1000 pages in a row without keys. A server that sent
+  the same pages in turns, or took no notice of `start-after`, kept `list_prefix`, and whatever goes page by page, busy
+  for ever. This also turns down a server that doesn't list in ascending order of key, as S3 does, where a listing by
+  pages missed keys without a sign.
+
 ### MinIO
 
 - **A write to a key that MinIO has a directory at is refused until the directory is gone.** Some MinIO versions answer

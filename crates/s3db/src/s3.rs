@@ -110,6 +110,11 @@
 //! 64000 XML tags, as the SDK takes far more memory for each than its text. A longer page of a listing is
 //! a permanent error. After any other request it is one that leaves in doubt whether it was carried out.
 //!
+//! A listing has to advance: a key at or before one already listed, as when an endpoint takes no notice of where a page
+//! has to begin, is a permanent error, and so are over 1000 pages in a row without any key.
+//! [`Backend::list_prefix`] also fails once its keys take more memory than [`S3Params::max_list_bytes`], and
+//! never returns a part of them.
+//!
 //! An upload is a single `PutObject`, so [`Backend::put_stream`] stops at
 //! 5 GiB. Each attempt has a minute plus the time the file takes at 16 KiB/s,
 //! and once the file has been handed to the connection the answer has to come
@@ -147,6 +152,7 @@ mod conditional_delete;
 mod conditional_put;
 mod content_md5;
 mod expected_etag;
+mod listing;
 mod marker;
 mod resolver;
 #[cfg(feature = "streaming")]
@@ -158,7 +164,9 @@ pub(crate) use conditional_put::is_probe_body as is_put_probe_body;
 use crate::backend::{Backend, Cas, DeleteOutcome, is_permanent};
 #[cfg(feature = "streaming")]
 use crate::blocking;
-use crate::config::{MIN_MAX_GET_BYTES, R2Params, S3Params, ensure_max_get_bytes};
+use crate::config::{
+    MIN_MAX_GET_BYTES, MIN_MAX_LIST_BYTES, R2Params, S3Params, ensure_max_get_bytes, ensure_max_list_bytes,
+};
 #[cfg(feature = "streaming")]
 use crate::download::Download;
 use crate::error::ErrorKind;
@@ -245,6 +253,7 @@ pub struct S3Backend {
     /// [`Backend::hides_nested_keys`], once a probe has told.
     hides_nested_keys: OnceLock<bool>,
     max_get_bytes: u64,
+    max_list_bytes: u64,
     /// Whether uploads and batch deletes carry a [`content_md5`], as the checksums of the SDK aren't for this store,
     /// and downloads are checked against the ETag, as those have none.
     uses_md5: bool,
@@ -283,7 +292,7 @@ impl S3Backend {
             cfg.path_style,
             cfg.allow_insecure_http,
         )?
-        .limit_reads(cfg.max_get_bytes)
+        .limit_reads(cfg.max_get_bytes, cfg.max_list_bytes)
     }
 
     /// R2's own S3-compatible endpoint is derived from the account id
@@ -321,7 +330,7 @@ impl S3Backend {
             true,
             false,
         )?
-        .limit_reads(cfg.max_get_bytes)?;
+        .limit_reads(cfg.max_get_bytes, cfg.max_list_bytes)?;
         Ok(S3Backend {
             uses_md5: true,
             ..backend
@@ -406,25 +415,6 @@ impl S3Backend {
         })
     }
 
-    /// The token that continues a truncated listing, `sent` being the one that
-    /// asked for this page.
-    ///
-    /// # Errors
-    ///
-    /// When there is none, or it is `sent` again and would fetch the same page
-    /// forever. The caller must not return what it has so far: a listing is
-    /// taken for complete, and a key missing from it for one that is gone.
-    fn next_token(&self, prefix: &str, page: &ListObjectsV2Output, sent: Option<&str>) -> Result<String> {
-        match page.next_continuation_token() {
-            Some(token) if Some(token) != sent => Ok(token.to_string()),
-            _ => Err(crate::backend::permanent(anyhow::anyhow!(
-                "listing {prefix} in {}: S3 returned a truncated page with no way to continue it \
-                 (check the S3 endpoint/proxy)",
-                self.bucket
-            ))),
-        }
-    }
-
     fn from_parts(
         base: aws_sdk_s3::config::Builder,
         bucket: &str,
@@ -470,13 +460,19 @@ impl S3Backend {
             conditional_delete: conditional_delete::ConditionalDelete::default(),
             hides_nested_keys: OnceLock::new(),
             max_get_bytes: MIN_MAX_GET_BYTES,
+            max_list_bytes: MIN_MAX_LIST_BYTES,
             uses_md5: false,
         })
     }
 
-    fn limit_reads(self, max_get_bytes: u64) -> Result<Self> {
+    fn limit_reads(self, max_get_bytes: u64, max_list_bytes: u64) -> Result<Self> {
         ensure_max_get_bytes(max_get_bytes)?;
-        Ok(S3Backend { max_get_bytes, ..self })
+        ensure_max_list_bytes(max_list_bytes)?;
+        Ok(S3Backend {
+            max_get_bytes,
+            max_list_bytes,
+            ..self
+        })
     }
 
     /// What is stored at `key`, a [`marker`] included. No body if it is longer than `limit`.
@@ -938,7 +934,7 @@ impl Backend for S3Backend {
     /// carries, so neither this process nor the wire moves more than one
     /// page.
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<crate::backend::ListPage> {
-        let mut continuation = None;
+        let mut listing = listing::Listing::new(&self.bucket, prefix, after);
         loop {
             let req = self
                 .client()
@@ -946,31 +942,25 @@ impl Backend for S3Backend {
                 .bucket(&self.bucket)
                 .prefix(prefix)
                 .set_start_after(after.map(str::to_string))
-                .set_continuation_token(continuation.clone())
+                .set_continuation_token(listing.token().map(str::to_string))
                 // S3 caps `max-keys` at 1000 and silently clamps a larger
                 // value; ask for the clamped number rather than pretending a
                 // bigger page was honoured.
                 .max_keys(limit.clamp(1, 1000) as i32);
             let out = self.send_listing(prefix, req).await?;
-            let entries = self.live_entries(&out).await?;
+            let listed = listed_entries(&out)?;
             // `is_truncated` is S3's own answer to "is there more", which is
             // more reliable than comparing the page's length against a
             // `max_keys` the service may have clamped.
-            if !out.is_truncated().unwrap_or(false) {
-                return Ok(crate::backend::ListPage {
-                    entries,
-                    next_after: None,
-                });
+            let has_more = listing.advance(&out, &listed)?;
+            let entries = self.live_entries(listed).await?;
+            // A caller takes a page without entries for the end of the listing.
+            if has_more && entries.is_empty() {
+                continue;
             }
             // Not the last of `entries`: the markers after it would be looked at again.
-            if !entries.is_empty()
-                && let Some(last) = listed_entries(&out)?.pop()
-            {
-                let next_after = Some(last.key);
-                return Ok(crate::backend::ListPage { entries, next_after });
-            }
-            // A caller takes a page without entries for the end of the listing.
-            continuation = Some(self.next_token(prefix, &out, continuation.as_deref())?);
+            let next_after = listing.last().filter(|_| has_more).map(str::to_string);
+            return Ok(crate::backend::ListPage { entries, next_after });
         }
     }
 
@@ -992,20 +982,32 @@ impl Backend for S3Backend {
 
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
         let mut objects = Vec::new();
-        let mut continuation = None;
+        let mut listing = listing::Listing::new(&self.bucket, prefix, None);
+        let mut left = self.max_list_bytes;
         loop {
             let req = self
                 .client()
                 .list_objects_v2()
                 .bucket(&self.bucket)
                 .prefix(prefix)
-                .set_continuation_token(continuation.clone());
+                .set_continuation_token(listing.token().map(str::to_string));
             let out = self.send_listing(prefix, req).await?;
-            objects.extend(self.live_entries(&out).await?);
-            if !out.is_truncated().unwrap_or(false) {
+            let listed = listed_entries(&out)?;
+            let has_more = listing.advance(&out, &listed)?;
+            let entries = self.live_entries(listed).await?;
+            let taken: usize = entries.iter().map(|entry| size_of_val(entry) + entry.0.len()).sum();
+            left = left.checked_sub(taken as u64).ok_or_else(|| {
+                crate::backend::permanent(anyhow::anyhow!(
+                    "listing {prefix} in {}: its keys take more than {} bytes, the most that a listing takes into \
+                     memory: raise max_list_bytes, or list it by pages",
+                    self.bucket,
+                    self.max_list_bytes
+                ))
+            })?;
+            objects.extend(entries);
+            if !has_more {
                 return Ok(objects);
             }
-            continuation = Some(self.next_token(prefix, &out, continuation.as_deref())?);
         }
     }
 
@@ -1237,6 +1239,8 @@ fn url_decode(key: &str) -> Result<String> {
             other => other,
         });
     }
+    // Kept for as long as the listing, and up to three times what it needs until here.
+    bytes.shrink_to_fit();
     String::from_utf8(bytes).map_err(|_| bad_listed_key())
 }
 

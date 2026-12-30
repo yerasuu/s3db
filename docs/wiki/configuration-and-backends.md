@@ -45,8 +45,9 @@ let r2 = R2Params::new("b", "account", "k", "s".to_string().into());
 | `path_style` | `false` | path-style addressing |
 | `allow_insecure_http` | `false` | required for an `http://` endpoint |
 | `max_get_bytes` | 256 MiB (268435456) | the largest object read into memory whole; 32 MiB at least |
+| `max_list_bytes` | 1 GiB (1073741824) | how much memory the keys of one `list_prefix` may take; 32 MiB at least |
 
-`r2` takes `bucket`, `account_id`, `access_key_id`, `secret_access_key` and `max_get_bytes`.
+`r2` takes `bucket`, `account_id`, `access_key_id`, `secret_access_key`, `max_get_bytes` and `max_list_bytes`.
 
 `max_get_bytes` keeps a server, or anybody who can write to the bucket, from using up the memory of your process. A
 `Backend::get` of a larger object fails with `ErrorKind::Refused`, also if the server gives a wrong length or none.
@@ -58,6 +59,16 @@ let r2 = R2Params::new("b", "account", "k", "s".to_string().into());
   long each one is. `reencrypt` and `scan_key_usage` do depend on the limit: with a larger object in the bucket they stop
   with that error, so raise it for them.
 - The `local` engines have the same limit, see [below](#local-parameters-and-engines).
+
+`max_list_bytes` does the same for `Backend::list_prefix`, which returns all the keys under a prefix at once: a server
+could list new ones for ever. Each key takes its length and 32 bytes, so by default there is room for some 8 million of
+100 bytes. A longer listing fails with `ErrorKind::Refused` and is never cut short. `reencrypt` and `scan_key_usage` list
+the whole bucket that way, so raise the limit for a bucket with more objects than that. `list_page` holds one page and has
+no such limit. Versions up to 0.8.1 refuse a config that has it.
+
+A listing also has to advance. A page with a key at or before one already listed, or one that isn't in ascending order,
+fails with `ErrorKind::Refused`, and so do over 1000 pages in a row without keys: going on would never end, or would miss
+keys. S3 and R2 list in ascending order of the bytes of the key.
 
 Answers of `s3` and `r2` that aren't objects have a limit of their own, which can't be changed and is above anything that
 S3 sends: 8 MiB and 64000 XML tags for a page of a listing or the answer to a batch delete, 1 MiB for the rest, errors

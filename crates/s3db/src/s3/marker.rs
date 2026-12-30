@@ -8,10 +8,9 @@
 //! that delete would be a plain one too, however late it lands, and take whatever was
 //! created by then.
 
-use super::{S3Backend, is_not_found, listed_entries, status_is_permanent, tag_if};
+use super::{Listed, S3Backend, is_not_found, status_is_permanent, tag_if};
 use crate::backend::Backend;
 use anyhow::{Context, Result};
-use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output;
 use futures::{StreamExt, TryStreamExt};
 
 /// Shorter than anything sealed can be, so that a listing already tells almost every other
@@ -59,9 +58,9 @@ impl S3Backend {
         Ok(etag.filter(|_| body.as_deref() == Some(BODY)))
     }
 
-    /// The keys and sizes of a page, without those of markers.
-    pub(super) async fn live_entries(&self, page: &ListObjectsV2Output) -> Result<Vec<(String, u64)>> {
-        let looks = listed_entries(page)?.into_iter().map(|listed| async move {
+    /// The keys and sizes of what a page has, without those of markers.
+    pub(super) async fn live_entries(&self, listed: Vec<Listed>) -> Result<Vec<(String, u64)>> {
+        let looks = listed.into_iter().map(|listed| async move {
             let deleted = has_size(Some(listed.size))
                 && (has_etag(listed.etag.as_deref()) || self.marker_at(&listed.key).await?.is_some());
             anyhow::Ok((!deleted).then_some((listed.key, listed.size.max(0) as u64)))

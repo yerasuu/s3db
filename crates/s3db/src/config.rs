@@ -24,6 +24,24 @@ const DEFAULT_MAX_GET_BYTES: u64 = 256 * 1024 * 1024;
 /// crate reads whole without saying how long they are, the records of [`crate::db`] among them.
 pub(crate) const MIN_MAX_GET_BYTES: u64 = 32 * 1024 * 1024;
 
+/// `max_list_bytes` when a config leaves it out: some 8 million keys of 100 bytes.
+const DEFAULT_MAX_LIST_BYTES: u64 = 1024 * 1024 * 1024;
+/// The least that `max_list_bytes` can be, some 250000 keys: this crate lists directories of its own whole.
+pub(crate) const MIN_MAX_LIST_BYTES: u64 = 32 * 1024 * 1024;
+
+fn default_max_list_bytes() -> u64 {
+    DEFAULT_MAX_LIST_BYTES
+}
+
+pub(crate) fn ensure_max_list_bytes(max_list_bytes: u64) -> anyhow::Result<()> {
+    crate::error::check!(
+        Config,
+        max_list_bytes >= MIN_MAX_LIST_BYTES,
+        "max_list_bytes is {max_list_bytes}, and it takes {MIN_MAX_LIST_BYTES} at least to list what s3db stores"
+    );
+    Ok(())
+}
+
 fn default_max_get_bytes() -> u64 {
     DEFAULT_MAX_GET_BYTES
 }
@@ -81,6 +99,16 @@ pub struct S3Params {
     /// read larger objects of your own whole.
     #[serde(default = "default_max_get_bytes")]
     pub max_get_bytes: u64,
+    /// How much memory the keys that one [`crate::Backend::list_prefix`] returns may take, 1 GiB
+    /// if not set and 32 MiB at least. Each takes its length and 32 bytes, so by default there
+    /// is room for some 8 million of 100 bytes. A longer listing is an error,
+    /// [`crate::ErrorKind::Refused`], and never a part of it, so that a server that lists new
+    /// keys for ever isn't able to use up the memory of this process.
+    ///
+    /// Raise it for a bucket with more objects than that. [`crate::Backend::list_page`] isn't
+    /// limited, as it holds one page.
+    #[serde(default = "default_max_list_bytes")]
+    pub max_list_bytes: u64,
 }
 
 impl S3Params {
@@ -96,6 +124,7 @@ impl S3Params {
             path_style: false,
             allow_insecure_http: false,
             max_get_bytes: DEFAULT_MAX_GET_BYTES,
+            max_list_bytes: DEFAULT_MAX_LIST_BYTES,
         }
     }
 }
@@ -111,6 +140,7 @@ impl std::fmt::Debug for S3Params {
             .field("path_style", &self.path_style)
             .field("allow_insecure_http", &self.allow_insecure_http)
             .field("max_get_bytes", &self.max_get_bytes)
+            .field("max_list_bytes", &self.max_list_bytes)
             .finish()
     }
 }
@@ -133,6 +163,9 @@ pub struct R2Params {
     /// See [`S3Params::max_get_bytes`].
     #[serde(default = "default_max_get_bytes")]
     pub max_get_bytes: u64,
+    /// See [`S3Params::max_list_bytes`].
+    #[serde(default = "default_max_list_bytes")]
+    pub max_list_bytes: u64,
 }
 
 impl R2Params {
@@ -148,6 +181,7 @@ impl R2Params {
             access_key_id: access_key_id.into(),
             secret_access_key,
             max_get_bytes: DEFAULT_MAX_GET_BYTES,
+            max_list_bytes: DEFAULT_MAX_LIST_BYTES,
         }
     }
 }
@@ -160,6 +194,7 @@ impl std::fmt::Debug for R2Params {
             .field("access_key_id", &self.access_key_id)
             .field("secret_access_key", &"REDACTED")
             .field("max_get_bytes", &self.max_get_bytes)
+            .field("max_list_bytes", &self.max_list_bytes)
             .finish()
     }
 }
