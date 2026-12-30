@@ -75,6 +75,7 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, Tombstone};
 use crate::error::{is_corrupt, of_record, unreadable_record};
+use crate::gathered::Gathered;
 use crate::migrate::digest;
 use crate::naming::validate_path;
 use crate::payload::{delete_confirmed, delete_unchanged, encode, list_all_keys, put_json};
@@ -84,6 +85,8 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 const DIR: &str = "/.deleted/";
+/// What [`Gathered`] limits when the tombstones of a name are read.
+const ONE_NAME: &str = "the tombstones of one name";
 const BY_HASH: &str = ".by-hash/";
 
 /// The place of a tombstone among those of its name.
@@ -182,6 +185,19 @@ pub(crate) struct Filed {
 impl Filed {
     pub(crate) fn etag(&self) -> Option<&str> {
         self.etag.as_deref()
+    }
+
+    /// Roughly what it takes in memory. Whoever writes to the bucket decides how long the texts
+    /// of a record are, and that of the error of a damaged one is kept too.
+    fn taken(&self) -> u64 {
+        let texts = match &self.record {
+            Ok(record) => {
+                let optional = [&record.restore_etag, &record.removed_by];
+                record.name.len() + optional.into_iter().flatten().map(String::len).sum::<usize>()
+            }
+            Err(error) => format!("{error:#}").len(),
+        };
+        (size_of::<Filed>() + self.key.len() + self.etag.as_ref().map_or(0, String::len) + texts) as u64
     }
 
     /// The name it is of, and what it holds, if it can be read.
@@ -753,7 +769,8 @@ impl Filings {
 ///
 /// # Errors
 ///
-/// Only the backend's.
+/// The backend's, and [`crate::ErrorKind::Refused`] if they take more than
+/// [`Backend::max_list_bytes`], never a part of them: which one counts takes them all.
 pub(crate) async fn load_any(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -766,10 +783,16 @@ pub(crate) async fn load_any(
             name: Some(name.to_string()),
             ..Filings::default()
         };
+        let mut gathered = Gathered::new(backend, ONE_NAME);
         // Before the listing: `compat` copies it there and then deletes it, so the
         // other way round neither might be seen.
         match read(backend, cipher, &shared_key(collection, name)).await {
-            Ok(shared) => found.filed.extend(shared),
+            Ok(shared) => {
+                if let Some(shared) = shared {
+                    gathered.take_bytes(shared.taken())?;
+                    found.filed.push(shared);
+                }
+            }
             // With a name too long for that key, no release stored one.
             Err(error) if is_refused(&error) => {}
             Err(error) => return Err(error),
@@ -779,7 +802,10 @@ pub(crate) async fn load_any(
                 continue;
             }
             match read(backend, cipher, &key).await? {
-                Some(filed) => found.filed.push(filed),
+                Some(filed) => {
+                    gathered.take_bytes(filed.taken())?;
+                    found.filed.push(filed);
+                }
                 None => found.is_changing = true,
             }
         }
@@ -806,13 +832,17 @@ pub(crate) async fn load(
     load_any(backend, cipher, collection, name).await?.readable()
 }
 
-/// The tombstones of every name, by a listing and a read of each.
+/// The keys of the tombstones of one name, unread.
+pub(crate) struct Listed(Vec<String>);
+
+/// The tombstones of every name, by a listing alone: [`Listed::load`] reads those of one, so
+/// that going over a collection holds the records of no more than one name at a time.
 ///
 /// # Errors
 ///
 /// Only when the listing fails.
-pub(crate) async fn load_all(backend: &dyn Backend, cipher: &Cipher, collection: &Collection) -> Result<Vec<Filings>> {
-    let mut by_hash = BTreeMap::<String, Filings>::new();
+pub(crate) async fn list_by_name(backend: &dyn Backend, collection: &Collection) -> Result<Vec<Listed>> {
+    let mut by_hash = BTreeMap::<String, Vec<String>>::new();
     for key in list_all_keys(backend, &format!("{}{DIR}", collection.prefix)).await? {
         let Some((_, place)) = parse_key(&key) else {
             continue; // not this crate's
@@ -821,35 +851,50 @@ pub(crate) async fn load_all(backend: &dyn Backend, cipher: &Cipher, collection:
             Place::Shared { name } => digest(name.as_bytes()),
             Place::Own { name_hash, .. } => name_hash.to_string(),
         };
-        let of_name = by_hash.entry(name_hash).or_default();
-        if let Place::Shared { name } = place {
-            of_name.name = Some(name.to_string());
-        }
-        let filed = match read(backend, cipher, &key).await {
-            Ok(Some(filed)) => filed,
-            Ok(None) => {
-                of_name.is_changing = true;
+        by_hash.entry(name_hash).or_default().push(key);
+    }
+    Ok(by_hash.into_values().map(Listed).collect())
+}
+
+impl Listed {
+    /// Reads them. One that can't be read says why in its [`Filed::record`].
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ErrorKind::Refused`], as [`load_any`].
+    pub(crate) async fn load(self, backend: &dyn Backend, cipher: &Cipher) -> Result<Filings> {
+        let mut of_name = Filings::default();
+        let mut gathered = Gathered::new(backend, ONE_NAME);
+        for key in self.0 {
+            let Some((_, place)) = parse_key(&key) else {
                 continue;
+            };
+            if let Place::Shared { name } = place {
+                of_name.name = Some(name.to_string());
             }
-            Err(error) => {
-                let mut filed = unread(&key, place);
-                filed.record = Err(error);
-                filed
+            let filed = match read(backend, cipher, &key).await {
+                Ok(Some(filed)) => filed,
+                Ok(None) => {
+                    of_name.is_changing = true;
+                    continue;
+                }
+                Err(error) => {
+                    let mut filed = unread(&key, place);
+                    filed.record = Err(error);
+                    filed
+                }
+            };
+            if let Ok(record) = &filed.record
+                && let Some(name) = name_at(place, record)
+            {
+                of_name.name = Some(name.to_string());
             }
-        };
-        if let Ok(record) = &filed.record
-            && let Some(name) = name_at(place, record)
-        {
-            of_name.name = Some(name.to_string());
+            gathered.take_bytes(filed.taken())?;
+            of_name.filed.push(filed);
         }
-        of_name.filed.push(filed);
-    }
-    let mut all: Vec<Filings> = by_hash.into_values().collect();
-    for of_name in &mut all {
         of_name.sort();
+        Ok(of_name)
     }
-    all.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(all)
 }
 
 /// The keys of the tombstones that `name` has in the current layout, unread, and

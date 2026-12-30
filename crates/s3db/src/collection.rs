@@ -8,6 +8,7 @@ use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::error::{ErrorKind, UnreadableObject, is_corrupt, of_record, unreadable_record};
+use crate::gathered::Gathered;
 use crate::history_times::{TimeRecord, dated_version};
 use crate::migrate::rewrites::{Deleted, Lineage, lineage};
 use crate::naming::{ensure_creatable, validate_path};
@@ -1797,53 +1798,78 @@ impl Collection {
     /// it is of, which takes a listing of the creation times, and one of the whole
     /// history if it isn't there. An entry deleted with [`Self::delete_without_archive`]
     /// may have left neither: then it only says the key.
+    ///
+    /// [`ErrorKind::Refused`], never a part of the list, if it takes more than
+    /// [`Backend::max_list_bytes`], as do the tombstones of one name, damaged ones
+    /// included. A [`crate::gc::sweep`] goes over any number of names all the same.
     pub async fn list_tombstones(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<Vec<(String, Tombstone)>> {
         let mut out = Vec::new();
         let mut first_failure = None;
-        let mut all = tombstones::load_all(backend, cipher, self).await?;
-        self.name_unreadable(backend, cipher, &mut all).await;
-        for mut filings in all {
-            // A later one may have been stored after the listing.
-            if filings.is_changing
-                && let Some(name) = filings.name().map(str::to_string)
-            {
-                filings = tombstones::load_any(backend, cipher, self, &name).await?;
-            }
-            match filings.readable() {
+        let mut gathered = Gathered::new(backend, "the tombstones of a collection");
+        let mut names = [None, None];
+        for listed in tombstones::list_by_name(backend, self).await? {
+            let found = async {
+                let mut filings = listed.load(backend, cipher).await?;
+                self.name_unreadable(backend, cipher, &mut filings, &mut names).await;
+                // A later one may have been stored after the listing.
+                if filings.is_changing
+                    && let Some(name) = filings.name().map(str::to_string)
+                {
+                    filings = tombstones::load_any(backend, cipher, self, &name).await?;
+                }
+                filings.readable()
+            };
+            match found.await {
                 Ok(filings) => {
-                    if let (Some(name), Some((_, tombstone))) = (filings.name(), filings.current()) {
+                    // With a failure there is no list to give.
+                    if first_failure.is_none()
+                        && let (Some(name), Some((_, tombstone))) = (filings.name(), filings.current())
+                    {
+                        let etag = tombstone.restore_etag.as_ref().map_or(0, String::len);
+                        gathered.take_bytes((size_of::<(String, Tombstone)>() + name.len() + etag) as u64)?;
                         out.push((name.to_string(), tombstone.clone()));
                     }
                 }
                 Err(error) => {
                     self.warn_unreadable_tombstone(&error);
                     first_failure.get_or_insert(error);
+                    out.clear();
                 }
             }
         }
+        out.sort_by(|(a, _), (b, _)| a.cmp(b));
         first_failure.map_or(Ok(out), Err)
     }
 
-    /// Says whose the tombstones in `all` are that can't be read, and so don't tell: by
+    /// Says whose the tombstones in `filings` are if none can be read, and so none tells: by
     /// the names that were created here or have an archived version. That is nearly
     /// every one ever deleted, the rest being known only by the key of its tombstone.
-    /// The history is only listed for those the creation times don't have.
-    async fn name_unreadable(&self, backend: &dyn Backend, cipher: &Cipher, all: &mut [Filings]) {
-        for by_creation in [true, false] {
-            if all.iter().all(|filings| filings.name().is_some()) {
+    /// `names` keeps both lists for the next call, and the history is only listed for those
+    /// the creation times don't have.
+    async fn name_unreadable(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        filings: &mut Filings,
+        names: &mut [Option<BTreeSet<String>>; 2],
+    ) {
+        for (by_creation, names) in [true, false].into_iter().zip(names) {
+            if filings.name().is_some() {
                 return;
             }
-            let names = if by_creation {
-                record_keys::names(backend, cipher, &self.created_prefix())
-                    .await
-                    .map(|names| names.known)
-            } else {
-                self.list_history_names(backend).await
-            };
-            // It only makes an error say more, so failing here is none.
-            let Ok(names) = names else { continue };
-            for filings in all.iter_mut().filter(|filings| filings.name().is_none()) {
-                filings.find_name(&names);
+            if names.is_none() {
+                let found = if by_creation {
+                    record_keys::names(backend, cipher, &self.created_prefix())
+                        .await
+                        .map(|names| names.known)
+                } else {
+                    self.list_history_names(backend).await
+                };
+                // It only makes an error say more, so failing here is none.
+                *names = Some(found.unwrap_or_default());
+            }
+            if let Some(names) = names {
+                filings.find_name(names);
             }
         }
     }

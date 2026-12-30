@@ -55,6 +55,11 @@
   of every sweep. Now a list has the first 1000 (`kept()`, `iter()`) and the exact number of the others (`omitted()`).
   `is_empty()`, `total()` and the `is_complete()` of the report count them all. It isn't a slice, so that one that was cut
   isn't taken for all there is: replace `len()` by `total()`, and `&report.missing` by `report.missing.kept()`.
+- **`Collection::list_tombstones` has that limit too**, for what it returns: over `max_list_bytes` it fails with
+  `ErrorKind::Refused`, never with a part of the list. So do the tombstones of one name, damaged ones included, for
+  whoever reads them: a sweep then deletes nothing of that name, goes on with the others and returns the error.
+  A sweep now reads the tombstones of one name at a time instead of holding those of the whole collection, so it has
+  no limit on their number.
 - `FilesBackend::check_counters` and `repair_counters` fail with `ErrorKind::Refused`, having changed nothing, if the keys
   to repair take more than `max_list_bytes`.
 - **A listing of the `files` engine fails if it comes to a file whose name isn't UTF-8**, with `ErrorKind::Refused` and the

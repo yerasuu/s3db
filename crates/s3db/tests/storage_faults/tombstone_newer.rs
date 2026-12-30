@@ -119,20 +119,13 @@ async fn a_removal_begun_by_another_call_is_not_finished_on_what_a_newer_version
     backend.next(Op::Delete, &key, Fault::Fail);
     assert!(USERS.forget_tombstone(store.as_ref(), &cipher, "a").await.is_err());
     assert!(record(backend.as_ref(), &cipher, &key).await["removed_by"].is_string());
-    // One of another name, which the sweep reads in between.
-    let created = USERS.put(backend.as_ref(), &cipher, "g", &1u32, None).await;
-    assert_eq!(created.unwrap(), Cas::Ok);
-    USERS.delete(backend.as_ref(), &cipher, "g").await.unwrap();
-    let between = keys(backend.as_ref()).await.into_iter().find(|other| *other != key);
-    let between = between.unwrap();
-    assert!(key < between, "the sweep reads them in this order");
+    // Right after the sweep has read it, which is all that it reads of it before removing it.
     let upgrade = upgrade(&backend, &cipher, &key);
-    backend.next(Op::Get, &between, Fault::After(upgrade));
+    backend.next(Op::Get, &key, Fault::After(upgrade));
 
     let report = sweep_with(store.as_ref(), &cipher, HOUR, Duration::ZERO).await;
 
     assert!(!backend.has_faults());
-    assert_eq!(report.tombstones_forgotten, 1, "that of g");
     let left: Vec<_> = report.unreadable.iter().map(|left| (&left.key, left.kind)).collect();
     assert_eq!(left, [(&key, ErrorKind::Config)]);
     assert_eq!(record(backend.as_ref(), &cipher, &key).await["format"], 99);
