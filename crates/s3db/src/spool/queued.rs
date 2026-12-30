@@ -2,6 +2,7 @@
 //! delivered. See the notes of [`super`].
 
 use super::file::SpoolFile;
+use super::pulse::watched;
 use super::{Claim, SpooledBackend, file_claim, pending_one, restore_modified, scan};
 use crate::blocking;
 use anyhow::Result;
@@ -47,12 +48,18 @@ impl SpooledBackend {
     /// The writes that a [`Self::recover_pending`] would find and `counts` accepts, by
     /// key and body, delivering none. Those that can't be read are included, as nothing
     /// tells what they are.
+    ///
+    /// Fails if it has to wait for a call that nobody goes on with.
     pub(crate) async fn queued(&self, counts: &Counts) -> Result<Queued> {
+        watched(self.look(counts)).await
+    }
+
+    async fn look(&self, counts: &Counts) -> Result<Queued> {
         let mut queued = Queued::default();
         // One may be sealed under the key that is about to be forgotten.
-        self.spool.writes_ended().await;
+        self.spool.writes_ended().await?;
         if let Some(own) = self.spool.own.get() {
-            let outcome = self.left_in_own(own, counts).await;
+            let outcome = self.left_in_own(own, counts).await?;
             queued.add(own.path(), outcome);
         }
         let _sweeps_ended = self.claim_siblings().await?;
@@ -86,24 +93,28 @@ impl SpooledBackend {
         paths.sort();
         let mut claims = Vec::with_capacity(paths.len());
         for path in paths {
-            claims.push(self.spool.claim_waiting(&file_claim(&path)).await);
+            claims.push(self.spool.claim_waiting(&file_claim(&path)).await?);
         }
         Ok(claims)
     }
 
     /// Waits for whoever is delivering a write, or deleting its key, to end: it may be gone
-    /// by then.
-    async fn left_in_own(&self, own: &SpoolFile, counts: &Counts) -> Result<usize> {
+    /// by then. The inner error is that of a file that can't be read.
+    async fn left_in_own(&self, own: &SpoolFile, counts: &Counts) -> Result<Result<usize>> {
         let counts = Arc::clone(counts);
-        let scan = scan(own, move |write| counts(&write.key, &write.body)).await?;
+        let scan = match scan(own, move |write| counts(&write.key, &write.body)).await {
+            Ok(scan) => scan,
+            Err(e) => return Ok(Err(e)),
+        };
         let mut left = scan.undecodable;
         for op_id in scan.op_ids {
-            let _claim = self.spool.claim_waiting(&op_id).await;
-            if pending_one(own, op_id).await?.is_some() {
-                left += 1;
+            let _claim = self.spool.claim_waiting(&op_id).await?;
+            match pending_one(own, op_id).await {
+                Ok(write) => left += usize::from(write.is_some()),
+                Err(e) => return Ok(Err(e)),
             }
         }
-        Ok(left)
+        Ok(Ok(left))
     }
 }
 

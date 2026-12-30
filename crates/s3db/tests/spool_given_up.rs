@@ -276,6 +276,103 @@ async fn a_change_without_a_condition_that_was_given_up_undoes_nothing_later() {
     assert_eq!(store.value().await.as_deref(), Some(b"later".as_slice()));
 }
 
+/// A runtime of one thread, which only goes on with its tasks during a `block_on`.
+fn undriven() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// What `call` fails with, in time.
+async fn refusal<T: std::fmt::Debug>(call: impl Future<Output = Result<T>>) -> anyhow::Error {
+    let answer = tokio::time::timeout(Duration::from_secs(60), call).await;
+    let refused = answer.expect("it waits for ever").unwrap_err();
+    assert_eq!(s3db::ErrorKind::of(&refused), s3db::ErrorKind::Conflict, "{refused:#}");
+    assert!(format!("{refused:#}").contains("nobody goes on"), "{refused:#}");
+    refused
+}
+
+/// Nobody can tell whether the store gets it, now or once somebody drives that runtime again.
+#[test]
+fn a_write_left_in_a_runtime_that_nobody_drives_is_an_error_and_not_a_wait() {
+    for is_given_up in [false, true] {
+        let (driven, left) = (undriven(), undriven());
+        let dir = tempfile::tempdir().unwrap();
+        let store = Slow::new(dir.path());
+        let (ring, old, old_cipher) = driven.block_on(rotated(&store));
+        let backend = spooled(&store, dir.path());
+        let body = old_cipher.seal(KEY, b"v", CompressionStrategy::None).unwrap();
+        let writer = backend.clone();
+        let write = async move { writer.put_cas(KEY, body, None).await };
+        if is_given_up {
+            left.block_on(give_up(&store, write));
+        } else {
+            store.hold_next();
+            left.spawn(write);
+            left.block_on(store.entered.notified());
+        }
+
+        driven.block_on(refusal(forget_key(backend.as_ref(), &ring, &old)));
+        if is_given_up {
+            driven.block_on(refusal(backend.delete(KEY)));
+        }
+
+        store.release.notify_one();
+        let forgetting = left.block_on(forget_key(backend.as_ref(), &ring, &old));
+        let refused = forgetting.unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("still encrypted under it"),
+            "{refused:#}"
+        );
+    }
+}
+
+/// It has a write in hand that may be delivered at any moment.
+#[test]
+fn a_sweep_left_in_a_runtime_that_nobody_drives_is_an_error_and_not_a_wait() {
+    let (driven, left) = (undriven(), undriven());
+    let dir = tempfile::tempdir().unwrap();
+    let store = Slow::new(dir.path());
+    let (ring, old, _) = driven.block_on(rotated(&store));
+    let backend = spooled(&store, dir.path());
+    left.block_on(backend.enqueue(KEY, b"queued".to_vec(), None)).unwrap();
+    store.hold_next();
+    let sweeper = backend.clone();
+    let sweep = left.spawn(async move { sweeper.recover_pending().await });
+    left.block_on(store.entered.notified());
+
+    driven.block_on(refusal(forget_key(backend.as_ref(), &ring, &old)));
+    driven.block_on(refusal(backend.delete(KEY)));
+    // With its runtime goes what it holds, and the write is still queued.
+    drop(sweep);
+    drop(left);
+    driven.block_on(async {
+        let delete = tokio::time::timeout(Duration::from_secs(60), backend.delete(KEY));
+        delete.await.unwrap().unwrap().ensure_complete().unwrap();
+    });
+    assert_eq!(
+        driven.block_on(backend.recover_pending()).unwrap(),
+        RecoveryReport::default()
+    );
+}
+
+/// However long the store takes to answer.
+#[tokio::test]
+async fn a_slow_write_is_not_taken_for_one_that_nobody_goes_on_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Slow::new(dir.path());
+    let backend = spooled(&store, dir.path());
+    let deleter = backend.clone();
+    give_up(&store, async move { deleter.delete(KEY).await }).await;
+    let put = backend.put_cas(KEY, b"later".to_vec(), None);
+    let release = async {
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        store.release.notify_one();
+    };
+    assert_eq!(tokio::join!(put, release).0.unwrap(), Cas::Ok);
+}
+
 /// Whoever deletes a key after giving up on creating it wants it gone.
 #[tokio::test]
 async fn a_delete_waits_for_a_write_that_was_given_up() {

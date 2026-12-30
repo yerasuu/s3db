@@ -556,6 +556,11 @@
     given up ends, other changes of its keys through the same backend wait, and `recover_pending` leaves the writes
     queued for them in `still_pending`. Give a call that must not wait a timeout.
   - A `put_stream` that was given up goes on reading its file. If that is gone it fails, and stores nothing.
+- **A call left halfway no longer makes others wait for ever.** One whose future isn't polled any more, or whose runtime
+  nobody drives, as one of a single thread once its `block_on` returns, keeps what it holds in the spool. A `forget_key`
+  or a delete that needed it never returned. After some 5 seconds it now fails with `ErrorKind::Conflict`, with nothing
+  done, as the store may still get what that call sent. Go on with it or drop its runtime, and try again. A write that is
+  only slow is still waited for.
 - **A batch or a `put_stream` counts as a change of its keys for what is queued.** After a transaction that deleted a key,
   `recover_pending` could create it again from a write that had been queued earlier.
 

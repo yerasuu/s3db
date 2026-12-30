@@ -14,6 +14,9 @@
 //!   through the same backend wait for it, and sweeps leave their queued writes for later. A
 //!   `put_cas` doesn't wait for another one. A `put_stream` that was given up goes on reading its
 //!   file.
+//! - Whoever has to wait for another call, [`crate::key_rotation::forget_key`] included, fails with
+//!   [`crate::ErrorKind::Conflict`] after some 5 seconds if nobody goes on with that one: its future
+//!   isn't polled any more, or its runtime isn't driven.
 //! - [`SpooledBackend::enqueue`] returns once the write is in a local `redb` file, `fsync`ed.
 //!   It is then *accepted*, not *confirmed*: it reaches the store when
 //!   [`SpooledBackend::recover_pending`] delivers it, and is lost if that disk is.
@@ -220,7 +223,8 @@ use anyhow::{Context, Result};
 use md5::{Digest, Md5};
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
@@ -231,12 +235,14 @@ use tokio::sync::Notify;
 mod body;
 mod file;
 mod order;
+mod pulse;
 mod queued;
 mod rejected;
 mod sending;
 
 use file::SpoolFile;
 use order::{Left, Order};
+use pulse::{Pulse, Waiting, watched};
 pub(crate) use queued::{Counts, Queued};
 pub(crate) use rejected::Rejected;
 use sending::{Change, LateByKey};
@@ -326,9 +332,9 @@ struct WriteSpool {
 
 #[derive(Default)]
 struct Claims {
-    /// A plain lock over a set: held only for one insert or remove, never across an
-    /// `.await`.
-    held: Mutex<HashSet<String>>,
+    /// Each with the call that took it. A plain lock: held only for one insert or remove, never
+    /// across an `.await`.
+    held: Mutex<HashMap<String, Arc<Pulse>>>,
     /// Woken whenever a [`Claim`] is released, for [`WriteSpool::claim_waiting`], and when a change of
     /// `late` ends.
     released: Notify,
@@ -384,44 +390,49 @@ impl WriteSpool {
 
     /// `None` while another task of this process holds `op_id`.
     fn claim(&self, op_id: &str) -> Option<Arc<Claim>> {
-        let inserted = self
-            .claims
-            .held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(op_id.to_string());
-        inserted.then(|| {
-            Arc::new(Claim {
-                claims: Arc::clone(&self.claims),
-                op_id: op_id.to_string(),
-            })
-        })
+        self.claim_or_holder(op_id).ok()
     }
 
-    async fn claim_waiting(&self, op_id: &str) -> Arc<Claim> {
+    /// If it is held already, by whom.
+    fn claim_or_holder(&self, op_id: &str) -> Result<Arc<Claim>, Arc<Pulse>> {
+        let mut held = self.claims.held.lock().unwrap_or_else(PoisonError::into_inner);
+        match held.entry(op_id.to_string()) {
+            Entry::Occupied(holder) => Err(Arc::clone(holder.get())),
+            Entry::Vacant(free) => {
+                free.insert(pulse::current());
+                Ok(Arc::new(Claim {
+                    claims: Arc::clone(&self.claims),
+                    op_id: op_id.to_string(),
+                }))
+            }
+        }
+    }
+
+    /// Waits until nobody else holds `op_id`. Fails if nobody goes on with the call that does.
+    async fn claim_waiting(&self, op_id: &str) -> Result<Arc<Claim>> {
+        let mut waiting = Waiting::new(&self.claims);
         loop {
-            // Registered before trying, so a release between the failed try
-            // and the `.await` still wakes this task.
-            let released = self.claims.released.notified();
+            let released = waiting.released();
             tokio::pin!(released);
             released.as_mut().enable();
-            if let Some(claim) = self.claim(op_id) {
-                return claim;
+            match self.claim_or_holder(op_id) {
+                Ok(claim) => return Ok(claim),
+                Err(holder) => waiting.for_a_while(&holder, released).await?,
             }
-            released.await;
         }
     }
 
     /// Waits for the writes that are on their way to the store, but not for those that begin
-    /// meanwhile, or in a busy process it would never end.
-    async fn writes_ended(&self) {
+    /// meanwhile, or in a busy process it would never end. Fails if nobody goes on with one.
+    async fn writes_ended(&self) -> Result<()> {
         let writing: Vec<String> = {
             let claimed = self.claims.held.lock().unwrap_or_else(PoisonError::into_inner);
-            claimed.iter().filter(|id| id.starts_with(WRITING)).cloned().collect()
+            claimed.keys().filter(|id| id.starts_with(WRITING)).cloned().collect()
         };
         for id in writing {
-            self.claim_waiting(&id).await;
+            self.claim_waiting(&id).await?;
         }
+        Ok(())
     }
 
     fn owned_name(&self, id: &str) -> String {
@@ -928,17 +939,20 @@ impl SpooledBackend {
             !is_never_late(key),
             "{key} can't be queued: applied late, it could undo what was done meanwhile"
         );
-        let mark = self.spool.mark_writing()?;
-        let op_id = random_op_id()?;
-        // Before it is in the queue, so that no sweep delivers it without its order.
-        let claim = self
-            .spool
-            .claim(&op_id)
-            .context("spool op id already in use (random id collision)")?;
-        let max_queued_bytes = self.max_queued_bytes.get();
-        self.spool
-            .record_intent((claim, mark), key, expected_etag, body, max_queued_bytes)
-            .await
+        watched(async {
+            let mark = self.spool.mark_writing()?;
+            let op_id = random_op_id()?;
+            // Before it is in the queue, so that no sweep delivers it without its order.
+            let claim = self
+                .spool
+                .claim(&op_id)
+                .context("spool op id already in use (random id collision)")?;
+            let max_queued_bytes = self.max_queued_bytes.get();
+            self.spool
+                .record_intent((claim, mark), key, expected_etag, body, max_queued_bytes)
+                .await
+        })
+        .await
     }
 
     /// Delivers every write that this instance has queued, or an earlier owner of a sibling
@@ -946,6 +960,10 @@ impl SpooledBackend {
     /// each, and why this isn't called automatically. Safe to run concurrently with writes
     /// and with itself.
     pub async fn recover_pending(&self) -> Result<RecoveryReport> {
+        watched(self.sweep()).await
+    }
+
+    async fn sweep(&self) -> Result<RecoveryReport> {
         let mut report = RecoveryReport::default();
         let mut skipped = Vec::new();
         let candidates = self.spool.orphan_candidates(&mut skipped).await;
@@ -1312,15 +1330,25 @@ impl SpooledBackend {
         work: impl Future<Output = Result<T>> + Send + 'static,
         is_done: impl FnOnce(&T) -> bool + Send + 'static,
     ) -> Result<T> {
+        watched(self.number_and_send(change, doomed, work, is_done)).await
+    }
+
+    async fn number_and_send<T: Send + 'static>(
+        &self,
+        change: Change,
+        doomed: HashSet<String>,
+        work: impl Future<Output = Result<T>> + Send + 'static,
+        is_done: impl FnOnce(&T) -> bool + Send + 'static,
+    ) -> Result<T> {
         // From the first moment: what it brings may be sealed already, under a key about to be forgotten.
         let mark = self.spool.mark_writing()?;
-        self.spool.late_ended(&change).await;
+        self.spool.late_ended(&change).await?;
         let mut held = Vec::new();
         if let Some(own) = self.spool.own.get()
             && !doomed.is_empty()
         {
             for op_id in scan(own, move |pending| doomed.contains(&pending.key)).await?.op_ids {
-                held.push(self.spool.claim_waiting(&op_id).await);
+                held.push(self.spool.claim_waiting(&op_id).await?);
             }
         }
         let number = self.number(&change.keys).await;

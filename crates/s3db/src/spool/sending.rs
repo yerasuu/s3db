@@ -8,6 +8,7 @@
 //! One that has no condition could then land over what was stored after its caller gave up on it, so what comes
 //! next to its keys waits for it. See [`Change::waits_for`].
 
+use super::pulse::{self, Pulse, Waiting};
 use super::{Claim, Claims, WRITING, WriteSpool, random_op_id};
 use crate::error::check;
 use anyhow::{Context as _, Result};
@@ -46,6 +47,8 @@ impl Change {
 /// A change that was given up and hasn't ended.
 pub(super) struct Late {
     is_conditional: bool,
+    /// Of the task that goes on with it.
+    pulse: Arc<Pulse>,
 }
 
 /// Those of each key.
@@ -60,6 +63,8 @@ pub(super) struct Sending<T: Send + 'static> {
     change: Change,
     claims: Arc<Claims>,
     runtime: Handle,
+    /// Of the call that began it. The task that goes on with it takes this over, with what it holds.
+    pulse: Arc<Pulse>,
 }
 
 impl<T: Send + 'static> Future for Sending<T> {
@@ -83,13 +88,14 @@ impl<T: Send + 'static> Drop for Sending<T> {
         let Some(work) = self.work.take() else {
             return;
         };
-        let given_up = GivenUp::new(&self.claims, &mut self.change);
-        self.runtime.spawn(async move {
+        let given_up = GivenUp::new(&self.claims, &mut self.change, &self.pulse);
+        let rest = async move {
             if let Err(e) = work.await {
                 tracing::debug!(target: "s3db::spool", error = %e, "a change that nobody waited for failed");
             }
             drop(given_up);
-        });
+        };
+        self.runtime.spawn(pulse::go_on(Arc::clone(&self.pulse), rest));
     }
 }
 
@@ -102,13 +108,14 @@ struct GivenUp {
 }
 
 impl GivenUp {
-    fn new(claims: &Arc<Claims>, change: &mut Change) -> Self {
+    fn new(claims: &Arc<Claims>, change: &mut Change, pulse: &Arc<Pulse>) -> Self {
         let keys = std::mem::take(&mut change.keys);
         // The keys are here twice, and in the work itself.
         let size = change.len + CHANGE_OVERHEAD + 4 * keys.iter().map(String::len).sum::<usize>();
         claims.given_up_bytes.fetch_add(size, Ordering::Relaxed);
         let late = Arc::new(Late {
             is_conditional: change.is_conditional,
+            pulse: Arc::clone(pulse),
         });
         let mut by_key = claims.late.lock().unwrap_or_else(PoisonError::into_inner);
         for key in &keys {
@@ -158,17 +165,17 @@ impl WriteSpool {
         of_keys.flatten().find(|late| change.waits_for(late)).cloned()
     }
 
-    /// Waits until there is none of [`Self::late_before`].
-    pub(super) async fn late_ended(&self, change: &Change) {
+    /// Waits until there is none of [`Self::late_before`]. Fails if nobody goes on with one.
+    pub(super) async fn late_ended(&self, change: &Change) -> Result<()> {
+        let mut waiting = Waiting::new(&self.claims);
         loop {
-            // Registered before looking, so that an end in between still wakes this task.
-            let released = self.claims.released.notified();
+            let released = waiting.released();
             tokio::pin!(released);
             released.as_mut().enable();
-            if self.late_before(change).is_none() {
-                return;
-            }
-            released.await;
+            let Some(late) = self.late_before(change) else {
+                return Ok(());
+            };
+            waiting.for_a_while(&late.pulse, released).await?;
         }
     }
 
@@ -200,6 +207,7 @@ impl WriteSpool {
             change,
             claims: Arc::clone(&self.claims),
             runtime,
+            pulse: pulse::current(),
         })
     }
 }

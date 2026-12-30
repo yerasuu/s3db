@@ -97,7 +97,9 @@ later**. (It may have been applied already, if only the answer was lost.) One th
 it for instance, does go on to its end in the background: it may land, and `forget_key` waits for it. While those take
 256 MiB of memory, others fail with `ErrorKind::Overloaded`. The same goes for `put_stream`, which keeps reading its
 file, for batches and for deletes. Those without a condition could land over a later change, so until one that you gave up
-on ends, other changes of its keys through the same backend wait for it.
+on ends, other changes of its keys through the same backend wait for it. Whoever waits fails with
+`ErrorKind::Conflict` after some 5 seconds if nobody goes on with the call: its future isn't polled any more, or its
+runtime isn't driven, as one of a single thread once its `block_on` returns.
 
 For a write that is better late than refused there is a separate call, `enqueue`, with a weaker promise:
 
