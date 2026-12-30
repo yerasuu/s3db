@@ -186,6 +186,9 @@ The log counts its records, so `Table::open` refuses one that lost acknowledged 
 noticed: the loss of only the last write when the power also went right after it, a log emptied, deleted or cut within
 its first bytes, and an older copy of the whole file. A log begun by v0.7.x or older has no count until the next flush.
 
+Reading a log takes the memory of the rows left in it and of its largest record, however long the log is. Only a flush
+makes those rows fewer: with `InLocalLog`, see to it that somebody flushes when `Table::should_flush` says so.
+
 The WAL takes one writable handle at a time: a second `Table::open` on the same `wal_path`, in this process or another,
 fails until the first is dropped. The lock is an advisory one on a `<wal_path>.lock` file, which is left in place on
 purpose; do not delete it while the table is open. On a filesystem without file locks the table opens anyway, with a

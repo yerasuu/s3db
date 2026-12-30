@@ -9,6 +9,14 @@
 //!   to its end in the background, with the retries of the layers below: it was sent, and only its
 //!   answer tells when it can't land any more. While those that were given up take 256 MiB of
 //!   memory, others fail with [`crate::ErrorKind::Overloaded`], and nothing of them is sent.
+//! - So does any other change: a `put_stream`, a batch or a delete. One without a condition could
+//!   land over what is stored next, so until one that was given up ends, other changes of its keys
+//!   through the same backend wait for it, and sweeps leave their queued writes for later. A
+//!   `put_cas` doesn't wait for another one. A `put_stream` that was given up goes on reading its
+//!   file.
+//! - Whoever has to wait for another call, [`crate::key_rotation::forget_key`] included, fails with
+//!   [`crate::ErrorKind::Conflict`] after some 5 seconds if nobody goes on with that one: its future
+//!   isn't polled any more, or its runtime isn't driven.
 //! - [`SpooledBackend::enqueue`] returns once the write is in a local `redb` file, `fsync`ed.
 //!   It is then *accepted*, not *confirmed*: it reaches the store when
 //!   [`SpooledBackend::recover_pending`] delivers it, and is lost if that disk is.
@@ -135,7 +143,8 @@
 //! counts as unreadable if its name ends in `.json` or still has the 32 hexadecimal digits
 //! it was given, or if it starts as a write does or has the name of its fields in it
 //! (`"body"`, `"expected_etag"`), as a damaged one does; any other is left out with a
-//! warning.
+//! warning. So does one too large to be a write of this queue, which isn't read: more than the limit
+//! of the queue, or its default if that is higher, takes in base64. Raise the limit to have it read.
 //!
 //! A write below a key that the `files` engine has an object at (`a.json/b` with an
 //! `a.json`), or that a transaction is writing, is refused too, but stays queued: it can
@@ -203,6 +212,7 @@
 //! from outside this crate, for an `s3`/`r2` one wrapped before it gets here,
 //! and for files written before owners were named, which any backend adopts.
 
+use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome};
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage};
 use crate::blocking;
 use crate::bootstrap::ENCRYPTION_META_KEY;
@@ -214,7 +224,8 @@ use anyhow::{Context, Result};
 use md5::{Digest, Md5};
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
@@ -225,14 +236,17 @@ use tokio::sync::Notify;
 mod body;
 mod file;
 mod order;
+mod pulse;
 mod queued;
 mod rejected;
 mod sending;
 
 use file::SpoolFile;
 use order::{Left, Order};
+use pulse::{Pulse, Waiting, watched};
 pub(crate) use queued::{Counts, Queued};
 pub(crate) use rejected::Rejected;
+use sending::{Change, LateByKey};
 
 const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_writes");
 const DB_EXTENSION: &str = "redb";
@@ -312,7 +326,6 @@ struct WriteSpool {
     own: Arc<OnceLock<SpoolFile>>,
     /// Held by the job that creates it.
     creating: Arc<Mutex<()>>,
-    max_queued_bytes: NonZeroU64,
     /// Op ids a task of this process is acting on, the writes on their way, and the files it has adopted (see
     /// [`file_claim`]) — see [`Claim`].
     claims: Arc<Claims>,
@@ -320,13 +333,16 @@ struct WriteSpool {
 
 #[derive(Default)]
 struct Claims {
-    /// A plain lock over a set: held only for one insert or remove, never across an
-    /// `.await`.
-    held: Mutex<HashSet<String>>,
-    /// Woken whenever a [`Claim`] is released, for [`WriteSpool::claim_waiting`].
+    /// Each with the call that took it. A plain lock: held only for one insert or remove, never
+    /// across an `.await`.
+    held: Mutex<HashMap<String, Arc<Pulse>>>,
+    /// Woken whenever a [`Claim`] is released, for [`WriteSpool::claim_waiting`], and when a change of
+    /// `late` ends.
     released: Notify,
-    /// What the writes that nobody waits for any more take, see [`sending`].
+    /// What the changes that nobody waits for any more take, see [`sending`].
     given_up_bytes: AtomicUsize,
+    /// Those changes.
+    late: Mutex<LateByKey>,
 }
 
 /// What the claim of a write that is on its way to the store starts with.
@@ -369,51 +385,55 @@ impl WriteSpool {
             owner,
             own: Arc::default(),
             creating: Arc::default(),
-            max_queued_bytes: DEFAULT_MAX_QUEUED_BYTES,
             claims: Arc::default(),
         }
     }
 
     /// `None` while another task of this process holds `op_id`.
     fn claim(&self, op_id: &str) -> Option<Arc<Claim>> {
-        let inserted = self
-            .claims
-            .held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(op_id.to_string());
-        inserted.then(|| {
-            Arc::new(Claim {
-                claims: Arc::clone(&self.claims),
-                op_id: op_id.to_string(),
-            })
-        })
+        self.claim_or_holder(op_id).ok()
     }
 
-    async fn claim_waiting(&self, op_id: &str) -> Arc<Claim> {
+    /// If it is held already, by whom.
+    fn claim_or_holder(&self, op_id: &str) -> Result<Arc<Claim>, Arc<Pulse>> {
+        let mut held = self.claims.held.lock().unwrap_or_else(PoisonError::into_inner);
+        match held.entry(op_id.to_string()) {
+            Entry::Occupied(holder) => Err(Arc::clone(holder.get())),
+            Entry::Vacant(free) => {
+                free.insert(pulse::current());
+                Ok(Arc::new(Claim {
+                    claims: Arc::clone(&self.claims),
+                    op_id: op_id.to_string(),
+                }))
+            }
+        }
+    }
+
+    /// Waits until nobody else holds `op_id`. Fails if nobody goes on with the call that does.
+    async fn claim_waiting(&self, op_id: &str) -> Result<Arc<Claim>> {
+        let mut waiting = Waiting::new(&self.claims);
         loop {
-            // Registered before trying, so a release between the failed try
-            // and the `.await` still wakes this task.
-            let released = self.claims.released.notified();
+            let released = waiting.released();
             tokio::pin!(released);
             released.as_mut().enable();
-            if let Some(claim) = self.claim(op_id) {
-                return claim;
+            match self.claim_or_holder(op_id) {
+                Ok(claim) => return Ok(claim),
+                Err(holder) => waiting.for_a_while(&holder, released).await?,
             }
-            released.await;
         }
     }
 
     /// Waits for the writes that are on their way to the store, but not for those that begin
-    /// meanwhile, or in a busy process it would never end.
-    async fn writes_ended(&self) {
+    /// meanwhile, or in a busy process it would never end. Fails if nobody goes on with one.
+    async fn writes_ended(&self) -> Result<()> {
         let writing: Vec<String> = {
             let claimed = self.claims.held.lock().unwrap_or_else(PoisonError::into_inner);
-            claimed.iter().filter(|id| id.starts_with(WRITING)).cloned().collect()
+            claimed.keys().filter(|id| id.starts_with(WRITING)).cloned().collect()
         };
         for id in writing {
-            self.claim_waiting(&id).await;
+            self.claim_waiting(&id).await?;
         }
+        Ok(())
     }
 
     fn owned_name(&self, id: &str) -> String {
@@ -444,19 +464,20 @@ impl WriteSpool {
     }
 
     /// Queues a write, and records its order for the processes that can't look in here. All in
-    /// one blocking task, so that a caller that is dropped leaves neither half done.
+    /// one blocking task, so that a caller that is dropped leaves neither half done. `mark` is that of a
+    /// write on its way, kept until it is in the queue, where whoever waits for those looks next.
     async fn record_intent(
         &self,
-        claim: Arc<Claim>,
+        (claim, mark): (Arc<Claim>, Arc<Claim>),
         key: &str,
         expected_etag: Option<&str>,
         body: Vec<u8>,
+        max_queued_bytes: u64,
     ) -> Result<()> {
         let file = self.own_file().await?;
         let own = file.path().to_path_buf();
         let order = self.order.clone();
         let root = self.root.clone();
-        let max_queued_bytes = self.max_queued_bytes.get();
         let mut pending = PendingWrite {
             key: key.to_string(),
             expected_etag: expected_etag.map(str::to_string),
@@ -465,6 +486,7 @@ impl WriteSpool {
             accepted: true,
         };
         file.run_if_there(move |db| -> Result<()> {
+            let _mark = mark;
             let others = size_of_others(&root, &own)?;
             let write_txn = redb_file::begin_write(db)?;
             // Inside the transaction, so that `Order::forget` never misses a write that has
@@ -821,7 +843,9 @@ impl RecoveryReport {
 /// [`Backend`] goes to `inner` and is never applied later: see this module's doc comment.
 pub struct SpooledBackend {
     inner: Arc<dyn Backend>,
-    spool: WriteSpool,
+    /// Shared with the changes that go on after their caller gives up on them.
+    spool: Arc<WriteSpool>,
+    max_queued_bytes: NonZeroU64,
 }
 
 impl std::fmt::Debug for SpooledBackend {
@@ -844,7 +868,8 @@ impl SpooledBackend {
     pub(crate) fn with_owner(inner: Arc<dyn Backend>, spool_root: impl Into<PathBuf>, owner: Option<String>) -> Self {
         SpooledBackend {
             inner,
-            spool: WriteSpool::new(spool_root, owner),
+            spool: Arc::new(WriteSpool::new(spool_root, owner)),
+            max_queued_bytes: DEFAULT_MAX_QUEUED_BYTES,
         }
     }
 
@@ -868,7 +893,7 @@ impl SpooledBackend {
     /// is delivered.
     #[must_use]
     pub fn with_max_queued_bytes(mut self, max_queued_bytes: NonZeroU64) -> Self {
-        self.spool.max_queued_bytes = max_queued_bytes;
+        self.max_queued_bytes = max_queued_bytes;
         self
     }
 
@@ -915,13 +940,20 @@ impl SpooledBackend {
             !is_never_late(key),
             "{key} can't be queued: applied late, it could undo what was done meanwhile"
         );
-        let op_id = random_op_id()?;
-        // Before it is in the queue, so that no sweep delivers it without its order.
-        let claim = self
-            .spool
-            .claim(&op_id)
-            .context("spool op id already in use (random id collision)")?;
-        self.spool.record_intent(claim, key, expected_etag, body).await
+        watched(async {
+            let mark = self.spool.mark_writing()?;
+            let op_id = random_op_id()?;
+            // Before it is in the queue, so that no sweep delivers it without its order.
+            let claim = self
+                .spool
+                .claim(&op_id)
+                .context("spool op id already in use (random id collision)")?;
+            let max_queued_bytes = self.max_queued_bytes.get();
+            self.spool
+                .record_intent((claim, mark), key, expected_etag, body, max_queued_bytes)
+                .await
+        })
+        .await
     }
 
     /// Delivers every write that this instance has queued, or an earlier owner of a sibling
@@ -929,6 +961,10 @@ impl SpooledBackend {
     /// each, and why this isn't called automatically. Safe to run concurrently with writes
     /// and with itself.
     pub async fn recover_pending(&self) -> Result<RecoveryReport> {
+        watched(self.sweep()).await
+    }
+
+    async fn sweep(&self) -> Result<RecoveryReport> {
         let mut report = RecoveryReport::default();
         let mut skipped = Vec::new();
         let candidates = self.spool.orphan_candidates(&mut skipped).await;
@@ -1145,6 +1181,11 @@ impl SpooledBackend {
             tracing::warn!(target: "s3db::spool", key = %crate::redact::key(key), "dropped a queued write of the bucket's configuration, or of the state of an operation, never confirmed to whoever made it: applied now, it could undo what they have done since. Run that operation again if it is still wanted");
             return Ok(Redone::Settled);
         }
+        // One without a condition, which could undo this delivery.
+        anyhow::ensure!(
+            self.spool.late_before(&delivery(pending)).is_none(),
+            "{key}: a change that its caller gave up on hasn't ended yet"
+        );
         let creates = pending.expected_etag.is_none();
         let mut has_conflicted = false;
         for _ in 0..MAX_REDO_ATTEMPTS {
@@ -1243,9 +1284,8 @@ impl SpooledBackend {
         let held = (self.spool.mark_writing()?, Arc::clone(claim));
         let (inner, key, body) = (Arc::clone(&self.inner), pending.key.clone(), pending.body.clone());
         let expected_etag = expected_etag.map(str::to_string);
-        let len = body.len();
         let write = async move { inner.put_cas(&key, body, expected_etag.as_deref()).await };
-        self.spool.send(len, held, write)?.await
+        self.spool.send(delivery(pending), held, write)?.await
     }
 
     fn outdated(key: &str) -> Redone {
@@ -1277,40 +1317,88 @@ impl SpooledBackend {
         Ok(false)
     }
 
-    /// Runs `delete` with every write that this instance has queued for a key that `doomed`
-    /// accepts held, so that no sweep delivers one in between. `delete` says whether the keys
-    /// are gone, and only then are those writes: one that was accepted isn't lost to a delete
-    /// that failed. Claims are taken in the order of the queue, so two of these can't
-    /// deadlock.
-    async fn superseding<T>(
+    /// Sends `change`, which is what `work` does, and once `is_done` says that it was applied, records that its
+    /// keys are past what was queued for them before.
+    ///
+    /// Every write that this instance has queued for one of `doomed`, the keys it deletes, is held until it
+    /// ends, so that no sweep delivers one in between. Only once the keys are gone are those writes: one that was
+    /// accepted isn't lost to a delete that failed. Claims are taken in the order of the queue, so two of these
+    /// can't deadlock.
+    async fn change<T: Send + 'static>(
         &self,
-        keys: &[String],
-        delete: impl Future<Output = Result<T>>,
-        is_gone: impl FnOnce(&T) -> bool,
+        change: Change,
+        doomed: HashSet<String>,
+        work: impl Future<Output = Result<T>> + Send + 'static,
+        is_done: impl FnOnce(&T) -> bool + Send + 'static,
     ) -> Result<T> {
-        let own = self.spool.own.get();
+        watched(self.number_and_send(change, doomed, work, is_done)).await
+    }
+
+    async fn number_and_send<T: Send + 'static>(
+        &self,
+        change: Change,
+        doomed: HashSet<String>,
+        work: impl Future<Output = Result<T>> + Send + 'static,
+        is_done: impl FnOnce(&T) -> bool + Send + 'static,
+    ) -> Result<T> {
+        // From the first moment: what it brings may be sealed already, under a key about to be forgotten.
+        let mark = self.spool.mark_writing()?;
+        self.spool.late_ended(&change).await?;
         let mut held = Vec::new();
-        if let Some(own) = own {
-            let doomed: HashSet<String> = keys.iter().cloned().collect();
+        if let Some(own) = self.spool.own.get()
+            && !doomed.is_empty()
+        {
             for op_id in scan(own, move |pending| doomed.contains(&pending.key)).await?.op_ids {
-                held.push((own, self.spool.claim_waiting(&op_id).await));
+                held.push(self.spool.claim_waiting(&op_id).await?);
             }
         }
-        let number = self.number(keys).await;
-        let outcome = delete.await?;
-        if is_gone(&outcome) {
+        let number = self.number(&change.keys).await;
+        let (spool, keys) = (Arc::clone(&self.spool), change.keys.clone());
+        let work = async move {
+            let outcome = work.await?;
+            if !is_done(&outcome) {
+                return Ok(outcome);
+            }
             if let Some(number) = number {
-                let claims = held.iter().map(|(_, claim)| claim);
-                self.spool.order.settle_all(keys, number, claims).await;
+                spool.order.settle_all(&keys, number, &held).await;
             }
-            for (own, claim) in &held {
-                // Whatever kept it there: the keys are gone, so it can't say that nothing was done.
-                let cleared = self.spool.clear_intent(own, claim).await;
-                cleared
-                    .map_err(|e| ErrorKind::Unconfirmed.context(e, "deleted, but a queued write of it may remain"))?;
+            if let Some(own) = spool.own.get() {
+                for claim in &held {
+                    // Whatever kept it there: the keys are gone, so it can't say that nothing was done.
+                    let cleared = spool.clear_intent(own, claim).await;
+                    cleared.map_err(|e| {
+                        ErrorKind::Unconfirmed.context(e, "deleted, but a queued write of it may remain")
+                    })?;
+                }
             }
-        }
-        Ok(outcome)
+            Ok(outcome)
+        };
+        self.spool.send(change, mark, work)?.await
+    }
+
+    /// [`Self::change`] for a delete of `keys`.
+    async fn delete_keys<T: Send + 'static>(
+        &self,
+        keys: Vec<String>,
+        is_conditional: bool,
+        delete: impl Future<Output = Result<T>> + Send + 'static,
+        is_gone: impl FnOnce(&T) -> bool + Send + 'static,
+    ) -> Result<T> {
+        let doomed = keys.iter().cloned().collect();
+        let change = Change {
+            keys,
+            len: 0,
+            is_conditional,
+        };
+        self.change(change, doomed, delete, is_gone).await
+    }
+}
+
+fn delivery(pending: &PendingWrite) -> Change {
+    Change {
+        keys: vec![pending.key.clone()],
+        len: pending.body.len(),
+        is_conditional: true,
     }
 }
 
@@ -1329,10 +1417,10 @@ impl Backend for SpooledBackend {
         self
     }
 
-    /// Forwards the capability: this layer only adds [`SpooledBackend::enqueue`], so a call
-    /// that goes straight to the inner backend loses nothing — see [`Backend::as_atomic`].
-    fn as_atomic(&self) -> Option<&dyn crate::atomic::AtomicBackend> {
-        self.inner.as_atomic()
+    /// Claims the capability for this layer if the inner backend has it: whoever waits for the writes on
+    /// their way, and the queue, have to know of a batch as of any other change. See [`Backend::as_atomic`].
+    fn as_atomic(&self) -> Option<&dyn AtomicBackend> {
+        self.inner.as_atomic().map(|_| self as &dyn AtomicBackend)
     }
 
     fn as_range(&self) -> Option<&dyn crate::range::RangeBackend> {
@@ -1367,44 +1455,47 @@ impl Backend for SpooledBackend {
     /// write that landed with its reply lost returns `Ok(Cas::Ok)`. Once sent it goes on to its end, also
     /// if this future is dropped: see this module's doc comment.
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
-        let mark = self.spool.mark_writing()?;
-        let keys = [key.to_string()];
-        let number = self.number(&keys).await;
-        let (inner, order) = (Arc::clone(&self.inner), self.spool.order.clone());
-        let expected_etag = expected_etag.map(str::to_string);
-        // Twice, as one is kept to compare it with what the store has.
-        let len = body.len().saturating_mul(2);
-        let write = async move {
-            let [key] = &keys;
-            let outcome = match inner.put_cas(key, body.clone(), expected_etag.as_deref()).await {
-                Err(_) if holds(inner.as_ref(), key, &body).await.unwrap_or(false) => Ok(Cas::Ok),
-                outcome => outcome,
-            };
-            if let (Ok(Cas::Ok), Some(number)) = (&outcome, number) {
-                order.settle_all(&keys, number, []).await;
-            }
-            outcome
+        let change = Change {
+            keys: vec![key.to_string()],
+            // Twice, as one is kept to compare it with what the store has.
+            len: body.len().saturating_mul(2),
+            is_conditional: true,
         };
-        self.spool.send(len, mark, write)?.await
+        let (inner, key) = (Arc::clone(&self.inner), key.to_string());
+        let expected_etag = expected_etag.map(str::to_string);
+        let write = async move {
+            match inner.put_cas(&key, body.clone(), expected_etag.as_deref()).await {
+                Err(_) if holds(inner.as_ref(), &key, &body).await.unwrap_or(false) => Ok(Cas::Ok),
+                outcome => outcome,
+            }
+        };
+        let is_done = |outcome: &Cas| *outcome == Cas::Ok;
+        self.change(change, HashSet::new(), write, is_done).await
     }
 
     /// What was queued for `key` before is dropped once it is deleted — see this module's doc
     /// comment.
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
-        let delete = self.inner.delete(key);
-        self.superseding(&[key.to_string()], delete, DeleteOutcome::all_confirmed)
+        let (inner, key) = (Arc::clone(&self.inner), key.to_string());
+        let keys = vec![key.clone()];
+        let delete = async move { inner.delete(&key).await };
+        self.delete_keys(keys, false, delete, DeleteOutcome::all_confirmed)
             .await
     }
 
     /// As [`Self::delete`], if all of them are: which ones are gone isn't told otherwise.
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
-        let delete = self.inner.delete_many(keys);
-        self.superseding(keys, delete, DeleteOutcome::all_confirmed).await
+        let (inner, owned) = (Arc::clone(&self.inner), keys.to_vec());
+        let delete = async move { inner.delete_many(&owned).await };
+        self.delete_keys(keys.to_vec(), false, delete, DeleteOutcome::all_confirmed)
+            .await
     }
 
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
-        let delete = self.inner.delete_cas(key, expected_etag);
-        self.superseding(&[key.to_string()], delete, |outcome| *outcome == Cas::Ok)
+        let (inner, key, etag) = (Arc::clone(&self.inner), key.to_string(), expected_etag.to_string());
+        let keys = vec![key.clone()];
+        let delete = async move { inner.delete_cas(&key, &etag).await };
+        self.delete_keys(keys, true, delete, |outcome| *outcome == Cas::Ok)
             .await
     }
 
@@ -1422,9 +1513,14 @@ impl Backend for SpooledBackend {
 
     #[cfg(feature = "streaming")]
     async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
-        // No CAS semantics to protect here -- see `Backend::put_stream`'s own
-        // doc comment -- so nothing for this layer to add.
-        self.inner.put_stream(key, source).await
+        let change = Change {
+            keys: vec![key.to_string()],
+            len: 0,
+            is_conditional: false,
+        };
+        let (inner, key, source) = (Arc::clone(&self.inner), key.to_string(), source.to_path_buf());
+        let write = async move { inner.put_stream(&key, &source).await };
+        self.change(change, HashSet::new(), write, |()| true).await
     }
 
     #[cfg(feature = "streaming")]
@@ -1435,6 +1531,40 @@ impl Backend for SpooledBackend {
     #[cfg(feature = "streaming")]
     async fn get_stream_to(&self, key: &str, dest: &mut (dyn tokio::io::AsyncWrite + Send + Unpin)) -> Result<()> {
         self.inner.get_stream_to(key, dest).await
+    }
+}
+
+#[async_trait::async_trait]
+impl AtomicBackend for SpooledBackend {
+    /// What was queued before for the keys it changes is too old once it is applied, as after
+    /// [`Backend::put_cas`] and [`Backend::delete`].
+    async fn commit_batch(&self, ops: Vec<BatchOp>) -> Result<BatchOutcome> {
+        let mut change = Change {
+            keys: Vec::with_capacity(ops.len()),
+            len: 0,
+            is_conditional: true,
+        };
+        let mut doomed = HashSet::new();
+        for op in &ops {
+            change.keys.push(op.key().to_string());
+            match op {
+                BatchOp::Put { body, .. } => change.len = change.len.saturating_add(body.len()),
+                BatchOp::Delete { key } => {
+                    change.is_conditional = false;
+                    doomed.insert(key.clone());
+                }
+            }
+        }
+        let inner = Arc::clone(&self.inner);
+        let commit = async move {
+            // `as_atomic` only claims this capability when the inner backend has it.
+            let inner = inner
+                .as_atomic()
+                .context("SpooledBackend::commit_batch: the wrapped backend has no native transaction")?;
+            inner.commit_batch(ops).await
+        };
+        let is_done = |outcome: &BatchOutcome| *outcome == BatchOutcome::Applied;
+        self.change(change, doomed, commit, is_done).await
     }
 }
 

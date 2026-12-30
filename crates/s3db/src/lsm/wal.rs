@@ -94,6 +94,7 @@
 //! just created or renamed into place may not be there. So no write is
 //! acknowledged, and no leftover removed, until the directory is synced too.
 
+mod reading;
 mod salvage;
 
 pub(super) use salvage::salvage_log;
@@ -107,11 +108,13 @@ use crate::blocking;
 use crate::cipher::{Cipher, CompressionStrategy, EncryptionMode};
 use crate::durable_dir;
 use anyhow::{Context, Result};
+use reading::LogReader;
 use std::collections::BTreeMap;
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tempfile::TempPath;
 use tokio::sync::Mutex;
 
 const TAG_PUT: u8 = 0;
@@ -324,7 +327,7 @@ struct FoldedLog {
 #[derive(Clone, Copy)]
 struct Lost {
     /// That are there, and couldn't be read.
-    bytes: usize,
+    bytes: u64,
     /// That were acknowledged, as far as the file says.
     records: u64,
 }
@@ -337,39 +340,47 @@ struct Lost {
 /// continue on the handle and length returned here. Nothing is awaited after
 /// `path` is replaced, so a caller can't be cancelled before it gets them.
 async fn fold_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Result<Option<FoldedLog>> {
-    let rotating = rotating_path(path);
-    let old_bytes = match blocking::read(&rotating).await {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", rotating.display())),
+    let (log, own_cipher, own_aad) = (path.to_path_buf(), cipher.clone(), aad.to_string());
+    let written = blocking::run(move || write_folded(&log, &own_cipher, &own_aad)).await;
+    let Some((folded, tmp_path)) = written.context("folding a log panicked")?? else {
+        return Ok(None);
     };
-    let current_bytes = match blocking::read(path).await {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    tmp_path
+        .persist(path)
+        .with_context(|| format!("healing WAL -> {}", path.display()))?;
+    Ok(Some(folded))
+}
+
+/// The two files of the log at `path` in a new one next to it, which is on disk but has yet to take its
+/// place. Neither is taken to memory, as together they can be far more than their rows.
+fn write_folded(path: &Path, cipher: &Cipher, aad: &str) -> Result<Option<(FoldedLog, TempPath)>> {
+    let Some(mut old) = LogReader::open(&rotating_path(path))? else {
+        return Ok(None);
     };
+    let mut current = LogReader::open(path)?;
     // A torn tail is only harmless at the very end of a log: `path`'s frames
     // are about to follow this one, and it would swallow them.
-    let older = decode_log(&rotating, &old_bytes, cipher, aad)?;
-    let older_frames = &old_bytes[older.frames_at..older.intact_len];
-    let (header, current_frames_at) = match read_header(&current_bytes, cipher, aad) {
+    let older = decode_log(&mut old, cipher, aad, |_, _| {})?;
+    let current_header = match &mut current {
+        Some(current) => read_header(current, cipher, aad)?,
+        None => None,
+    };
+    let (header, current_frames_at) = match current_header {
         Some((current, frames_at)) => {
             let carried = older.records.saturating_add(current.carried);
             (Some(Header { carried, ..current }), frames_at)
         }
         None if older.header.is_some() => {
-            let carried = older.records + decode_log(path, &current_bytes, cipher, aad)?.records;
+            let records = match &mut current {
+                Some(current) => decode_log(current, cipher, aad, |_, _| {})?.records,
+                None => 0,
+            };
+            let carried = older.records + records;
             (Some(Header { carried, numbered: 0 }), 0)
         }
         // Both as an older version left them, which can still read the result.
         None => (None, 0),
     };
-    let mut combined = match &header {
-        Some(header) => seal_frame(cipher, aad, &header.to_record())?,
-        None => Vec::new(),
-    };
-    combined.extend_from_slice(older_frames);
-    combined.extend_from_slice(&current_bytes[current_frames_at..]);
 
     let dir = dir_of(path);
     let tmp = tempfile::Builder::new()
@@ -377,42 +388,43 @@ async fn fold_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Result<Op
         .tempfile_in(dir)
         .with_context(|| format!("creating temp file in {}", dir.display()))?;
     let tmp_path = tmp.into_temp_path();
-    let len = combined.len() as u64;
-    let unnamed = tmp_path.to_path_buf();
-    let file = blocking::run(move || {
-        let mut file = OpenOptions::new()
-            .append(true)
-            .open(&unnamed)
-            .with_context(|| format!("reopening {}", unnamed.display()))?;
-        file.write_all(&combined)
-            .with_context(|| format!("writing {}", unnamed.display()))?;
-        file.sync_all()
-            .with_context(|| format!("syncing {}", unnamed.display()))?;
-        anyhow::Ok(file)
-    })
-    .await
-    .context("folding a log panicked")??;
+    let writing = || format!("writing {}", tmp_path.display());
+    // Not opened for appending yet, which the kernel can't copy to from another file.
+    let mut file = OpenOptions::new().write(true).open(&tmp_path).with_context(writing)?;
+    if let Some(header) = &header {
+        let frame = seal_frame(cipher, aad, &header.to_record())?;
+        file.write_all(&frame).with_context(writing)?;
+    }
+    old.copy(older.frames_at, older.intact_len, &mut file)?;
+    if let Some(current) = &current {
+        current.copy(current_frames_at, current.len(), &mut file)?;
+    }
+    file.sync_all()
+        .with_context(|| format!("syncing {}", tmp_path.display()))?;
+    let len = file.metadata().with_context(writing)?.len();
+    let reopening = || format!("reopening {}", tmp_path.display());
+    let file = OpenOptions::new()
+        .append(true)
+        .open(&tmp_path)
+        .with_context(reopening)?;
     let head = open_head(&tmp_path)?;
-    tmp_path
-        .persist(path)
-        .with_context(|| format!("healing WAL -> {}", path.display()))?;
-
-    Ok(Some(FoldedLog {
+    let folded = FoldedLog {
         file,
         head,
         len,
         header,
         lost: Lost {
-            bytes: old_bytes.len() - older.intact_len,
+            bytes: old.len() - older.intact_len,
             records: older.missing,
         },
-    }))
+    };
+    Ok(Some((folded, tmp_path)))
 }
 
 /// Both files of the log at `path`, those that are there, oldest first, and the
-/// lock they were read under: without it a flush could move rows from one file to
+/// lock they are to be read under: without it a flush could move rows from one file to
 /// the other between the two reads.
-async fn log_files(path: &Path) -> Result<(WalLock, Vec<(PathBuf, Vec<u8>)>)> {
+async fn log_files(path: &Path) -> Result<(WalLock, Vec<LogReader>)> {
     let files = [rotating_path(path), path.to_path_buf()];
     // Before locking, which would create the directories of a mistyped path.
     // An error and not an empty log: it would pass for having nothing to recover.
@@ -424,47 +436,43 @@ async fn log_files(path: &Path) -> Result<(WalLock, Vec<(PathBuf, Vec<u8>)>)> {
     }
     crate::error::check!(NotFound, found, "there is no WAL at {}", path.display());
     let lock = WalLock::acquire(path).await?;
-    let mut read = Vec::with_capacity(files.len());
-    for file in files {
-        match blocking::read(&file).await {
-            Ok(bytes) => read.push((file, bytes)),
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("reading WAL {}", file.display())),
-        }
-    }
-    Ok((lock, read))
+    let opened = blocking::run(move || {
+        let logs = files.iter().filter_map(|file| LogReader::open(file).transpose());
+        logs.collect::<Result<Vec<_>>>()
+    });
+    Ok((lock, opened.await.context("opening a log panicked")??))
 }
 
 /// Fails as [`Wal::recover`] would refuse the log at `path`, writing and creating
 /// nothing.
 pub(super) async fn check_log(path: &Path, cipher: &Cipher, aad: &str, accept_lost: bool) -> Result<()> {
-    // Folded in only after the table is claimed, too late to refuse this.
-    let rotating = rotating_path(path);
-    match blocking::read(&rotating).await {
-        Ok(bytes) => ensure_not_in_the_clear(&rotating, &bytes, cipher, aad)?,
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("reading WAL {}", rotating.display())),
-    }
-    let bytes = match blocking::read(path).await {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).with_context(|| format!("reading WAL {}", path.display())),
+    let (path, cipher, aad) = (path.to_path_buf(), cipher.clone(), aad.to_string());
+    let check = move || {
+        // Folded in only after the table is claimed, too late to refuse this.
+        if let Some(mut rotating) = LogReader::open(&rotating_path(&path))? {
+            ensure_not_in_the_clear(&mut rotating, &cipher, &aad)?;
+        }
+        let Some(mut log) = LogReader::open(&path)? else {
+            return Ok(());
+        };
+        let decoded = decode_log(&mut log, &cipher, &aad, |_, _| {})?;
+        ensure_nothing_lost(&path, decoded.missing, accept_lost)
     };
-    let decoded = decode_log(path, &bytes, cipher, aad)?;
-    ensure_nothing_lost(path, decoded.missing, accept_lost)
+    blocking::run(check).await.context("checking a log panicked")?
 }
 
 /// v0.4.0 and older wrote records without sealing them. The first bytes of one
 /// read as the length of a frame longer than a small log, so it would pass for a
 /// torn tail and be cut off with every row in it. Its rows aren't read either:
 /// nothing vouches for them.
-fn ensure_not_in_the_clear(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<()> {
+fn ensure_not_in_the_clear(log: &mut LogReader, cipher: &Cipher, aad: &str) -> Result<()> {
+    let is_clear = is_cleartext_log(log)? && !is_surely_sealed(log, cipher, aad)?;
     crate::error::check!(
         Corrupt,
-        !is_cleartext_log(bytes) || is_surely_sealed(bytes, cipher, aad),
+        !is_clear,
         "WAL {} holds rows written in the clear, by s3db v0.4.0 or older: open the table with that release and \
          flush it, or move the file away to open the table without them",
-        path.display()
+        log.path().display()
     );
     Ok(())
 }
@@ -476,36 +484,63 @@ fn ensure_not_in_the_clear(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str
 /// But with some lengths of its first record a sealed log reads as a clear one by
 /// chance too, once in 2^15 or even 2^8. So there it has to be frames right to its
 /// end, which a clear log only is if its rows were made for it.
-fn is_surely_sealed(log: &[u8], cipher: &Cipher, aad: &str) -> bool {
-    let mut rest = log;
-    while let Some(frame) = next_frame(rest) {
+fn is_surely_sealed(log: &mut LogReader, cipher: &Cipher, aad: &str) -> Result<bool> {
+    let mut pos = 0;
+    while let Some(frame) = next_frame(log, pos)? {
         let Ok(record) = cipher.open(aad, frame.sealed) else {
-            return false;
+            return Ok(false);
         };
         if cipher.mode() != EncryptionMode::Disabled {
-            return true;
+            return Ok(true);
         }
         if parse_whole_record(&record).is_none() {
-            return false;
+            return Ok(false);
         }
-        rest = &rest[frame.consumed..];
+        pos += frame.consumed;
     }
-    rest.is_empty()
+    Ok(pos == log.len())
 }
 
 /// Whether `log` is whole records of v0.4.0, the last one possibly cut short.
 /// Sealed data passes for that about once in millions of torn first writes, and
 /// is then refused rather than cut.
-fn is_cleartext_log(log: &[u8]) -> bool {
+fn is_cleartext_log(log: &mut LogReader) -> Result<bool> {
     // A tail of zeros is what a power loss leaves, and parses as empty records.
-    if log.iter().all(|&byte| byte == 0) {
-        return false;
+    if log.is_zero_from(0)? {
+        return Ok(false);
     }
-    let mut rest = log;
-    while let Some((consumed, Record::Row(..))) = parse_record(rest) {
-        rest = &rest[consumed..];
+    let mut pos = 0;
+    while let Some(len) = clear_row_len(log, pos)? {
+        pos += len;
     }
-    rest.len() < log.len() && rest.first().is_none_or(|&tag| tag == TAG_PUT || tag == TAG_DELETE)
+    let next = log.get(pos, 1)?.first();
+    Ok(pos > 0 && next.is_none_or(|&tag| tag == TAG_PUT || tag == TAG_DELETE))
+}
+
+/// How long the row in the clear at `at` is, if there is a whole one: as [`parse_record`] reads it, but without the
+/// row, as nothing has vouched yet for lengths of up to 4 GiB.
+fn clear_row_len(log: &mut LogReader, at: u64) -> Result<Option<u64>> {
+    let Some(&tag) = log.get(at, 1)?.first() else {
+        return Ok(None);
+    };
+    let Some(key_len) = u32_at(log, at + 1)? else {
+        return Ok(None);
+    };
+    let after_key = 1 + 4 + u64::from(key_len);
+    let len = match tag {
+        TAG_DELETE => after_key,
+        TAG_PUT => match u32_at(log, at + after_key)? {
+            Some(value_len) => after_key + 4 + u64::from(value_len),
+            None => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    Ok((at + len <= log.len()).then_some(len))
+}
+
+fn u32_at(log: &mut LogReader, at: u64) -> Result<Option<u32>> {
+    let bytes = log.get(at, 4)?.first_chunk::<4>();
+    Ok(bytes.map(|bytes| u32::from_le_bytes(*bytes)))
 }
 
 fn ensure_nothing_lost(path: &Path, missing: u64, accept_lost: bool) -> Result<()> {
@@ -524,19 +559,24 @@ fn ensure_nothing_lost(path: &Path, missing: u64, accept_lost: bool) -> Result<(
 /// would leave them, without writing to either.
 pub(super) async fn read_log(path: &Path, cipher: &Cipher, aad: &str) -> Result<LogContents> {
     let (_lock, files) = log_files(path).await?;
-    let mut contents = LogContents {
-        rows: BTreeMap::new(),
-        unreadable_bytes: 0,
-        missing_records: 0,
+    let (cipher, aad) = (cipher.clone(), aad.to_string());
+    let read = move || {
+        let mut contents = LogContents {
+            rows: BTreeMap::new(),
+            unreadable_bytes: 0,
+            missing_records: 0,
+        };
+        // Oldest first, so that newer rows replace them.
+        for mut log in files {
+            let decoded = decode_log(&mut log, &cipher, &aad, |key, value| {
+                contents.rows.insert(key, value);
+            })?;
+            contents.unreadable_bytes += log.len() - decoded.intact_len;
+            contents.missing_records = contents.missing_records.saturating_add(decoded.missing);
+        }
+        Ok(contents)
     };
-    // Oldest first, so that newer rows replace them.
-    for (file, bytes) in files {
-        let decoded = decode_log(&file, &bytes, cipher, aad)?;
-        contents.rows.extend(decoded.rows);
-        contents.unreadable_bytes += (bytes.len() - decoded.intact_len) as u64;
-        contents.missing_records = contents.missing_records.saturating_add(decoded.missing);
-    }
-    Ok(contents)
+    blocking::run(read).await.context("reading a log panicked")?
 }
 
 /// Ceiling on one frame's sealed length, so a corrupt or hostile length
@@ -620,12 +660,15 @@ impl Header {
 }
 
 /// The header `log` starts with, and where the frames after it do.
-fn read_header(log: &[u8], cipher: &Cipher, aad: &str) -> Option<(Header, usize)> {
-    let frame = next_frame(log)?;
-    match parse_whole_record(&cipher.open(aad, frame.sealed).ok()?)? {
-        Record::Header(header) => Some((header, frame.consumed)),
+fn read_header(log: &mut LogReader, cipher: &Cipher, aad: &str) -> Result<Option<(Header, u64)>> {
+    let Some(frame) = next_frame(log, 0)? else {
+        return Ok(None);
+    };
+    let opened = cipher.open(aad, frame.sealed).ok();
+    Ok(match opened.and_then(|record| parse_whole_record(&record)) {
+        Some(Record::Header(header)) => Some((header, frame.consumed)),
         _ => None,
-    }
+    })
 }
 
 /// A handle that can write over the start of the log at `path`.
@@ -688,18 +731,29 @@ impl Wal {
         })
         .await
         .with_context(|| format!("opening WAL {}", path.display()))?;
-        let bytes = blocking::read(&path)
-            .await
-            .with_context(|| format!("reading WAL {}", path.display()))?;
-        let DecodedLog {
+        let (own_path, own_cipher, own_aad) = (path.clone(), cipher.clone(), aad.clone());
+        let decode = move || {
+            let log = LogReader::open(&own_path)?;
+            let mut log = log.with_context(|| format!("WAL {} is gone", own_path.display()))?;
+            let mut rows = BTreeMap::new();
+            let decoded = decode_log(&mut log, &own_cipher, &own_aad, |key, value| {
+                rows.insert(key, value);
+            })?;
+            anyhow::Ok((decoded, rows, log.len()))
+        };
+        let decoded = blocking::run(decode).await.context("replaying a log panicked")??;
+        let (
+            DecodedLog {
+                follows,
+                intact_len,
+                header,
+                records,
+                missing,
+                ..
+            },
             rows,
-            follows,
-            intact_len,
-            header,
-            records,
-            missing,
-            ..
-        } = decode_log(&path, &bytes, &cipher, &aad)?;
+            len,
+        ) = decoded;
         ensure_nothing_lost(&path, missing, accept_lost)?;
         if missing > 0 {
             tracing::warn!(
@@ -727,16 +781,16 @@ impl Wal {
             header,
             cipher,
             aad,
-            intact_len: intact_len as u64,
-            append_unfinished: intact_len < bytes.len(),
+            intact_len,
+            append_unfinished: intact_len < len,
             dir_unsynced: true,
             lock,
         };
-        if intact_len < bytes.len() {
+        if intact_len < len {
             tracing::warn!(
                 target: "s3db::lsm",
                 path = %wal.path.display(),
-                dropped_bytes = bytes.len() - intact_len,
+                dropped_bytes = len - intact_len,
                 "the log ends in a record a crash left incomplete, which the next write cuts off"
             );
         }
@@ -947,33 +1001,36 @@ pub(super) struct RecoveredWal {
 /// What a log's bytes describe, and how many of them are whole frames --
 /// anything past `intact_len` is a torn tail.
 struct DecodedLog {
-    rows: BTreeMap<LsmKey, MemValue>,
     /// Every generation some record of the log follows, oldest first. More than
     /// one when a flush was interrupted; empty in an empty log.
     follows: Vec<Generation>,
-    intact_len: usize,
+    intact_len: u64,
     /// `None` in the log of an older version, and in one with no whole frame.
     header: Option<Header>,
     /// Where the first frame after the header starts.
-    frames_at: usize,
+    frames_at: u64,
     /// How many whole frames there are, the header aside.
     records: u64,
     /// How many acknowledged records the header counts past the last one here.
     missing: u64,
 }
 
-/// `path` only names the log in errors.
-fn decode_log(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<DecodedLog> {
-    ensure_not_in_the_clear(path, bytes, cipher, aad)?;
-    let mut rows = BTreeMap::new();
+/// Gives each row to `add`, those of a key in the order they were written.
+fn decode_log(
+    log: &mut LogReader,
+    cipher: &Cipher,
+    aad: &str,
+    mut add: impl FnMut(LsmKey, MemValue),
+) -> Result<DecodedLog> {
+    ensure_not_in_the_clear(log, cipher, aad)?;
+    let path = log.path().to_path_buf();
     let mut follows = Vec::new();
-    let (header, frames_at) = read_header(bytes, cipher, aad).map_or((None, 0), |(header, at)| (Some(header), at));
+    let (header, frames_at) = read_header(log, cipher, aad)?.map_or((None, 0), |(header, at)| (Some(header), at));
     let mut records = 0u64;
     let mut pos = frames_at;
-    while pos < bytes.len() {
-        let tail = &bytes[pos..];
-        let Some(frame) = next_frame(tail) else {
-            if !is_torn_tail(tail, cipher, aad) {
+    while pos < log.len() {
+        let Some(frame) = next_frame(log, pos)? else {
+            if !is_torn_tail(log, pos, cipher, aad)? {
                 crate::error::fail!(
                     Corrupt,
                     "WAL {} is damaged at byte {pos}, before its end: what follows isn't a write a crash \
@@ -984,20 +1041,21 @@ fn decode_log(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<D
             }
             break;
         };
+        let consumed = frame.consumed;
+        let is_encrypted = has_encrypted_header(frame.sealed);
         let record = match cipher.open(aad, frame.sealed) {
             Ok(record) => record,
-            // Each append is synced before the next one starts, so only the
-            // last frame can be missing part of its data.
-            Err(_)
-                if frame.consumed == tail.len()
-                    && cipher.mode() != EncryptionMode::Disabled
-                    && has_encrypted_header(frame.sealed)
-                    && has_unwritten_part(tail, pos)
-                    && next_intact_frame(tail, cipher, aad).is_none() =>
-            {
-                break;
-            }
             Err(error) => {
+                // Each append is synced before the next one starts, so only the
+                // last frame can be missing part of its data.
+                if pos + consumed == log.len()
+                    && cipher.mode() != EncryptionMode::Disabled
+                    && is_encrypted
+                    && has_unwritten_part(log.get(pos, consumed as usize)?, pos)
+                    && next_intact_frame(log, pos, cipher, aad)?.is_none()
+                {
+                    break;
+                }
                 return Err(crate::error::ErrorKind::Corrupt.tag(error.context(format!(
                     "WAL {} has a frame this table's key can't open -- a log from another table, a different \
                      encryption key, or tampering. Refusing to replay past it rather than silently dropping \
@@ -1022,14 +1080,14 @@ fn decode_log(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<D
              returns the rows around the damage.",
             path.display()
         );
-        pos += frame.consumed;
+        pos += consumed;
         records += 1;
         match parse_record(record) {
             Some((_consumed, Record::Row(key, value))) => {
                 if follows.is_empty() {
                     follows.push(Generation::default());
                 }
-                rows.insert(key, value);
+                add(key, value);
             }
             Some((_consumed, Record::Mark(generation))) => follows.push(generation),
             // A frame that opened but doesn't parse can't come from a
@@ -1043,7 +1101,6 @@ fn decode_log(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<D
         }
     }
     Ok(DecodedLog {
-        rows,
         follows,
         intact_len: pos,
         header,
@@ -1053,24 +1110,22 @@ fn decode_log(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<D
     })
 }
 
-/// Whether `tail`, which doesn't start with a complete frame, is what one
+/// Whether what `log` has from `pos` on, which doesn't start with a complete frame, is what one
 /// interrupted append leaves at the end of a log -- as opposed to damage in
 /// the middle of it, with acknowledged writes further on.
-fn is_torn_tail(tail: &[u8], cipher: &Cipher, aad: &str) -> bool {
-    if let Some(prefix) = tail.first_chunk::<4>() {
-        match u32::from_le_bytes(*prefix) as usize {
-            // A power loss can persist the file's new size without its data,
-            // which reads back as zeros up to the end.
-            0 => return tail.iter().all(|&byte| byte == 0),
-            // No append ever writes this length, not even partially.
-            len if len > MAX_FRAME_LEN => return false,
-            _ => {}
-        }
+fn is_torn_tail(log: &mut LogReader, pos: u64, cipher: &Cipher, aad: &str) -> Result<bool> {
+    match u32_at(log, pos)? {
+        // A power loss can persist the file's new size without its data,
+        // which reads back as zeros up to the end.
+        Some(0) => return log.is_zero_from(pos),
+        // No append ever writes this length, not even partially.
+        Some(len) if len as usize > MAX_FRAME_LEN => return Ok(false),
+        Some(_) | None => {}
     }
     // An older version appended after a torn tail, and a damaged length can
     // point past the end of the file: both look torn from here, and an intact
     // frame further on is what tells them apart.
-    next_intact_frame(tail, cipher, aad).is_none()
+    Ok(next_intact_frame(log, pos, cipher, aad)?.is_none())
 }
 
 /// The least a disk writes at once; file systems use this or a multiple.
@@ -1080,10 +1135,11 @@ const SECTOR_LEN: usize = 512;
 /// never written: a whole sector of zeros, or zeros at its very end. Sealed
 /// data is indistinguishable from random, so it holds neither -- which is not
 /// true of a log with encryption disabled.
-fn has_unwritten_part(frame: &[u8], offset: usize) -> bool {
+fn has_unwritten_part(frame: &[u8], offset: u64) -> bool {
     // As long as an authentication tag, which is what a frame ends with.
     const ZEROS: [u8; 16] = [0; 16];
-    let to_first_sector = offset.next_multiple_of(SECTOR_LEN) - offset;
+    let into_sector = (offset % SECTOR_LEN as u64) as usize;
+    let to_first_sector = (SECTOR_LEN - into_sector) % SECTOR_LEN;
     let (sectors, _) = frame
         .get(to_first_sector..)
         .unwrap_or_default()
@@ -1127,8 +1183,12 @@ fn can_follow_a_frame(rest: &[u8]) -> bool {
     u32::from_le_bytes(*prefix) as usize <= MAX_FRAME_LEN || has_record_header(&rest[4..])
 }
 
-/// Where the first whole frame of this log starts in `tail`, looking anywhere
-/// but at its first byte.
+/// How many of the bytes after a frame [`can_follow_a_frame`] looks at.
+const FOLLOWING_LEN: usize = 4 + SEALED_HEADER_AT + 1;
+/// How many places are looked at before asking for more of the log.
+const SEARCHED_AT_ONCE: usize = 64 * 1024;
+
+/// Where the first whole frame of this log starts after `from`.
 ///
 /// Sealed data read as a length is a possible one every few hundred bytes, and
 /// authenticating what each claims to cover adds up to the cube of the tail's
@@ -1136,38 +1196,70 @@ fn can_follow_a_frame(rest: &[u8]) -> bool {
 /// it is authenticated, and a large one also has to have a neighbour that does.
 /// What that gives up is a row over [`ALWAYS_TRIED_FRAME_LEN`] with damage
 /// right before it and, right after it, damage to both signs of the next frame.
-fn next_intact_frame(tail: &[u8], cipher: &Cipher, aad: &str) -> Option<usize> {
-    (1..tail.len()).find(|&at| {
-        next_frame(&tail[at..])
-            .filter(|frame| has_record_header(frame.sealed))
-            .filter(|frame| {
-                frame.sealed.len() <= ALWAYS_TRIED_FRAME_LEN || can_follow_a_frame(&tail[at + frame.consumed..])
-            })
-            .and_then(|frame| cipher.open(aad, frame.sealed).ok())
-            .is_some_and(|record| parse_whole_record(&record).is_some())
-    })
+fn next_intact_frame(log: &mut LogReader, from: u64, cipher: &Cipher, aad: &str) -> Result<Option<u64>> {
+    let mut from = from + 1;
+    while from < log.len() {
+        let left = log.len() - from;
+        // With enough after the last place to tell what is there.
+        let part = log.get(from, SEARCHED_AT_ONCE + FOLLOWING_LEN)?;
+        let places = part.len().min(SEARCHED_AT_ONCE);
+        let candidate = (0..places).find_map(|at| {
+            let len = frame_len(&part[at..])?;
+            (at as u64 + 4 + len as u64 <= left && has_record_header(&part[at + 4..])).then_some((at, len))
+        });
+        let Some((at, len)) = candidate else {
+            from += places as u64;
+            continue;
+        };
+        let at = from + at as u64;
+        if is_intact_frame(log, at, len, cipher, aad)? {
+            return Ok(Some(at));
+        }
+        from = at + 1;
+    }
+    Ok(None)
 }
 
-/// One complete frame at the start of `buf`.
+/// Whether what looks like a frame of `len` bytes at `at` is one.
+fn is_intact_frame(log: &mut LogReader, at: u64, len: usize, cipher: &Cipher, aad: &str) -> Result<bool> {
+    // The header may be a byte of what comes after a shorter frame.
+    if len <= SEALED_HEADER_AT {
+        return Ok(false);
+    }
+    if len > ALWAYS_TRIED_FRAME_LEN && !can_follow_a_frame(&log.peek(at + 4 + len as u64)?) {
+        return Ok(false);
+    }
+    // From its first byte on, as the search goes on from the next one.
+    let opened = cipher.open(aad, &log.get(at, 4 + len)?[4..]);
+    Ok(opened.is_ok_and(|record| parse_whole_record(&record).is_some()))
+}
+
+/// One complete frame.
 struct Frame<'a> {
     sealed: &'a [u8],
-    consumed: usize,
+    consumed: u64,
 }
 
-/// Reads the frame at the start of `buf` — `None` when `buf` doesn't hold
+/// The length of the sealed part of the frame that `buf` starts with, if it is one a frame can have.
+fn frame_len(buf: &[u8]) -> Option<usize> {
+    let len = u32::from_le_bytes(*buf.first_chunk::<4>()?) as usize;
+    (1..=MAX_FRAME_LEN).contains(&len).then_some(len)
+}
+
+/// Reads the frame at `at` — `None` when there isn't
 /// a complete one (a torn tail, or damage: see [`is_torn_tail`]). The
-/// declared length is bounded before any slice is taken: it is the one
+/// declared length is bounded before anything is read: it is the one
 /// number here that is read before anything is authenticated.
-fn next_frame(buf: &[u8]) -> Option<Frame<'_>> {
-    let len = u32::from_le_bytes(buf.get(0..4)?.try_into().ok()?) as usize;
-    if len == 0 || len > MAX_FRAME_LEN {
-        return None;
+fn next_frame(log: &mut LogReader, at: u64) -> Result<Option<Frame<'_>>> {
+    let Some(len) = frame_len(log.get(at, 4)?) else {
+        return Ok(None);
+    };
+    let consumed = 4 + len as u64;
+    if at + consumed > log.len() {
+        return Ok(None);
     }
-    let sealed = buf.get(4..4 + len)?;
-    Some(Frame {
-        sealed,
-        consumed: 4 + len,
-    })
+    let sealed = &log.get(at, 4 + len)?[4..];
+    Ok(Some(Frame { sealed, consumed }))
 }
 
 enum Record {

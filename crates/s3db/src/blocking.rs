@@ -84,11 +84,6 @@ pub(crate) async fn on_path<T: Send + 'static>(
     run_io(move || work(path)).await
 }
 
-/// `tokio::fs::read`.
-pub(crate) async fn read(path: &Path) -> io::Result<Vec<u8>> {
-    on_path(path, std::fs::read).await
-}
-
 /// `None` if the file at `path` has more than `limit` bytes.
 pub(crate) async fn read_up_to(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
     on_path(path, move |path| read_up_to_here(&path, limit)).await

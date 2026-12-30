@@ -66,6 +66,7 @@ They are no longer removed, so delete them by hand once; the `s3db-cache-*` subd
 With `CacheBacking::redb` some 8 MiB of the file are kept in memory. It is never synced: a cache always starts empty, so
 nothing in the file is read after a crash or a restart. If a read or write of it fails, as on a full disk, or gives back
 other bytes than were stored, the cache starts again empty in a new file; reads go to the store meanwhile.
+`CacheBacking::disk` syncs nothing either, and drops only the object whose file can't be read or has changed.
 
 Two other caches, both opt-in:
 
@@ -95,8 +96,13 @@ typed.invalidate("a");
 A write through the stack reaches the store or returns an error, and **one that returned an error is never applied
 later**. (It may have been applied already, if only the answer was lost.) One that you give up on, with a timeout around
 it for instance, does go on to its end in the background: it may land, and `forget_key` waits for it. While those take
-256 MiB of memory, others fail with `ErrorKind::Overloaded`. For a write that is better late than refused
-there is a separate call, `enqueue`, with a weaker promise:
+256 MiB of memory, others fail with `ErrorKind::Overloaded`. The same goes for `put_stream`, which keeps reading its
+file, for batches and for deletes. Those without a condition could land over a later change, so until one that you gave up
+on ends, other changes of its keys through the same backend wait for it. Whoever waits fails with
+`ErrorKind::Conflict` after some 5 seconds if nobody goes on with the call: its future isn't polled any more, or its
+runtime isn't driven, as one of a single thread once its `block_on` returns.
+
+For a write that is better late than refused there is a separate call, `enqueue`, with a weaker promise:
 
 ```rust
 use s3db::{CompressionStrategy, ErrorKind, RecoveryReport};
@@ -120,6 +126,8 @@ What `enqueue` promises, and what it doesn't:
 - It is conditional, like `put_cas`: `None` creates the key, `Some(etag)` replaces that version. The condition is checked
   on delivery. If somebody else has written the key by then, nothing is replaced and the write is set aside as a file
   in the `rejected` directory, with a warning. Look at `set_aside` in the report: somebody has to deal with those files.
+  One with more than a write of the queue can take (`max_queued_bytes`, or its default if that is higher) isn't read, and
+  `forget_key` refuses while it is there.
 - **A queued creation can bring back a deleted key.** If a delivery got no answer, the write stays queued; if it had
   landed, and the key is then deleted from another machine or through another spool directory, the next sweep creates it
   again. Where that matters use `put_cas`, or delete through a backend that shares the directory. Updates can't do this.

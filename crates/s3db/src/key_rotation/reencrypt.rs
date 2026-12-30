@@ -109,7 +109,8 @@ pub struct ReencryptReport {
     /// Files with a write that the spool set aside (see [`crate::spool`]), sealed
     /// again under the active key. Not in the other counts, which are of objects.
     pub set_aside_rewritten: u64,
-    /// Such files left for another run: [`SkipReason::TooLarge`] ones, and
+    /// Such files left for another run: [`SkipReason::TooLarge`] ones, also if they have more than
+    /// a write of the queue can take ([`crate::SpooledBackend::with_max_queued_bytes`]), and
     /// [`SkipReason::Contended`] ones, changed or removed while they were read.
     pub set_aside_skipped: Vec<(PathBuf, SkipReason)>,
     /// Such files that no key in the ring opens, or that aren't in the form the

@@ -113,6 +113,23 @@
   missing. Nor is such a 409 taken for a conflict.
 - **The `files` engine no longer reads a whole object to know its etag** when it has lost its version counter and is
   written or deleted, nor a version counter (`<key>.s3dbrev`) too long to be a number, which is `ErrorKind::Corrupt`.
+- **The files of a spool can't fill the memory.** `reencrypt`, `scan_key_usage`, `forget_key` and `compat::check` read
+  each file of the `rejected` directory whole, however large it was. One with more than a write of the queue can take
+  is no longer read, and still counts: it is in `set_aside_unreadable`, or in `set_aside_skipped` as
+  `SkipReason::TooLarge`, and `forget_key` refuses. If it does hold a write, raise `max_queued_bytes`. What is in the
+  `order` directory is read a line at a time.
+
+- **The local log of an LSM table is read a stretch at a time.** `Table::open`, `Table::read_log`, `Table::salvage_log` and
+  a `flush` after one that failed took both files of the log whole, the first and the last of them twice over. Now a log
+  of any size takes the memory of the rows left in it, and that of its largest record. No limit applies to the log
+  itself, as it holds accepted writes.
+
+### Disk cache
+
+- **`CacheBacking::disk` checks what it reads back.** If a file of it had changed on disk, `get` returned those bytes as the
+  value of the object, for as long as `ttl`: opening it then failed, or without encryption gave a wrong value. Such an
+  object is now dropped from the cache and read from the store again. No more of a file is read than what was stored,
+  as one that had grown was taken whole into memory.
 
 ### Several runtimes
 
@@ -578,6 +595,21 @@
     could as well, but only if its request had been sent.
   - While the writes given up take 256 MiB of memory, others fail at once with `ErrorKind::Overloaded`, and nothing of
     them is sent.
+- **So does every other change through a `SpooledBackend`**: a `put_stream`, a batch and a delete. `forget_key` didn't
+  wait for the first two at all, nor for an `enqueue` that hadn't ended, and could drop the key of the value they were
+  about to store. A delete that was given up could take effect with the writes queued for its key still in the queue,
+  and the next `recover_pending` brought the key back.
+  - A `put_stream`, a delete or a batch with one has no condition, so it could land over a later change. Until one that was
+    given up ends, other changes of its keys through the same backend wait, and `recover_pending` leaves the writes
+    queued for them in `still_pending`. Give a call that must not wait a timeout.
+  - A `put_stream` that was given up goes on reading its file. If that is gone it fails, and stores nothing.
+- **A call left halfway no longer makes others wait for ever.** One whose future isn't polled any more, or whose runtime
+  nobody drives, as one of a single thread once its `block_on` returns, keeps what it holds in the spool. A `forget_key`
+  or a delete that needed it never returned. After some 5 seconds it now fails with `ErrorKind::Conflict`, with nothing
+  done, as the store may still get what that call sent. Go on with it or drop its runtime, and try again. A write that is
+  only slow is still waited for.
+- **A batch or a `put_stream` counts as a change of its keys for what is queued.** After a transaction that deleted a key,
+  `recover_pending` could create it again from a write that had been queued earlier.
 
 ### Breaking changes
 
