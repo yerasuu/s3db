@@ -106,8 +106,9 @@ write of that key that you gave up on, or the entry would be back once it lands:
 `Collection::delete`, `Blob::delete`, the releases of an index, sweeps, also if they find nothing there yet.
 `clear_expiry` doesn't wait: it leaves a record that keeps the deadline from landing.
 What removes by prefix (`delete_prefix`, `MultiIndex::clear`, `delete_backup`, `forget_deleted_history`,
-`Database::destroy`) waits for the creations of keys under that prefix, which no listing shows yet. With no such write,
-nobody waits. Whoever waits fails with
+`Database::destroy`) waits for the creations of keys under that prefix, which no listing shows yet. So do the
+`clear_unhashed` of an index and `ShardedIndex::complete_rebalance`, for the creations in the layout they empty. With no
+such write, nobody waits. Whoever waits fails with
 `ErrorKind::Conflict` after some 5 seconds if nobody goes on with the call: its future isn't polled any more, or its
 runtime isn't driven, as one of a single thread once its `block_on` returns.
 
@@ -121,7 +122,7 @@ minutes. Until then these fail with `ErrorKind::Conflict` through that backend, 
 - Whatever removes a key that a creation (a `put_cas` without an etag) was cut off at, as it would bring the key back. Other
   `put_cas` of it work. One that was replacing a version, or a `delete_cas`, keeps nothing from being removed.
 - What removes by prefix, if a creation, a `put_stream` or a batch that creates something was cut off at a key under it.
-  Those of other keys don't count.
+  Those of other keys don't count. The same goes for `clear_unhashed` and `complete_rebalance`, and the old layout.
 - A `put_stream` or a batch with a delete of a key that any write was cut off at.
 
 Transactions don't wait, and aren't refused, to take back their own locks and writes: one that lands late is found by the
@@ -172,8 +173,8 @@ What `enqueue` promises, and what it doesn't:
   directory can grow up to the highest, and the processes with a lower one are refused meanwhile.
 - It stores one object. The history, index claims and creation time that go with an entry of a `Collection` aren't
   written.
-- It refuses the keys this crate keeps its own state in (`.conf/encryption.json`, tombstones, deadlines and the like)
-  with `ErrorKind::InvalidInput`.
+- It refuses the keys this crate keeps its own state in (`.conf/encryption.json`, tombstones, deadlines, copies of
+  history, the rows and the log of a database and the like) with `ErrorKind::InvalidInput`.
 
 If the disk of the queue is full or fails:
 
@@ -193,6 +194,12 @@ More on the queue:
   replaced by others, may then be set aside instead of going over them, as it would be once the queues had been empty.
 - What is queued for a key is dropped when the key is deleted through any backend that shares the directory. If the
   delete fails, it stays queued.
+- So is what is queued for the keys under a prefix, once `delete_prefix` or `MultiIndex::clear` has removed all there is
+  under it: also in the queue of another process, or of one that is gone. If the spool can't record that (its disk fails, or
+  its counter is damaged) the removal fails with `ErrorKind::Unconfirmed`: call it again. What is queued later is delivered.
+- `clear_unhashed` and `ShardedIndex::complete_rebalance` don't drop what is queued for the old layout of an index: the
+  first counts it in `unconfirmed`, and the second fails with `ErrorKind::Conflict`. Call `recover_pending` and then those
+  again. They can't see what other running processes have queued, and log a warning if there may be any.
 - The report has `resolved`, `still_pending`, `set_aside` and `skipped_files` (files another process holds, or younger
   than a minute). Nothing is left only when `still_pending` and `skipped_files` are both zero.
 - A write the store can never hold (key too long) is set aside as well. Each file in `rejected` is JSON, with the key,

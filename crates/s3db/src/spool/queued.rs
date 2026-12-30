@@ -3,7 +3,7 @@
 
 use super::file::SpoolFile;
 use super::pulse::watched;
-use super::{Claim, SpooledBackend, file_claim, pending_one, restore_modified, scan};
+use super::{Claim, PendingWrite, SpooledBackend, file_claim, left_by_key, pending_one, restore_modified, scan};
 use crate::blocking;
 use crate::capped::Capped;
 use anyhow::Result;
@@ -87,6 +87,49 @@ impl SpooledBackend {
         Ok(queued)
     }
 
+    /// The keys under `prefix` that a queued write is to create, for whoever goes by a listing that doesn't show them.
+    /// What is in a file that nobody can look into, as that of another process that is running, is left out with a
+    /// warning: waiting for all of them to have nothing queued at once could take for ever.
+    pub(crate) async fn queued_creations(&self, prefix: &str) -> Result<Vec<String>> {
+        watched(self.look_for_creations(prefix)).await
+    }
+
+    async fn look_for_creations(&self, prefix: &str) -> Result<Vec<String>> {
+        let mut keys = match self.spool.own.get() {
+            Some(own) => creations_in(own, prefix).await?,
+            None => Vec::new(),
+        };
+        let _sweeps_ended = self.claim_siblings().await?;
+        let mut young = Vec::new();
+        let candidates = self.spool.orphan_candidates(&mut young).await?;
+        let mut unseen = young.len();
+        for (path, modified) in candidates {
+            let found = match SpoolFile::open_if_unlocked(path.clone()).await {
+                Ok(None) => {
+                    unseen += 1;
+                    continue;
+                }
+                Ok(Some(file)) => {
+                    let found = creations_in(&file, prefix).await;
+                    file.close().await.and(found)
+                }
+                Err(e) => Err(e),
+            };
+            restore_modified(&path, modified).await;
+            match found {
+                Ok(found) => keys.extend(found),
+                Err(e) => {
+                    tracing::warn!(target: "s3db::spool", path = %path.display(), cause = %crate::redact::cause(e.as_ref()), "couldn't read a spool file");
+                    unseen += 1;
+                }
+            }
+        }
+        if unseen > 0 && self.spool.ordering(|order| order.has_any_left()).await? {
+            tracing::warn!(target: "s3db::spool", prefix = %crate::redact::key(prefix), files = unseen, "there are spool files that can't be looked into, whose queued writes could still create keys here");
+        }
+        Ok(keys)
+    }
+
     /// Waits for the sweeps of this backend that have a sibling file open, and keeps
     /// others from opening one: nobody else can look into it until they end, and it
     /// looks new for as long.
@@ -121,6 +164,13 @@ impl SpooledBackend {
         }
         Ok(Ok(left))
     }
+}
+
+async fn creations_in(file: &SpoolFile, prefix: &str) -> Result<Vec<String>> {
+    let under = prefix.to_string();
+    let creates = move |write: &PendingWrite| write.expected_etag.is_none() && write.key.starts_with(&under);
+    let scan = scan(file, creates).await?;
+    Ok(left_by_key(file, scan.op_ids).await?.into_keys().collect())
 }
 
 async fn left_in_orphan(file: SpoolFile, counts: &Counts) -> Result<usize> {

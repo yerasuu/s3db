@@ -183,6 +183,9 @@ impl SecondaryIndex {
     /// Also when its [`IndexHasher`] isn't the bucket's current one (see
     /// [`IndexHasher::ensure_current`]) or a rehash is under way.
     ///
+    /// Also [`crate::ErrorKind::Conflict`] while a creation of an old entry that was cut off may still land, as with
+    /// [`crate::delete_prefix`]. One that its caller only gave up on is waited for. Those of hashed entries don't count.
+    ///
     /// When the bucket can't be read. What was deleted before that had its
     /// hashed entry.
     pub async fn clear_unhashed(

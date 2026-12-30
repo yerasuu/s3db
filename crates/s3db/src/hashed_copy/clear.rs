@@ -2,7 +2,7 @@
 //! entry at a time and only what the hashed index is seen to have too.
 
 use super::{HashedCopy, PAGE_KEYS, Shape, indexed_value, other_segment};
-use crate::backend::{Backend, Cas};
+use crate::backend::{Backend, Cas, creations_ended};
 use crate::capped::Capped;
 use crate::cipher::Cipher;
 use crate::collection::MAX_UPDATE_ATTEMPTS;
@@ -34,6 +34,11 @@ pub struct UnhashedClearReport {
     /// of a rehash begun meanwhile: those keys may still be there. Also each directory of the
     /// index with entries that the store stopped listing meanwhile, as MinIO does once there is an
     /// object at its key, or what is left of a deleted one. Run it again, without that object.
+    ///
+    /// Also the writes [queued](crate::SpooledBackend::enqueue) when it began that would create a key outside the hashed
+    /// names, by this backend or by a process that is gone. Deliver them with
+    /// [`crate::SpooledBackend::recover_pending`] and run it again. Those of a process that is running can't be seen: a
+    /// warning is logged where there may be any.
     pub unconfirmed: u64,
     /// Keys of entries the hashed index doesn't have. Of an earlier secret, also all
     /// those that hold the same as one that doesn't say its value and may be missing: where
@@ -305,6 +310,7 @@ impl<'a> Clear<'a> {
             warn_if_hidden(self.backend, "clearing this index").await;
         }
         let mut report = UnhashedClearReport::default();
+        self.nothing_on_its_way(&mut report).await?;
         let names = self.names().await?;
         let mut earlier = self.clear_plain(names, &mut report).await?;
         if !earlier.is_empty() {
@@ -322,6 +328,35 @@ impl<'a> Clear<'a> {
             }
         }
         Ok(report)
+    }
+
+    /// Waits for the creations outside the hashed names that were given up, which the listing would miss, and counts
+    /// those that are queued. They aren't dropped: the hashed index may not have what they claim, and that is for the
+    /// report to say once they are there.
+    ///
+    /// The hashed names in use, and those of a rehash begun meanwhile, are written all the time: nothing waits for them.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`creations_ended`].
+    async fn nothing_on_its_way(&self, report: &mut UnhashedClearReport) -> Result<()> {
+        let all = format!("{}/{}/", self.root, self.kind);
+        let keep = self.segment.directory(self.root, self.kind);
+        let is_cleared = |key: &str| {
+            let name = key.strip_prefix(&all).unwrap_or_default();
+            let is_newer = split_secret(name).is_some_and(|(_, generation, _)| generation > self.newest);
+            !key.starts_with(&keep) && !is_newer && !is_witness(key)
+        };
+        // In this order: one that is delivered in between is there for the listing.
+        if let Some(spool) = self.backend.as_spool() {
+            let mut queued = spool.queued_creations(&all).await?;
+            queued.retain(|key| is_cleared(key));
+            if !queued.is_empty() {
+                tracing::warn!(target: "s3db::hashed_copy", queued = queued.len(), "there are queued writes that would create old index entries: deliver them with recover_pending and run this again");
+                report.unconfirmed += queued.len() as u64;
+            }
+        }
+        creations_ended(self.backend, &all, is_cleared).await
     }
 
     /// Fails unless the hashed index has `known`.

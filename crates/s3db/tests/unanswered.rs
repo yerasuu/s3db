@@ -10,8 +10,8 @@ use s3db::db::{Batch, Database, NewDatabase, Options};
 use s3db::key_rotation::{forget_key, get_or_create_keyring, reencrypt, rotate};
 use s3db::ttl::{clear_expiry, expiry_of, set_expiry};
 use s3db::{
-    Backend, Blob, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, ErrorKind, MultiIndex, RetryBackend,
-    S3Backend, S3Params, SecondaryIndex, Segment, delete_object_cas, delete_prefix, object_exists,
+    Backend, Blob, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, ErrorKind, IndexHasher, MultiIndex,
+    RetryBackend, S3Backend, S3Params, SecondaryIndex, Segment, delete_object_cas, delete_prefix, object_exists,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
@@ -558,6 +558,28 @@ async fn removing_a_prefix_keeps_what_never_got_there_from_landing() {
         assert_eq!(s3.get(other).await.unwrap().1, None, "{key}");
         assert_eq!(store.stored(elsewhere).unwrap(), b"v", "{key}");
     }
+}
+
+/// Of what is on its way to an index, only what is outside its hashed names matters to whoever clears those.
+#[tokio::test]
+async fn clearing_an_old_index_keeps_what_never_got_there_from_landing() {
+    let (store, s3) = Store::start(Endpoint::default()).await;
+    let cipher = cipher();
+    let segment = Segment::Hashed(IndexHasher::get_or_create(&s3, &cipher).await.unwrap());
+    let hashed = SecondaryIndex::new("idx", "email", segment);
+    assert!(hashed.claim_once(&s3, &cipher, "ana", &1u32).await.unwrap());
+    assert!(BY_EMAIL.claim_once(&s3, &cipher, "ana", &1u32).await.unwrap());
+    store.next("PUT idx/email/eve.json", Mishap::Late);
+    assert!(BY_EMAIL.claim_once(&s3, &cipher, "eve", &1u32).await.is_err());
+    store.next("PUT idx/email/.h1/", Mishap::Late);
+    assert!(hashed.claim_once(&s3, &cipher, "joe", &1u32).await.is_err());
+
+    let report = hashed.clear_unhashed_untyped(&s3, &cipher, "ana").await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    store.land();
+    assert_eq!(store.stored("idx/email/eve.json").unwrap(), MARKER);
+    assert_eq!(BY_EMAIL.resolve::<u32>(&s3, &cipher, "eve").await.unwrap().0, None);
+    assert_eq!(hashed.resolve::<u32>(&s3, &cipher, "joe").await.unwrap().0, Some(1));
 }
 
 /// Nothing is refused for it, also where a conditional delete would leave another marker.

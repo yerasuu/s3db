@@ -16,7 +16,8 @@
 //!   file.
 //! - A delete, also a [`Backend::delete_cas`], waits for every write of its key that was given up: a creation that lands
 //!   after it would bring the key back. So does what finds nothing to remove, as [`crate::Collection::delete`] may, and
-//!   what removes all there is under a prefix, as [`crate::delete_prefix`], for the creations of keys under it.
+//!   what removes all there is under a prefix, as [`crate::delete_prefix`], for the creations of keys under it. The
+//!   `clear_unhashed` of an index and [`crate::ShardedIndex::complete_rebalance`] do for those of the layout they empty.
 //! - Whoever has to wait for another call, [`crate::key_rotation::forget_key`] included, fails with
 //!   [`crate::ErrorKind::Conflict`] after some 5 seconds if nobody goes on with that one: its future
 //!   isn't polled any more, or its runtime isn't driven.
@@ -43,7 +44,8 @@
 //!   claim that was delivered stays with whoever has it, also if another process queued one
 //!   for the same value. The write may even have landed and been replaced since, so look at
 //!   what the key has before using it.
-//! - The key was deleted, or a later update queued for it is there, through a backend that
+//! - The key was deleted, also with all that was under a prefix of it ([`crate::delete_prefix`],
+//!   [`crate::MultiIndex::clear`]), or a later update queued for it is there, through a backend that
 //!   shares the spool directory: the write is older than that, and is dropped.
 //! - The store fails: it stays queued for the next sweep, also if retrying alone won't fix
 //!   it (a `403`, say), which is logged as a warning: credentials or a clock can be put
@@ -55,8 +57,9 @@
 //!
 //! `enqueue` refuses the keys that this crate keeps its own state in, since applied late they
 //! would undo what was done meanwhile: `.conf/encryption.json`, `.conf/index-hash.json`, what
-//! is under `.conf/backups/`, `.conf/snapshots/`, `/.deleted/`, `/.expiry/` and `/.expiry-at/`,
-//! and any key that ends in `/.schema.json`, `/.restore.json` or `/.shard-epoch.json`.
+//! is under `.conf/backups/`, `.conf/snapshots/`, `/.deleted/`, `/.expiry/`, `/.expiry-at/` and `/.history/`,
+//! any key that ends in `/.schema.json`, `/.restore.json` or `/.shard-epoch.json`, and those that the rows and the log
+//! of a database of [`crate::db`] have.
 //!
 //! # A queued creation can bring back a deleted key
 //!
@@ -115,6 +118,8 @@
 //!   directory, is recorded there too, and what was queued for the key before it is too old
 //!   from then on. One that returns an error changes nothing: what is queued is still owed.
 //!   Nor does it stop what a sweep of another process is sending at that very moment.
+//! - So is, in one line for the whole prefix, the removal of all there is under one: nobody can tell which keys another
+//!   process has queued. It is only recorded while something is queued.
 //! - So is the delivery of a queued write. If its record then stays in the queue, as after a
 //!   crash, the next sweep clears it and doesn't send it again, whatever the key has by then.
 //! - A conflict is left for a later sweep while there are spool files too new to be looked
@@ -288,6 +293,16 @@ fn is_never_late(key: &str) -> bool {
         || ["/.deleted/", "/.expiry/", "/.expiry-at/"]
             .iter()
             .any(|records| key.contains(records))
+}
+
+/// Whether [`SpooledBackend::enqueue`] refuses `key`: besides those of [`is_never_late`], what is removed by going over
+/// its directory, and only in part ([`Collection::forget_deleted_history`], [`crate::db::Database::destroy`]). One that is
+/// queued isn't seen there, and would come back once delivered. Only this crate writes them, never through the queue.
+///
+/// Apart from the others, as those are dropped if they are found queued: 0.8.x left the copies of history whose
+/// write failed there, and a person may want them.
+fn is_never_queued(key: &str) -> bool {
+    is_never_late(key) || key.contains("/.history/") || crate::db::is_data_key(key)
 }
 
 /// A sibling file younger than this is left alone by recovery even when it
@@ -973,7 +988,7 @@ impl SpooledBackend {
     pub async fn enqueue(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<()> {
         check!(
             InvalidInput,
-            !is_never_late(key),
+            !is_never_queued(key),
             "{key} can't be queued: applied late, it could undo what was done meanwhile"
         );
         watched(async {
@@ -1468,6 +1483,74 @@ impl SpooledBackend {
         self.spool.ensure_no_creation_cut_off(prefix)
     }
 
+    /// Runs `list`, a listing of `prefix` from its start. See [`crate::backend::removing_all`] and
+    /// [`crate::backend::creations_ended`] for what it does more if it comes from there.
+    async fn list_from_start<T>(
+        &self,
+        prefix: &str,
+        list: impl Future<Output = Result<T>>,
+        is_empty: impl FnOnce(&T) -> bool,
+    ) -> Result<T> {
+        if crate::backend::is_noticing_creations() {
+            crate::backend::notice_creations(self.spool.creations_on_their_way(prefix));
+        }
+        if crate::backend::is_removing_all() {
+            return watched(self.list_removing_all(prefix, list, is_empty)).await;
+        }
+        self.before_listing(prefix).await?;
+        list.await
+    }
+
+    /// As [`Self::change`] for a delete: every write queued here for a key under `prefix` is held meanwhile, so that no
+    /// sweep delivers one that the listing doesn't show. They are dropped, and those of other processes with them, only
+    /// if nothing is left there.
+    ///
+    /// Unlike there, it fails if it can't record that: whoever removes a prefix can do it again, and nothing else would
+    /// tell that a key under it comes back.
+    async fn list_removing_all<T>(
+        &self,
+        prefix: &str,
+        list: impl Future<Output = Result<T>>,
+        is_empty: impl FnOnce(&T) -> bool,
+    ) -> Result<T> {
+        let may_remain = |e| {
+            let what =
+                format!("{prefix}: what is queued for keys under it couldn't be dropped, and may be delivered yet");
+            ErrorKind::Unconfirmed.context(e, what)
+        };
+        let mut held = Vec::new();
+        if let Some(own) = self.spool.own.get() {
+            let under = prefix.to_string();
+            let queued = scan(own, move |pending| pending.key.starts_with(&under)).await;
+            for op_id in queued.map_err(may_remain)?.op_ids {
+                held.push(self.spool.claim_waiting(&op_id).await?);
+            }
+        }
+        // After that: a delivery that was given up has its claim until it ends, and may be cut off instead.
+        self.before_listing(prefix).await?;
+        let has_own = !held.is_empty();
+        // Before listing, so that what is queued from here on isn't older.
+        let numbered = self.spool.ordering(move |order| order.next_if_any_left(has_own)).await;
+        let number = numbered.map_err(may_remain)?;
+        let listed = list.await?;
+        if !is_empty(&listed) {
+            return Ok(listed);
+        }
+        if let Some(number) = number {
+            let owned = prefix.to_string();
+            let swept = self
+                .spool
+                .ordering_under(&held, move |order| order.sweep(&owned, number));
+            swept.await.map_err(may_remain)?;
+        }
+        if let Some(own) = self.spool.own.get() {
+            for claim in &held {
+                self.spool.clear_intent(own, claim).await.map_err(may_remain)?;
+            }
+        }
+        Ok(listed)
+    }
+
     /// [`Self::change`] for a delete of `keys`.
     async fn delete_keys<T: Send + 'static>(
         &self,
@@ -1588,13 +1671,18 @@ impl Backend for SpooledBackend {
     }
 
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
-        self.before_listing(prefix).await?;
-        self.inner.list_prefix(prefix).await
+        self.list_from_start(prefix, self.inner.list_prefix(prefix), Vec::is_empty)
+            .await
     }
 
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<ListPage> {
-        self.before_listing(prefix).await?;
-        self.inner.list_page(prefix, after, limit).await
+        let list = self.inner.list_page(prefix, after, limit);
+        if after.is_some() {
+            self.before_listing(prefix).await?;
+            return list.await;
+        }
+        let is_empty = |page: &ListPage| page.entries.is_empty() && page.next_after.is_none();
+        self.list_from_start(prefix, list, is_empty).await
     }
 
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {

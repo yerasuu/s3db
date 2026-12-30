@@ -102,6 +102,11 @@ async fn the_state_that_this_crate_keeps_is_not_queued() {
         "notes/.deleted/a/0-1.json",
         "notes/.expiry/0000000000000001/ab-1.json",
         "notes/.expiry-at/a.json",
+        // What is removed there is only looked for among what is listed.
+        "notes/.history/a/1.json",
+        "app/log/0000000000000000/0001",
+        "app/ckpt/00000000000000000001",
+        "app/sst/00000000000000000001-0123456789abcdef0123456789abcdef.sst",
     ] {
         let refused = spool.enqueue(key, b"v".to_vec(), None).await.unwrap_err();
         assert_eq!(ErrorKind::of(&refused), ErrorKind::InvalidInput, "{key}: {refused:#}");

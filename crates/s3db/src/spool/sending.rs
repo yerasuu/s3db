@@ -156,15 +156,13 @@ impl CutOffs {
         of_keys.max_by_key(|(_, left)| *left)
     }
 
-    /// The key under `prefix` that one may still create for longest, and for how long.
-    fn creation_under(&self, prefix: &str) -> Option<(&str, Duration)> {
-        self.last.and_then(time_left)?;
-        let under = self.by_key.iter().filter(|(key, _)| key.starts_with(prefix));
-        let creations = under.filter_map(|(key, of_key)| {
+    /// The keys under `prefix` that one may still create, each with for how long.
+    fn creations_under(&self, prefix: &str) -> impl Iterator<Item = (&str, Duration)> {
+        let under = self.by_key.iter().filter(move |(key, _)| key.starts_with(prefix));
+        under.filter_map(|(key, of_key)| {
             let creating = of_key.iter().filter(|(kind, _)| kind.may_create());
             Some((key.as_str(), creating.filter_map(|(_, at)| time_left(*at)).max()?))
-        });
-        creations.max_by_key(|(_, left)| *left)
+        })
     }
 }
 
@@ -345,7 +343,7 @@ impl WriteSpool {
     /// [`crate::ErrorKind::Conflict`], as [`Self::ensure_lands_last`].
     pub(super) fn ensure_no_creation_cut_off(&self, prefix: &str) -> Result<()> {
         let cut_off = self.claims.cut_off.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((key, left)) = cut_off.creation_under(prefix) {
+        if let Some((key, left)) = cut_off.creations_under(prefix).max_by_key(|(_, left)| *left) {
             fail!(
                 Conflict,
                 "{prefix}: not all under it can be removed yet: a runtime was shut down with a write of {key} on its way \
@@ -354,6 +352,20 @@ impl WriteSpool {
             );
         }
         Ok(())
+    }
+
+    /// The keys under `prefix` that a change that was given up or cut off may still create.
+    pub(super) fn creations_on_their_way(&self, prefix: &str) -> Vec<String> {
+        let mut keys: Vec<String> = {
+            let by_key = self.claims.late.lock().unwrap_or_else(PoisonError::into_inner);
+            let under = by_key.iter().filter(|(key, _)| key.starts_with(prefix));
+            let created = under.filter(|(_, of_key)| of_key.iter().any(|late| late.kind.may_create()));
+            created.map(|(key, _)| key.clone()).collect()
+        };
+        // In this order: one whose runtime ends in between is noted as cut off before it is no longer given up.
+        let cut_off = self.claims.cut_off.lock().unwrap_or_else(PoisonError::into_inner);
+        keys.extend(cut_off.creations_under(prefix).map(|(key, _)| key.to_string()));
+        keys
     }
 
     /// Marks a write as on its way, for [`Self::writes_ended`].

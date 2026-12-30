@@ -5,8 +5,8 @@
 //! the same, so nothing above this module noticed the switch.
 
 use crate::backend::{
-    Backend, Cas, DeleteOutcome, ListPage, before_creating, before_removing, delete_marking, delete_or_mark,
-    is_permanent, is_refused,
+    Backend, Cas, DeleteOutcome, ListPage, before_creating, delete_marking, delete_or_mark, is_permanent, is_refused,
+    removing_all,
 };
 use crate::capped::Capped;
 use crate::cipher::{Cipher, CompressionStrategy};
@@ -675,6 +675,11 @@ const CONF_PREFIX: &str = ".conf/";
 /// [`ErrorKind::Conflict`] when the store may still apply a creation of a key under `prefix`, which would bring it back
 /// after this: for up to 31 minutes if a runtime was shut down with it on its way through a [`crate::SpooledBackend`].
 /// One that its caller only gave up on is waited for. Other keys don't count.
+///
+/// What was [queued](crate::SpooledBackend::enqueue) before for a key under `prefix` is dropped, as with a delete of
+/// that key: also what another process that shares the spool directory has queued, or one that is gone. Only once all
+/// is removed, so nothing is dropped if this fails. [`ErrorKind::Unconfirmed`] if the disk of the spool
+/// fails, or its counter is damaged, and there is something queued: it could still be delivered. Call this again then.
 pub async fn delete_prefix(backend: &dyn Backend, prefix: &str) -> Result<SweepReport> {
     if prefix.is_empty() {
         crate::error::fail!(
@@ -696,10 +701,10 @@ pub async fn delete_prefix(backend: &dyn Backend, prefix: &str) -> Result<SweepR
 /// keeps these calls off the encryption config is that every one names a
 /// directory at least one level below the caller's own root.
 ///
-/// Once it is complete, nothing under `prefix` comes back with a write that was given up before, or that got no answer.
-/// [`sweep_matching`] doesn't see to that: it is for what the next sweep takes if it lands late.
+/// Once it is complete, nothing under `prefix` comes back with a write that was given up or queued before, or that got no
+/// answer. [`sweep_matching`] doesn't see to that: it is for what the next sweep takes if it lands late.
 pub(crate) async fn sweep_prefix(backend: &dyn Backend, prefix: &str) -> Result<SweepReport> {
-    before_removing(sweep_matching(backend, prefix, |_| true)).await
+    removing_all(sweep_matching(backend, prefix, |_| true)).await
 }
 
 /// [`sweep_prefix`] for the keys that `matches` takes. The report is of those alone.

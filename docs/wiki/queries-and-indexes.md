@@ -113,6 +113,10 @@ let per_shard: Vec<usize> = hot.occupancy(b, &cipher, &InMemoryMetrics::default(
 hot.release(b, &cipher, "evt-1").await?;
 ```
 
+`complete_rebalance` waits for a claim in the old layout that its caller gave up on. While one that a shutdown cut off may
+still land there, or one is [queued](cache-and-spool.md#write-spool), it fails with `ErrorKind::Conflict` and the
+rebalance stays in flight, with every claim reachable: call `recover_pending`, or wait, and call it again.
+
 Rebalancing works on every built-in driver; a `Backend` of your own needs `delete_cas` for it. Behind a cache, `resolve`
 can lag another process by up to the cache TTL; claims and releases read past the cache.
 
@@ -205,7 +209,9 @@ or a typed key. In a `SecondaryIndex` it is deleted only if the hashed index has
 and is `skipped` otherwise. If nothing was ever claimed in the index with `claim_once_typed`, say so by calling
 `clear_unhashed_untyped` instead, which deletes those too once the hashed index has them.
 
-An old entry that a writer changes while it is being cleared is compared again and not lost.
+An old entry that a writer changes while it is being cleared is compared again and not lost. One that is still on its way
+to the store is waited for, or refused with `ErrorKind::Conflict` if a shutdown cut it off, and one that is
+[queued](cache-and-spool.md#write-spool) counts in `unconfirmed` until `recover_pending` has delivered it.
 
 After a rehash, each old entry is compared with the new one by the value it holds; `from` doesn't matter for them. Those
 without their value (see below) are deleted when the new index has at least as many entries that hold the same, and
