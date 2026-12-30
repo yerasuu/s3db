@@ -853,10 +853,19 @@ impl RangeBackend for RedbBackend {
                 Err(e) => return Err(e).context("opening redb table"),
             };
             let mut out = Vec::new();
+            let mut taken = 0;
             for entry in table.range(start.as_str()..end.as_str()).context("scanning redb")? {
                 let (key, value) = entry.context("reading redb range entry")?;
                 let (_, body) = value.value();
                 ensure_within(limit, key.value(), body)?;
+                taken += (size_of::<(String, Vec<u8>)>() + key.value().len() + body.len()) as u64;
+                // One object that `get` returns is returned here as well, whatever its key adds.
+                if taken > limit && !out.is_empty() {
+                    return Err(permanent(anyhow::anyhow!(
+                        "the objects from {start} to {end} have more than {limit} bytes with their keys, the most that \
+                         is read into memory: raise max_get_bytes, or ask for a shorter range"
+                    )));
+                }
                 out.push((key.value().to_string(), body.to_vec()));
             }
             Ok(out)

@@ -119,6 +119,9 @@ can lag another process by up to the cache TTL; claims and releases read past th
 let range: Vec<(String, Pointer)> = BY_EMAIL.resolve_range(b, &cipher, "a", "c").await?;
 ```
 
+The entries are held in memory together. If they have more than `max_get_bytes` in all (256 MiB if not set), the call fails
+with `ErrorKind::Refused` and returns none: ask for shorter ranges, or raise the limit.
+
 ## Hashed indexes
 
 `Segment::Hashed` names each entry by a keyed hash of its value (HMAC-SHA256, 43 characters whatever the value's

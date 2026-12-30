@@ -121,6 +121,7 @@ not set, 32 MiB at least, `ErrorKind::Refused` for a larger one. Versions up to 
   limit there.
 - `redb` can't: it holds the whole object in memory, so there the limit is for those three as well. It also reads an
   object whole before it tells how long it is, and with it the memory of one is taken for a moment even if it is refused.
+  And the limit is for all the objects of one [range scan](queries-and-indexes.md#range-queries) together.
 - `s3db-local-migrate` moves objects of any size. Raise the limit to read those over it afterwards.
 
 Neither engine is for a directory shared between machines (NFS and the like).

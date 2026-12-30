@@ -231,7 +231,8 @@ pub struct LocalParams {
     ///
     /// With the [`LocalEngine::Redb`] engine it is also for
     /// [`put_stream`](crate::Backend::put_stream), [`get_stream`](crate::Backend::get_stream) and
-    /// [`get_stream_to`](crate::Backend::get_stream_to), which hold the object in memory there.
+    /// [`get_stream_to`](crate::Backend::get_stream_to), which hold the object in memory there,
+    /// and for all that one [`range`](crate::RangeBackend::range) returns together.
     #[serde(default = "default_max_get_bytes")]
     pub max_get_bytes: u64,
 }

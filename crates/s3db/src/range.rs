@@ -24,6 +24,11 @@ pub trait RangeBackend: Backend {
     /// return for that key — already-sealed ciphertext, this trait doesn't
     /// know about [`crate::cipher::Cipher`] any more than [`Backend`] itself
     /// does.
+    ///
+    /// All of them or an error, never a part. They are held in memory together, so
+    /// [`crate::local::RedbBackend`] fails with [`crate::ErrorKind::Refused`] if they have more
+    /// than its [`max_get_bytes`](crate::LocalParams::max_get_bytes) in all, their keys
+    /// and some 50 bytes for each included: ask for shorter ranges, one after another.
     async fn range(&self, start_key: &str, end_key: &str) -> Result<Vec<(String, Vec<u8>)>>;
 }
 

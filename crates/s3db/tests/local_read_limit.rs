@@ -51,6 +51,38 @@ async fn an_object_over_the_limit_is_an_error() {
     }
 }
 
+/// Each of these is far from the limit, so it is only all of them that are too much.
+#[tokio::test]
+async fn a_range_over_the_limit_in_all_is_an_error() {
+    const OBJECT: usize = LIMIT / 4;
+    let dir = tempfile::tempdir().unwrap();
+    let redb = open(dir.path(), LocalEngine::Redb, LIMIT);
+    for key in ["a", "b", "c", "d"] {
+        assert_eq!(redb.put_cas(key, vec![7; OBJECT], None).await.unwrap(), Cas::Ok);
+    }
+    let range = redb.as_range().unwrap();
+    assert_eq!(range.range("a", "d").await.unwrap().len(), 3);
+    // The bodies alone would fit.
+    assert_over_the_limit(range.range("a", "e").await);
+    drop(redb);
+    let raised = open(dir.path(), LocalEngine::Redb, 2 * LIMIT);
+    let all = raised.as_range().unwrap().range("a", "e").await.unwrap();
+    assert!(all.iter().all(|(_, body)| body.len() == OBJECT));
+    assert_eq!(all.len(), 4);
+}
+
+/// As `get` returns it.
+#[tokio::test]
+async fn a_range_of_one_object_as_large_as_the_limit_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let redb = open(dir.path(), LocalEngine::Redb, LIMIT);
+    assert_eq!(redb.put_cas("a", vec![7; LIMIT], None).await.unwrap(), Cas::Ok);
+    assert_eq!(
+        redb.as_range().unwrap().range("a", "b").await.unwrap()[0].1.len(),
+        LIMIT
+    );
+}
+
 #[cfg(feature = "streaming")]
 #[tokio::test]
 async fn only_the_engine_that_holds_a_streamed_object_in_memory_limits_it() {
