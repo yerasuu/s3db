@@ -1,6 +1,7 @@
 //! Reading the log, sections 7.1 and 7.2 of `docs/s3db-commit-log.md`.
 
 use super::bin::{Digest, Id};
+use super::blocks::Blocks;
 use super::format::{FIRST_LSN, has_ssts};
 use super::keys::Root;
 use super::patience::insist;
@@ -21,6 +22,7 @@ pub(super) struct Log {
     pub(super) database: Id,
     pub(super) state: Shared,
     pub(super) past: Past,
+    pub(super) blocks: Blocks,
 }
 
 /// What was at the next position.

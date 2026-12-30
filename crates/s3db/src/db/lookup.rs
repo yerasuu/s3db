@@ -70,7 +70,7 @@ impl Log {
         &self,
         objects: &Objects,
         rows: &[Wanted<'_>],
-        keep: impl Fn(&mut Row) -> T,
+        keep: impl Fn(&Row) -> T,
     ) -> Result<Found<T>, Failure> {
         match insist("the objects with the rows", || self.find(objects, rows, &keep)).await {
             Ok(found) => Ok(found),
@@ -96,12 +96,13 @@ impl Log {
     }
 
     /// The last version that `objects` have of each of `rows`, which are in order and not repeated.
-    /// Deletions too. Each request is sent once.
+    /// Deletions too. Each request is sent once, and none for the blocks that this handle
+    /// keeps.
     pub(super) async fn find<T>(
         &self,
         objects: &Objects,
         rows: &[Wanted<'_>],
-        keep: impl Fn(&mut Row) -> T,
+        keep: impl Fn(&Row) -> T,
     ) -> Result<Found<T>> {
         let mut found: Found<T> = rows.iter().map(|_| None).collect();
         let all = objects.newest_first();
@@ -136,15 +137,13 @@ impl Log {
             }
             let wanted: Vec<_> = wanted.into_iter().collect();
             for some in wanted.chunks(MAX_READS) {
-                let blocks = some
-                    .iter()
-                    .map(|(block, _)| live.blocks(self, footer, *block..block + 1));
+                let blocks = some.iter().map(|(block, _)| live.block(self, footer, *block));
                 let blocks = try_join_all(blocks).await?;
-                for ((_, numbers), mut block) in some.iter().zip(blocks) {
+                for ((_, numbers), block) in some.iter().zip(blocks) {
                     for &number in numbers {
                         // The first one of the row, which is its last version.
                         let place = block.partition_point(|row| row.at() < rows[number].at);
-                        let Some(row) = block.get_mut(place).filter(|row| row.at() == rows[number].at) else {
+                        let Some(row) = block.get(place).filter(|row| row.at() == rows[number].at) else {
                             continue;
                         };
                         let is_newer = found[number].as_ref().is_none_or(|(version, _)| *version < row.version);

@@ -1,0 +1,207 @@
+//! The blocks of SSTs that a handle keeps in memory: what they save, and what they must not hide. The
+//! clock is paused.
+
+use crate::commit::{WAIT, one, read};
+use crate::commit_faults::through_store;
+use crate::flush::{insert, overwrite, replace};
+use crate::large::{data, large};
+use crate::open::open;
+use crate::outcomes::assert_not_stored;
+use crate::sst::{key as sst_key, named};
+use crate::store::Store;
+use s3db::db::{Batch, Database};
+use s3db::{Backend, ErrorKind};
+use std::sync::Arc;
+
+const MIB: usize = 1024 * 1024;
+
+/// Reads `key`, and how many requests that takes.
+async fn cost(store: &Store, database: &Database, key: &str) -> (Option<String>, usize) {
+    let before = store.requests();
+    let value = read(&database.snapshot(), "t", key).await;
+    (value, store.requests() - before)
+}
+
+fn some(value: &str) -> Option<String> {
+    Some(value.to_string())
+}
+
+async fn is_corrupt(database: &Database, key: &str) {
+    let error = database.snapshot().get("t", key).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{key}: {error:#}");
+}
+
+/// Rows of `a` and `b` in a block each, flushed to one SST, whose key it returns.
+async fn two_blocks(backend: &Arc<dyn Backend>, database: &Database) -> String {
+    let mut batch = Batch::new();
+    for key in ["a", "b"] {
+        batch.put("t", key, key.repeat(48 * 1024));
+    }
+    database.commit(batch, WAIT).await.unwrap();
+    assert!(database.flush(WAIT).await.unwrap());
+    sst_key(&named(backend.as_ref()).await.pop().unwrap().name)
+}
+
+/// The object at `at` with a byte of its first block changed.
+async fn damaged(backend: &Arc<dyn Backend>, at: &str) -> Vec<u8> {
+    let (mut object, _) = backend.get(at).await.unwrap();
+    object[10] ^= 1;
+    object
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_block_is_asked_for_once_by_each_handle() {
+    let (_dir, _, store, database) = through_store().await;
+    let mut batch = one("t", "a", "1");
+    batch.put("t", "b", "2").put("t", "c", "3");
+    let version = database.commit(batch, WAIT).await.unwrap();
+    assert!(database.flush(WAIT).await.unwrap());
+    assert_eq!(
+        cost(&store, &database, "a").await,
+        (some("1"), 2),
+        "the footer and the block"
+    );
+    for (key, value) in [("a", "1"), ("b", "2"), ("c", "3"), ("a", "1")] {
+        assert_eq!(cost(&store, &database, key).await, (some(value), 0), "{key}");
+    }
+    assert_eq!(cost(&store, &database.clone(), "b").await, (some("2"), 0));
+    let row = database.snapshot().get("t", "a").await.unwrap().unwrap();
+    assert_eq!(row.version, version);
+
+    // A condition goes by the same block, and only the record is sent.
+    let before = store.requests();
+    database.commit(replace("b", "w", version), WAIT).await.unwrap();
+    assert_eq!(store.requests() - before, 1);
+
+    let other = open(store.clone()).await.unwrap();
+    assert_eq!(cost(&store, &other, "a").await, (some("1"), 2));
+}
+
+/// The same for the object of a large transaction, whose rows get their version when they are read.
+#[tokio::test(start_paused = true)]
+async fn the_blocks_of_a_large_transaction_are_kept_too() {
+    let (_dir, _, store, database) = through_store().await;
+    let version = database.commit(large("k", "v"), WAIT).await.unwrap();
+    assert_eq!(cost(&store, &database, "k").await, (some("v"), 2));
+    assert_eq!(cost(&store, &database, "k").await, (some("v"), 0));
+    let row = database.snapshot().get("t", "k").await.unwrap().unwrap();
+    assert_eq!(row.version, version);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_kept_never_goes_over_what_was_written_since() {
+    let (_dir, _, store, database) = through_store().await;
+    let mut held = Vec::new();
+    for value in [Some("1"), Some("2"), None, Some("4")] {
+        let mut batch = Batch::new();
+        match value {
+            Some(value) => batch.put("t", "k", value),
+            None => batch.delete("t", "k"),
+        };
+        database.commit(batch, WAIT).await.unwrap();
+        assert!(database.flush(WAIT).await.unwrap());
+        held.push((database.snapshot(), value));
+        for _ in 0..2 {
+            for (snapshot, value) in &held {
+                assert_eq!(read(snapshot, "t", "k").await.as_deref(), *value);
+            }
+        }
+        assert_eq!(cost(&store, &database, "k").await, (value.map(str::to_string), 0));
+    }
+    assert_not_stored(database.commit(insert("k", "x"), WAIT).await, ErrorKind::Conflict);
+}
+
+/// The blocks used last stay, and all of them together don't take more than 32 MiB.
+#[tokio::test(start_paused = true)]
+async fn the_memory_for_blocks_has_a_limit() {
+    let (_dir, backend, store, database) = through_store().await;
+    let name = |number: usize| format!("k{number:02}");
+    let numbers: Vec<usize> = (0..40).collect();
+    for some in numbers.chunks(10) {
+        let mut batch = Batch::new();
+        for number in some {
+            batch.put("t", name(*number), vec![b'v'; MIB]);
+        }
+        database.commit(batch, WAIT).await.unwrap();
+    }
+    assert!(database.flush(WAIT).await.unwrap());
+    assert_eq!(named(backend.as_ref()).await.len(), 1);
+    let requests = async |number: usize| cost(&store, &database, &name(number)).await.1;
+    assert_eq!(requests(0).await, 2);
+    for number in 1..40 {
+        assert_eq!(requests(number).await, 1, "{number}");
+        assert_eq!(requests(0).await, 0, "it was used just before {number}");
+    }
+    // One of the 32 MiB goes in what the rows take besides their values.
+    for number in 10..40 {
+        assert_eq!(requests(number).await, 0, "{number}");
+    }
+    for number in 1..9 {
+        assert_eq!(requests(number).await, 1, "{number}");
+    }
+}
+
+/// Neither as data nor as absence, however many times it is read, and it is read again once it is
+/// repaired.
+#[tokio::test(start_paused = true)]
+async fn a_damaged_block_is_not_kept() {
+    let (_dir, backend, store, database) = through_store().await;
+    let at = two_blocks(&backend, &database).await;
+    let (sound, _) = backend.get(&at).await.unwrap();
+    overwrite(backend.as_ref(), &at, damaged(&backend, &at).await).await;
+    for _ in 0..3 {
+        let before = store.requests();
+        is_corrupt(&database, "a").await;
+        assert!(store.requests() > before);
+        assert_not_stored(database.commit(insert("a", "x"), WAIT).await, ErrorKind::Corrupt);
+        assert_eq!(cost(&store, &database, "b").await.0, some(&"b".repeat(48 * 1024)));
+    }
+    overwrite(backend.as_ref(), &at, sound).await;
+    let value = some(&"a".repeat(48 * 1024));
+    assert_eq!(cost(&store, &database, "a").await, (value.clone(), 1));
+    assert_eq!(cost(&store, &database, "a").await, (value, 0));
+}
+
+/// What was read before is still what the log names. All the rest is an error, as it is for
+/// whoever hadn't read it.
+#[tokio::test(start_paused = true)]
+async fn an_object_lost_after_reading_a_block_only_gives_that_block() {
+    for is_missing in [true, false] {
+        let (_dir, backend, store, database) = through_store().await;
+        let at = two_blocks(&backend, &database).await;
+        let value = some(&"b".repeat(48 * 1024));
+        assert_eq!(cost(&store, &database, "b").await, (value.clone(), 2));
+        if is_missing {
+            let _ = backend.delete(&at).await.unwrap();
+        } else {
+            overwrite(backend.as_ref(), &at, damaged(&backend, &at).await).await;
+        }
+        assert_eq!(cost(&store, &database, "b").await, (value, 0));
+        is_corrupt(&database, "a").await;
+        is_corrupt(&open(Arc::clone(&backend)).await.unwrap(), "a").await;
+        assert_not_stored(database.commit(insert("a", "x"), WAIT).await, ErrorKind::Corrupt);
+        assert_not_stored(database.commit(insert("b", "x"), WAIT).await, ErrorKind::Conflict);
+    }
+}
+
+/// It reads the object whole and gives it up for good, so it goes by the store.
+#[tokio::test(start_paused = true)]
+async fn a_flush_does_not_go_by_what_is_kept() {
+    for is_missing in [true, false] {
+        let (_dir, backend, store, database) = through_store().await;
+        database.commit(large("k", "v"), WAIT).await.unwrap();
+        for key in ["k", "~padding"] {
+            assert!(cost(&store, &database, key).await.0.is_some());
+        }
+        let at = sst_key(&data(backend.as_ref()).await[0].name);
+        if is_missing {
+            let _ = backend.delete(&at).await.unwrap();
+        } else {
+            overwrite(backend.as_ref(), &at, damaged(&backend, &at).await).await;
+        }
+        assert_eq!(cost(&store, &database, "k").await, (some("v"), 0));
+        let error = database.flush(WAIT).await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+        assert!(named(backend.as_ref()).await.is_empty());
+    }
+}

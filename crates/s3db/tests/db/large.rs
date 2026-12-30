@@ -206,7 +206,7 @@ async fn reading_a_row_of_several_large_transactions_takes_one_block() {
     }
     let store = Store::over(&backend);
     let database = open(store.clone()).await.unwrap();
-    for (requests, key, value) in [(3 + 1, "k", Some("3")), (1, "k", Some("3")), (0, "a", None)] {
+    for (requests, key, value) in [(3 + 1, "k", Some("3")), (0, "k", Some("3")), (0, "a", None)] {
         let before = store.requests();
         assert_eq!(read(&database.snapshot(), "t", key).await.as_deref(), value);
         assert_eq!(store.requests() - before, requests, "{key}");

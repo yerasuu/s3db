@@ -85,6 +85,9 @@ impl Snapshot {
     /// store, and so is one of a [`Batch`](super::Batch) over 64 KiB. Any other is in memory. If the
     /// store fails, it goes on trying for some seconds.
     ///
+    /// Each handle keeps what it read last of the store, up to 32 MiB, and reads it again from there. It
+    /// was checked by then, but it doesn't tell whether the object is still in the store.
+    ///
     /// # Errors
     ///
     /// **None of them says that there is no row.** [`ErrorKind`](crate::ErrorKind):
@@ -107,7 +110,7 @@ impl Snapshot {
             at,
             after: held.as_ref().map(|(version, _)| *version),
         }];
-        let found = self.log.look_up(&self.view.objects, &rows, |row| row.value.take());
+        let found = self.log.look_up(&self.view.objects, &rows, |row| row.value.clone());
         let found = found.await.map_err(|failure| match failure {
             Failure::Other(error) => error,
             Failure::TooOld => ErrorKind::Conflict.tag(anyhow::anyhow!(

@@ -683,5 +683,5 @@ async fn flushed_rows_are_read_from_the_store_once_nobody_holds_them() {
     assert_eq!(read(&database.snapshot(), "t", "k").await.unwrap(), "v");
     assert_eq!(store.requests(), requests + 2, "the footer and the block");
     assert_eq!(read(&database.snapshot(), "t", "k").await.unwrap(), "v");
-    assert_eq!(store.requests(), requests + 3, "the footer is kept");
+    assert_eq!(store.requests(), requests + 2, "both are kept");
 }

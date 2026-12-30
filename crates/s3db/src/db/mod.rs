@@ -44,6 +44,7 @@
 
 mod batch;
 mod bin;
+mod blocks;
 mod checkpoint;
 mod committer;
 mod error;
@@ -75,6 +76,7 @@ use crate::cipher::Cipher;
 use crate::error::check;
 use anyhow::Result;
 use batch::MAX_BATCH_BYTES;
+use blocks::Blocks;
 use committer::Committer;
 use format::{Creator, Place, creation_in_doubt, is_refusal};
 use keys::Root;
@@ -277,6 +279,7 @@ impl Database {
             database: format.database,
             state: Shared::new(format.key_window, format.retention),
             past: Past::default(),
+            blocks: Blocks::default(),
         });
         if creator != Creator::ThisCall {
             log.read_whole().await.map_err(|error| match creator {

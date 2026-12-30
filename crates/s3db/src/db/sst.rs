@@ -8,6 +8,7 @@
 
 use super::Version;
 use super::bin::{Bin, Digest, Id};
+use super::blocks::BlockId;
 use super::format::decode;
 use super::log::Log;
 use super::record::{At, Data, Place, Sst, SstName, at};
@@ -18,6 +19,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 use tokio::sync::OnceCell;
 
 const VERSION: u32 = 1;
@@ -380,8 +382,25 @@ impl Live {
             && blocks.is_sorted_by(|a, b| a.last < b.first || (a.last == b.first && self.written.is_none()))
     }
 
+    /// The rows of the block `number` of `footer`, which is that of this SST. It takes a request, unless
+    /// the handle keeps it: then whether the object is still there isn't known.
+    pub(super) async fn block(&self, log: &Log, footer: &Footer, number: usize) -> Result<Arc<[Row]>> {
+        let id = BlockId {
+            name: self.sst.name.clone(),
+            footer: self.sst.digest,
+            written: self.written,
+            number,
+        };
+        if let Some(rows) = log.blocks.get(&id) {
+            return Ok(rows);
+        }
+        let rows: Arc<[Row]> = self.blocks(log, footer, number..number + 1).await?.into();
+        log.blocks.keep(id, Arc::clone(&rows));
+        Ok(rows)
+    }
+
     /// The rows of the blocks with these `numbers` of `footer`, which is that of this SST. It takes
-    /// one request.
+    /// one request, always.
     pub(super) async fn blocks(&self, log: &Log, footer: &Footer, numbers: Range<usize>) -> Result<Vec<Row>> {
         let key = log.root.sst(&self.sst.name);
         let blocks = footer.blocks.get(numbers.clone()).unwrap_or_default();

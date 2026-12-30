@@ -4,6 +4,7 @@
 use crate::commit::{WAIT, one, read, with_table};
 use crate::commit_faults::{rival, through_store};
 use crate::flush::{insert, replace};
+use crate::large::large;
 use crate::log::{key, records};
 use crate::open::open;
 use crate::outcomes::{assert_not_stored, hold, unknown};
@@ -197,14 +198,13 @@ async fn a_flush_that_loses_its_position_goes_to_the_next_one() {
 #[tokio::test(start_paused = true)]
 async fn a_read_of_an_sst_that_fails_is_repeated_and_never_says_that_there_is_no_row() {
     let (_dir, backend, store, database) = through_store().await;
-    let version = database.commit(one("t", "k", "v"), WAIT).await.unwrap();
+    let version = database.commit(large("k", "v"), WAIT).await.unwrap();
     assert!(database.flush(WAIT).await.unwrap());
     let at = sst_key(&named(backend.as_ref()).await[0].name);
-    // The footer and then the block.
-    for _ in 0..3 {
-        store.next(Op::Range, &at, Fault::Fail);
-    }
-    assert_eq!(read(&database.snapshot(), "t", "k").await.unwrap(), "v");
+    let fail = || (0..3).for_each(|_| store.next(Op::Range, &at, Fault::Fail));
+    // The footer. The other row is in another block, so that of `k` isn't in memory yet.
+    fail();
+    assert!(read(&database.snapshot(), "t", "~padding").await.is_some());
     assert!(!store.has_faults());
 
     let fresh = open(store.clone()).await.unwrap();
@@ -220,6 +220,10 @@ async fn a_read_of_an_sst_that_fails_is_repeated_and_never_says_that_there_is_no
         assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
         assert_not_stored(database.commit(insert("k", "x"), WAIT).await, ErrorKind::Refused);
         store.come_back();
+        // The block, and for the new handle the footer.
+        fail();
+        assert_eq!(read(&database.snapshot(), "t", "k").await.unwrap(), "v");
+        assert!(!store.has_faults());
     }
     fresh.commit(replace("k", "w", version), WAIT).await.unwrap();
     assert_eq!(records(backend.as_ref()).await.len(), 4);

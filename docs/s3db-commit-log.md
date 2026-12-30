@@ -384,7 +384,8 @@ final      longitud del pie sellado (u64, little endian), 8 bytes
 - **Lo que un lector admite**: un pie de hasta 256 MiB y un bloque de hasta 64 MiB, ya sellados. Más es `Corrupt`, sin
   pedirlo: se leen enteros en memoria, y sin cifrado esos números los puede poner cualquiera.
 - **Leer una clave**: `get_range` del pie con `bytes` y `footer`, que da el estado; comprobar su `digest`; mirar el
-  filtro; `get_range` del bloque y comprobar el suyo. El pie se guarda en memoria. Todo lo que no cuadre, `Corrupt`:
+  filtro; `get_range` del bloque y comprobar el suyo. El pie se guarda en memoria, y los últimos bloques
+  también (sección 7.4). Todo lo que no cuadre, `Corrupt`:
   - En el pie: `database`; `rows`, `min` y `max` iguales a los del registro; los bloques, uno detrás de otro desde el
     principio hasta el pie, y en orden. Un `format` mayor es `Config`, y se mira antes de descodificar el resto.
   - En el bloque: el orden, que empiece y acabe donde dice el índice, y versiones entre `oldest` y `newest`.
@@ -829,6 +830,27 @@ No basta con que el registro haya avanzado: una base con escrituras avanza siemp
 lectura atrasada que conviene repetir. En F2 no se borra ningún objeto, así que siempre es `Corrupt`. «Falta» es
 `NotFound` de `get_range`; cualquier otro error es de la lectura.
 
+### 7.4 Bloques en memoria
+
+Un manejador guarda en memoria los últimos bloques que leyó al buscar filas, para `get` y para las condiciones, hasta
+32 MiB entre todos los objetos. Al llenarse sale el que lleva más tiempo sin usarse. Se cuenta lo que ocupan ya
+descodificados. Cada manejador tiene los suyos, y sus clones los comparten.
+
+- **Solo entra un bloque ya comprobado** (sección 4.7), y se busca por el nombre del objeto, el `digest` de su pie, la
+  versión que se da a sus filas si es un `data`, y su número. Un objeto no cambia bajo su nombre, así que un bloque
+  guardado no caduca. Lo que falla no se guarda: se vuelve a pedir cada vez.
+- **Qué filas valen lo sigue diciendo el estado**, que decide en qué objetos se mira. Un bloque de un objeto que el estado
+  ya no nombra solo lo puede leer una instantánea que aún lo nombra.
+- **Una lectura puede acertar aunque el objeto ya no esté, o esté dañado.** Se admite: lo que da es lo que el registro
+  nombra, comprobado cuando se leyó, y nunca una fila de menos. Lo mismo vale para una condición: la decisión es la
+  correcta, porque depende de la versión de la fila y no de que el objeto siga ahí. A cambio, el daño se descubre más
+  tarde, al leer un bloque que no está en memoria o desde otro manejador. Leer filas nunca fue una forma de comprobar el
+  almacén: el pie ya se guardaba, y una fila en memoria no pide nada. Igual con una instantánea atrasada: puede acertar
+  donde sin esto sería `SnapshotTooOld`.
+- **Vaciar no los usa ni los llena.** Copia un `data` entero y lo retira, así que lo lee siempre del almacén: si falta o
+  está dañado tiene que decirlo antes. Guardar un punto de control, recortar y aclarar un `Unknown` no leen filas.
+- Dos lecturas a la vez del mismo bloque que no está lo piden las dos.
+
 ## 8. Vaciar, guardar puntos de control y recortar
 
 Lo hace cualquier proceso, en una llamada explícita de mantenimiento. Varios a la vez no se estorban: a lo sumo
@@ -1009,7 +1031,7 @@ base. Vuelven a mirar cada página antes de borrarla, porque al borrar un objeto
 | Commit que pierde `k` veces | `k+1` `PUT` y `k` `GET` |
 | Commit con una condición rota | 1 `GET` que contesta «no está», salvo que choque con otra de su registro |
 | Lectura al día | 1 `GET` que contesta «no está» |
-| Leer una fila vaciada, o de un commit de más de 64 KiB | 1 `GET` del bloque por cada objeto cuyo filtro no la descarta, hasta dar con la última versión. La primera vez, además, 1 `GET` del pie de cada uno que abarca la clave |
+| Leer una fila vaciada, o de un commit de más de 64 KiB | 1 `GET` del bloque por cada objeto cuyo filtro no la descarta, hasta dar con la última versión; ninguno si el bloque sigue en memoria (sección 7.4). La primera vez, además, 1 `GET` del pie de cada uno que abarca la clave |
 | Commit con condiciones sobre filas vaciadas | Lo mismo que leerlas, y cada bloque una vez para todo el lote |
 | Vaciar | 1 `GET` que contesta «no está», 1 `PUT` por SST y 1 `PUT`. Por cada `data`, además, 1 `GET` del pie y los de sus bloques, varios por petición |
 | Punto de control | 1 `GET` que contesta «no está» y 1 `PUT`; si ya estaba, 1 `GET` más |
@@ -1179,6 +1201,7 @@ S1 y S2 del [plan](s3db-f2-plan.md).
 | P14 | `flush` devuelve `bool`: `false` si no había filas o se adelantó otro | Un informe con filas y bytes sería otro tipo público |
 | P15 | `checkpoint` no lleva plazo y devuelve el LSN, 0 si no hay registros | Un `Option` distinguiría el 0; un plazo lo pone quien llama con `tokio::time::timeout`, sin dejar nada en duda |
 | P16 | `trim` no lleva plazo y devuelve cuántos registros recortó esta llamada | Devolver hasta dónde está recortado diría más, y no si hizo algo |
+| P17 | Los bloques leídos se guardan en memoria, hasta 32 MiB por manejador, sin opción para cambiarlo (sección 7.4) | La mitad de lo que admite la cola por defecto, y unos 500 bloques. Una opción en `Options` se puede añadir después; quien abra muchas bases en un proceso la querría menor |
 
 ### Pregunta abierta
 
@@ -1206,5 +1229,5 @@ admitidas, error si se repiten con otro contenido, la petición como parámetro 
   intentos fallidos contra su límite por clave, los que pierden una posición recibirán `429` en vez de `412`. Es
   correcto, y lento.
 - R5 en `redb` con varios procesos: leído en su código, sin probar.
-- Los tamaños de bloque, de SST, de lote y las esperas: son puntos de partida, sin medir.
+- Los tamaños de bloque, de SST, de lote y del total de los bloques en memoria, y las esperas: son puntos de partida, sin medir.
 - Los tamaños y costes de la sección 12.
