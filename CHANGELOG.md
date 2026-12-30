@@ -62,6 +62,8 @@
   whoever reads them: a sweep then deletes nothing of that name, goes on with the others and returns the error.
   A sweep now reads the tombstones of one name at a time instead of holding those of the whole collection, so it has
   no limit on their number.
+- The `files` engine no longer keeps a list of the directories that it has yet to go into when it goes over all its
+  files, as to check or repair the version counters: any number of them could be side by side.
 - `FilesBackend::check_counters` and `repair_counters` fail with `ErrorKind::Refused`, having changed nothing, if the keys
   to repair take more than `max_list_bytes`.
 - **A listing of the `files` engine fails if it comes to a file whose name isn't UTF-8**, with `ErrorKind::Refused` and the
