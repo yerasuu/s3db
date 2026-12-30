@@ -11,6 +11,10 @@
   listing, counter check or `etag_floor` that reaches one. **Before upgrading, look for links** (`find <bucket> -type l`)
   and put what they lead to in their place; a directory on another disk can be bind mounted there. The bucket directory
   itself may still be a link.
+- **The `redb` engine starts no bucket in a directory with a symbolic link below it that leads to a directory, or to
+  nothing.** With all the objects of a `files` bucket behind such links, and no encryption config, it opened as an empty
+  bucket. It is `ErrorKind::Config` now, with the path of the link: take it out, or put what it leads to in its place. A
+  bucket that already has data opens as before, and the directory itself and `s3db.redb` may be links.
 - **`Cipher::seal_stream` and `open_stream` only read regular files.** A pipe, a device or anything else fails at once,
   with nothing written. `seal_stream` took the length from the file's metadata, `0` for a pipe, so it sealed an empty
   stream and returned `Ok`: **check what you sealed from a pipe, a device or a file of `/proc`.** It also fails now for a

@@ -148,11 +148,17 @@ const REDB_MAGIC: &[u8] = b"redb\x1a\x0a\xa9\x0d\x0a";
 /// bucket opened through [`crate::bootstrap`] or [`crate::key_rotation`] has. Any other
 /// file may be a stray one, and refusing those would keep `redb` out of a directory that
 /// was never a bucket.
+///
+/// # Errors
+///
+/// If there is no such object, but one may be behind a symbolic link: it leads to a directory, which isn't followed,
+/// or to nothing that is there now. One to a file counts as a file.
 pub(super) fn holds_data(root: &Path) -> Result<bool> {
     if root.join(ENCRYPTION_META_KEY).is_file() {
         return Ok(true);
     }
     let database = root.join(DB_FILENAME);
+    let mut blind = None;
     let found = visit_files(root, Links::Visited, |path| {
         let name = path.to_str();
         let counted = name.and_then(|name| name.strip_suffix(REV_SUFFIX));
@@ -162,9 +168,20 @@ pub(super) fn holds_data(root: &Path) -> Result<bool> {
         if counted.or(locked).is_some_and(|object| Path::new(object).is_file()) {
             return ControlFlow::Break(());
         }
+        if blind.is_none() && path != database && path.is_symlink() && !path.is_file() {
+            blind = Some(path.to_path_buf());
+        }
         ControlFlow::Continue(())
     })?;
-    Ok(found.is_break())
+    match blind {
+        Some(link) if found.is_continue() => Err(ErrorKind::Config.tag(permanent(anyhow::anyhow!(
+            "{link:?} is a symbolic link, and there may be objects of the `files` engine behind it: opening {} with \
+             engine = \"redb\", which has no data there, could show an empty bucket. Take the link out, or put what it \
+             leads to in its place",
+            root.display()
+        )))),
+        _ => Ok(found.is_break()),
+    }
 }
 
 /// The highest version that a counter under `root` has, `0` if there is none. One that

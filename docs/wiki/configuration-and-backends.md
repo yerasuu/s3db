@@ -114,7 +114,10 @@ writes for its TTL.
 `engine = "redb"` doesn't refuse a directory holding unrelated files: it creates its database next to them and never
 shows them. That is also what it takes data of the `files` engine for if all that tells it apart is missing, as in a
 directory copied without the version counters (`<key>.s3dbrev`), the lock files (`<key>.s3dblock`) and
-`.conf/encryption.json`: it opens as an empty bucket, with the files left as they were.
+`.conf/encryption.json`: it opens as an empty bucket, with the files left as they were. A directory without `redb` data
+that has, at any depth, a symbolic link to a directory or to nothing is refused with `ErrorKind::Config`, as objects of
+the `files` engine could be behind it. Take the link out to start a new bucket there. The directory itself and
+`s3db.redb` may be links, and once the bucket has data nothing is looked for.
 
 No key can name a file whose name isn't UTF-8, such as one that a copy left with its name in another encoding. With
 `engine = "files"` a listing that comes to one fails with `ErrorKind::Refused` and the path of the file, instead of
