@@ -23,6 +23,19 @@ use tokio::time::Instant;
 /// An SST is closed before it goes over this, unless it has a single row.
 const MAX_SST_BYTES: usize = 64 * 1024 * 1024;
 
+/// The rows of the next SST, up to millions of them. Whoever waits for a flush may leave at any point,
+/// and then they are dropped in a thread of the runtime.
+#[derive(Default)]
+struct Gathered(Vec<Row>);
+
+impl Drop for Gathered {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            drop_apart(std::mem::take(&mut self.0));
+        }
+    }
+}
+
 impl Committer {
     pub(super) async fn flush(self: &Arc<Self>, timeout: Duration) -> Result<bool> {
         let start = Instant::now();
@@ -71,10 +84,10 @@ impl Log {
             Err(error) => return Err(self.failure(error).await),
         };
         let mut add: Vec<Sst> = Vec::new();
-        let mut rest = Vec::new();
+        let mut rest = Gathered::default();
         loop {
-            let mut rows: Vec<Row> = std::mem::take(&mut rest);
-            let mut bytes: usize = rows.iter().map(Row::size).sum();
+            let mut rows = std::mem::take(&mut rest);
+            let mut bytes: usize = rows.0.iter().map(Row::size).sum();
             while bytes < MAX_SST_BYTES {
                 let more = match merge.next().await {
                     Ok(more) if more.is_empty() => break,
@@ -82,20 +95,18 @@ impl Log {
                     Err(error) => return Err(self.failure(error).await),
                 };
                 bytes += more.iter().map(Row::size).sum::<usize>();
-                rows.extend(more);
+                rows.0.extend(more);
             }
-            if rows.is_empty() {
+            if rows.0.is_empty() {
                 break;
             }
             let mut taken = 0;
-            let fit = rows.iter().take_while(|row| {
+            let fit = rows.0.iter().take_while(|row| {
                 taken += row.size();
                 taken <= MAX_SST_BYTES
             });
-            rest = rows.split_off(fit.count().max(1));
-            let stored = self.store(&rows, uploads).await;
-            drop_apart(rows);
-            add.push(stored.map_err(Failure::Other)?);
+            rest = Gathered(rows.0.split_off(fit.count().max(1)));
+            add.push(self.store(&rows.0, uploads).await.map_err(Failure::Other)?);
         }
         add.sort_by(|a, b| (a.level, &a.name).cmp(&(b.level, &b.name)));
         Ok(add)

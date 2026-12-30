@@ -289,6 +289,48 @@ async fn following_gets_past_a_flush_also_if_every_call_is_dropped_early() {
     }
 }
 
+/// How long it takes to drop a flush of so many rows halfway, as a share of the time until then. The least of
+/// several, as in some of them the machine may be busy with something else.
+async fn drop_of_a_flush(rows: usize) -> f64 {
+    let (_dir, _backend, database) = with_table().await;
+    fill(&database, 0..rows, "x").await;
+    // It gives way once for each block, after a few times to gather the rows. So it is among the blocks here.
+    let polls = rows * 40 / (64 * 1024) / 2;
+    let mut least = f64::INFINITY;
+    for round in 0..5 {
+        let start = Instant::now();
+        let mut flush = Box::pin(database.flush(WAIT));
+        assert!(leave_after(polls, flush.as_mut()).await.is_none());
+        let half = start.elapsed();
+        let start = Instant::now();
+        drop(flush);
+        let dropped = start.elapsed();
+        println!("{round}: dropped in {dropped:?}, after {half:?}");
+        least = least.min(dropped.as_secs_f64() / half.as_secs_f64());
+    }
+    // Nothing of those counts, and the next one does it all.
+    assert!(database.flush(WAIT).await.unwrap());
+    let latest = database.latest().await.unwrap();
+    for row in (0..rows).step_by(rows / 100) {
+        assert_eq!(read(&latest, "t", &name(row)).await.unwrap(), "x");
+    }
+    least
+}
+
+/// Whoever stops waiting for a flush drops it in a thread of the runtime.
+#[tokio::test]
+async fn a_flush_that_is_dropped_halfway_does_not_free_its_rows_there() {
+    let least = drop_of_a_flush(500_000).await;
+    assert!(least < 0.015, "dropping it took {least} of the time until then");
+}
+
+/// Run it alone, with `--release --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "a measurement, not a test"]
+async fn how_long_dropping_a_flush_takes_with_many_rows() {
+    drop_of_a_flush(1_500_000).await;
+}
+
 /// Run it alone, with `--release --ignored --nocapture`.
 #[tokio::test]
 #[ignore = "a measurement, not a test"]
