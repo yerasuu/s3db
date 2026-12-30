@@ -7,13 +7,12 @@
 
 use super::Version;
 use super::ahead::MAX_READS;
-use super::bin::{Digest, Id};
-use super::format::decode;
-use super::forms::sealed_in_checkpoint;
+use super::bin::{Digest, Id, digested};
+use super::format::{decode, unseal};
+use super::forms::before_digest;
 use super::log::Log;
 use super::patience::{MAX_TURNS, answered, gave_up, insist, is_definitive, pause};
 use super::record::{IdempotencyKey, Opened, Sst, SstName, VERSION, is_remnant};
-use super::sst::open_as;
 use super::state::State;
 use super::thread::computed;
 use crate::backend::Cas;
@@ -166,21 +165,10 @@ impl Checkpoint {
     fn seal(&self, key: &str, cipher: &Cipher) -> Result<(Vec<u8>, Vec<u8>)> {
         self.check(key)?;
         let plain = rmp_serde::to_vec_named(self).with_context(|| format!("encoding {key}"))?;
-        let mut object = cipher
-            .seal(key, &plain, COMPRESSION)
-            .with_context(|| format!("sealing {key}"))?;
-        let digest = Digest::of(&object);
-        object.extend(digest.bytes());
+        let sealed = cipher.seal(key, &plain, COMPRESSION);
+        let object = sealed.map(digested).with_context(|| format!("sealing {key}"))?;
         Ok((plain, object))
     }
-}
-
-/// What is inside the seal of the checkpoint `stored` at `key`.
-pub(super) fn unseal(cipher: &Cipher, key: &str, stored: &[u8]) -> Result<Vec<u8>> {
-    let Some(sealed) = sealed_in_checkpoint(stored) else {
-        fail!(Corrupt, "{key} isn't what was stored there: it is damaged");
-    };
-    open_as(cipher, key, key, sealed)
 }
 
 /// Before the strict decoding, which would take a field of a newer version for damage.
@@ -292,7 +280,7 @@ impl Log {
         let Some(etag) = etag else {
             return Ok(There::Nothing);
         };
-        if sealed_in_checkpoint(&stored).is_none() {
+        if before_digest(&stored).is_none() {
             return Ok(There::Damaged(etag));
         }
         let stored = unseal(&self.cipher, key, &stored)?;

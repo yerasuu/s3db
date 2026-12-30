@@ -3,17 +3,17 @@
 //!
 //! This is the only thing that destroys what was committed. Whatever isn't as expected stops it.
 
-use super::bin::{Digest, Id};
-use super::checkpoint::{Checkpoint, PAGE_KEYS, unseal, warn_of_damage};
-use super::format::decode;
-use super::forms::{REMNANT, root_of_data};
+use super::bin::{Digest, Id, digested};
+use super::checkpoint::{Checkpoint, PAGE_KEYS, warn_of_damage};
+use super::format::{decode, unseal};
+use super::forms::{REMNANT, before_digest, root_of_data};
 use super::log::Log;
 use super::patience::{MAX_TURNS, answered, gave_up, insist, is_definitive, pause};
 use super::record::{Opened, Sst, is_remnant};
 use super::sst::{Live, open_as};
 use crate::backend::Cas;
 use crate::cipher::{Cipher, CompressionStrategy};
-use crate::error::{ErrorKind, check, is_corrupt};
+use crate::error::{ErrorKind, check, fail, is_corrupt};
 use anyhow::{Context, Result};
 use futures::future::try_join_all;
 use serde::{Deserialize, Serialize};
@@ -28,7 +28,7 @@ const MAX_FOOTERS: usize = 16;
 /// How many SSTs are read whole at once, each a part at a time.
 const MAX_WHOLE: usize = 4;
 
-/// What is sealed of a remnant, behind [`REMNANT`].
+/// What is sealed of a remnant, between [`REMNANT`] and the digest of both.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Remnant {
@@ -41,15 +41,20 @@ pub(super) struct Remnant {
 }
 
 /// The sealed part of `object`, and what it is sealed as, if it is what a trimmed record leaves at
-/// `key`.
+/// `key`, unchanged.
 pub(super) fn sealed_in_remnant<'a>(key: &str, object: &'a [u8]) -> Option<(String, &'a [u8])> {
-    let sealed = object.strip_prefix(REMNANT)?;
+    let sealed = before_digest(object)?.strip_prefix(REMNANT)?;
     root_of_data(key).map(|_| (format!("{key}#remnant"), sealed))
 }
 
 /// The remnant `stored` at `key`, the position `lsn`, of whatever database it is.
 pub(super) fn open_remnant(cipher: &Cipher, key: &str, stored: &[u8], lsn: u64) -> Result<Remnant> {
-    let (aad, sealed) = sealed_in_remnant(key, stored).context("no remnant")?;
+    let Some((aad, sealed)) = sealed_in_remnant(key, stored) else {
+        fail!(
+            Corrupt,
+            "{key}, what is left of a trimmed record, isn't what was stored there: it is damaged"
+        );
+    };
     let remnant: Remnant = decode(key, &open_as(cipher, key, &aad, sealed)?)?;
     check!(Corrupt, remnant.lsn == lsn, "{key} {OF_ANOTHER_PLACE}");
     Ok(remnant)
@@ -405,7 +410,7 @@ impl Log {
             .cipher
             .seal(&format!("{key}#remnant"), &plain, CompressionStrategy::None)
             .with_context(|| format!("sealing what is left of {key}"))?;
-        Ok([REMNANT.as_slice(), &sealed].concat())
+        Ok(digested([REMNANT.as_slice(), &sealed].concat()))
     }
 
     /// The positions of the checkpoints listed before the one at `lsn`, in order.

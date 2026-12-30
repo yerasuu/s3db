@@ -11,6 +11,7 @@ use super::batch::MAX_VALUE_LEN;
 use super::bin::{Bin, Digest, Id};
 use super::blocks::BlockId;
 use super::format::decode;
+use super::forms::SST_TAIL_BYTES;
 use super::log::Log;
 use super::patience::insist;
 use super::record::{At, Data, Place, Sst, SstName, at};
@@ -42,8 +43,6 @@ const RANGE_OVERHEAD: usize = 128;
 const BLOCK_OVERHEAD: usize = 128;
 /// The length of a block, before it.
 const LENGTH_BYTES: u64 = 4;
-/// The length of the footer, at the end of the object.
-const TAIL_BYTES: u64 = 8;
 /// The most that is read into memory at once. No writer gets near it, and without encryption the
 /// lengths may be anybody's.
 const MAX_FOOTER_BYTES: u32 = 256 * 1024 * 1024;
@@ -230,8 +229,12 @@ pub(super) async fn build(
         index.seal(&bloom, key, cipher)?
     };
     let footer = u32::try_from(sealed.len()).with_context(|| format!("the footer of {key} is too large"))?;
+    // Whoever comes from a record needs neither of these. They are for checking an object on its own.
+    let footer_start = object.len();
     object.extend_from_slice(&sealed);
     object.extend_from_slice(&u64::from(footer).to_le_bytes());
+    let tail_digest = Digest::of(&object[footer_start..]);
+    object.extend(tail_digest.bytes());
     let sst = Sst {
         name,
         level: 0,
@@ -419,7 +422,7 @@ impl Live {
         } = &self.sst;
         let key = log.root.sst(name);
         let blocks_end = bytes
-            .checked_sub(TAIL_BYTES + u64::from(*footer))
+            .checked_sub(SST_TAIL_BYTES as u64 + u64::from(*footer))
             .filter(|_| *footer <= MAX_FOOTER_BYTES);
         let Some(blocks_end) = blocks_end else {
             fail!(Corrupt, "the log gives {key} a footer that it can't have");

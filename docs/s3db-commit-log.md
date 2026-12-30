@@ -236,8 +236,8 @@ escribe otra vez, y aplicarla sería repetir la transacción.
 
 ### 4.3 Resto
 
-Los 16 bytes en claro `s3db remnant 1\n\0`, y detrás, sellado: `database`, `lsn` e `id` del registro al que
-sustituye, y `digest`, el SHA-256 de los bytes que tenía guardados.
+Los 16 bytes en claro `s3db remnant 1\n\0`; detrás, sellado: `database`, `lsn` e `id` del registro al que
+sustituye, y `digest`, el SHA-256 de los bytes que tenía guardados; y al final, el digest de todo eso (sección 4.6).
 
 - **El `id` es imprescindible.** Un escritor cuyo `PUT` se quedó sin respuesta puede encontrarse ya el resto. Sin el
   `id` no sabe si era suyo, y tanto repetir la transacción como darla por fallida puede estar mal.
@@ -315,16 +315,7 @@ No hay punto de control en 0: una base sin registros no tiene nada que guardar.
 Es función del prefijo del registro y de nada más: dos procesos que calculen el de `n` obtienen el mismo contenido
 (los bytes sellados difieren por el nonce).
 
-**El objeto acaba con el SHA-256 de todo lo que va delante, en claro**: `sellado ‖ digest`, 32 bytes. Si no coincide, el
-punto de control está dañado, y se sabe antes de abrirlo. Hace falta por dos cosas:
-
-- **Sin cifrado nada más lo dice.** Un registro lo comprueba `previous` y una SST, su `digest`, pero a un punto de control no
-  lo nombra nadie. Un byte cambiado en el nombre de una tabla o en `keys` dejaría uno que cumple todas las reglas.
-- **Con cifrado, que no abra no prueba nada**: puede estar sellado con una clave que este proceso no tiene. El digest no
-  depende de la clave, así que distingue eso de un daño (sección 8.2).
-
-No protege de quien escribe en el bucket a propósito y calcula otro digest. Sin cifrado nada lo hace: también podría
-rehacer el registro entero con su cadena.
+Un punto de control dañado se distingue de los demás que no valen por el digest con que acaba (sección 4.6).
 
 ### 4.6 Codificación
 
@@ -346,6 +337,24 @@ exacta. Un campo opcional ausente se omite. `[a, b]` es una lista de longitud fi
 | Punto de control | `requires`, `database`, `applied`, `flushed`, `digest` bin 32, `next_table` u32, `tables`: lista de `{id, name}`, `sst`: lista de SST, `retired`: lista de `{name, at u64}`, `options: {key_window, retention}`, `keys_since` u64, `keys`: lista de `{at: [LSN, índice], key}` |
 | Resto, parte sellada | `database` bin 16, `lsn` u64, `id` bin 16, `digest` bin 32 |
 
+**Todo objeto que se sella entero acaba con el SHA-256 de lo que va delante, en claro**: `FORMAT`, también el de una base
+borrada, registro, cierre, resto (con su cabecera) y punto de control son `… ‖ sellado ‖ digest`, 32 bytes. Si no
+coincide, el objeto está dañado, y se sabe antes de abrirlo: `Corrupt`. Las SST y los `data` tienen otro final (sección
+4.7). Hace falta por dos cosas:
+
+- **Sin cifrado nada más lo dice.** A un registro lo comprueba el `previous` del siguiente, pero el último no lo tiene, y a
+  `FORMAT`, a un resto y a un punto de control no los nombra nadie. Un byte cambiado en `key_window`, en el nombre de una
+  tabla o en el `id` de un resto dejaría un objeto que cumple todas las reglas.
+- **Con cifrado, que no abra no prueba nada**: puede estar sellado con una clave que este proceso no tiene. El digest no
+  depende de la clave, así que distingue eso de un daño (sección 8.2).
+
+No protege de quien escribe en el bucket a propósito y calcula otro digest. Sin cifrado nada lo hace: también podría
+rehacer el registro entero con su cadena. «Los bytes guardados» de un registro, de los que hablan `previous` y los demás
+`digest`, son los del objeto entero, con el suyo.
+
+Es fijo: ninguna versión futura lo puede cambiar, porque se mira antes que `requires` y `format`. Las bases que
+escribieron versiones de desarrollo de la 0.9 anteriores a esto no lo llevan, y no se abren: `Corrupt`.
+
 - **Orden de las listas**, estricto y sin repetidos: `writes` y `data.tables` por tabla y clave; `tables` por
   identificador; `sst` y `add` por nivel y nombre; `retired` por posición y nombre; `keys` por `at`; `remove` y `names`
   por nombre. Las claves se comparan byte a byte. Quien lee da `Corrupt` si no se cumple.
@@ -364,8 +373,6 @@ exacta. Un campo opcional ausente se omite. `[a, b]` es una lista de longitud fi
 - **«El mismo contenido»** de dos puntos de control (sección 8.2) es que lo que hay dentro del sello, una vez abierto,
   sea igual byte a byte. Por eso importan el orden y que los enteros vayan en su forma más corta, como los escribe
   `rmp-serde`.
-- **Lo que va detrás del sello de un punto de control** (sección 4.5) es fijo: ninguna versión futura lo puede cambiar,
-  porque se mira antes que `requires`.
 - **Qué va en el dato autenticado**: la clave del objeto; en un resto, la clave y `#remnant`; en las SST, sección 4.7.
 - **Compresión**: `CompressionStrategy::None` en `FORMAT`, registros y restos; `auto(4096)` en puntos de control y SST.
   La cabecera del sello dice cuál se usó, así que se puede cambiar sin tocar el formato.
@@ -386,7 +393,12 @@ bloque i   longitud del sellado (u32, little endian) ‖ sellado(clave#block<i>,
 …
 pie        sellado(clave#footer, longitud del filtro (u32, little endian) ‖ filtro ‖ índice)
 final      longitud del pie sellado (u64, little endian), 8 bytes
+           ‖ SHA-256 del pie sellado y de esa longitud, 32 bytes
 ```
+
+- **El final es para comprobar el objeto por sí solo**, como hace `s3db-inspect verify`: sin cifrado, un filtro cambiado
+  diría que no está una fila que sí está. Quien lee una fila no lo mira, porque el registro o el punto de control que
+  nombra el objeto le da la longitud del pie y su `digest`, y el pie, los de los bloques.
 
 - **Filas** de un bloque: lista MessagePack de `[tabla u32, clave bin, LSN u64, índice u32, valor bin o nil]`. `nil` es
   un borrado; un valor vacío no lo es.
@@ -479,8 +491,8 @@ con las transacciones de la cola, hasta llenar un lote o agotar la espera (5 ms,
 - **El `get` es tan concluyente como el `PUT`.** Una vez hay algo en `n+1`, eso no cambia salvo para convertirse en su
   resto. Tras un `429` o un `409` conviene preguntar con `get` antes de repetir el `PUT`: en R2 el límite de una
   escritura por segundo y clave no afecta a las lecturas.
-- **El `id` de R con otros bytes no es un `Ok`.** Alguien cambió lo guardado, y el valor puede no ser el que se pidió;
-  sin cifrado, nada más lo delata. La posición queda resuelta y el siguiente encadena con los bytes guardados. No se
+- **El `id` de R con otros bytes no es un `Ok`.** Alguien cambió lo guardado y calculó otra vez su digest (sin eso está
+  dañado, y no se aplica), y el valor puede no ser el que se pidió; sin cifrado, nada más lo delata. La posición queda resuelta y el siguiente encadena con los bytes guardados. No se
   mira si dice lo mismo. `Unknown` lleva por eso el SHA-256 de los bytes enviados, y `settle` lo compara: con el mismo
   `id` y otros bytes tampoco contesta `true`, ni `false`, porque ninguna de las dos sería cierta.
 - **Las filas de un `data` se suben entre el paso 1 y el 2.** La primera transacción que aún no las tiene subidas detiene
@@ -635,10 +647,10 @@ posición está **en duda**.
 | Un error definitivo (credencial revocada) | `Unknown`, ya | `Refused`: no se enviaron | En duda |
 | Nada, y el `PUT` que llevó aquí se rechazó con un error definitivo, tras otro sin saberse | `Unknown`, ya: repetirlo daría lo mismo | `Refused` | En duda |
 | Un registro con el `id` de `R` y otros bytes | `Unknown`, ya: puede no decir lo que se pidió (sección 5.1) | Siguen | Resuelto |
-| Un objeto que no abre, y no son los bytes enviados | `Unknown`, ya | `Corrupt` | En duda |
+| Un objeto dañado o que no abre, y no son los bytes enviados | `Unknown`, ya | `Corrupt` | En duda |
 | Un registro de otro `id` con `requires` más nuevo | `Config`, definitivo: la posición es de otro | `Config` | Resuelto, pero no puede seguir |
 | Un registro de otro `id`, dañado o que rompe la cadena | `Corrupt`, definitivo, por lo mismo | `Corrupt` | Igual |
-| Un resto que no abre, o con el `id` de `R` y otro `digest` | `Unknown`, ya | Siguen por la sección 5.3 | Resuelto |
+| Un resto dañado o que no abre, o con el `id` de `R` y otro `digest` | `Unknown`, ya | Siguen por la sección 5.3 | Resuelto |
 
 «Un error definitivo» es también el que dice que no hay permiso, venga con la clase que venga: a las de la cola les
 llega como `Refused`, o `Config` o `Corrupt` si es eso. El `previous` del siguiente es siempre el resumen de los bytes
@@ -1036,7 +1048,7 @@ plazo: no confirma nada, y se puede soltar a medias. Ningún error suyo dice si 
 Uno que llega tarde, cuando ya se borró, no hace daño: quien lo cargue encuentra detrás un resto y busca otro.
 
 **Si el de `n` está dañado, se sustituye**, con `If-Match` del etag leído. En una base parada no hay otra posición donde
-guardar uno, y mientras tanto solo quedaría el penúltimo. Dañado es solo que su digest no coincida (sección 4.5): eso lo
+guardar uno, y mientras tanto solo quedaría el penúltimo. Dañado es solo que su digest no coincida (sección 4.6): eso lo
 prueba sin abrirlo, y nadie pierde nada, porque nadie puede leerlo. Todo lo demás se deja como está:
 
 - Uno entero que no abre: puede estar sellado con otra clave. `Corrupt`.
@@ -1272,15 +1284,14 @@ escrito que aclarar.
   (secciones 7.1 y 8.3), o el registro esté entero. `s3db-inspect verify` cuenta uno dañado
   y, si el registro está recortado, también que solo quede uno desde el que se pueda abrir, o ninguno, aunque el otro lo
   borrara alguien: que cubra lo recortado lo dice el registro `flushed+1`, que no puede ser un resto. Con los
-  dos perdidos y el registro recortado, abrir da `Corrupt`. Uno cambiado cuenta como dañado también sin cifrado, por su
-  digest (sección 4.5), salvo que quien lo cambió lo haya calculado otra vez.
+  dos perdidos y el registro recortado, abrir da `Corrupt`.
 - **Una SST borrada desde fuera** se detecta al leer una fila que podría tener, y al recortar (sección 8.3), que se niega
   mientras falte. Si sus registros ya se recortaron, sus filas se han perdido: solo están en una copia de seguridad.
   `s3db-inspect verify` lo cuenta sin esperar a eso: busca por su nombre las SST del último punto de control que se puede
   leer y las que nombran los registros de `flushed+1` en adelante, también los objetos `data`. Las retiradas no cuentan.
-- **Un objeto cambiado** no abre, con cifrado. Sin cifrado, `previous` detecta un registro cambiado si hay otro detrás.
-  Una SST o un `data` cambiados se detectan también sin cifrado, por los `digest`, mientras el registro o el punto de
-  control que los nombra sea de fiar.
+- **Un objeto cambiado** no abre, con cifrado. Sin cifrado lo delata el digest con que acaba (secciones 4.6 y 4.7), salvo
+  que quien lo cambió lo haya calculado otra vez. Aun así, `previous` detecta un registro cambiado si hay otro detrás, y
+  los `digest`, una SST o un `data`, mientras el registro o el punto de control que los nombra sea de fiar.
 
 **La rotación de claves de hoy no sirve aquí.** `key_rotation::reencrypt` recorre el bucket entero y vuelve a sellar
 cada objeto en su sitio. Eso cambia los bytes de los registros y rompe la cadena `previous`: la base no se podría abrir.

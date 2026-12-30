@@ -6,7 +6,7 @@ use crate::checkpoint::{
 };
 use crate::commit::{WAIT, one, read, with_table};
 use crate::large::large;
-use crate::log::{Edit, HEADER, Record, key, next, sealed};
+use crate::log::{Edit, HEADER, Record, key, next, opened, sealed};
 use crate::open::{create, id, open};
 use crate::outcomes::assert_not_stored;
 use crate::store::{Store, cipher, objects, put, redb};
@@ -77,7 +77,7 @@ pub fn assert_destroyed<T>(result: anyhow::Result<T>) {
 
 async fn decoded<T: serde::de::DeserializeOwned + Serialize>(backend: &dyn Backend, key: &str) -> T {
     let (body, _) = backend.get(key).await.unwrap();
-    let plain = cipher().open(key, &body).unwrap();
+    let plain = opened(key, &body);
     let found = rmp_serde::from_slice(&plain).unwrap();
     assert_eq!(
         plain,
@@ -88,7 +88,7 @@ async fn decoded<T: serde::de::DeserializeOwned + Serialize>(backend: &dyn Backe
 }
 
 pub fn is_fence(key: &str, body: &[u8]) -> bool {
-    let plain = cipher().open(key, body).unwrap();
+    let plain = opened(key, body);
     rmp_serde::from_slice::<Fence>(&plain).is_ok_and(|fence| fence.requires == 2)
 }
 

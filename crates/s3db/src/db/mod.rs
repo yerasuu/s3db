@@ -76,6 +76,9 @@ mod ticket;
 mod trim;
 mod upload;
 
+/// How many bytes an SSTable of this engine has behind its sealed footer. The first eight are its length.
+pub(crate) const SST_TAIL_BYTES: usize = forms::SST_TAIL_BYTES;
+
 pub use batch::Batch;
 pub use destroy::DatabaseId;
 pub use error::Unknown;
@@ -103,13 +106,15 @@ use std::sync::Arc;
 use std::time::Duration;
 use trim::Past;
 
-/// The sealed part of `object`, and what it is sealed as, if it is one of a database that has more than that: a
-/// checkpoint, or what a trimmed record leaves.
+/// The sealed part of `object`, and what it is sealed as, if it is one of a database that is sealed whole, and
+/// undamaged. The rest of it is in the clear.
 pub(crate) fn sealed_in_object<'a>(key: &str, object: &'a [u8]) -> Option<(String, &'a [u8])> {
-    if forms::is_checkpoint(key) {
-        return forms::sealed_in_checkpoint(object).map(|sealed| (key.to_string(), sealed));
+    let is_of_database = forms::root_of_data(key).is_some() || forms::root_of_format(key).is_some();
+    if !is_of_database || is_sst_key(key) {
+        return None;
     }
-    trim::sealed_in_remnant(key, object)
+    let whole = || forms::before_digest(object).map(|sealed| (key.to_string(), sealed));
+    trim::sealed_in_remnant(key, object).or_else(whole)
 }
 
 /// Whether `key` is that of an SSTable of this engine, which is only ever read by range.

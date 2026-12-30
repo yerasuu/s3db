@@ -8,10 +8,10 @@ use crate::checkpoint::{
 use crate::commit::{WAIT, one, read, with_table};
 use crate::flush::{insert, replace};
 use crate::large::padded;
-use crate::log::{Edit, HEADER, key, next, records, sealed};
+use crate::log::{Edit, HEADER, digested, key, next, records, sealed, undigested};
 use crate::open::open;
 use crate::outcomes::{assert_not_stored, hold, unknown};
-use crate::sst::{key as sst_key, named};
+use crate::sst::{TAIL, key as sst_key, named};
 use crate::store::{Fault, Op, Store, cipher, objects, put};
 use s3db::db::{Batch, Database, Unknown};
 use s3db::{Backend, Cas, ErrorKind};
@@ -86,7 +86,10 @@ async fn a_trimmed_record_leaves_what_is_documented() {
         let at = key(record.lsn);
         let (body, _) = backend.get(&at).await.unwrap();
         let plain = cipher()
-            .open(&format!("{at}#remnant"), body.strip_prefix(HEADER).unwrap())
+            .open(
+                &format!("{at}#remnant"),
+                undigested(&body).strip_prefix(HEADER).unwrap(),
+            )
             .unwrap();
         let left: Remnant = rmp_serde::from_slice(&plain).unwrap();
         assert_eq!(plain, rmp_serde::to_vec_named(&left).unwrap());
@@ -355,7 +358,7 @@ async fn a_remnant_that_can_not_be_opened_leaves_in_doubt_only_what_was_sent() {
         let mut theirs = records(backend.as_ref()).await.remove(1);
         maintain(&other).await;
         let body = match what {
-            "another key" => [HEADER, b"sealed under a key that was forgotten"].concat(),
+            "another key" => digested([HEADER, b"sealed under a key that was forgotten"].concat()),
             "another database" => {
                 theirs.database[0] ^= 1;
                 remnant(&theirs, b"")
@@ -520,10 +523,10 @@ async fn nothing_is_trimmed_while_an_sst_is_not_what_it_was() {
     let cases: [(&str, Damage); 6] = [
         ("missing", |_| None),
         ("empty", |_| Some(Vec::new())),
-        ("cut short", |sound| Some(sound[..sound.len() - 9].to_vec())),
+        ("cut short", |sound| Some(sound[..sound.len() - TAIL - 1].to_vec())),
         ("with another byte in its footer", |sound| {
             let mut body = sound.to_vec();
-            let at = body.len() - 20;
+            let at = body.len() - TAIL - 20;
             body[at] ^= 1;
             Some(body)
         }),
@@ -795,7 +798,7 @@ async fn a_record_is_trimmed_by_its_header() {
     assert_eq!(maintain(&database).await, 3);
     let (body, _) = backend.get(&key(2)).await.unwrap();
     let plain = cipher()
-        .open(&format!("{}#remnant", key(2)), &body[HEADER.len()..])
+        .open(&format!("{}#remnant", key(2)), &undigested(&body)[HEADER.len()..])
         .unwrap();
     let left: Remnant = rmp_serde::from_slice(&plain).unwrap();
     assert_eq!((left.lsn, left.id), (2, record.id));

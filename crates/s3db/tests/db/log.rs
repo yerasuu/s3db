@@ -117,7 +117,7 @@ pub async fn records(backend: &dyn Backend) -> Vec<Record> {
             previous = None;
             continue;
         }
-        let plain = cipher().open(&key, &stored).unwrap();
+        let plain = opened(&key, &stored);
         let record: Record = rmp_serde::from_slice(&plain).unwrap();
         assert_eq!((record.requires, record.lsn), (1, lsn));
         assert!(previous.is_none_or(|previous| previous == record.previous), "{lsn}");
@@ -139,7 +139,7 @@ pub async fn next(backend: &dyn Backend, txns: Vec<Txn>, edits: Vec<Edit>) -> Re
         database: ByteBuf,
     }
     let format = backend.get("app/main/FORMAT").await.unwrap().0;
-    let format = cipher().open("app/main/FORMAT", &format).unwrap();
+    let format = opened("app/main/FORMAT", &format);
     Record {
         requires: 1,
         database: rmp_serde::from_slice::<Format>(&format).unwrap().database,
@@ -151,9 +151,32 @@ pub async fn next(backend: &dyn Backend, txns: Vec<Txn>, edits: Vec<Edit>) -> Re
     }
 }
 
+/// `object` as it is stored: with its SHA-256 behind it.
+pub fn digested(mut object: Vec<u8>) -> Vec<u8> {
+    let digest = Sha256::digest(&object);
+    object.extend_from_slice(&digest);
+    object
+}
+
+/// What is before the SHA-256 that `stored` ends with, which has to be right.
+pub fn undigested(stored: &[u8]) -> &[u8] {
+    let (object, digest) = stored.split_at(stored.len() - 32);
+    assert_eq!(digest, Sha256::digest(object).as_slice());
+    object
+}
+
+/// What is inside the seal of the object `stored` at `key`, which is sealed whole.
+pub fn opened(key: &str, stored: &[u8]) -> Vec<u8> {
+    cipher().open(key, undigested(stored)).unwrap()
+}
+
+/// The object that `plain` is stored as at `key`.
+pub fn sealed_bytes(key: &str, plain: &[u8]) -> Vec<u8> {
+    digested(cipher().seal(key, plain, CompressionStrategy::None).unwrap())
+}
+
 pub fn sealed(key: &str, value: &impl Serialize) -> Vec<u8> {
-    let plain = rmp_serde::to_vec_named(value).unwrap();
-    cipher().seal(key, &plain, CompressionStrategy::None).unwrap()
+    sealed_bytes(key, &rmp_serde::to_vec_named(value).unwrap())
 }
 
 pub async fn append(backend: &dyn Backend, txns: Vec<Txn>, edits: Vec<Edit>) {

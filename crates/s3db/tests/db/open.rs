@@ -3,14 +3,15 @@
 
 use crate::checkpoint::another_checkpoint;
 use crate::commit::{WAIT, one, read, with_table};
+use crate::log;
 use crate::store::{Fault, Op, Store, cipher, objects, put, redb};
 use s3db::cipher::SALT_LEN;
 use s3db::db::{Database, NewDatabase, Options};
 use s3db::metrics::NoopMetrics;
 use s3db::{
-    Backend, CacheConfig, CachedBackend, Cipher, CompressionStrategy, ErrorKind, FilesBackend, LocalBackend,
-    LocalEngine, LocalParams, MeteredBackend, RequestCache, ResilienceConfig, RetryBackend, SpooledBackend,
-    ThrottledBackend, build_resilient_backend,
+    Backend, CacheConfig, CachedBackend, Cipher, ErrorKind, FilesBackend, LocalBackend, LocalEngine, LocalParams,
+    MeteredBackend, RequestCache, ResilienceConfig, RetryBackend, SpooledBackend, ThrottledBackend,
+    build_resilient_backend,
 };
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
@@ -43,13 +44,12 @@ fn valid() -> Format {
 }
 
 fn sealed(value: &impl Serialize) -> Vec<u8> {
-    let plain = rmp_serde::to_vec_named(value).unwrap();
-    cipher().seal(FORMAT, &plain, CompressionStrategy::None).unwrap()
+    log::sealed(FORMAT, value)
 }
 
 async fn stored(backend: &dyn Backend) -> Format {
     let (sealed, _) = backend.get(FORMAT).await.unwrap();
-    rmp_serde::from_slice(&cipher().open(FORMAT, &sealed).unwrap()).unwrap()
+    rmp_serde::from_slice(&log::opened(FORMAT, &sealed)).unwrap()
 }
 
 /// The identifier that `database` goes by, in hex.
@@ -92,7 +92,7 @@ async fn a_database_is_created_once_and_opened_after() {
     let created = create(Arc::clone(&backend)).await.unwrap();
 
     let (body, _) = backend.get(FORMAT).await.unwrap();
-    let plain = cipher().open(FORMAT, &body).unwrap();
+    let plain = log::opened(FORMAT, &body);
     let format = stored(backend.as_ref()).await;
     assert_eq!((format.format, format.key_window, format.retention), (1, 1000, 100));
     assert_eq!(format.database.len(), 16);
@@ -366,11 +366,9 @@ async fn a_newer_format_is_told_from_a_damaged_one() {
     };
     let mut trailing = rmp_serde::to_vec_named(&valid()).unwrap();
     trailing.push(0);
-    let trailing = cipher().seal(FORMAT, &trailing, CompressionStrategy::None).unwrap();
-    let elsewhere = rmp_serde::to_vec_named(&valid()).unwrap();
-    let elsewhere = cipher()
-        .seal("app/other/FORMAT", &elsewhere, CompressionStrategy::None)
-        .unwrap();
+    let trailing = log::sealed_bytes(FORMAT, &trailing);
+    let elsewhere = log::sealed("app/other/FORMAT", &valid());
+    let without_digest = log::undigested(&sealed(&valid())).to_vec();
     let mut cut = sealed(&valid());
     cut.pop();
 
@@ -393,6 +391,7 @@ async fn a_newer_format_is_told_from_a_damaged_one() {
         ("bytes left over", trailing, ErrorKind::Corrupt),
         ("copied from another root", elsewhere, ErrorKind::Corrupt),
         ("cut", cut, ErrorKind::Corrupt),
+        ("without its digest", without_digest, ErrorKind::Corrupt),
         ("empty", Vec::new(), ErrorKind::Corrupt),
     ] {
         let dir = tempfile::tempdir().unwrap();

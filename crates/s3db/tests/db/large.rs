@@ -9,7 +9,7 @@ use crate::flush_faults::{Upload, Uploads};
 use crate::log::{Data, Edit, Sst, Txn, append, key, records};
 use crate::open::open;
 use crate::outcomes::{assert_not_stored, hold, unknown};
-use crate::sst::{Row, Wrong, blocks, forged, key as sst_key, named, row};
+use crate::sst::{Row, TAIL, Wrong, blocks, forged, key as sst_key, named, row};
 use crate::store::{Dying, Fault, Op, Store, put, redb};
 use futures::future::join_all;
 use s3db::cipher::SALT_LEN;
@@ -462,8 +462,8 @@ async fn a_damaged_object_is_never_taken_for_missing_rows() {
             let (other, _) = backend.get(&first).await.unwrap();
             let (mut object, _) = backend.get(&last).await.unwrap();
             let len = object.len();
-            let footer = u64::from_le_bytes(object[len - 8..].try_into().unwrap());
-            damage(&mut object, len - 8 - usize::try_from(footer).unwrap(), other);
+            let footer = u64::from_le_bytes(object[len - TAIL..][..8].try_into().unwrap());
+            damage(&mut object, len - TAIL - usize::try_from(footer).unwrap(), other);
             overwrite(backend.as_ref(), &last, object).await;
             // The older one has the row too, but it can't be known that it is the last one.
             is_damage(&create().await, &format!("{what}, {:?}", cipher.mode()), &["secret"]).await;

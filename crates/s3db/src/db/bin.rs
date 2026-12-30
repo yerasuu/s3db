@@ -44,6 +44,13 @@ impl Digest {
     }
 }
 
+/// `object` as it is stored: with its digest behind it, which [`super::forms::before_digest`] checks.
+pub(super) fn digested(mut object: Vec<u8>) -> Vec<u8> {
+    let digest = Digest::of(&object);
+    object.extend(digest.bytes());
+    object
+}
+
 impl<const N: usize> fmt::Debug for Fixed<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))

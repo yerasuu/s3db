@@ -15,11 +15,15 @@ pub(super) const REMNANT: &[u8; 16] = b"s3db remnant 1\n\0";
 /// its objects among this one's records, or below an object of this one.
 const TAKEN: [&str; 5] = ["FORMAT", "log", "ckpt", "sst", "blob"];
 
-/// What a checkpoint ends with, in the clear: the SHA-256 of all that is before it.
+/// What every object of a database ends with, in the clear: the SHA-256 of all that is before it. In an SST only
+/// of its footer and the length of it, as the footer has the digests of the rest.
 ///
-/// Without encryption nothing else tells that a byte of it changed. With encryption, one that doesn't open may
-/// be sealed under a key that this process wasn't given, and only this tells that from damage.
-const CHECKPOINT_DIGEST: usize = 32;
+/// Without encryption nothing else tells that a byte changed, unless another object has the digest of this one.
+/// With encryption, one that doesn't open may be sealed under a key that this process wasn't given, and only this
+/// tells that from damage.
+const DIGEST_BYTES: usize = 32;
+/// The length of the footer of an SST, and the digest of both, at the end of the object.
+pub(super) const SST_TAIL_BYTES: usize = 8 + DIGEST_BYTES;
 
 /// How many positions of the log share a directory. The remnants of trimmed records are
 /// never deleted, and MinIO keeps each object as a directory entry.
@@ -78,15 +82,10 @@ pub(super) fn root_of_data(key: &str) -> Option<&str> {
     root_fault(root).is_none().then_some(root)
 }
 
-/// Whether `key` is that of a checkpoint of a database.
-pub(super) fn is_checkpoint(key: &str) -> bool {
-    root_of_data(key).is_some_and(|root| key[root.len()..].starts_with("/ckpt/"))
-}
-
-/// The sealed part of the checkpoint `object`. `None` if it isn't what was stored: it is damaged.
-pub(super) fn sealed_in_checkpoint(object: &[u8]) -> Option<&[u8]> {
-    let (sealed, digest) = object.split_last_chunk::<CHECKPOINT_DIGEST>()?;
-    (Sha256::digest(sealed).as_slice() == digest).then_some(sealed)
+/// What is before the digest that `object` ends with. `None` if it isn't what was stored: it is damaged.
+pub(super) fn before_digest(object: &[u8]) -> Option<&[u8]> {
+    let (rest, digest) = object.split_last_chunk::<DIGEST_BYTES>()?;
+    (Sha256::digest(rest).as_slice() == digest).then_some(rest)
 }
 
 fn is_number(text: &str, digits: usize) -> bool {
@@ -110,6 +109,13 @@ struct AnyFormat {
 /// The number of the format that `plain`, an open `FORMAT`, says.
 pub(super) fn format_number(plain: &[u8]) -> Result<u32, Error> {
     msgpack::from_slice::<AnyFormat>(plain).map(|found| found.format)
+}
+
+/// Whether the `object` at a key that a `FORMAT` can have may be one: also if it is damaged, or if `open`, given what
+/// is sealed, can't open it.
+pub(super) fn may_be_stored_format<E>(object: &[u8], open: impl FnOnce(&[u8]) -> Result<Vec<u8>, E>) -> bool {
+    // No entry ends with a digest.
+    before_digest(object).is_some() || open(object).map_or(true, |plain| may_be_format(&plain))
 }
 
 /// Whether `plain` may be an open `FORMAT`: also one of a newer version, or a damaged one.

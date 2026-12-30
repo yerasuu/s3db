@@ -42,4 +42,5 @@ mod trim;
 mod trim_blocks;
 mod trim_faults;
 mod trim_large;
+mod unencrypted;
 mod unflushed;

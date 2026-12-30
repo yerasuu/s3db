@@ -2,11 +2,14 @@
 //! `docs/s3db-commit-log.md` allows or forbids.
 
 use crate::commit::{WAIT, read, with_table};
-use crate::log::{Data, Edit, IdempotencyKey, Record, Sst, Txn, append, create_table, key, next, records, sealed, txn};
+use crate::log::{
+    Data, Edit, IdempotencyKey, Record, Sst, Txn, append, create_table, key, next, opened, records, sealed,
+    sealed_bytes, txn,
+};
 use crate::open::{open, stored_id};
 use crate::store::{cipher, put, redb};
 use s3db::db::{Batch, Database, NewDatabase, Options};
-use s3db::{Backend, CompressionStrategy, ErrorKind};
+use s3db::{Backend, ErrorKind};
 use serde::Serialize;
 use serde_bytes::ByteBuf;
 use std::sync::Arc;
@@ -90,7 +93,7 @@ async fn a_record_is_stored_as_documented() {
         assert_eq!(database, id);
         assert_eq!(record.id.len(), 16);
         let (stored, _) = backend.get(&key(record.lsn)).await.unwrap();
-        let plain = cipher().open(&key(record.lsn), &stored).unwrap();
+        let plain = opened(&key(record.lsn), &stored);
         assert_eq!(
             plain,
             rmp_serde::to_vec_named(record).unwrap(),
@@ -101,7 +104,7 @@ async fn a_record_is_stored_as_documented() {
 
     // Byte by byte, so that these tests and the crate can't be wrong in the same way.
     let (stored, _) = backend.get(&key(1)).await.unwrap();
-    let plain = cipher().open(&key(1), &stored).unwrap();
+    let plain = opened(&key(1), &stored);
     let mut expected = b"\x87\xa8requires\x01\xa8database\xc4\x10".to_vec();
     expected.extend_from_slice(&found[0].database);
     expected.extend_from_slice(b"\xa3lsn\x01\xa2id\xc4\x10");
@@ -356,11 +359,11 @@ async fn a_record_that_breaks_the_rules_is_damage() {
         ("a shorter row", b"\x92\x01\xc4\x01k"),
     ] {
         let forged = [&plain[..at], instead, &plain[at + row.len()..]].concat();
-        let body = cipher().seal(&key(2), &forged, CompressionStrategy::None).unwrap();
+        let body = sealed_bytes(&key(2), &forged);
         refused(&backend, &database, what, body, ErrorKind::Corrupt).await;
     }
     let trailing = [plain.as_slice(), &[0]].concat();
-    let body = cipher().seal(&key(2), &trailing, CompressionStrategy::None).unwrap();
+    let body = sealed_bytes(&key(2), &trailing);
     refused(&backend, &database, "bytes left over", body, ErrorKind::Corrupt).await;
 
     put(backend.as_ref(), &key(2), &sealed(&key(2), &sound)).await;

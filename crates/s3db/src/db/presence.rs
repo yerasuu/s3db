@@ -1,7 +1,7 @@
 //! Whether a bucket holds a database, for what goes over its objects and would break it.
 
 use super::format::FIRST_LSN;
-use super::forms::{may_be_format, root_of_data, root_of_format};
+use super::forms::{may_be_format, may_be_stored_format, root_of_data, root_of_format};
 use super::keys::{Root, may_begin_with, may_end_in, root_of_directory};
 use crate::backend::Backend;
 use crate::cipher::Cipher;
@@ -245,7 +245,7 @@ async fn trace_of_format(backend: &dyn Backend, cipher: &Cipher, root: &Root) ->
     let may_be_one = match read_object(backend, &key).await? {
         StoredObject::Gone => false,
         // One that can't be opened may be under another key.
-        StoredObject::Found { sealed, .. } => cipher.open(&key, &sealed).map_or(true, |plain| may_be_format(&plain)),
+        StoredObject::Found { sealed, .. } => may_be_stored_format(&sealed, |object| cipher.open(&key, object)),
         StoredObject::Damaged => true,
     };
     Ok(may_be_one.then(|| Trace {

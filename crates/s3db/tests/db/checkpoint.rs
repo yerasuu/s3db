@@ -5,15 +5,16 @@ use crate::bucket::Memory;
 use crate::commit::{WAIT, one, read, with_table};
 use crate::flush::{insert, replace};
 use crate::log::{
-    Edit, IdempotencyKey, Record, Sst, Txn, append, create_table, key as log_key, next, records, sealed, txn,
+    Edit, HEADER, IdempotencyKey, Record, Sst, Txn, append, create_table, digested, key as log_key, next, opened,
+    records, sealed, sealed_bytes, txn, undigested,
 };
 use crate::open::{create, open};
 use crate::outcomes::{assert_not_stored, hold};
 use crate::sst::named;
-use crate::store::{Fault, Op, Store, cipher, objects, put, redb};
+use crate::store::{Fault, Op, Store, objects, put, redb};
 use anyhow::Result;
 use s3db::db::{Batch, Database};
-use s3db::{Backend, Cas, CompressionStrategy, DeleteOutcome, ErrorKind};
+use s3db::{Backend, Cas, DeleteOutcome, ErrorKind};
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 use sha2::{Digest, Sha256};
@@ -69,7 +70,7 @@ pub struct Remembered {
 pub async fn stored(backend: &dyn Backend, lsn: u64) -> Checkpoint {
     let (body, etag) = backend.get(&key(lsn)).await.unwrap();
     assert!(etag.is_some(), "no checkpoint at {lsn}");
-    let plain = opened(lsn, &body);
+    let plain = opened(&key(lsn), &body);
     let found = rmp_serde::from_slice(&plain).unwrap();
     assert_eq!(
         plain,
@@ -79,23 +80,9 @@ pub async fn stored(backend: &dyn Backend, lsn: u64) -> Checkpoint {
     found
 }
 
-/// What is inside the seal of the checkpoint `body`, which ends with the SHA-256 of the rest.
-fn opened(lsn: u64, body: &[u8]) -> Vec<u8> {
-    let (sealed, digest) = body.split_at(body.len() - 32);
-    assert_eq!(digest, Sha256::digest(sealed).as_slice());
-    cipher().open(&key(lsn), sealed).unwrap()
-}
-
-/// `sealed` as the checkpoint that it is of is stored.
-pub fn digested(mut sealed: Vec<u8>) -> Vec<u8> {
-    let digest = Sha256::digest(&sealed);
-    sealed.extend_from_slice(&digest);
-    sealed
-}
-
 /// The object of the position `lsn` that says `checkpoint`, true or not.
 pub fn forged(lsn: u64, checkpoint: &impl Serialize) -> Vec<u8> {
-    digested(sealed(&key(lsn), checkpoint))
+    sealed(&key(lsn), checkpoint)
 }
 
 /// The positions of those that are stored, in order.
@@ -125,7 +112,7 @@ pub fn remnant(record: &Record, stored: &[u8]) -> Vec<u8> {
         digest: ByteBuf::from(Sha256::digest(stored).to_vec()),
     };
     let sealed = sealed(&format!("{}#remnant", log_key(record.lsn)), &left);
-    [b"s3db remnant 1\n\0".as_slice(), &sealed].concat()
+    digested([HEADER, undigested(&sealed)].concat())
 }
 
 /// Leaves a remnant in the place of the records `positions`, whoever needs them.
@@ -135,7 +122,7 @@ pub async fn trim(backend: &dyn Backend, positions: std::ops::RangeInclusive<u64
         if body.starts_with(b"s3db remnant 1\n\0") {
             continue;
         }
-        let record = rmp_serde::from_slice(&cipher().open(&log_key(lsn), &body).unwrap()).unwrap();
+        let record = rmp_serde::from_slice(&opened(&log_key(lsn), &body)).unwrap();
         let trimmed = backend
             .put_cas(&log_key(lsn), remnant(&record, &body), etag.as_deref())
             .await;
@@ -384,7 +371,7 @@ async fn the_bytes_of_a_checkpoint_are_the_documented_ones() {
     let (_dir, backend, database) = with_table().await;
     assert_eq!(database.checkpoint().await.unwrap(), 1);
     let (body, _) = backend.get(&key(1)).await.unwrap();
-    let plain = opened(1, &body);
+    let plain = opened(&key(1), &body);
     let (first, _) = backend.get(&log_key(1)).await.unwrap();
     let id = &records(backend.as_ref()).await[0].database;
     let expected = [
@@ -873,8 +860,7 @@ async fn a_checkpoint_that_says_something_else_is_not_taken_for_the_own_one() {
     }
     // The same inside another seal is the same.
     let plain = rmp_serde::to_vec_named(&sound).unwrap();
-    let again = cipher().seal(&key(7), &plain, CompressionStrategy::None).unwrap();
-    overwrite(backend.as_ref(), &key(7), digested(again)).await;
+    overwrite(backend.as_ref(), &key(7), sealed_bytes(&key(7), &plain)).await;
     assert_eq!(database.checkpoint().await.unwrap(), 7);
     has_all(&open(backend).await.unwrap()).await;
 }
@@ -958,15 +944,14 @@ async fn a_checkpoint_that_breaks_the_rules_is_damage() {
         assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{what}: {error:#}");
     }
     let trailing = [rmp_serde::to_vec_named(&sound).unwrap(), vec![0]].concat();
-    let body = cipher().seal(&key(at), &trailing, CompressionStrategy::None).unwrap();
-    overwrite(backend.as_ref(), &key(at), digested(body)).await;
+    overwrite(backend.as_ref(), &key(at), sealed_bytes(&key(at), &trailing)).await;
     assert_eq!(
         ErrorKind::of(&open(Arc::clone(&backend)).await.unwrap_err()),
         ErrorKind::Corrupt
     );
     // Authentic, of another position.
-    let moved = cipher().seal(&key(at + 1), &trailing[..trailing.len() - 1], CompressionStrategy::None);
-    put(backend.as_ref(), &key(at + 1), &digested(moved.unwrap())).await;
+    let moved = sealed_bytes(&key(at + 1), &trailing[..trailing.len() - 1]);
+    put(backend.as_ref(), &key(at + 1), &moved).await;
     assert_eq!(ErrorKind::of(&open(backend).await.unwrap_err()), ErrorKind::Corrupt);
 }
 

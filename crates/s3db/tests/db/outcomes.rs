@@ -4,9 +4,9 @@
 use crate::checkpoint::overwrite;
 use crate::commit::{WAIT, one, read, with_table};
 use crate::commit_faults::{rival, through_store};
-use crate::log::{Edit, Record, create_table, key, next, records, sealed};
+use crate::log::{Edit, Record, create_table, digested, key, next, opened, records, sealed};
 use crate::open::open;
-use crate::store::{Dying, Fault, Op, Store, cipher, put, redb};
+use crate::store::{Dying, Fault, Op, Store, put, redb};
 use crate::trim::maintain;
 use anyhow::{Error, Result};
 use s3db::backend::is_permanent;
@@ -41,7 +41,7 @@ pub fn assert_not_stored(result: Result<Version>, kind: ErrorKind) {
 /// The record at the position `lsn` as whoever sent it would ask for it.
 async fn sent_to(backend: &dyn Backend, lsn: u64) -> Unknown {
     let (stored, _) = backend.get(&key(lsn)).await.unwrap();
-    let record: Record = rmp_serde::from_slice(&cipher().open(&key(lsn), &stored).unwrap()).unwrap();
+    let record: Record = rmp_serde::from_slice(&opened(&key(lsn), &stored)).unwrap();
     Unknown::new(
         lsn,
         record.id.into_vec().try_into().unwrap(),
@@ -350,6 +350,9 @@ async fn an_own_record_that_was_altered_is_not_taken_for_the_one_sent() {
         let sent = b"requested";
         let at = body.windows(sent.len()).position(|bytes| bytes == sent).unwrap();
         body[at] = b'R';
+        // Or it would only be damaged.
+        body.truncate(body.len() - 32);
+        *body = digested(std::mem::take(body));
     };
     store.next(Op::Put, &key(2), Fault::AlterThenFail(alter));
     let (altered, next) = tokio::join!(

@@ -61,14 +61,21 @@ pub async fn named(backend: &dyn Backend) -> Vec<Sst> {
         .collect()
 }
 
+/// What an SST has behind its footer: the length of it, and the SHA-256 of both.
+pub const TAIL: usize = 8 + 32;
+
 /// The rows of each block, after checking all that the document says.
 pub async fn blocks(backend: &dyn Backend, sst: &Sst) -> Vec<Vec<Row>> {
     let key = key(&sst.name);
     let (object, etag) = backend.get(&key).await.unwrap();
     assert!(etag.is_some(), "{key} isn't there");
     assert_eq!(object.len() as u64, sst.bytes);
-    let (body, tail) = object.split_at(object.len() - 8);
-    assert_eq!(tail, u64::from(sst.footer).to_le_bytes());
+    let (body, tail) = object.split_at(object.len() - TAIL);
+    assert_eq!(tail[..8], u64::from(sst.footer).to_le_bytes());
+    assert_eq!(
+        tail[8..],
+        digest(&object[body.len() - sst.footer as usize..][..sst.footer as usize + 8])[..]
+    );
     let (mut body, footer) = body.split_at(body.len() - sst.footer as usize);
     assert_eq!(digest(footer), sst.digest);
     let plain = cipher().open(&format!("{key}#footer"), footer).unwrap();
@@ -169,6 +176,8 @@ pub async fn forged(backend: &dyn Backend, name: &str, blocks: &[Vec<Row>], wron
     let sealed = seal("footer", &footer);
     object.extend(&sealed);
     object.extend((sealed.len() as u64).to_le_bytes());
+    let tail_digest = digest(&object[object.len() - sealed.len() - 8..]);
+    object.extend(tail_digest.iter());
     let mut sst = Sst {
         name: name.to_string(),
         level: 0,

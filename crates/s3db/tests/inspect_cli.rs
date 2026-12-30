@@ -273,7 +273,7 @@ async fn rm_leaves_the_objects_of_a_database_alone() {
     // What every `FORMAT` begins with: a map with the number of its format.
     let format = b"\x81\xa6format\x01";
     for key in objects {
-        let sealed = cipher.seal(key, format, s3db::CompressionStrategy::None).unwrap();
+        let sealed = sealed_whole(&cipher, key, format);
         assert_eq!(bucket.put_cas(key, sealed, None).await.unwrap(), Cas::Ok);
     }
     for key in objects {
@@ -345,17 +345,14 @@ async fn verify_opens_what_a_trimmed_record_leaves() {
     let bucket = backend(dir.path());
     let cipher = s3db::bootstrap::open_cipher(&bucket, PASSPHRASE).await.unwrap();
     // Of a database that was destroyed, or it would need a checkpoint.
-    let format = cipher.seal(
-        "app/main/FORMAT",
-        b"\x81\xa6format\x02",
-        s3db::CompressionStrategy::None,
-    );
-    let stored = bucket.put_cas("app/main/FORMAT", format.unwrap(), None).await;
+    let format = sealed_whole(&cipher, "app/main/FORMAT", b"\x81\xa6format\x02");
+    let stored = bucket.put_cas("app/main/FORMAT", format, None).await;
     assert_eq!(stored.unwrap(), Cas::Ok);
     let key = "app/main/log/0000000000000000/0001";
     let mut remnant = b"s3db remnant 1\n\0".to_vec();
     let sealed = cipher.seal(&format!("{key}#remnant"), b"\x80", s3db::CompressionStrategy::None);
     remnant.extend(sealed.unwrap());
+    let remnant = digested(remnant);
     assert_eq!(bucket.put_cas(key, remnant.clone(), None).await.unwrap(), Cas::Ok);
 
     let healthy = run(dir.path(), Some(PASSPHRASE), &["verify", "app/"]);
@@ -1233,7 +1230,7 @@ async fn rebind_leaves_the_objects_of_a_moved_database_alone() {
         ("app/other/FORMAT", "aside/format"),
         ("aside/another", "app/another/FORMAT"),
     ] {
-        let sealed = cipher.seal(from, format, s3db::CompressionStrategy::None).unwrap();
+        let sealed = sealed_whole(&cipher, from, format);
         assert_eq!(bucket.put_cas(key, sealed.clone(), None).await.unwrap(), Cas::Ok);
         let rebind = ["rebind", key, "--from", from, "--apply"];
         // Without `--apply` it would say to run it with it.
@@ -1616,15 +1613,15 @@ async fn store(root: &std::path::Path, key: &str, object: Vec<u8>) {
     assert_eq!(backend.put_cas(key, object, etag.as_deref()).await.unwrap(), Cas::Ok);
 }
 
-/// Damage in each part of an SST: a block, the footer, the length at the end, and the size.
+/// Damage in each part of an SST: a block, the footer, the length of it, the digest at the end, and the size.
 fn damaged_copies(healthy: &[u8]) -> Vec<Vec<u8>> {
     let flipped = |at: usize| {
         let mut object = healthy.to_vec();
         object[at] ^= 1;
         object
     };
-    let tail = healthy.len() - 8;
-    let footer = tail - u64::from_le_bytes(healthy[tail..].try_into().unwrap()) as usize;
+    let tail = healthy.len() - 8 - 32;
+    let footer = tail - u64::from_le_bytes(healthy[tail..][..8].try_into().unwrap()) as usize;
     let block = 4 + u32::from_le_bytes(healthy[..4].try_into().unwrap()) as usize;
     assert!(block + 4 < footer, "there have to be several blocks");
     vec![
@@ -1632,6 +1629,7 @@ fn damaged_copies(healthy: &[u8]) -> Vec<Vec<u8>> {
         flipped(block / 2),
         flipped(footer - 1),
         flipped(tail),
+        flipped(healthy.len() - 1),
         healthy[..healthy.len() - 9].to_vec(),
         [healthy, b"more"].concat(),
         // Without its first block.
@@ -1678,7 +1676,7 @@ async fn verify_checks_the_objects_of_a_database() {
 }
 
 /// Without encryption opening proves nothing, and only the digests of the footer tell of damage
-/// in a block.
+/// in a block, and the one at the end of damage in the footer.
 #[tokio::test]
 async fn verify_checks_the_blocks_of_an_unencrypted_database_by_their_digests() {
     let dir = tempfile::tempdir().unwrap();
@@ -1687,20 +1685,83 @@ async fn verify_checks_the_blocks_of_an_unencrypted_database_by_their_digests() 
     let clean = run(dir.path(), None, &["--unencrypted", "verify", ""]);
     assert!(clean.success, "{}{}", clean.stdout, clean.stderr);
 
-    let mut object = stored(dir.path(), &sst).await;
-    // In the first block, after its length and its header.
-    object[100] ^= 1;
-    store(dir.path(), &sst, object).await;
-    let out = run(dir.path(), None, &["--unencrypted", "verify", ""]);
-    assert!(!out.success, "{}", out.stdout);
-    assert!(out.stdout.contains(&format!("FAIL {sst}: ")), "{}", out.stdout);
+    let healthy = stored(dir.path(), &sst).await;
+    // The filter would say that a row that is there isn't.
+    let filter = healthy.windows(8).position(|part| part == b"s3dbblm1").unwrap();
+    // In the first block, after its length and its header, and in the bits of the filter.
+    for at in [100, filter + 24] {
+        let mut object = healthy.clone();
+        object[at] ^= 1;
+        store(dir.path(), &sst, object).await;
+        let out = run(dir.path(), None, &["--unencrypted", "verify", ""]);
+        assert!(!out.success, "{at}: {}", out.stdout);
+        assert!(out.stdout.contains(&format!("FAIL {sst}: ")), "{at}: {}", out.stdout);
+    }
+}
+
+/// Each of these is still a whole value, so nothing but the digest at its end tells that it isn't what was stored.
+#[tokio::test]
+async fn verify_tells_that_an_unencrypted_object_of_a_database_was_altered() {
+    use s3db::db::{Database, Options};
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    flushed_database(dir.path(), s3db::Cipher::disabled()).await;
+    let last = {
+        let cipher = s3db::Cipher::disabled().into();
+        let opened = Database::open(redb(dir.path()), cipher, "app/main", Options::default()).await;
+        let database = opened.unwrap();
+        database.checkpoint().await.unwrap();
+        let wait = Duration::from_secs(60);
+        database.create_table("another", wait).await.unwrap();
+        database.checkpoint().await.unwrap();
+        assert!(database.trim().await.unwrap() > 0);
+        database.create_table("last", wait).await.unwrap();
+        database.snapshot().lsn()
+    };
+    let clean = run(dir.path(), None, &["--unencrypted", "verify", ""]);
+    assert!(clean.success, "{}{}", clean.stdout, clean.stderr);
+
+    let last = format!("app/main/log/0000000000000000/{last:04}");
+    for (key, field) in [
+        ("app/main/FORMAT", "key_window"),
+        (last.as_str(), "last"),
+        ("app/main/log/0000000000000000/0001", "digest"),
+    ] {
+        let healthy = stored(dir.path(), key).await;
+        let at = healthy.windows(field.len()).position(|part| part == field.as_bytes());
+        let mut altered = healthy.clone();
+        // What the field says, or the name of the table.
+        let after = if field == "last" { 0 } else { field.len() + 2 };
+        altered[at.unwrap() + after] ^= 1;
+        store(dir.path(), key, altered).await;
+        let out = run(dir.path(), None, &["--unencrypted", "verify", ""]);
+        assert!(!out.success, "{key}: {}", out.stdout);
+        assert!(out.stdout.contains(&format!("FAIL {key}: ")), "{key}: {}", out.stdout);
+        assert!(out.stdout.contains("1 failed"), "{key}: {}", out.stdout);
+        let shown = run(dir.path(), None, &["--unencrypted", "get", key]);
+        assert!(!shown.success, "{key}: {}", shown.stdout);
+        store(dir.path(), key, healthy).await;
+    }
+}
+
+/// `object` as those of a database are stored: with its SHA-256 behind it.
+fn digested(mut object: Vec<u8>) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(&object);
+    object.extend_from_slice(&digest);
+    object
+}
+
+/// `plain` as a record, a checkpoint or a `FORMAT` is stored at `key`.
+fn sealed_whole(cipher: &s3db::Cipher, key: &str, plain: &[u8]) -> Vec<u8> {
+    digested(cipher.seal(key, plain, s3db::CompressionStrategy::None).unwrap())
 }
 
 /// What a database with records can't be without.
 async fn put_format(bucket: &LocalBackend, cipher: &s3db::Cipher, root: &str) {
     let key = format!("{root}/FORMAT");
-    let sealed = cipher.seal(&key, b"\x81\xa6format\x01", s3db::CompressionStrategy::None);
-    assert_eq!(bucket.put_cas(&key, sealed.unwrap(), None).await.unwrap(), Cas::Ok);
+    let sealed = sealed_whole(cipher, &key, b"\x81\xa6format\x01");
+    assert_eq!(bucket.put_cas(&key, sealed, None).await.unwrap(), Cas::Ok);
 }
 
 /// A database at `root` with records, sealed as records are, at these positions.
@@ -1708,7 +1769,7 @@ async fn put_records(bucket: &LocalBackend, cipher: &s3db::Cipher, root: &str, p
     put_format(bucket, cipher, root).await;
     for lsn in positions {
         let key = format!("{root}/log/{:016}/{:04}", lsn / 10_000, lsn % 10_000);
-        let sealed = cipher.seal(&key, b"\x80", s3db::CompressionStrategy::None).unwrap();
+        let sealed = sealed_whole(cipher, &key, b"\x80");
         assert_eq!(bucket.put_cas(&key, sealed, None).await.unwrap(), Cas::Ok);
     }
 }
@@ -1851,7 +1912,8 @@ async fn verify_looks_into_what_a_trimmed_record_leaves() {
     // A map that says it has a field, and ends there.
     let sealed = cipher.seal(&format!("{key}#remnant"), b"\x81", s3db::CompressionStrategy::None);
     remnant.extend(sealed.unwrap());
-    assert_eq!(bucket.put_cas(key, remnant, None).await.unwrap(), Cas::Ok);
+    let stored = bucket.put_cas(key, digested(remnant), None).await;
+    assert_eq!(stored.unwrap(), Cas::Ok);
 
     let out = run(dir.path(), Some(PASSPHRASE), &["verify", "app/"]);
     assert!(!out.success, "{}", out.stdout);
