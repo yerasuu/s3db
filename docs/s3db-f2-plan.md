@@ -254,11 +254,17 @@ Hecho: secciones 4.6 a 4.8, 5.6 y 5.7 nuevas, y precisiones en las demás. D10, 
 
 ### S9. Batería de aceptación
 
-- **Ficheros**: `tests/db/{history,death_matrix,clock}.rs`, una prueba `#[ignore]` como las de `tests/real_s3.rs`,
-  `docs/wiki`, `CHANGELOG.md`.
+Escrita. Falta pasarla en `rtx` con el reloj desplazado y contra un servidor S3 real, y la auditoría.
+
+- **Ficheros**: `tests/db/{history,death_matrix,clock}.rs`, y lo que comparten, `tests/db/{bucket,checker}.rs` (un almacén
+  en memoria, un testigo de lo que recibe, la conexión de cada proceso y el comprobador); una prueba `#[ignore]` en
+  `tests/real_s3.rs`; `docs/wiki/databases.md`, `CHANGELOG.md`.
 - **Contenido**:
-  - G4: comprobador de historias con manejadores a la vez, fallos y mantenimiento.
-  - G1 y G2: matriz de muertes en commit, vaciado, punto de control y recorte, combinados.
+  - G4: comprobador de historias con manejadores a la vez, fallos y mantenimiento. La verdad es el registro que recibió el
+    almacén. Escribe la semilla de cada historia, y `history::one_again` la repite.
+  - G1 y G2: matriz de muertes en commit, vaciado, punto de control y recorte, combinados. El que se para vuelve después
+    de que otros sigan, y lo que había enviado llega antes, entre medias o al final (G6).
+  - Largas, con `#[ignore]`: `history::many_histories` y `death_matrix::two_processes_die_one_after_another`.
   - G3: una prueba que busca llamadas al reloj de pared en `src/db`, y la batería en `rtx` con el reloj desplazado
     (`faketime`; hay que instalarlo, no está en los guiones de hoy).
   - Contra un servidor S3 real cuyas condiciones sean atómicas. MEGA S4 no vale: el driver no escribe en él.
