@@ -196,7 +196,7 @@ Hecho: secciones 4.6 a 4.8, 5.6 y 5.7 nuevas, y precisiones en las demás. D10, 
 - **Ficheros**: `src/db/{checkpoint,state,log,rows,mod}.rs`, `tests/db/{checkpoint,checkpoint_faults}.rs`.
 - **Público**: `[PUB] Database::checkpoint() -> u64`, el LSN guardado.
 - **Reglas**: contenido canónico (sección 4.6); almacenado es un `Ok` o un `get` con el mismo contenido; al abrir, el
-  más nuevo, los registros desde `flushed` y la cola; ante un resto, volver a un punto de control mayor, y nunca atrás.
+  más nuevo que no esté dañado, los registros desde `flushed` y la cola; ante un resto, volver a un punto de control mayor, y nunca atrás.
   Salta quien abre, quien lee al día y quien sigue la cola antes de enviar; un commit ya enviado a una posición con un
   resto, desde S7.
 - **Con S8**: `State::restore_rows` aplica las filas de los registros entre `flushed` y el punto de control, y pone en
@@ -213,8 +213,9 @@ Hecho: secciones 4.6 a 4.8, 5.6 y 5.7 nuevas, y precisiones en las demás. D10, 
 - **Ficheros**: `src/db/{trim,committer,checkpoint,log,mod}.rs`, `src/key_rotation/stored.rs` (abrir un resto),
   `tests/db/{trim,trim_faults,trim_large,rotation}.rs`, `tests/inspect_cli.rs`.
 - **Público**: `[PUB] Database::trim() -> u64`, cuántos registros recortó.
-- **Reglas**: solo con un punto de control almacenado que este manejador creó, comparó o cargó, y hasta su `flushed`;
-  por tandas de 16; después borra los puntos de control anteriores, nunca el más nuevo. Quien encuentra un resto ajeno
+- **Reglas**: solo con un punto de control almacenado que este manejador creó, comparó o cargó, y hasta el `flushed` del
+  anterior a él; con las SST que nombra en su sitio; por tandas de 16; después borra los puntos de control anteriores a
+  esos dos. Quien encuentra un resto ajeno
   recarga, olvida lo subido sin nombrar y revalida. Un resto que no abre deja en `Unknown` lo que estaba en vuelo.
 - **Con S8**: `State::jump` olvida lo subido y no nombrado, y las transacciones que vuelven a la cola suben otra vez su
   objeto `data`, con otro nombre. Las pruebas de las dos cosas juntas, en `tests/db/trim_large.rs`.

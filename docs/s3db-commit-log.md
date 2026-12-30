@@ -860,8 +860,10 @@ Cómo se valida el texto del cliente y se reduce a 16 bytes se fija en F3.
 1. Leer `FORMAT`.
 2. Listar `ckpt/` y tomar el mayor, `C`. Si no hay, `C = 0`, con el estado vacío. Lo que no tenga la forma exacta de la
    sección 2 no es un punto de control.
-3. `get ckpt/<C>`. Si ya no está, volver a 2. Si no abre o no es válido, `Corrupt`, aunque haya otro anterior: el más nuevo
-   puede ser el único que cubra lo recortado.
+3. `get ckpt/<C>`. Si ya no está, volver a 2. Si está dañado (no abre, no es válido, o es de otra base o de otra posición),
+   se avisa con un `warn` de `tracing` y se sigue con el anterior, y si no hay ninguno, con `C = 0`. No se pierde nada: se
+   recorta solo hasta lo que cubre el penúltimo (sección 8.3), y si faltara algo, lo dice un resto. Uno de un formato más
+   nuevo no está dañado: `Config`, sin probar otro.
 4. Leer los registros `flushed+1` a `C`, en paralelo. Un resto entre ellos dice que hay otro punto de control más nuevo:
    volver a 2. Un hueco: `Corrupt`. Comprobar la cadena `previous` hasta `digest`. Hasta 16 lecturas a la vez.
    Los `data` que nombran entran en el estado sin leerlos, con las mismas comprobaciones que al aplicar (sección 4.2).
@@ -870,7 +872,8 @@ Cómo se valida el texto del cliente y se reduce a 16 bytes se fija en F3.
    posición sigue vacía, falta un registro: `Corrupt`. Lo que no tenga esa forma no cuenta: quien va a borrar la base
    deja ahí un momento un objeto para comprobar el listado (sección 9.1), y puede morirse antes de quitarlo. «Esa
    posición» es la que se vio vacía: mientras se lista, el confirmador del mismo manejador puede ocuparla y seguir, y
-   entonces no falta nada.
+   entonces no falta nada. **Si se pasó por alto un punto de control dañado, el final no puede quedar antes que él**: su
+   clave dice que ahí hubo un registro. Si queda antes, `Corrupt`.
 
 7. Si se acaba en 0, sin punto de control ni registros, listar `sst/`. Si hay algún objeto con la forma exacta de la
    sección 2, repetir los pasos 2 a 6: alguien pudo escribir entre tanto. Si se vuelve a acabar en 0, `Corrupt`: se
@@ -879,9 +882,9 @@ Cómo se valida el texto del cliente y se reduce a 16 bytes se fija en F3.
    está, o es de otra base, la borraron entre tanto (sección 9.1), y es `Refused`: lo que faltaba no era el final del
    registro ni un daño. Vale porque `FORMAT` lo dice antes de que se borre nada, y es lo último en irse.
 
-Volver a 2 tiene que dar un punto de control mayor que el anterior, y **si se vuelve por un resto en `m`, con
+Volver a 2 tiene que dar un punto de control que no se haya probado ya, mayor que el que dio con un resto, y **si se vuelve por un resto en `m`, con
 `flushed ≥ m`**: los que no llegan se descartan sin leer sus registros. Si no lo da en 8 vueltas (sección 5.7),
-`Corrupt`: hay un resto que nada cubre, o el listado esconde claves. El estado no cambia hasta tenerlo todo leído y
+`Corrupt`: hay un resto que nada cubre, el listado esconde claves, o los que lo cubrían están dañados. El estado no cambia hasta tenerlo todo leído y
 comprobado. Si un `C` que ya no está no era necesario para ningún resto, y no hay otro mayor, se sigue desde `C = 0`: si
 faltara algo, lo diría un resto. Así, una base cuyo listado no enseña nada acaba en un error y
 no en una base vacía, porque `log/<1>` es un resto.
@@ -985,7 +988,14 @@ plazo: no confirma nada, y se puede soltar a medias. Ningún error suyo dice si 
 
 Uno que llega tarde, cuando ya se borró, no hace daño: quien lo cargue encuentra detrás un resto y busca otro.
 
+Si el de `n` está dañado en el almacén, no se sustituye: es `Corrupt` hasta que haya otro registro, y el siguiente se
+guarda en su posición.
+
 ### 8.3 Recortar
+
+**Se conservan dos puntos de control, y se recorta solo hasta lo que cubre el más viejo.** Así uno dañado o perdido no
+deja la base sin abrir: el otro y el registro lo tienen todo. A cambio, los registros de un vaciado no se recortan hasta
+que hay otro punto de control detrás del primero que lo cubre; en un mantenimiento periódico, en la vuelta siguiente.
 
 Solo con un punto de control **almacenado** `C`, y en este orden. En la práctica, el último que este manejador creó,
 comparó con el suyo o cargó, al abrir o al quedarse atrás; sin ninguno, o si su `flushed` es 0, no se hace nada.
@@ -994,6 +1004,11 @@ comparó con el suyo o cargó, al abrir o al quedarse atrás; sin ninguno, o si 
 dicen los registros, y el manejador pudo verlo hace semanas. Si es otro, `Corrupt`. Si ya no está, alguien guardó uno
 posterior: se busca y se carga ese, como en la sección 7.1, y se recorta con él. Si no lo hay, `Corrupt`, y no se toca
 ningún registro.
+
+**Después se busca `P`, el anterior a `C`**, en el listado: el mayor antes de `C` desde el que se pueda abrir la base. Uno
+dañado no cuenta y se sigue con el anterior a él. `P` tiene que ser del registro que hay en su posición, según su
+`digest`, y no puede tener más vaciado que `C`; si no, `Corrupt`. Sin `P`, o si su registro es ya un resto, porque otro
+recortó más allá con otros más nuevos, no se hace nada.
 
 **Antes de destruir nada se miran las SST que nombra `C`**, si queda algún registro por recortar. Es lo último que tiene
 sus filas además del registro, y nada impide que alguien las borre desde fuera, por ejemplo una regla de ciclo de vida
@@ -1009,13 +1024,13 @@ del bucket. Si alguna falta o está dañada, `Corrupt` con su clave, y no se toc
 Así el coste no crece con la base, salvo un listado por cada 1 000 objetos, y no hace falta recordar qué se comprobó.
 Las reglas de ciclo de vida no se pueden consultar: `Backend` no las da.
 
-1. Para cada LSN `m ≤ flushed(C)` que aún sea un registro: sustituirlo por su resto con `If-Match` del etag leído. Si
+1. Para cada LSN `m ≤ flushed(P)` que aún sea un registro: sustituirlo por su resto con `If-Match` del etag leído. Si
    no coincide, se vuelve a leer: tiene que ser ya un resto. Si es un registro o no hay nada, `Corrupt`, y se para.
    Antes de sustituirlo hay que abrirlo, para sacar su `id`: uno que no abre, o que es de otro sitio, también para.
    Sin respuesta, se lee: si sigue la misma versión se repite con los mismos bytes (sección 5.7), y si es otra,
    `Corrupt`. Un «no coincide» con la misma versión delante es también una sin respuesta: S3 contesta así (`409
    ConditionalRequestConflict`) a dos peticiones que se solapan, de dos que recortan o de una repetida.
-2. Borrar los puntos de control anteriores a `C`. **El más nuevo no se borra nunca.**
+2. Borrar los puntos de control anteriores a `P`. **Los dos más nuevos que se pueden leer no se borran nunca.**
 
 El orden entre los `m` da igual para la corrección. Se recorta de menor a mayor, en tandas de 16 a la vez, sin empezar
 una hasta que la anterior son todo restos. Un manejador recuerda hasta dónde sabe que todo son restos. El siguiente
@@ -1026,14 +1041,14 @@ dice cuántos quedaron recortados. Dejar los últimos registros sin recortar evi
 volver a un punto de control (rendimiento); F2 no los deja.
 
 **Los objetos `data` no los toca el recorte.** Los de los registros recortados están en `retired` desde el vaciado. Los
-de los registros `flushed+1` a `C` los nombran solo esos registros, que por eso no se recortan: el punto de control no
-los lleva.
+de los registros `flushed+1` en adelante los nombran solo esos registros, que por eso no se recortan: el punto de control
+no los lleva.
 
 Los restos se dejan en todos los drivers, también en `redb`, donde una transacción permitiría borrar sin dejar nada.
 Ese segundo mecanismo de recorte solo se plantea después de medir lo que cuestan los restos.
 
-Las tres condiciones son «una vez cierto, siempre cierto»: que haya un punto de control más nuevo, que `flushed` pase
-de `m`, que la posición sea un registro. Por eso no importa cuánto se retrase una petición de recorte o de borrado.
+Las tres condiciones son «una vez cierto, siempre cierto»: que haya dos puntos de control más nuevos, que `flushed` pase
+de `m` en los dos, que la posición sea un registro. Por eso no importa cuánto se retrase una petición de recorte o de borrado.
 
 ## 9. Borrar objetos
 
@@ -1055,6 +1070,9 @@ y cumple la regla N, pero no escribe ninguno ni borra objetos**: eso es F4.
   resultado del commit no se sabe, no se borra nada. Que un objeto esté abandonado no quiere decir que la base esté
   vacía: solo se sube con la tabla ya en el registro, y por eso crear y abrir lo toman por señal de que hubo uno
   (secciones 4.1 y 7.1).
+
+Quien abre desde el más viejo de los dos puntos de control que se conservan (sección 8.3) pasa por estados que nombran
+objetos ya borrados, pero no los lee: aplicar los registros que siguen llega al estado del final, que no los nombra.
 
 Solo se tocan nombres con la forma exacta de la sección 2. Así, una base cuya raíz esté dentro de otra
 (`x` y `x/sst`) no pierde nada.
@@ -1188,6 +1206,10 @@ escrito que aclarar.
   el siguiente commit ocupa su sitio. Tampoco se detecta devolver el bucket entero a una copia anterior. Quien restaure
   una copia tiene que crear una base nueva con otro `database`, o un proceso que siguiera abierto escribiría detrás de
   un estado que ya no existe.
+- **Un punto de control dañado o borrado desde fuera** no impide abrir mientras quede el otro de los dos que se conservan
+  (secciones 7.1 y 8.3), o el registro esté entero. Uno dañado lo cuenta `s3db-inspect verify`; uno borrado, no. Con los
+  dos perdidos y el registro recortado, abrir da `Corrupt`. Sin cifrado, uno cambiado que siga cumpliendo las reglas
+  (sección 4.6) y nombre bien su registro no se detecta.
 - **Una SST borrada desde fuera** se detecta al leer una fila que podría tener, y al recortar (sección 8.3), que se niega
   mientras falte. Si sus registros ya se recortaron, sus filas se han perdido: solo están en una copia de seguridad.
 - **Un objeto cambiado** no abre, con cifrado. Sin cifrado, `previous` detecta un registro cambiado si hay otro detrás.
@@ -1240,8 +1262,8 @@ anterior.
 | Commit con condiciones sobre filas vaciadas | Lo mismo que leerlas, y cada bloque una vez para todo el lote |
 | Vaciar | 1 `GET` que contesta «no está», 1 `PUT` por SST y 1 `PUT`. Por cada `data`, además, 1 `GET` del pie y los de sus bloques, varios por petición |
 | Punto de control | 1 `GET` que contesta «no está» y 1 `PUT`; si ya estaba, 1 `GET` más |
-| Abrir | 4 `GET`, 2 listados y un `GET` por registro desde `flushed`. Sin ningún registro, 1 listado más |
-| Recorte | 1 `GET` y 1 `PUT` por registro. Además, 1 `GET` del punto de control, 1 listado, 1 borrado si hay anteriores, y como mucho unos 20 `GET` para encontrar dónde seguir y 32 de restos. Si hay algo que recortar, 1 listado de `sst/` por cada 1 000 objetos y 1 `GET` del pie de cada SST con filas de esos registros |
+| Abrir | 4 `GET`, 2 listados y un `GET` por registro desde `flushed`. Por cada punto de control dañado, 1 `GET` y 1 listado más. Sin ningún registro, 1 listado más |
+| Recorte | 1 `GET` y 1 `PUT` por registro. Además, 1 `GET` de cada uno de los dos puntos de control, 1 del registro del más viejo, 1 listado, 1 borrado si hay anteriores, y como mucho unos 20 `GET` para encontrar dónde seguir y 32 de restos. Si hay algo que recortar, 1 listado de `sst/` por cada 1 000 objetos y 1 `GET` del pie de cada SST con filas de esos registros |
 | Borrar la base | Unos `2·log2(n)` `GET` para encontrar el final, 2 `GET` y 2 `PUT` para el cierre y `FORMAT`, y, por directorio listado, 1 `PUT` y 1 borrado de más. Con `destroy`, 1 `GET` y 1 `PUT` por registro sin recortar, y dos listados de `log/`. Con `destroy_leaving_nothing`, 1 `GET` y 1 borrado por cada 1 000 posiciones |
 
 Un resto pesa del orden de 100 a 200 bytes con su sello, más lo que cueste su clave (cálculo, no medida).
@@ -1337,6 +1359,9 @@ procesos o de commits. Además:
 - Un almacén que incumpla R3 a R5, un objeto dañado o borrado desde fuera, y la cadena `previous`.
 - La retención `K` mayor que cero y la lista `retired`: con cero, un objeto se puede borrar en cuanto deja de hacer
   falta.
+- Los dos puntos de control que se conservan (8.3). El modelo guarda uno y recorta hasta su `flushed`: recorta más que el
+  motor, así que lo que demuestra vale para él. Que uno dañado se pase por alto lo comprueban `tests/db/checkpoint.rs` y
+  `tests/db/trim.rs`.
 - El resto que no se puede abrir (4.3), `Noop` y la compactación entre niveles.
 - Las tablas y sus identificadores, y las paradas de la sección 5.6: que el confirmador espere en duda y siga después.
 - Cambiar `key_window` con la base en marcha, y que coincidan las huellas de dos peticiones distintas (6.4).

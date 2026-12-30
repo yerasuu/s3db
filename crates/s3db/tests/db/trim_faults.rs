@@ -1,6 +1,8 @@
 //! Trimming on a store that fails, and a process that dies on the way. The clock is paused.
 
-use crate::checkpoint::{PREFIX, has_all, key as checkpoint_key, listed, put_row, with_checkpoint};
+use crate::checkpoint::{
+    PREFIX, another_checkpoint, has_all, key as checkpoint_key, listed, put_row, with_two_checkpoints,
+};
 use crate::commit::{WAIT, one, read, with_table};
 use crate::flush::insert;
 use crate::large::large;
@@ -20,7 +22,7 @@ type Decorate = fn(Arc<dyn Backend>) -> Arc<dyn Backend>;
 #[tokio::test(start_paused = true)]
 async fn a_record_is_trimmed_once_whatever_happens_to_its_requests() {
     type Faults = fn() -> Vec<(Op, String, Fault)>;
-    let cases: [(&str, Faults); 11] = [
+    let cases: [(&str, Faults); 13] = [
         ("lost before", || vec![(Op::Put, key(2), Fault::Fail)]),
         ("lost after", || vec![(Op::Put, key(2), Fault::LandThenFail)]),
         ("repeated by a proxy", || vec![(Op::Put, key(2), Fault::Twice)]),
@@ -41,9 +43,13 @@ async fn a_record_is_trimmed_once_whatever_happens_to_its_requests() {
             vec![(Op::Put, key(2), Fault::Fail), (Op::Put, key(2), Fault::Conflict)]
         }),
         ("held back", || vec![(Op::Put, key(2), Fault::Strand)]),
-        ("the checkpoint is not read", || {
+        ("the newest checkpoint is not read", || {
+            vec![(Op::Get, checkpoint_key(10), Fault::Fail)]
+        }),
+        ("the one before it is not read", || {
             vec![(Op::Get, checkpoint_key(9), Fault::Fail)]
         }),
+        ("nor its record", || vec![(Op::Get, key(9), Fault::Fail)]),
         ("the checkpoints are not listed", || {
             vec![(Op::List, PREFIX.to_string(), Fault::Fail)]
         }),
@@ -66,10 +72,11 @@ async fn a_record_is_trimmed_once_whatever_happens_to_its_requests() {
     for (name, decorate) in decorators {
         for (what, faults) in cases {
             let what = format!("{name}, {what}");
-            let (_dir, backend, first) = with_checkpoint().await;
+            let (_dir, backend, first) = crate::checkpoint::with_checkpoint().await;
             put_row(&first, "more", "5").await;
             assert!(first.flush(WAIT).await.unwrap());
             assert_eq!(first.checkpoint().await.unwrap(), 9);
+            assert_eq!(another_checkpoint(&first).await, 10);
             let store = Store::over(&backend);
             let database = open(decorate(store.clone())).await.unwrap();
             for (op, at, fault) in faults() {
@@ -78,7 +85,7 @@ async fn a_record_is_trimmed_once_whatever_happens_to_its_requests() {
             assert_eq!(database.trim().await.unwrap(), 8, "{what}");
             assert!(!store.has_faults(), "{what}");
             assert_eq!(trimmed(backend.as_ref()).await, 8, "{what}");
-            assert_eq!(listed(backend.as_ref()).await, [9], "{what}");
+            assert_eq!(listed(backend.as_ref()).await, [9, 10], "{what}");
             if what.ends_with("held back") {
                 let before = objects(backend.as_ref()).await;
                 assert_eq!(store.land_late().await, Cas::Conflict, "{what}");
@@ -94,7 +101,7 @@ async fn a_record_is_trimmed_once_whatever_happens_to_its_requests() {
 /// It says that the record changed and it is the same, so nothing was replaced.
 #[tokio::test(start_paused = true)]
 async fn a_store_that_only_answers_conflict_is_given_up_on() {
-    let (_dir, backend, _) = with_checkpoint().await;
+    let (_dir, backend, _) = with_two_checkpoints().await;
     let store = Store::over(&backend);
     let database = open(store.clone()).await.unwrap();
     for _ in 0..8 {
@@ -111,7 +118,7 @@ async fn a_store_that_only_answers_conflict_is_given_up_on() {
 /// It arrives with nobody waiting for it, and the record is still as needless as it was.
 #[tokio::test(start_paused = true)]
 async fn a_request_to_trim_that_arrives_late_does_no_harm() {
-    let (_dir, backend, _) = with_checkpoint().await;
+    let (_dir, backend, _) = with_two_checkpoints().await;
     let store = Store::over(&backend);
     let database = open(store.clone()).await.unwrap();
     store.next(Op::Put, &key(3), Fault::Strand);
@@ -127,13 +134,13 @@ async fn a_request_to_trim_that_arrives_late_does_no_harm() {
     assert!(backend.get(&key(3)).await.unwrap().0.starts_with(HEADER));
     has_all(&open(Arc::clone(&backend)).await.unwrap()).await;
     maintain(&other).await;
-    assert_eq!(trimmed(backend.as_ref()).await, 8);
+    assert_eq!(trimmed(backend.as_ref()).await, 9);
     has_all(&open(backend).await.unwrap()).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_store_that_does_not_take_it_leaves_no_error_behind() {
-    let (_dir, backend, _) = with_checkpoint().await;
+    let (_dir, backend, _) = with_two_checkpoints().await;
     let store = Store::over(&backend);
     let database = open(store.clone()).await.unwrap();
     for (how, expected) in [
@@ -169,13 +176,13 @@ async fn a_commit_that_can_not_find_the_checkpoint_is_not_in_doubt() {
     );
     assert_not_stored(first, ErrorKind::Unavailable);
     // The store is back by then.
-    assert_eq!(second.unwrap().lsn(), 4);
+    assert_eq!(second.unwrap().lsn(), 5);
 
     // Whoever leaves meanwhile knows as much.
     let behind = open(Arc::clone(&backend)).await.unwrap();
     let store = Store::over(&backend);
     let database = open(store.clone()).await.unwrap();
-    store.next(Op::Put, &key(5), maintained(&backend, &[("k", "w")]));
+    store.next(Op::Put, &key(6), maintained(&backend, &[("k", "w")]));
     let (_release, held) = hold();
     store.next(Op::List, PREFIX, held);
     let (first, second) = tokio::join!(
@@ -238,7 +245,9 @@ async fn a_process_that_dies_trimming_loses_nothing() {
                         }
                     }
                     database.checkpoint().await.ok()?;
-                    assert!(database.trim().await.ok()? > 0);
+                    let trimmed = database.trim().await.ok()?;
+                    // The first time there is no checkpoint but one.
+                    assert_eq!(trimmed > 0, round > 0);
                 }
                 Some(())
             };
@@ -249,7 +258,7 @@ async fn a_process_that_dies_trimming_loses_nothing() {
             for is_trimmed in [false, true] {
                 if is_trimmed {
                     maintain(&database).await;
-                    assert_eq!(listed(backend.as_ref()).await.len(), 1, "{what}");
+                    assert_eq!(listed(backend.as_ref()).await.len(), 2, "{what}");
                     trimmed(backend.as_ref()).await;
                 }
                 let opened = open(Arc::clone(&backend)).await.unwrap();

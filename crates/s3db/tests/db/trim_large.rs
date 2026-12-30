@@ -1,6 +1,6 @@
 //! Trimming a log with large transactions, whose rows are in objects of their own.
 
-use crate::checkpoint::{listed, put_row};
+use crate::checkpoint::{another_checkpoint, listed, put_row};
 use crate::commit::{WAIT, one, read};
 use crate::commit_faults::through_store;
 use crate::flush::insert;
@@ -49,7 +49,7 @@ async fn a_large_commit_sent_to_a_trimmed_position_is_stored_again() {
     assert!(!store.has_faults());
     let versions = [first, second, small].map(Result::unwrap);
     assert!(
-        versions[0].lsn() == 5 && versions.is_sorted_by(|a, b| a < b),
+        versions[0].lsn() == 6 && versions.is_sorted_by(|a, b| a < b),
         "{versions:?}"
     );
     let rows = [("k", "first"), ("l", "second"), ("small", "v"), ("rival", "theirs")];
@@ -96,6 +96,7 @@ async fn an_own_large_record_that_was_trimmed_is_known_by_its_identifier() {
 #[tokio::test(start_paused = true)]
 async fn trimming_leaves_the_objects_of_large_transactions_that_are_needed() {
     let (_dir, backend, database) = with_checkpoint().await;
+    another_checkpoint(&database).await;
     let reader = open(Arc::clone(&backend)).await.unwrap();
     let rows = [("a", None), ("k", Some("3")), ("only", Some("x"))];
     let before = stored(backend.as_ref()).await;
@@ -122,7 +123,7 @@ async fn trimming_leaves_the_objects_of_large_transactions_that_are_needed() {
         database.commit(large("k", &round.to_string()), WAIT).await.unwrap();
         maintain(&database).await;
         assert!(trimmed(backend.as_ref()).await > 8);
-        assert_eq!(listed(backend.as_ref()).await.len(), 1);
+        assert_eq!(listed(backend.as_ref()).await.len(), 2);
         for database in [&database, &open(Arc::clone(&backend)).await.unwrap()] {
             let snapshot = database.snapshot();
             assert_eq!(read(&snapshot, "t", "k").await.unwrap(), round.to_string());

@@ -266,7 +266,8 @@ impl Database {
     /// - `Refused`: there is an object at `root` or at a prefix of it (`a` for `a/b`), the
     ///   database there was [destroyed](Self::destroy), or the store turned the request down.
     /// - `Corrupt`: the database can't be read, by damage or with this `cipher`, or has data
-    ///   and lost its `FORMAT` object, or a record of its log.
+    ///   and lost its `FORMAT` object, or a record of its log. A damaged checkpoint isn't enough
+    ///   for that: it is passed over, with a warning, for the one before it.
     /// - `Unconfirmed`: the store kept failing. The database may have been created: call this
     ///   again.
     pub async fn open_or_create(
@@ -541,18 +542,19 @@ impl Database {
     ///
     /// - `Unconfirmed`: the store kept failing.
     /// - `Refused`: it turned a request down.
-    /// - `Corrupt`: the log can't be read, by damage, or there is a checkpoint of that position that
-    ///   says something else.
+    /// - `Corrupt`: the log can't be read, by damage, or there is a checkpoint of that position that is
+    ///   damaged or says something else. A damaged one is no obstacle once there is another commit.
     /// - `Config`: a newer version of this crate writes to the database.
     pub async fn checkpoint(&self) -> Result<u64> {
         self.0.log.checkpoint().await
     }
 
     /// Drops from the log the commits that nobody has to read any more, and returns how many. What they
-    /// wrote stays: it is in the objects that [`Self::flush`] stored, and in the newest checkpoint that
-    /// this handle stored, or that it started from when the database was opened. So it goes up to the
-    /// last flush before that [`Self::checkpoint`], and without one it does nothing. The checkpoints
-    /// before it are deleted.
+    /// wrote stays: it is in the objects that [`Self::flush`] stored, and in the last two checkpoints, the
+    /// newest one being that which this handle stored, or that it started from when the database was opened.
+    /// Two of them, so that the database can still be opened if one is damaged. So it goes up to the last
+    /// flush before the older [`Self::checkpoint`], and with one alone it does nothing: the commits of a
+    /// flush are dropped the next time around. The checkpoints before those two are deleted.
     ///
     /// Each commit leaves an object of some 200 bytes in its place for good, so that no write that
     /// arrives late takes it.
@@ -575,8 +577,9 @@ impl Database {
     /// Some may be trimmed by then, and nothing is lost: call this again.
     /// [`ErrorKind`](crate::ErrorKind):
     ///
-    /// - `Corrupt`: a commit that was to be trimmed, or the checkpoint, is damaged, missing or isn't the
-    ///   one that was there. Nothing after it is trimmed. Or an object with flushed rows is missing or
+    /// - `Corrupt`: a commit that was to be trimmed, or the newest checkpoint, is damaged, missing or isn't
+    ///   the one that was there. Nothing after it is trimmed. An older checkpoint that is damaged only doesn't
+    ///   count as one of the two. Or an object with flushed rows is missing or
     ///   damaged: then nothing is, as the log may be the last thing that has them. The text names it.
     /// - `Unconfirmed`: the store kept failing, or didn't delete an old checkpoint.
     /// - `Refused`: it turned a request down.

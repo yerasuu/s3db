@@ -105,14 +105,14 @@ impl Log {
                     is_new = true;
                     continue;
                 }
-                Next::Nothing(_) if !is_new => return Ok(()),
+                Next::Nothing(_) if !is_new => return self.reaches_checkpoints(),
                 Next::Nothing(lsn) => lsn,
             };
             // The log ends at the first empty position, unless its record was lost: then there
             // are others behind it.
             let next = self.root.log(empty);
             if !self.has_record_after(&next).await? {
-                return Ok(());
+                return self.reaches_checkpoints();
             }
             // They may also have been written since, and that one before them: by others, or by this
             // handle, which then is past it.
@@ -122,6 +122,19 @@ impl Log {
                 "{next} is missing, and there are records after it: restore it from a backup"
             );
         }
+    }
+
+    /// An error if the log, which was read to its end, is shorter than when a checkpoint that was found
+    /// damaged was stored: there was a record where it is of. One that can be read is checked as it is loaded.
+    fn reaches_checkpoints(&self) -> Result<()> {
+        let (end, damaged) = (self.state.applied(), self.past.damaged());
+        check!(
+            Corrupt,
+            end >= damaged,
+            "{} is damaged, and the log ends at {end}, before it: restore what is missing from a backup",
+            self.root.checkpoint(damaged)
+        );
+        Ok(())
     }
 
     /// Whether the listing shows any record after `key`. Something else can be there: whoever is about to

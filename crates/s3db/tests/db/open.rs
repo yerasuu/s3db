@@ -1,6 +1,7 @@
 //! Creating and opening a database: what is stored, what is refused, and who else may be
 //! doing it at the same time.
 
+use crate::checkpoint::another_checkpoint;
 use crate::commit::{WAIT, one, read, with_table};
 use crate::store::{Fault, Op, Store, cipher, objects, put, redb};
 use s3db::cipher::SALT_LEN;
@@ -269,13 +270,14 @@ async fn a_database_written_to_while_it_is_opened_did_not_lose_its_log() {
             assert!(database.flush(WAIT).await.unwrap());
             if is_trimmed {
                 database.checkpoint().await.unwrap();
+                another_checkpoint(&database).await;
                 assert_eq!(database.trim().await.unwrap(), 2);
             }
         };
         store.next(Op::List, "app/main/sst/", Fault::After(Box::pin(other)));
         let opened = open(store.clone()).await.unwrap();
         assert!(!store.has_faults());
-        assert_eq!(opened.snapshot().lsn(), 3);
+        assert_eq!(opened.snapshot().lsn(), 3 + u64::from(is_trimmed));
         assert_eq!(read(&opened.snapshot(), "t", "k").await.unwrap(), "v");
     }
 }

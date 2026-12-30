@@ -296,6 +296,7 @@ async fn a_key_that_a_trimmed_database_never_used_can_be_forgotten() {
         database.commit(batch, WAIT).await.unwrap();
         assert!(database.flush(WAIT).await.unwrap());
         database.checkpoint().await.unwrap();
+        crate::checkpoint::another_checkpoint(&database).await;
         assert_eq!(database.trim().await.unwrap(), 2);
         delete_under(bucket.db.as_ref(), "a-notes/").await;
         if is_used {
@@ -307,7 +308,7 @@ async fn a_key_that_a_trimmed_database_never_used_can_be_forgotten() {
         assert_eq!(usage.unreadable, Vec::<String>::new());
         assert_eq!(
             (usage.checked, usage.still_encrypted_under_this_key),
-            (3, if is_used { 3 } else { 0 })
+            (4, if is_used { 4 } else { 0 })
         );
         let forgotten = forget_key(bucket.db.as_ref(), &bucket.ring, &bucket.first_key).await;
         match is_used {

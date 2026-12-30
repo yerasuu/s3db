@@ -1,7 +1,7 @@
 //! Destroying a database: what it takes to do it, what is left, and what the handles that are open
 //! are told.
 
-use crate::checkpoint::{PREFIX, has_all, key as checkpoint_key, put_row, stored, with_checkpoint};
+use crate::checkpoint::{PREFIX, another_checkpoint, has_all, key as checkpoint_key, put_row, stored, with_checkpoint};
 use crate::commit::{WAIT, one, read, with_table};
 use crate::large::large;
 use crate::log::{Edit, HEADER, Record, key, next, sealed};
@@ -265,6 +265,7 @@ async fn no_handle_commits_to_a_fenced_database() {
         if is_trimmed {
             database.flush(WAIT).await.unwrap();
             database.checkpoint().await.unwrap();
+            another_checkpoint(&database).await;
             assert_eq!(database.trim().await.unwrap(), 4);
         }
         let kept = database.snapshot();
@@ -327,7 +328,7 @@ async fn lose(backend: &Arc<dyn Backend>, keys: &[String]) {
 /// Each object of the log says which database it is of.
 #[tokio::test]
 async fn a_database_without_format_goes_by_its_log() {
-    let all: Vec<String> = (1..=7).map(key).collect();
+    let all: Vec<String> = (1..=8).map(key).collect();
     for (is_trimmed, lost) in [
         (false, &all[..0]),
         (false, &all[..3]),
@@ -338,6 +339,7 @@ async fn a_database_without_format_goes_by_its_log() {
             let (_dir, backend, database) = with_checkpoint().await;
             let id = database.id();
             if is_trimmed {
+                another_checkpoint(&database).await;
                 assert_eq!(database.trim().await.unwrap(), 4);
             }
             lose(&backend, lost).await;

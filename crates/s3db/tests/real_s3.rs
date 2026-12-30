@@ -662,7 +662,10 @@ async fn a_database_loses_no_commit_of_several_writers() {
                 founder.checkpoint().await.unwrap();
                 trimmed += founder.trim().await.unwrap();
                 if is_last {
-                    return trimmed;
+                    // It goes by the checkpoint before the newest one.
+                    founder.create_table("last", TIMEOUT).await.unwrap();
+                    founder.checkpoint().await.unwrap();
+                    return trimmed + founder.trim().await.unwrap();
                 }
             }
         };

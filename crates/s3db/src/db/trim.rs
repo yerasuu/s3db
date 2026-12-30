@@ -4,7 +4,7 @@
 //! This is the only thing that destroys what was committed. Whatever isn't as expected stops it.
 
 use super::bin::{Digest, Id};
-use super::checkpoint::{Checkpoint, PAGE_KEYS};
+use super::checkpoint::{Checkpoint, PAGE_KEYS, warn_of_damage};
 use super::format::decode;
 use super::forms::{REMNANT, root_of_data};
 use super::log::Log;
@@ -13,7 +13,7 @@ use super::record::{Opened, Sst, is_remnant};
 use super::sst::{Live, open, open_as};
 use crate::backend::Cas;
 use crate::cipher::{Cipher, CompressionStrategy};
-use crate::error::{ErrorKind, check};
+use crate::error::{ErrorKind, check, is_corrupt};
 use anyhow::{Context, Result};
 use futures::future::try_join_all;
 use serde::{Deserialize, Serialize};
@@ -72,6 +72,8 @@ struct Known {
     checkpoint: Option<Stored>,
     /// Up to here all are remnants.
     trimmed: u64,
+    /// The position of the newest one that was found damaged, or 0.
+    damaged: u64,
 }
 
 impl Past {
@@ -87,6 +89,16 @@ impl Past {
         if known.checkpoint.is_none_or(|newest| newest.lsn < lsn) {
             known.checkpoint = Some(Stored { lsn, flushed, content });
         }
+    }
+
+    /// The checkpoint `lsn` is there, and can't be read.
+    pub(super) fn has_damaged(&self, lsn: u64) {
+        let mut known = self.lock();
+        known.damaged = known.damaged.max(lsn);
+    }
+
+    pub(super) fn damaged(&self) -> u64 {
+        self.lock().damaged
     }
 }
 
@@ -104,19 +116,71 @@ impl Log {
         Ok(remnant.id)
     }
 
-    /// Trims the records that the newest checkpoint known to be stored makes needless, and deletes
-    /// the checkpoints before it. How many it trimmed.
+    /// Trims the records that the two newest checkpoints known to be stored make needless, and deletes the
+    /// checkpoints before them. How many it trimmed.
+    ///
+    /// It goes up to where the older one has the rows flushed. So with either of them lost or damaged, the
+    /// other one and the log still have everything.
     pub(super) async fn trim(&self) -> Result<u64> {
-        let Some(checkpoint) = self.checkpoint_to_go_by().await? else {
+        let Some(newest) = self.checkpoint_to_go_by().await? else {
             return Ok(0);
         };
-        let (next, end) = (self.first_untrimmed(checkpoint.flushed).await?, checkpoint.flushed);
+        let mut before = self.checkpoints_before(newest.applied).await?;
+        let Some(older) = self.sound_one_of(&before).await? else {
+            return Ok(0);
+        };
+        let end = older.flushed;
+        check!(
+            Corrupt,
+            end <= newest.flushed,
+            "{} has more rows flushed than {}, which is later: one of the two is damaged, and nothing was trimmed",
+            self.root.checkpoint(older.applied),
+            self.root.checkpoint(newest.applied)
+        );
+        let next = self.first_untrimmed(end).await?;
         if next <= end {
-            self.check_ssts(&checkpoint.sst, next, end).await?;
+            // The newest one says where the rows are now.
+            self.check_ssts(&newest.sst, next, end).await?;
         }
         let trimmed = self.trim_between(next, end).await?;
-        self.delete_checkpoints_before(checkpoint.applied).await?;
+        before.retain(|lsn| *lsn < older.applied);
+        self.delete_checkpoints(&before).await?;
         Ok(trimmed)
+    }
+
+    /// The last one of the checkpoints at `positions`, in order, from which the database could be opened. `None`
+    /// if there is none, or if others have trimmed further by now, going by later ones.
+    async fn sound_one_of(&self, positions: &[u64]) -> Result<Option<Checkpoint>> {
+        for &lsn in positions.iter().rev() {
+            let key = self.root.checkpoint(lsn);
+            let (stored, etag) = insist(&key, || self.backend.get_uncached(&key)).await?;
+            if etag.is_none() {
+                continue;
+            }
+            let checkpoint = match Checkpoint::open(self, &key, &stored, lsn) {
+                // It is of no use to whoever opens the database either. It goes once there are two later ones.
+                Err(error) if is_corrupt(&error) => {
+                    warn_of_damage(&key, &error);
+                    continue;
+                }
+                opened => opened?.0,
+            };
+            let at = self.root.log(lsn);
+            let (record, etag) = insist(&at, || self.backend.get_uncached(&at)).await?;
+            if etag.is_none() {
+                return Err(missing(&at));
+            }
+            if is_remnant(&record) {
+                return Ok(None);
+            }
+            check!(
+                Corrupt,
+                Digest::of(&record) == checkpoint.digest,
+                "{at} isn't the record that {key} was made from: one of the two was replaced, and nothing was trimmed"
+            );
+            return Ok(Some(checkpoint));
+        }
+        Ok(None)
     }
 
     /// An error unless all of `ssts` are there, and those with rows of the records from `next` to `end`, which
@@ -294,22 +358,29 @@ impl Log {
         Ok([REMNANT.as_slice(), &sealed].concat())
     }
 
-    async fn delete_checkpoints_before(&self, lsn: u64) -> Result<()> {
+    /// The positions of the checkpoints listed before the one at `lsn`, in order.
+    async fn checkpoints_before(&self, lsn: u64) -> Result<Vec<u64>> {
         let (prefix, end) = (self.root.checkpoints(), self.root.checkpoint(lsn));
+        let mut found = Vec::new();
         let mut from = Some(prefix.clone());
         while let Some(after) = from.filter(|after| *after < end) {
             let page = insist(&prefix, || self.backend.list_page(&prefix, Some(&after), PAGE_KEYS)).await?;
-            let listed = page.entries.into_iter().map(|(key, _)| key);
-            let older: Vec<String> = listed
-                .filter(|key| self.root.checkpoint_of(key).is_some_and(|found| found < lsn))
-                .collect();
-            if !older.is_empty() {
-                insist(&prefix, || async {
-                    self.backend.delete_many(&older).await?.ensure_complete()
-                })
-                .await?;
-            }
+            let listed = page.entries.iter().filter_map(|(key, _)| self.root.checkpoint_of(key));
+            found.extend(listed.filter(|found| *found < lsn));
             from = page.next_after;
+        }
+        found.sort_unstable();
+        Ok(found)
+    }
+
+    async fn delete_checkpoints(&self, positions: &[u64]) -> Result<()> {
+        let prefix = self.root.checkpoints();
+        for some in positions.chunks(PAGE_KEYS) {
+            let keys: Vec<String> = some.iter().map(|lsn| self.root.checkpoint(*lsn)).collect();
+            insist(&prefix, || async {
+                self.backend.delete_many(&keys).await?.ensure_complete()
+            })
+            .await?;
         }
         Ok(())
     }

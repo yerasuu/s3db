@@ -2,7 +2,8 @@
 //! whoever is behind.
 
 use crate::checkpoint::{
-    has_all, hiding_ssts, key as checkpoint_key, listed, overwrite, put_row, remnant, stored, with_checkpoint,
+    another_checkpoint, has_all, hiding_ssts, key as checkpoint_key, listed, overwrite, put_row, remnant, stored,
+    with_two_checkpoints,
 };
 use crate::commit::{WAIT, one, read, with_table};
 use crate::flush::{insert, replace};
@@ -41,10 +42,11 @@ pub async fn trimmed(backend: &dyn Backend) -> u64 {
     up_to
 }
 
-/// Everything that can be done so that the log is as short as possible.
+/// Everything that can be done so that the log is as short as possible. It takes two records, after those trimmed.
 pub async fn maintain(database: &Database) -> u64 {
     database.flush(WAIT).await.unwrap();
     database.checkpoint().await.unwrap();
+    another_checkpoint(database).await;
     database.trim().await.unwrap()
 }
 
@@ -69,7 +71,7 @@ async fn behind(backend: &Arc<dyn Backend>) -> (Arc<Store>, Database) {
 
 #[tokio::test]
 async fn a_trimmed_record_leaves_what_is_documented() {
-    let (_dir, backend, database) = with_checkpoint().await;
+    let (_dir, backend, database) = with_two_checkpoints().await;
     let before = records(backend.as_ref()).await;
     let rest = objects(backend.as_ref()).await;
     assert_eq!(database.trim().await.unwrap(), 4);
@@ -104,7 +106,7 @@ async fn a_trimmed_record_leaves_what_is_documented() {
     }
     assert_eq!(objects(backend.as_ref()).await, left);
     put_row(&database, "more", "5").await;
-    assert_eq!(maintain(&database).await, 4);
+    assert_eq!(maintain(&database).await, 5);
     has_all(&open(backend).await.unwrap()).await;
 }
 
@@ -127,11 +129,14 @@ async fn nothing_is_trimmed_without_a_checkpoint_that_covers_it() {
     assert_eq!(database.trim().await.unwrap(), 0);
     assert_eq!(records(backend.as_ref()).await.len(), 3);
     assert_eq!(database.checkpoint().await.unwrap(), 3);
+    // Now it is covered, but by one alone: the one before it has none of the rows.
+    assert_eq!(database.trim().await.unwrap(), 0);
+    assert_eq!(another_checkpoint(&database).await, 4);
 
     // Another handle knows of it once it has started from it or found it stored, not before.
     early.latest().await.unwrap();
     assert_eq!(early.trim().await.unwrap(), 0);
-    assert_eq!(early.checkpoint().await.unwrap(), 3);
+    assert_eq!(early.checkpoint().await.unwrap(), 4);
     assert_eq!(early.trim().await.unwrap(), 2);
     put_row(&database, "k", "w").await;
     maintain(&database).await;
@@ -139,27 +144,30 @@ async fn nothing_is_trimmed_without_a_checkpoint_that_covers_it() {
     assert!(database.flush(WAIT).await.unwrap());
     database.checkpoint().await.unwrap();
     let opened = open(Arc::clone(&backend)).await.unwrap();
-    assert_eq!(opened.trim().await.unwrap(), 2);
-    assert_eq!(trimmed(backend.as_ref()).await, 6);
+    assert_eq!(opened.trim().await.unwrap(), 0);
+    another_checkpoint(&database).await;
+    let opened = open(Arc::clone(&backend)).await.unwrap();
+    assert_eq!(opened.trim().await.unwrap(), 3);
+    assert_eq!(trimmed(backend.as_ref()).await, 8);
 }
 
 #[tokio::test]
-async fn only_the_checkpoints_before_the_one_that_it_goes_by_are_deleted() {
-    let (_dir, backend, database) = with_checkpoint().await;
+async fn only_the_checkpoints_before_the_two_that_it_goes_by_are_deleted() {
+    let (_dir, backend, database) = with_two_checkpoints().await;
     let other = open(Arc::clone(&backend)).await.unwrap();
     for number in 0..3 {
         put_row(&database, "more", &number.to_string()).await;
         database.checkpoint().await.unwrap();
     }
     put(backend.as_ref(), "app/main/ckpt/1", b"of nobody").await;
-    // This one goes by the first, and there are later ones.
+    // This one goes by the first two, and there are later ones.
     assert_eq!(other.trim().await.unwrap(), 4);
     let of_nobody = backend.delete("app/main/ckpt/1").await.unwrap();
     assert_eq!(of_nobody.confirmed, 1);
-    assert_eq!(listed(backend.as_ref()).await, [7, 8, 9, 10]);
+    assert_eq!(listed(backend.as_ref()).await, [7, 8, 9, 10, 11]);
     // Also with nothing else to do.
     assert_eq!(database.trim().await.unwrap(), 0);
-    assert_eq!(listed(backend.as_ref()).await, [10]);
+    assert_eq!(listed(backend.as_ref()).await, [10, 11]);
     has_all(&open(backend).await.unwrap()).await;
 }
 
@@ -176,8 +184,8 @@ async fn an_older_checkpoint_is_found_behind_a_page_of_other_keys() {
     database.checkpoint().await.unwrap();
     assert_eq!(maintain(&database).await, 2);
     let left = backend.list_prefix("app/main/ckpt/").await.unwrap();
-    assert_eq!(left.len(), 1002);
-    for (lsn, is_there) in [(1, false), (2, false), (3, true)] {
+    assert_eq!(left.len(), 1003);
+    for (lsn, is_there) in [(1, false), (2, false), (3, true), (4, true)] {
         let (_, etag) = backend.get(&checkpoint_key(lsn)).await.unwrap();
         assert_eq!(etag.is_some(), is_there, "{lsn}");
     }
@@ -192,6 +200,7 @@ async fn a_trim_goes_on_where_another_one_stopped() {
     }
     assert!(database.flush(WAIT).await.unwrap());
     database.checkpoint().await.unwrap();
+    another_checkpoint(&database).await;
     let all = records(backend.as_ref()).await;
     // The positions 97 to 112 were on their way.
     for left_out in [[97, 98, 112], [97, 105, 111], [110, 111, 112]] {
@@ -210,14 +219,14 @@ async fn a_trim_goes_on_where_another_one_stopped() {
         let before = store.requests();
         assert_eq!(opened.trim().await.unwrap(), 3 + 39);
         assert_eq!(trimmed(backend.as_ref()).await, 151);
-        // The checkpoint, the search, a read of each from 16 before what it found, the writes, the
+        // Both checkpoints and the record of the older one, the search, a read of each from 16 before what it found, the writes, the
         // listing of the checkpoints, and that of the SSTs with the footer of the only one.
         let requests = store.requests() - before;
-        assert!(requests < 1 + 5 + 39 + 32 + 42 + 2 + 2, "{requests}");
+        assert!(requests < 3 + 5 + 39 + 32 + 42 + 2 + 2, "{requests}");
         // This one knows by now.
         let before = store.requests();
         assert_eq!(opened.trim().await.unwrap(), 0);
-        assert_eq!(store.requests() - before, 2);
+        assert_eq!(store.requests() - before, 4);
     }
     let snapshot = open(backend).await.unwrap().snapshot();
     for number in 143..150 {
@@ -245,8 +254,8 @@ async fn a_writer_that_was_stopped_goes_on_after_what_others_did() {
     assert!(!store.has_faults());
     let (blind, held) = (blind.unwrap(), held.unwrap());
     assert_not_stored(absent, ErrorKind::Conflict);
-    assert_eq!((blind.lsn(), blind.index()), (6, 0));
-    assert!(held.lsn() >= 6 && held > blind);
+    assert_eq!((blind.lsn(), blind.index()), (7, 0));
+    assert!(held.lsn() >= 7 && held > blind);
     for database in [&database, &open(Arc::clone(&backend)).await.unwrap()] {
         let snapshot = database.latest().await.unwrap();
         for (row, value) in [("mine", "x"), ("k", "newest"), ("other", "1"), ("free", "y")] {
@@ -271,7 +280,7 @@ async fn a_request_that_arrives_after_its_position_was_trimmed_writes_nothing() 
     assert_eq!(store.land_late().await, Cas::Conflict);
     assert_eq!(objects(backend.as_ref()).await, before);
     // The handle has it in doubt still, and finds out by what is left.
-    assert_eq!(database.commit(one("t", "next", "w"), WAIT).await.unwrap().lsn(), 4);
+    assert_eq!(database.commit(one("t", "next", "w"), WAIT).await.unwrap().lsn(), 5);
     assert_eq!(read(&database.snapshot(), "t", "k").await.unwrap(), "v");
     for database in [&database, &other] {
         assert!(!database.settle(&error, WAIT).await.unwrap());
@@ -289,12 +298,12 @@ async fn a_record_that_another_call_has_read_meanwhile_is_not_missing() {
     let meanwhile = async move {
         put_row(&other, "k", "4").await;
         put_row(&other, "k", "5").await;
-        assert_eq!(second.latest().await.unwrap().lsn(), 5);
+        assert_eq!(second.latest().await.unwrap().lsn(), 6);
     };
     store.next(Op::List, "app/main/log/", Fault::After(Box::pin(meanwhile)));
     let snapshot = database.latest().await.unwrap();
     assert!(!store.has_faults());
-    assert_eq!(snapshot.lsn(), 5);
+    assert_eq!(snapshot.lsn(), 6);
     assert_eq!(read(&snapshot, "t", "k").await.unwrap(), "5");
 }
 
@@ -355,7 +364,7 @@ async fn a_remnant_that_can_not_be_opened_leaves_in_doubt_only_what_was_sent() {
         let first = unknown(&first.unwrap_err());
         assert_eq!(first.lsn(), 2, "{what}");
         table.unwrap();
-        assert_eq!(second.unwrap().lsn(), 5, "{what}");
+        assert_eq!(second.unwrap().lsn(), 6, "{what}");
         for database in [&database, &other] {
             assert_eq!(
                 unknown(&database.settle(&first, WAIT).await.unwrap_err()),
@@ -440,6 +449,7 @@ async fn several_that_trim_at_once_do_the_work_of_one() {
     }
     assert!(database.flush(WAIT).await.unwrap());
     database.checkpoint().await.unwrap();
+    another_checkpoint(&database).await;
     let mut handles = vec![database.clone(), database];
     for _ in 0..3 {
         handles.push(open(Arc::clone(&backend)).await.unwrap());
@@ -455,40 +465,43 @@ async fn several_that_trim_at_once_do_the_work_of_one() {
 /// Others have trimmed further, and deleted the checkpoint that this one knows of.
 #[tokio::test(start_paused = true)]
 async fn a_trim_whose_checkpoint_was_replaced_goes_by_the_later_one() {
-    let (_dir, backend, database) = with_checkpoint().await;
+    let (_dir, backend, database) = with_two_checkpoints().await;
     let other = open(Arc::clone(&backend)).await.unwrap();
     put_row(&other, "more", "5").await;
     assert!(other.flush(WAIT).await.unwrap());
-    assert_eq!(other.checkpoint().await.unwrap(), 9);
-    let _ = backend.delete(&checkpoint_key(7)).await.unwrap();
-    assert_eq!(database.trim().await.unwrap(), 8);
-    assert_eq!(trimmed(backend.as_ref()).await, 8);
-    assert_eq!(database.snapshot().lsn(), 9);
+    assert_eq!(other.checkpoint().await.unwrap(), 10);
+    assert_eq!(another_checkpoint(&other).await, 11);
+    for lsn in [7, 8] {
+        let _ = backend.delete(&checkpoint_key(lsn)).await.unwrap();
+    }
+    assert_eq!(database.trim().await.unwrap(), 9);
+    assert_eq!(trimmed(backend.as_ref()).await, 9);
+    assert_eq!(database.snapshot().lsn(), 11);
     has_all(&open(backend).await.unwrap()).await;
 }
 
 /// It is about to be the only one that has what the records say.
 #[tokio::test(start_paused = true)]
 async fn nothing_is_trimmed_if_the_checkpoint_is_not_what_it_was() {
-    let (_dir, backend, database) = with_checkpoint().await;
-    let mut other = stored(backend.as_ref(), 7).await;
+    let (_dir, backend, database) = with_two_checkpoints().await;
+    let mut other = stored(backend.as_ref(), 8).await;
     other.keys_since += 1;
-    let (sound, _) = backend.get(&checkpoint_key(7)).await.unwrap();
-    for body in [sealed(&checkpoint_key(7), &other), b"junk".to_vec(), Vec::new()] {
-        overwrite(backend.as_ref(), &checkpoint_key(7), body).await;
+    let (sound, _) = backend.get(&checkpoint_key(8)).await.unwrap();
+    for body in [sealed(&checkpoint_key(8), &other), b"junk".to_vec(), Vec::new()] {
+        overwrite(backend.as_ref(), &checkpoint_key(8), body).await;
         let error = database.trim().await.unwrap_err();
         assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
-        assert_eq!(records(backend.as_ref()).await.len(), 7);
+        assert_eq!(records(backend.as_ref()).await.len(), 8);
     }
-    let _ = backend.delete(&checkpoint_key(7)).await.unwrap();
+    let _ = backend.delete(&checkpoint_key(8)).await.unwrap();
     let error = database.trim().await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
-    assert_eq!(records(backend.as_ref()).await.len(), 7);
+    assert_eq!(records(backend.as_ref()).await.len(), 8);
     // An older one, which has less, is no help either.
     put(backend.as_ref(), &checkpoint_key(3), b"junk").await;
     database.trim().await.unwrap_err();
-    assert_eq!(records(backend.as_ref()).await.len(), 7);
-    put(backend.as_ref(), &checkpoint_key(7), &sound).await;
+    assert_eq!(records(backend.as_ref()).await.len(), 8);
+    put(backend.as_ref(), &checkpoint_key(8), &sound).await;
     assert_eq!(database.trim().await.unwrap(), 4);
 }
 
@@ -508,7 +521,7 @@ async fn nothing_is_trimmed_while_an_sst_is_not_what_it_was() {
         }),
         ("replaced", |sound| Some(vec![b'x'; sound.len()])),
     ];
-    let (_dir, backend, database) = with_checkpoint().await;
+    let (_dir, backend, database) = with_two_checkpoints().await;
     let at = sst_key(&named(backend.as_ref()).await[0].name);
     let (sound, _) = backend.get(&at).await.unwrap();
     // It has read the footer by now, and that says nothing of what is there.
@@ -536,13 +549,14 @@ async fn nothing_is_trimmed_while_an_sst_is_not_what_it_was() {
 /// Its records are gone, but whatever deleted it may be about to delete the others.
 #[tokio::test(start_paused = true)]
 async fn an_older_sst_that_is_lost_stops_the_next_trim() {
-    let (_dir, backend, database) = with_checkpoint().await;
+    let (_dir, backend, database) = with_two_checkpoints().await;
     assert_eq!(database.trim().await.unwrap(), 4);
     let at = sst_key(&named(backend.as_ref()).await[0].name);
     let (sound, _) = backend.get(&at).await.unwrap();
     put_row(&database, "more", "5").await;
     assert!(database.flush(WAIT).await.unwrap());
     database.checkpoint().await.unwrap();
+    another_checkpoint(&database).await;
     let _ = backend.delete(&at).await.unwrap();
     let error = database.trim().await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
@@ -552,8 +566,55 @@ async fn an_older_sst_that_is_lost_stops_the_next_trim() {
     // One that is there and isn't listed is no reason to stop.
     put(backend.as_ref(), &at, &sound).await;
     let hiding = open(hiding_ssts(&backend)).await.unwrap();
-    assert_eq!(hiding.trim().await.unwrap(), 4);
+    assert_eq!(hiding.trim().await.unwrap(), 5);
     has_all(&open(backend).await.unwrap()).await;
+}
+
+/// It has to be one that the database can be opened from.
+#[tokio::test(start_paused = true)]
+async fn an_older_checkpoint_that_is_damaged_is_not_one_of_the_two() {
+    let (_dir, backend, database) = with_two_checkpoints().await;
+    put_row(&database, "more", "5").await;
+    assert!(database.flush(WAIT).await.unwrap());
+    assert_eq!(database.checkpoint().await.unwrap(), 10);
+    assert_eq!(another_checkpoint(&database).await, 11);
+    overwrite(backend.as_ref(), &checkpoint_key(10), b"junk".to_vec()).await;
+    // It goes by the one of position 8.
+    assert_eq!(database.trim().await.unwrap(), 4);
+    assert_eq!(listed(backend.as_ref()).await, [8, 10, 11]);
+    overwrite(backend.as_ref(), &checkpoint_key(8), b"junk".to_vec()).await;
+    assert_eq!(database.trim().await.unwrap(), 0);
+    assert_eq!(listed(backend.as_ref()).await, [8, 10, 11]);
+    assert_eq!(another_checkpoint(&database).await, 12);
+    assert_eq!(database.trim().await.unwrap(), 5);
+    assert_eq!(listed(backend.as_ref()).await, [11, 12]);
+    has_all(&open(backend).await.unwrap()).await;
+}
+
+/// Without encryption anybody can write one that is well formed and isn't true.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_trimmed_by_an_older_checkpoint_that_does_not_fit_the_log() {
+    let (_dir, backend, database) = with_two_checkpoints().await;
+    let sound = stored(backend.as_ref(), 7).await;
+    let mut other_record = sound.clone();
+    other_record.digest = ByteBuf::from([3; 32]);
+    let mut more_flushed = sound.clone();
+    more_flushed.flushed = 6;
+    let before = records(backend.as_ref()).await.len();
+    for forged in [other_record, more_flushed] {
+        overwrite(
+            backend.as_ref(),
+            &checkpoint_key(7),
+            sealed(&checkpoint_key(7), &forged),
+        )
+        .await;
+        let error = database.trim().await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+        assert_eq!(records(backend.as_ref()).await.len(), before);
+        assert_eq!(listed(backend.as_ref()).await, [7, 8]);
+    }
+    overwrite(backend.as_ref(), &checkpoint_key(7), sealed(&checkpoint_key(7), &sound)).await;
+    assert_eq!(database.trim().await.unwrap(), 4);
 }
 
 /// What it was to be the remnant of can't be told, so it stops, and what is there stays there.
@@ -566,6 +627,7 @@ async fn a_record_that_is_not_as_it_should_be_is_not_trimmed() {
         }
         assert!(database.flush(WAIT).await.unwrap());
         database.checkpoint().await.unwrap();
+        another_checkpoint(&database).await;
         let mut record = records(backend.as_ref()).await.remove(19);
         assert_eq!(record.lsn, 20);
         let body = match what {
@@ -591,7 +653,7 @@ async fn a_record_that_is_not_as_it_should_be_is_not_trimmed() {
             let (body, _) = backend.get(&key(lsn)).await.unwrap();
             assert!(!body.starts_with(HEADER), "{what} {lsn}");
         }
-        assert_eq!(listed(backend.as_ref()).await, [42]);
+        assert_eq!(listed(backend.as_ref()).await, [42, 43]);
         assert_eq!(read(&database.snapshot(), "t", "k").await.unwrap(), "39");
     }
 }
@@ -600,7 +662,7 @@ async fn a_record_that_is_not_as_it_should_be_is_not_trimmed() {
 #[tokio::test(start_paused = true)]
 async fn a_record_that_is_replaced_while_it_is_trimmed_stops_it() {
     for unanswered in [false, true] {
-        let (_dir, backend, _) = with_checkpoint().await;
+        let (_dir, backend, _) = with_two_checkpoints().await;
         let (store, database) = behind(&backend).await;
         let mut other = records(backend.as_ref()).await.remove(2);
         other.id = ByteBuf::from([8; 16]);
@@ -623,14 +685,14 @@ async fn a_record_that_is_replaced_while_it_is_trimmed_stops_it() {
         assert!(!store.has_faults());
         assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
         assert_eq!(backend.get(&at).await.unwrap().0, expected);
-        assert_eq!(listed(backend.as_ref()).await, [7]);
+        assert_eq!(listed(backend.as_ref()).await, [7, 8]);
     }
 }
 
 /// The first record is a remnant, and it is what tells that there was a database.
 #[tokio::test]
 async fn a_trimmed_database_that_lost_its_format_is_not_created_again() {
-    let (_dir, backend, database) = with_checkpoint().await;
+    let (_dir, backend, database) = with_two_checkpoints().await;
     assert_eq!(database.trim().await.unwrap(), 4);
     let _ = backend.delete("app/main/FORMAT").await.unwrap();
     for opened in [
@@ -644,14 +706,16 @@ async fn a_trimmed_database_that_lost_its_format_is_not_created_again() {
 
 /// Without its checkpoints nothing has what was trimmed, and no less is shown.
 #[tokio::test(start_paused = true)]
-async fn a_trimmed_database_that_lost_its_checkpoint_does_not_open() {
-    let (_dir, backend, database) = with_checkpoint().await;
+async fn a_trimmed_database_that_lost_its_checkpoints_does_not_open() {
+    let (_dir, backend, database) = with_two_checkpoints().await;
     assert_eq!(database.trim().await.unwrap(), 4);
-    let _ = backend.delete(&checkpoint_key(7)).await.unwrap();
+    for lsn in [7, 8] {
+        let _ = backend.delete(&checkpoint_key(lsn)).await.unwrap();
+    }
     let error = open(Arc::clone(&backend)).await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
     // Whoever has it whole can store it again.
-    assert_eq!(database.checkpoint().await.unwrap(), 7);
+    assert_eq!(database.checkpoint().await.unwrap(), 8);
     has_all(&open(backend).await.unwrap()).await;
 }
 

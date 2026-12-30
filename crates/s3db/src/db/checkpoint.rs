@@ -2,7 +2,8 @@
 //! 4.5, 7.1 and 8.2 of `docs/s3db-commit-log.md`.
 //!
 //! A listing only proposes which one is the newest. What shows that it wasn't is the log: a record
-//! that was trimmed is only so because a later checkpoint has what it said.
+//! that was trimmed is only so because a later checkpoint has what it said. Two of them do, so one that is
+//! damaged is passed over: the one before it and the log tell the same.
 
 use super::Version;
 use super::bin::{Digest, Id};
@@ -15,7 +16,7 @@ use super::state::State;
 use super::thread::computed;
 use crate::backend::Cas;
 use crate::cipher::{Cipher, CompressionStrategy};
-use crate::error::{check, fail};
+use crate::error::{ErrorKind, check, fail, is_corrupt};
 use anyhow::{Context, Result};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -88,6 +89,12 @@ struct Header {
 }
 
 impl Checkpoint {
+    /// The one at `lsn`, whose key is `key`, from what is `stored` there. Also what is inside its seal.
+    pub(super) fn open(log: &Log, key: &str, stored: &[u8], lsn: u64) -> Result<(Self, Vec<u8>)> {
+        let plain = open(log, key, key, stored)?;
+        Ok((Self::decode(key, &plain, log.database, lsn)?, plain))
+    }
+
     /// The one of `database` at `lsn`, from what is inside the seal of the object `key`.
     pub(super) fn decode(key: &str, plain: &[u8], database: Id, lsn: u64) -> Result<Self> {
         check_header(key, plain, database)?;
@@ -187,6 +194,12 @@ pub(super) fn check_is_of(cipher: &Cipher, key: &str, stored: &[u8], of: Id) -> 
     check_header(key, &open_as(cipher, key, key, stored)?, of)
 }
 
+/// Nobody gets an error for it, and there is one less to fall back on.
+pub(super) fn warn_of_damage(key: &str, error: &anyhow::Error) {
+    let error = format!("{error:#}");
+    tracing::warn!(target: "s3db::db", key, error, "passed over a damaged checkpoint");
+}
+
 /// What came of a checkpoint that was listed.
 enum Load {
     Done,
@@ -194,6 +207,8 @@ enum Load {
     Gone,
     /// The record at this position was trimmed, so there is a later one.
     Trimmed(u64),
+    /// What is there is no checkpoint of this database at that position. The log is sound for all that is known.
+    Damaged(anyhow::Error),
 }
 
 impl Log {
@@ -259,8 +274,12 @@ impl Log {
     /// Goes on to the newest checkpoint, if there is any after the position `after`. If `trimmed`
     /// isn't 0, there has to be one that covers that position, as its record was trimmed, or nothing
     /// else would have it. If another call takes the state past `trimmed` meanwhile, none is needed.
-    pub(super) async fn load_checkpoint(&self, after: u64, mut trimmed: u64) -> Result<()> {
-        let mut tried = after;
+    ///
+    /// One that is damaged is passed over for the one before it, or for none if the log is whole. Whoever
+    /// follows the log from there checks that it gets as far as that one did.
+    pub(super) async fn load_checkpoint(&self, mut after: u64, mut trimmed: u64) -> Result<()> {
+        let mut tried = HashSet::new();
+        let mut damage = None;
         let mut turn = 0;
         // Whoever trims looks for one with the state past it from the start, and does need it.
         let is_behind = self.state.applied() < trimmed;
@@ -268,14 +287,21 @@ impl Log {
             if is_behind && self.state.applied() >= trimmed {
                 return Ok(());
             }
-            if let Some(lsn) = self.newest_checkpoint(tried).await? {
+            if let Some(lsn) = self.newest_checkpoint(after, &tried).await? {
                 // One more each time, so this ends: it only has to insist with a listing that
                 // doesn't show what there is.
-                (tried, turn) = (lsn, 0);
+                tried.insert(lsn);
+                turn = 0;
                 match self.load(lsn, trimmed).await? {
                     Load::Done => return Ok(()),
                     Load::Gone => {}
-                    Load::Trimmed(at) => trimmed = at,
+                    // Those before it cover less.
+                    Load::Trimmed(at) => (after, trimmed) = (lsn, at),
+                    Load::Damaged(error) => {
+                        warn_of_damage(&self.root.checkpoint(lsn), &error);
+                        self.past.has_damaged(lsn);
+                        damage.get_or_insert(error);
+                    }
                 }
                 continue;
             }
@@ -287,25 +313,32 @@ impl Log {
                 // Then they are gone for good. Whether `FORMAT` is there at all is of no matter here.
                 self.place().still_has(self.database).await?;
             }
-            check!(
-                Corrupt,
-                turn < MAX_TURNS,
-                "there is no checkpoint with what {} said: it was lost, or the store doesn't list it",
-                self.root.log(trimmed)
-            );
+            if turn == MAX_TURNS {
+                let record = self.root.log(trimmed);
+                return Err(match damage {
+                    Some(error) => ErrorKind::Corrupt.context(
+                        error,
+                        format!("no checkpoint that can be read has what {record} said: restore one from a backup"),
+                    ),
+                    None => ErrorKind::Corrupt.tag(anyhow::anyhow!(
+                        "there is no checkpoint with what {record} said: it was lost, or the store doesn't list it"
+                    )),
+                });
+            }
             pause(turn - 1).await;
         }
     }
 
-    /// The position of the newest checkpoint listed after `after`.
-    async fn newest_checkpoint(&self, after: u64) -> Result<Option<u64>> {
+    /// The position of the newest checkpoint listed after `after`, but for those that were `tried`.
+    async fn newest_checkpoint(&self, after: u64, tried: &HashSet<u64>) -> Result<Option<u64>> {
         let prefix = self.root.checkpoints();
         let mut newest = None;
         let mut from = Some(self.root.checkpoint(after));
         while let Some(last) = from {
             let page = insist(&prefix, || self.backend.list_page(&prefix, Some(&last), PAGE_KEYS)).await?;
             let listed = page.entries.iter().filter_map(|(key, _)| self.root.checkpoint_of(key));
-            newest = listed.filter(|lsn| *lsn > after).chain(newest).max();
+            let untried = listed.filter(|lsn| *lsn > after && !tried.contains(lsn));
+            newest = untried.chain(newest).max();
             from = page.next_after;
         }
         Ok(newest)
@@ -319,9 +352,11 @@ impl Log {
         if etag.is_none() {
             return Ok(Load::Gone);
         }
-        let plain = open(self, &at, &at, &stored)?;
+        let (checkpoint, plain) = match Checkpoint::open(self, &at, &stored, lsn) {
+            Err(error) if is_corrupt(&error) => return Ok(Load::Damaged(error)),
+            opened => opened?,
+        };
         drop(stored);
-        let checkpoint = Checkpoint::decode(&at, &plain, self.database, lsn)?;
         let Checkpoint { flushed, digest, .. } = checkpoint;
         if flushed < trimmed {
             return Ok(Load::Trimmed(trimmed));

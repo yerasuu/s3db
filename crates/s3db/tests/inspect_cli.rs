@@ -375,12 +375,18 @@ async fn verify_passes_a_database_that_was_trimmed() {
     let database = Database::open(redb(dir.path()), cipher.into(), "app/main", Options::default());
     let database = database.await.unwrap();
     assert_eq!(database.checkpoint().await.unwrap(), 3);
+    // It keeps two of them, and goes by the older one.
+    database
+        .create_table("u", std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(database.checkpoint().await.unwrap(), 4);
     assert_eq!(database.trim().await.unwrap(), 2);
     drop(database);
 
     let out = run(dir.path(), Some(PASSPHRASE), &["verify", "app/"]);
     assert!(out.success, "{}{}", out.stdout, out.stderr);
-    // `FORMAT`, two remnants, a record, the checkpoint and the SST.
+    // `FORMAT`, two remnants, two records, two checkpoints and the SST.
     assert!(out.stdout.contains("0 failed"), "{}", out.stdout);
     assert!(!out.stdout.contains("SKIP"), "{}", out.stdout);
 }

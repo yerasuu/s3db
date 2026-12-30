@@ -95,11 +95,15 @@
   it is of. From then on opening reads the newest checkpoint, the commits whose rows weren't flushed by then and the later
   ones, not the whole log. Call it after `flush`: nothing calls it by itself. A checkpoint that is damaged, or that a
   listing leaves out, never makes a database look as if it had less: opening takes longer, or fails.
-- **`Database::trim` drops from the log the commits that a stored checkpoint makes needless**, and the older checkpoints,
+- **`Database::trim` drops from the log the commits that the stored checkpoints make needless**, and the older checkpoints,
   and returns how many commits it dropped. Call it after `flush` and `checkpoint`: nothing calls it by itself. No row is
   lost. Each commit leaves an object of some 200 bytes for good, so that no write that arrives late takes its place. A
   handle that is behind, or that was stopped with a commit on its way, goes on from the checkpoint, and `settle` still
   tells whether a trimmed commit is stored.
+- **A damaged checkpoint no longer keeps a database from opening.** `trim` keeps the last two checkpoints and only drops the
+  commits that the older one covers, and opening passes over a damaged one, with a warning, for the one before it and the
+  log. It fails with `ErrorKind::Corrupt` if that doesn't show everything there was. The first `trim` of a database drops
+  nothing, as there is one checkpoint alone, and from then on each drops the commits of the maintenance before.
 - **`Database::trim` drops nothing while an object with flushed rows is missing or damaged.** It looks for every object
   under `sst/` that the database names, and reads the footer of those with rows of the commits that it is about to drop:
   the log may be the last thing that has them. It fails with `ErrorKind::Corrupt` and names the object. Lifecycle rules

@@ -1,7 +1,7 @@
 //! The blocks of SSTs that a handle keeps in memory: what they save, and what they must not hide. The
 //! clock is paused.
 
-use crate::checkpoint::{key as checkpoint_key, put_row, stored};
+use crate::checkpoint::{another_checkpoint, key as checkpoint_key, put_row, stored};
 use crate::commit::{WAIT, one, read};
 use crate::commit_faults::through_store;
 use crate::flush::{insert, overwrite, replace};
@@ -208,7 +208,8 @@ async fn a_block_is_not_taken_for_one_of_other_versions() {
         let other = open(Arc::clone(&backend)).await.unwrap();
         put_row(&other, "z", "3").await;
         assert!(other.flush(WAIT).await.unwrap());
-        let at = other.checkpoint().await.unwrap();
+        other.checkpoint().await.unwrap();
+        let at = another_checkpoint(&other).await;
         assert!(other.trim().await.unwrap() > 0);
         let mut forged = stored(backend.as_ref(), at).await;
         let sst = forged.sst.iter_mut().find(|sst| sst.name == name).unwrap();

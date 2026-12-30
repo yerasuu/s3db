@@ -1,6 +1,7 @@
 //! For how long a handle keeps the thread of its runtime from everything else, with many rows in memory.
 
 use crate::bucket::Memory;
+use crate::checkpoint::another_checkpoint;
 use crate::commit::{WAIT, one, read, with_table};
 use crate::flush::has;
 use crate::log::{Edit, append, txn};
@@ -53,6 +54,7 @@ async fn stall_of<T>(work: impl Future<Output = T>) -> (T, Stall) {
 /// Makes `behind` go on from a checkpoint: the next record that it would read is trimmed.
 pub async fn leave_behind(backend: &Arc<dyn Backend>, database: &Database, behind: &Database) {
     database.checkpoint().await.unwrap();
+    another_checkpoint(database).await;
     database.trim().await.unwrap();
     assert!(trimmed(backend.as_ref()).await > behind.snapshot().lsn());
 }
