@@ -287,5 +287,5 @@ memoria ([especificación, 5.8](s3db-commit-log.md#58-cuando-no-caben-más-filas
 
 ## 5. Decisiones que no bloquean F2
 
-D6 (F8), D7 (F6) y D12. `key_window` tampoco: es un argumento obligatorio de `NewDatabase`, pero hace falta un valor
+D6 (F8) y D7 (F6). `key_window` tampoco: es un argumento obligatorio de `NewDatabase`, pero hace falta un valor
 recomendado antes de publicar. La retención (D11) está decidida: 1 000 commits si no se dice otra cosa.

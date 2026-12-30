@@ -32,7 +32,7 @@ Y el 2026-12-29:
   ([sección 6.3](#63-claves-de-idempotencia)). Repetir una con otro contenido, dentro de la ventana, es un error
   ([sección 6.4](#64-la-huella-de-una-petición-ajena)).
 
-D11: 1 000 commits de retención si no se dice otra cosa al crear la base (sección 9). D6, D7 y D12 siguen abiertas. Donde
+D11: 1 000 commits de retención si no se dice otra cosa al crear la base (sección 9). D6 y D7 siguen abiertas. Donde
 una de ellas haría falta, el texto deja un parámetro sin valor.
 
 ## 2. Claves

@@ -32,7 +32,7 @@
 | 12 | Done | `BackupConsistency::FuzzySnapshot`. |
 | 13 | Done | `load_many` returns `Result<Option<T>>`. |
 | 14 | Done | The caller must build the probe backend without a cache. |
-| 15 | Done | `WriteCoalescer::flush` has its own retry loop and drops a value a newer write superseded. |
+| 15 | Superseded | There is no `flush`: `WriteCoalescer::write_confirmed` returns once the value is stored, and never replaces what another process stored meanwhile (`Cas::Conflict`). |
 | 16 | Partial | `MaintenanceScanner` runs GC and expiry. Migration and key rotation are not part of it. |
 | 17 | Done | `txn::run_with_publisher`. |
 | 18 | Partial | `RequestCache` exists; `build_resilient_backend` does not add it, so placing it outermost is up to the caller. |
