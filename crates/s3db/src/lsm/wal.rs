@@ -167,7 +167,6 @@ fn dir_of(path: &Path) -> &Path {
 }
 
 /// Makes the names created, renamed and removed in `dir` so far durable.
-#[cfg(unix)]
 async fn sync_dir(dir: &Path) -> Result<()> {
     let owned = dir.to_path_buf();
     blocking::run(move || {
@@ -178,12 +177,6 @@ async fn sync_dir(dir: &Path) -> Result<()> {
     })
     .await
     .with_context(|| format!("syncing {}", dir.display()))?
-}
-
-/// Only Unix can open a directory to sync it.
-#[cfg(not(unix))]
-async fn sync_dir(_dir: &Path) -> Result<()> {
-    Ok(())
 }
 
 /// Creates `dir` and its missing parents, durably.
@@ -225,7 +218,6 @@ impl WalLock {
         let lock_path = PathBuf::from(lock_path);
         let mut options = OpenOptions::new();
         options.create(true).truncate(false).write(true);
-        #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let file = options
             .open(&lock_path)
@@ -294,8 +286,6 @@ async fn retire_folded(path: &Path, lost: Lost) -> Result<()> {
     blocking::run(move || {
         OpenOptions::new()
             .read(true)
-            // Windows only syncs a file open for writing.
-            .write(cfg!(windows))
             .open(&damaged)
             .with_context(|| format!("opening {} to sync it", damaged.display()))?
             .sync_all()
@@ -575,7 +565,7 @@ impl LogFile {
 pub struct Wal {
     path: PathBuf,
     file: LogFile,
-    /// `file` again, to rewrite its header with: on Unix, one that is open for
+    /// `file` again, to rewrite its header with: one that is open for
     /// appending writes at the end wherever it is told to.
     head: File,
     /// `None` in a log an older version began, which goes on without numbers. In
@@ -676,7 +666,6 @@ impl Wal {
         // Owner-only: the frames are sealed, but the file's existence and
         // size still describe this table's write activity, and there is no
         // reason for any other account on the machine to read it.
-        #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let file = blocking::on_path(&path, move |path| options.open(path))
             .await
@@ -916,7 +905,6 @@ impl Wal {
             .with_context(|| format!("rotating WAL {} -> {}", self.path.display(), rotating.display()))?;
         let mut options = OpenOptions::new();
         options.create(true).append(true);
-        #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let file = options
             .open(&self.path)

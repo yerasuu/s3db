@@ -143,7 +143,7 @@ More on the queue:
 - `s3`/`r2` backends may share a spool directory; any other backend needs its own.
 - A queued creation that had landed is not brought back after a `Collection::delete` as long as history still holds
   its value, so let `GcConfig::history_max_age` outlast the time writes may stay queued.
-- The files set aside stay sealed under the data key; `key_rotation::reencrypt` moves them to a new one. On Unix each
+- The files set aside stay sealed under the data key; `key_rotation::reencrypt` moves them to a new one. Each
   keeps its owner and group, and the call fails on a file where it can't give them.
 - The queue affects [key rotation](encryption-and-key-rotation.md#key-rotation). The `spool` rustdoc has the details.
 

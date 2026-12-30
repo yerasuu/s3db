@@ -303,7 +303,6 @@ async fn get_range_errors_when_the_range_exceeds_the_stored_size() {
     assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn the_bucket_directory_and_database_file_are_owner_only() {
     use std::os::unix::fs::PermissionsExt;

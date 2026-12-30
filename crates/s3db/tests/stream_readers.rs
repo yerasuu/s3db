@@ -162,7 +162,6 @@ async fn a_slow_consumer_neither_blocks_writers_nor_sees_their_write() {
 
 /// The download replaces the destination instead of writing into it, which mustn't show:
 /// a link stays a link, a mode its owner set stays, and a read-only file is refused.
-#[cfg(unix)]
 #[tokio::test]
 #[allow(deprecated)]
 async fn a_download_keeps_what_the_destination_was() {
@@ -198,7 +197,6 @@ async fn a_download_keeps_what_the_destination_was() {
 /// A `/proc` link to a descriptor leads to what is open and not to what its text says. The
 /// text was taken for a path: a pipe failed, and an unlinked file got `Ok` with the object in
 /// a new file called `... (deleted)`.
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_download_into_an_open_descriptor_reaches_whoever_has_it() {
     use std::io::Read;
@@ -263,7 +261,6 @@ async fn a_download_into_an_open_descriptor_reaches_whoever_has_it() {
 }
 
 /// Containers mount single files, which can't be renamed over.
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_download_into_a_mounted_file_writes_to_it() {
     use std::process::Command;

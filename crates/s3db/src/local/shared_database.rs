@@ -64,7 +64,7 @@ impl SharedDatabase {
                 db,
                 _old_versions_out: old_versions_out,
             }),
-            // No byte-range locks on this platform or filesystem: the
+            // No byte-range locks on this filesystem: the
             // whole-file lock redb falls back to is a `flock` that ours would
             // refuse.
             Err(DatabaseError::Storage(StorageError::Unsupported)) => {
@@ -126,9 +126,6 @@ enum Guard {
 
 impl SharedFlock {
     fn acquire(path: &Path) -> Result<Guard> {
-        if !cfg!(target_os = "linux") {
-            return Ok(Guard::NotNeeded);
-        }
         let dir = path.parent().context("a database file has a parent directory")?;
         let scratch = match tempfile::Builder::new().prefix(TMP_PREFIX).tempfile_in(dir) {
             Ok(scratch) => scratch,

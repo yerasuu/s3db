@@ -552,7 +552,7 @@ pub(crate) async fn open_stream(cipher: &Cipher, aad: &str, sealed_path: &Path, 
         complete: false,
     };
     // Rebound so that it is dropped, and the file closed, before the guard
-    // runs: some platforms refuse to delete an open file.
+    // runs: NFS keeps a file deleted while open, under another name.
     let mut output = output;
 
     let total_len = copy_opened(cipher, aad, &mut input, &mut output, plaintext_path.display()).await?;

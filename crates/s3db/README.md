@@ -36,7 +36,7 @@ cargo add serde --features derive
 cargo add tokio --features macros,rt-multi-thread
 ```
 
-It needs a Tokio runtime and **Rust 1.97** or newer. Both cargo features are off by default:
+It builds for Linux only, and needs a Tokio runtime and **Rust 1.97** or newer. Both cargo features are off by default:
 
 | Feature | Adds |
 |---|---|

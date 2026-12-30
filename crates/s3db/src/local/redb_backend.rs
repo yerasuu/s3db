@@ -139,7 +139,7 @@ fn remove_row(table: &mut Table<&str, (u64, &[u8])>, floor: &mut Table<(), u64>,
     }
 }
 
-/// Creates `dir` for good, owner-only on unix — same reasoning as
+/// Creates `dir` for good, owner-only — same reasoning as
 /// [`crate::local::files`] applies per key-directory there: object *keys*
 /// describe what a deployment holds (`repos/acme/private-thing`), and the
 /// default `0755` hands that map to every account on the machine. Applies
@@ -158,13 +158,8 @@ fn create_dir_private(dir: &std::path::Path) -> std::io::Result<()> {
 /// chmod is idempotent, and this runs once per process, the first time
 /// [`RedbBackend::database`] opens it.
 fn restrict_to_owner(path: &std::path::Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(())
 }
 

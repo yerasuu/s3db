@@ -1,7 +1,6 @@
 //! Keys whose files only just fit in the longest path, on the `files` engine: a
 //! write goes through a temporary file, whose name is longer than that of a key
 //! ending in a short part, its lock's included.
-#![cfg(target_os = "linux")] // the limit counted on here is that of its paths
 #![allow(deprecated)]
 
 use s3db::txn::{self, TxnOp};

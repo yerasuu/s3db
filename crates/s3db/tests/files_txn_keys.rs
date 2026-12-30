@@ -170,7 +170,6 @@ async fn a_value_set_aside_and_resolved_does_not_come_back() {
 }
 
 /// Its lock's name doesn't fit either, so no lock says that it is still owed.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_committed_value_with_a_name_too_long_is_set_aside() {
     let dir = tempfile::tempdir().unwrap();
@@ -213,7 +212,6 @@ async fn an_update_of_a_key_stored_under_a_reserved_name_is_applied() {
 }
 
 /// A file name takes 255 bytes, the lock file's suffix included.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_run_with_a_name_too_long_for_the_file_system_is_undone() {
     let long = "k".repeat(247);
@@ -228,7 +226,6 @@ async fn a_run_with_a_name_too_long_for_the_file_system_is_undone() {
 }
 
 /// The key itself fits, but not its lock's, which holds it in base64.
-#[cfg(unix)]
 #[tokio::test]
 async fn an_update_whose_lock_has_a_name_too_long_leaves_nothing_behind() {
     let dir = tempfile::tempdir().unwrap();
@@ -240,7 +237,6 @@ async fn an_update_whose_lock_has_a_name_too_long_leaves_nothing_behind() {
     assert_update_writes_nothing("data/nul\0").await;
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_dead_update_whose_lock_has_a_name_too_long_is_rolled_back() {
     let dir = tempfile::tempdir().unwrap();

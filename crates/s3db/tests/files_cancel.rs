@@ -16,14 +16,14 @@ use s3db::{
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-#[cfg(all(unix, feature = "streaming"))]
+#[cfg(feature = "streaming")]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Waker};
 use std::time::Duration;
-#[cfg(all(unix, feature = "streaming"))]
+#[cfg(feature = "streaming")]
 use std::time::Instant;
 use tokio::runtime::{Builder, Runtime};
 
@@ -55,7 +55,7 @@ impl Abandoned {
 
 /// Leaves the library no thread of its own to run what the pool doesn't get to, until this
 /// process ends: each has a download into a pipe that nobody reads.
-#[cfg(all(unix, feature = "streaming"))]
+#[cfg(feature = "streaming")]
 fn take_all_rescue_threads() {
     /// More than there can be.
     const DOWNLOADS: usize = 64;
@@ -96,7 +96,7 @@ fn take_all_rescue_threads() {
 }
 
 /// There the step may run before its time, which makes for a weaker test and not a wrong one.
-#[cfg(not(all(unix, feature = "streaming")))]
+#[cfg(not(feature = "streaming"))]
 fn take_all_rescue_threads() {}
 
 /// Drops `call` when its `step`th blocking operation has been queued and not begun, and
@@ -410,12 +410,12 @@ fn a_dropped_get_stream_never_overwrites_a_later_download_on_redb() {
 }
 
 /// Large enough that a download of it is still running after its first poll.
-#[cfg(all(unix, feature = "streaming"))]
+#[cfg(feature = "streaming")]
 const LARGE: usize = 8 << 20;
 
 /// Downloads `k` into `dest`, and gives what each look at the unfinished file told of it. It
 /// can't be missed: only a poll of the call renames it.
-#[cfg(all(unix, feature = "streaming"))]
+#[cfg(feature = "streaming")]
 async fn watch_download(db: &LocalBackend, dest: &Path) -> Vec<std::fs::Metadata> {
     let mut seen = Vec::new();
     let mut call = db.get_stream("k", dest);
@@ -435,7 +435,7 @@ async fn watch_download(db: &LocalBackend, dest: &Path) -> Vec<std::fs::Metadata
 }
 
 /// Others could read the body while it came in, and from then on if the process was killed.
-#[cfg(all(unix, feature = "streaming"))]
+#[cfg(feature = "streaming")]
 #[tokio::test]
 async fn an_unfinished_download_is_never_more_open_than_the_finished_one() {
     use std::os::unix::fs::PermissionsExt;
@@ -483,7 +483,7 @@ async fn an_unfinished_download_is_never_more_open_than_the_finished_one() {
 }
 
 /// Writing into the destination kept its owner and group; replacing it has to hand them on.
-#[cfg(all(unix, feature = "streaming"))]
+#[cfg(feature = "streaming")]
 #[tokio::test]
 async fn a_replaced_destination_keeps_its_owner_and_group() {
     use std::os::unix::fs::{MetadataExt, chown};

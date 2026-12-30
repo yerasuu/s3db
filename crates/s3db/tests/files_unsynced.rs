@@ -3,7 +3,6 @@
 //! Nobody may be given that before it is synced.
 //!
 //! A directory that takes new names and can't be opened stands in for the lost sync.
-#![cfg(unix)]
 #![allow(deprecated)]
 
 use s3db::{Backend, Cas, LocalBackend, LocalEngine, LocalParams};

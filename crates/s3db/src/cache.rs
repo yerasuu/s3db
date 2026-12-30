@@ -420,11 +420,8 @@ impl InstanceDir {
 
         let mut builder = tempfile::Builder::new();
         builder.prefix(INSTANCE_PREFIX);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(std::fs::Permissions::from_mode(0o700));
-        }
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
         let dir = builder
             .tempdir_in(parent)
             .with_context(|| format!("creating a cache directory in {}", parent.display()))?;
@@ -480,7 +477,6 @@ fn write_body(dir: &Path, bytes: &[u8]) -> Result<TempPath> {
     // would stay cold until the next restart.
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
-    #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder
         .create(dir)

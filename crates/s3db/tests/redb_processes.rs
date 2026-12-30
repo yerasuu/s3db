@@ -200,7 +200,6 @@ async fn opening_waits_for_a_files_backend_checking_the_directory() {
     checks.abort();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_bucket_in_a_directory_that_is_not_writable_still_opens() {
     use std::os::unix::fs::PermissionsExt;
@@ -222,7 +221,6 @@ async fn a_bucket_in_a_directory_that_is_not_writable_still_opens() {
 /// The file that tells how locks behave must not pass for an object if a
 /// crash leaves it behind: `files` still reads a directory whose migration
 /// died before committing.
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn opening_creates_no_file_that_could_pass_for_an_object() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -253,7 +251,6 @@ async fn opening_creates_no_file_that_could_pass_for_an_object() {
 
 /// redb 4.2 and earlier, in s3db up to 0.5.0, lock the file with an exclusive
 /// `flock` and nothing else, which redb 5's shared mode doesn't look at.
-#[cfg(target_os = "linux")]
 mod older_versions {
     use super::*;
     use std::fs::{File, TryLockError};

@@ -304,7 +304,6 @@ async fn a_cursor_survives_the_deletion_of_the_key_it_names() {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_local_bucket_keeps_its_directories_and_locks_to_its_owner() {
     use std::os::unix::fs::PermissionsExt;

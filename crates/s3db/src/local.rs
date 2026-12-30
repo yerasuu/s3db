@@ -47,9 +47,7 @@ const MAX_VERSION: u64 = 1 << 62;
 
 /// What makes the directories of either engine.
 fn owner_only() -> std::fs::DirBuilder {
-    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder
 }

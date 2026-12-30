@@ -33,7 +33,7 @@ Coming from 0.7.1? Read [Upgrading to 0.8.0](docs/upgrading/0.8.0.md) before the
 | [`s3db-crypto`](crates/s3db-crypto) | The encryption primitive, usable on its own |
 | [`s3db-macros`](crates/s3db-macros) | `#[derive(Entity)]`, which writes the collection and index code for a struct |
 
-Requires Rust 1.97 or newer.
+Requires Linux, the only system it builds for, and Rust 1.97 or newer.
 
 ```sh
 cargo add s3db

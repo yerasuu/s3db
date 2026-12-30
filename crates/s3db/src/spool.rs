@@ -408,12 +408,9 @@ impl WriteSpool {
                     let db = Database::create(&path).with_context(|| format!("opening {}", path.display()))?;
                     // Database::create leaves the umask's mode (typically 0644); the spool holds
                     // pending write bodies and key names, so keep it owner-only.
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-                            .with_context(|| format!("restricting {}", path.display()))?;
-                    }
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                        .with_context(|| format!("restricting {}", path.display()))?;
                     // Its commits only sync the file, not its name.
                     durable_dir::sync_dir(&root).with_context(|| format!("syncing {}", root.display()))?;
                     Ok((path, Arc::new(db)))

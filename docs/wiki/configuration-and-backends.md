@@ -84,7 +84,6 @@ local file system that does both, such as ext4, XFS or Btrfs. This also goes for
   - `s3db-local-migrate` writes in the bucket's own directory, so move that first.
   - A bucket mounted, or reached by a link, below a directory of such a file system does take writes, with the warning:
     only the mount point or the link is at risk.
-- **On Windows** directories can't be synced and nothing is refused: only the files are.
 - **One that takes the sync and does nothing**, as some FUSE file systems and disks do, can't be told apart. There is no
   warning.
 

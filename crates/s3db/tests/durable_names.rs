@@ -1,7 +1,6 @@
 //! A file or directory just created is only there after a power loss if the directory above
 //! it has been synced. That can't be seen from here, except where it can't be done: in a
 //! directory that takes new names and can't be opened. No write may be confirmed there.
-#![cfg(unix)]
 #![allow(deprecated)]
 
 use s3db::{Backend, Cas, LocalBackend, LocalEngine, LocalParams, SpooledBackend};

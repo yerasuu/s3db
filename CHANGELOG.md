@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Breaking changes
+
+- **`s3db` builds for Linux only.** Any other `target_os`, Windows and macOS included, stops with a `compile_error!`.
+  The stand-ins that other systems got are gone: no sync of directories, no owner-only modes, no guard against an older
+  version opening a `redb` bucket. Nothing changes on Linux.
+
 ### MinIO
 
 - **A write to a key that MinIO has a directory at is refused until the directory is gone.** Some MinIO versions answer

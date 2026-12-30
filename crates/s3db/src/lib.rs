@@ -31,6 +31,12 @@
 //! directly, so swapping drivers ([`build_backend`]) changes nothing above
 //! this line.
 
+// Durability and privacy rest on what Linux does: syncing directories, `flock` beside byte-range
+// locks, owner-only modes and procfs. Elsewhere none of it has been checked, and a silent stand-in
+// would lose data, so the build stops instead.
+#[cfg(not(target_os = "linux"))]
+compile_error!("s3db supports Linux only: no other target_os can be built");
+
 pub mod atomic;
 pub mod backend;
 pub mod backup;

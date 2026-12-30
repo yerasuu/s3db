@@ -2,7 +2,6 @@
 //! bucket or queue below one works, but nobody can say that its name is there to stay.
 //!
 //! Alone in its binary: the warning comes from a thread that only a global subscriber hears.
-#![cfg(target_os = "linux")]
 #![allow(deprecated)]
 
 use s3db::{Backend, Cas, LocalBackend, LocalEngine, LocalParams};

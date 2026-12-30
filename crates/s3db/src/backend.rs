@@ -703,13 +703,13 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     ///
     /// A `dest` that can't be replaced is written to as the bytes come: a pipe
     /// or a device, an open descriptor by name (`/dev/stdout`, `/dev/fd/N`,
-    /// `/proc/self/fd/N`), also when it is a regular file, and on Linux a file
+    /// `/proc/self/fd/N`), also when it is a regular file, and a file
     /// that is itself a mount point, as containers mount single files. There a
     /// call that fails leaves part of the object, and one that is dropped may
     /// still truncate `dest` or write to it afterwards.
     ///
     /// For any other, the directory of `dest` has to accept new files and have room for the
-    /// object while the old file is still there. On Unix a replaced file keeps
+    /// object while the old file is still there. A replaced file keeps
     /// its owner and group only as far as the process may set them, and it loses
     /// its hard links (other names keep the old content), ACLs and other
     /// extended attributes.

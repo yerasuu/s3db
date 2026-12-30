@@ -297,7 +297,6 @@ async fn a_range_past_the_end_fails_before_allocating_it() {
 }
 
 /// The body can't be removed, so the key is still there and says so.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_delete_that_fails_is_not_confirmed() {
     let dir = tempfile::tempdir().unwrap();
@@ -393,7 +392,6 @@ async fn a_page_is_the_same_on_both_engines() {
 }
 
 /// A directory nobody may read shows whether a page went into it.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_page_reads_neither_what_its_cursor_passed_nor_what_follows_it() {
     use std::os::unix::fs::PermissionsExt;
@@ -421,9 +419,8 @@ async fn a_page_reads_neither_what_its_cursor_passed_nor_what_follows_it() {
     }
 }
 
-/// A backslash is a separator only on Windows: elsewhere it is part of a name,
+/// A backslash is part of a name and no separator,
 /// and rewriting it listed a key that doesn't exist, out of order.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_backslash_in_a_key_is_listed_as_written() {
     let dir = tempfile::tempdir().unwrap();

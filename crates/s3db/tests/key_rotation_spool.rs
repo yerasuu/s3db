@@ -754,7 +754,6 @@ async fn a_damaged_write_is_known_by_its_name_or_its_start() {
 }
 
 /// A group of this process other than the one its new files get, if it has one.
-#[cfg(target_os = "linux")]
 fn another_group(of: u32) -> Option<u32> {
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     let groups = status.lines().find_map(|line| line.strip_prefix("Groups:")).unwrap();
@@ -764,7 +763,6 @@ fn another_group(of: u32) -> Option<u32> {
 
 /// Run by `root`, a new file of its own would be one the application can't read. Without
 /// `root` only the group and the permissions can show that the old ones are kept.
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn sealing_a_set_aside_write_again_keeps_who_may_read_it() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};

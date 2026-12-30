@@ -343,7 +343,6 @@ async fn a_put_cancelled_halfway_does_not_corrupt_the_log_for_later_ones() {
 
 /// The body of `a_put_the_disk_has_no_room_for_is_not_acknowledged`, which
 /// runs it in a process of its own with a file size limit.
-#[cfg(unix)]
 #[tokio::test]
 #[ignore = "only meaningful under the file size limit its parent test sets"]
 async fn put_past_the_file_size_limit() {
@@ -355,7 +354,6 @@ async fn put_past_the_file_size_limit() {
     table.put(b"b".to_vec(), b"2".to_vec()).await.unwrap();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_put_the_disk_has_no_room_for_is_not_acknowledged() {
     let dir = tempfile::tempdir().unwrap();
@@ -808,7 +806,6 @@ async fn a_second_handle_on_the_same_log_is_refused_until_the_first_is_gone() {
 
 /// Write and search but not read: everything in the directory works except
 /// opening it to sync it, the one part of that a test can see.
-#[cfg(unix)]
 #[tokio::test]
 async fn nothing_is_acknowledged_while_the_name_of_its_log_is_not_durable() {
     use std::os::unix::fs::PermissionsExt;
@@ -891,7 +888,6 @@ async fn a_log_in_the_current_directory_works() {
 
 /// The log says when and how much this table writes, which is no other
 /// account's business.
-#[cfg(unix)]
 #[tokio::test]
 async fn every_file_of_the_log_is_only_for_its_owner() {
     use std::os::unix::fs::PermissionsExt;
@@ -1015,7 +1011,6 @@ async fn a_root_no_flush_can_store_under_is_refused_before_it_takes_rows() {
 
 /// A directory whose name couldn't be synced can be gone after a power loss with every
 /// record acknowledged in it, so trying again mustn't pass for having synced it.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_log_directory_that_cant_be_synced_is_refused_every_time() {
     use std::os::unix::fs::PermissionsExt;

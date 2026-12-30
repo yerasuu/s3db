@@ -85,7 +85,6 @@ async fn a_cancelled_open_leaves_no_plaintext_behind() {
 }
 
 /// The caller may have handed over a link to the file it wants written.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_failed_open_through_a_symlink_removes_the_file_it_wrote() {
     let dir = tempfile::tempdir().unwrap();

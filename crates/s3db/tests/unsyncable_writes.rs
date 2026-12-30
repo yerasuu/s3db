@@ -3,7 +3,7 @@
 //!
 //! No such file system can be mounted from a test, so each one runs itself again under a
 //! library that has `fsync` refuse directories, after setting up what is to be there.
-#![cfg(all(target_os = "linux", target_env = "gnu"))]
+#![cfg(target_env = "gnu")]
 #![allow(deprecated)]
 
 use s3db::backend::is_permanent;

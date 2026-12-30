@@ -294,7 +294,6 @@ async fn a_truncated_trailing_frame_still_recovers_everything_before_it() {
     assert!(!replayed.contains_key(b"b".as_slice()));
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn the_log_file_is_owner_only() {
     use std::os::unix::fs::PermissionsExt;

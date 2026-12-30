@@ -102,7 +102,7 @@ whole, so a call that fails or is dropped leaves the destination alone. What fol
 this crate:
 
 - The destination's directory has to accept new files, and have room for the object while the old file is there.
-- On Unix a replaced file keeps its owner and group only as far as the process may set them (`root` can, another user
+- A replaced file keeps its owner and group only as far as the process may set them (`root` can, another user
   only the group, and only to one of its own). It loses its hard links, whose other names keep the old content, its ACLs
   and its other extended attributes.
 - A process killed during a download leaves its `.s3db-download-*` file, with part or all of the object in it. s3db

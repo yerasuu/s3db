@@ -54,15 +54,8 @@ impl SyncingFileSystems {
     }
 }
 
-#[cfg(unix)]
 fn device_of(found: &std::fs::Metadata) -> u64 {
     std::os::unix::fs::MetadataExt::dev(found)
-}
-
-/// All the same one, as [`sync_dir`] never fails here.
-#[cfg(not(unix))]
-fn device_of(_found: &std::fs::Metadata) -> u64 {
-    0
 }
 
 /// What a write ends in where [`require_sync`] fails. `Config`, and not refused by the store:
@@ -111,15 +104,8 @@ pub(crate) fn create_dir(dir: &Path, builder: &DirBuilder) -> io::Result<()> {
 }
 
 /// Makes the names created, renamed and removed in `dir` so far durable.
-#[cfg(unix)]
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(or_current(dir))?.sync_all()
-}
-
-/// Only Unix can open a directory to sync it.
-#[cfg(not(unix))]
-pub(crate) fn sync_dir(_dir: &Path) -> io::Result<()> {
-    Ok(())
 }
 
 /// [`sync_dir`] for a `dir` whose entries this process may have nothing to do with, as the

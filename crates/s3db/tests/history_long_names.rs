@@ -1,6 +1,5 @@
 //! Archived versions whose key only just fits in the store, so that the longer
 //! one their time usually has doesn't.
-#![cfg(target_os = "linux")] // the limit counted on here is that of its paths
 #![allow(deprecated)]
 
 use s3db::backup::{BackupOptions, Destination, RestoreOptions, Source, backup_collection, restore_collection};

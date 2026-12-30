@@ -248,7 +248,6 @@ async fn migrate_goes_on_above_the_versions_that_were_lost() {
 /// It held two copies of the bucket, and is the only way off the `files` engine for a
 /// bucket of any size. The limit is on the memory the process may allocate, well above
 /// what one object and the database's cache take, and well below two copies.
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn migrate_takes_less_memory_than_the_bucket() {
     const OBJECTS: usize = 80;
@@ -309,7 +308,6 @@ async fn a_migration_that_stops_halfway_commits_nothing() {
 /// a directory, and a name that isn't UTF-8, which is listed under another spelling.
 /// Each was stored as an empty object and reported as verified, with what was behind it
 /// left out.
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_listed_name_with_no_object_stops_the_migration() {
     use std::os::unix::ffi::OsStrExt;

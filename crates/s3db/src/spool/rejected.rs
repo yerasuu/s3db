@@ -144,7 +144,6 @@ fn store(
 /// Gives `file` the owner, group and owner's permissions of `old`. Group and others get
 /// nothing even if `old` let them: with an ACL, the group bits say more than the group
 /// may do, and the ACL isn't copied.
-#[cfg(unix)]
 fn keep_access(file: &File, old: &Metadata) -> std::io::Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
     let new = file.metadata()?;
@@ -156,11 +155,6 @@ fn keep_access(file: &File, old: &Metadata) -> std::io::Result<()> {
     if new.mode() & 0o777 != mode {
         file.set_permissions(std::fs::Permissions::from_mode(mode))?;
     }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn keep_access(_file: &File, _old: &Metadata) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -212,16 +206,10 @@ fn remove_if_abandoned(entry: &std::fs::DirEntry) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 fn sync_dir(dir: &Path) -> Result<()> {
     std::fs::File::open(dir)
         .and_then(|handle| handle.sync_all())
         .with_context(|| format!("syncing {}", dir.display()))
-}
-
-#[cfg(not(unix))]
-fn sync_dir(_dir: &Path) -> Result<()> {
-    Ok(())
 }
 
 impl WriteSpool {

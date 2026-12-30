@@ -598,7 +598,6 @@ impl FilesBackend {
         }
         let mut options = OpenOptions::new();
         options.create(true).truncate(false).read(true).write(true);
-        #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let file = options
             .open(lock_path)
@@ -833,7 +832,7 @@ impl FilesBackend {
 struct DurableDirs(Arc<Mutex<HashSet<PathBuf>>>);
 
 impl DurableDirs {
-    /// `create_dir_all`, but durable, and owner-only on unix.
+    /// `create_dir_all`, but durable, and owner-only.
     ///
     /// Object *keys* are not secret in the way object bodies are, but they are
     /// not nothing either: this crate's callers put real names in them
@@ -874,8 +873,8 @@ fn invalid_key(message: String) -> anyhow::Error {
 /// absolute path or any `..` component would otherwise let a caller-
 /// controlled key read/write/delete/list arbitrary paths on disk.
 fn validate_key(key: &str) -> Result<()> {
-    // Allow-list rather than deny-list: on Windows a drive prefix (`C:x`) or a bare root (`\x`)
-    // is not `is_absolute()` yet still replaces or escapes `root` when joined onto it.
+    // Allow-list rather than deny-list, so that no kind of component that replaces or escapes
+    // `root` when joined onto it gets through for not having been named here.
     let path = Path::new(key);
     if path.is_absolute()
         || !path
@@ -1367,11 +1366,7 @@ impl Backend for FilesBackend {
 }
 
 fn relative_key(path: &Path, root: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        // Elsewhere than on Windows a backslash is part of the name.
-        .replace(std::path::MAIN_SEPARATOR, "/")
+    path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned()
 }
 
 /// What one listing is after.

@@ -431,13 +431,9 @@ impl Order {
 
 /// What is here tells the keys apart by a hash that can be guessed.
 fn owner_only() -> OpenOptions {
-    #[allow(unused_mut)]
     let mut options = File::options();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
+    use std::os::unix::fs::OpenOptionsExt;
+    options.mode(0o600);
     options
 }
 

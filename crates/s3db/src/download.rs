@@ -67,7 +67,6 @@ impl Download {
         // What creating the destination itself would give, under the umask. Otherwise it is
         // left at `tempfile`'s owner only: a mode taken back after creation is too late for
         // whoever opened the file in between.
-        #[cfg(unix)]
         if found.is_none() && permissions.is_none() {
             builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
         }
@@ -130,7 +129,6 @@ impl Download {
 }
 
 /// Gives `file` the group of `old`, as far as this process may.
-#[cfg(unix)]
 fn keep_group(file: &File, old: &Metadata) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt, fchown};
     // Some file systems refuse any change of it.
@@ -140,14 +138,8 @@ fn keep_group(file: &File, old: &Metadata) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn keep_group(_file: &File, _old: &Metadata) -> io::Result<()> {
-    Ok(())
-}
-
 /// Gives `file` the owner and group of `old`, which writing into `old` would have left
 /// alone, as far as this process may. Where it may not, the download still goes ahead.
-#[cfg(unix)]
 fn keep_owner(file: &File, old: &Metadata) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
     let owners = |of: &Metadata| (of.uid(), of.gid());
@@ -165,11 +157,6 @@ fn keep_owner(file: &File, old: &Metadata) -> io::Result<()> {
     if owners(&new) != owners(old) && new.mode() & 0o6000 != 0 {
         file.set_permissions(Permissions::from_mode(new.mode() & 0o1777))?;
     }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn keep_owner(_file: &File, _old: &Metadata) -> io::Result<()> {
     Ok(())
 }
 
@@ -203,7 +190,6 @@ fn follow_links(path: &Path) -> Option<PathBuf> {
 /// The text of a link in procfs only describes what it leads to: `pipe:[7]`, or a path with
 /// ` (deleted)` after it. Even where it is the path of a file, whoever gave the descriptor
 /// goes on using that file and not one that takes its name.
-#[cfg(target_os = "linux")]
 fn names_a_descriptor(_path: &Path, found: &Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     // By device, as `/dev/fd/7` gets there without `/proc` in it. `self` because it is
@@ -211,15 +197,8 @@ fn names_a_descriptor(_path: &Path, found: &Metadata) -> bool {
     std::fs::symlink_metadata("/proc/self").is_ok_and(|procfs| procfs.is_symlink() && procfs.dev() == found.dev())
 }
 
-/// Elsewhere they aren't links, and look like the file they stand for.
-#[cfg(not(target_os = "linux"))]
-fn names_a_descriptor(path: &Path, _found: &Metadata) -> bool {
-    path.parent() == Some(Path::new("/dev/fd"))
-}
-
 /// Whether `file`, open from `path`, is mounted there by itself, as containers do with a
 /// single file: the kernel refuses to rename over it. `false` where that can't be told.
-#[cfg(target_os = "linux")]
 fn is_mount_point(file: &File, path: &Path) -> bool {
     use std::os::fd::AsRawFd;
     let mount_of = |file: &File| {
@@ -233,9 +212,4 @@ fn is_mount_point(file: &File, path: &Path) -> bool {
         (Some(file), Some(dir)) => file != dir,
         _ => false,
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn is_mount_point(_file: &File, _path: &Path) -> bool {
-    false
 }

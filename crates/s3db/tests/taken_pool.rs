@@ -414,7 +414,6 @@ mod streaming {
 
     /// The pool gets its thread back while a rescued job is under way: that must hold up a paused clock as one of the
     /// pool does, or every time limit is over at once.
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_paused_clock_waits_for_a_rescued_job() {
         let dir = tempfile::tempdir().unwrap();
