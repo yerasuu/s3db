@@ -1374,9 +1374,10 @@ impl Backend for FilesBackend {
         let found = source
             .metadata()
             .with_context(|| format!("reading the permissions of {}", data_path.display()))?;
-        let download = Replacement::begin(dest, Some(found.permissions()), Some(FileId::of(&found)))
-            .await
-            .map_err(failed)?;
+        let download =
+            Replacement::begin_outside(dest, Some(found.permissions()), Some(FileId::of(&found)), &self.root)
+                .await
+                .map_err(failed)?;
         let mut file = download.file().map_err(failed)?;
         if download.is_staged() {
             in_one_step(move || std::io::copy(&mut source, &mut file).context("copying the body"))
@@ -1387,7 +1388,7 @@ impl Backend for FilesBackend {
                 .await
                 .with_context(writing)?;
         }
-        download.finish().map_err(failed)
+        download.finish().await.map_err(failed)
     }
 
     #[cfg(feature = "streaming")]

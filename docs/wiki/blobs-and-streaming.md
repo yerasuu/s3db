@@ -106,8 +106,15 @@ file holds here too.
 
 No call writes over the file it reads, whatever leads there: the same path, a symlink, a hard link or a descriptor by
 name. `seal_stream` and `open_stream` refuse a destination that is their source, and `get_stream` of the `local` driver
-one that is the object's file (`files`) or the database (`redb`), with `ErrorKind::InvalidInput`. The calls that take a
-reader and a writer, such as `open_stream_to` and `reseal_stream`, can't tell: don't give them both ends of one file.
+anything inside its bucket (see below), with `ErrorKind::InvalidInput`. The calls that take a reader and a writer, such
+as `open_stream_to` and `reseal_stream`, can't tell: don't give them both ends of one file.
+
+The bucket of the `local` driver is its own: any file there is an object, its version counter, a lock or the database.
+`get_stream` refuses a destination inside it by every name that leads there: `..`, a symlink, a bind mount of the bucket
+or of a directory in it, what is mounted inside it, an open descriptor. A path through the bucket to a link that leads
+out is refused as well. A destination that is written in place (by descriptor, or a file that is a mount point) is also
+refused if it has more than one hard link, as one may be in the bucket. What isn't found: a directory that a symlink in
+the bucket leads to, when the destination is named by its own path and not through the bucket.
 
 `put_stream` takes a regular file too, and anything else is `ErrorKind::InvalidInput`. A file that isn't as long as it
 says, or changes its length while it is uploaded, is `ErrorKind::Conflict` and isn't stored: what was at the key stays.
@@ -122,7 +129,12 @@ and `Cipher::open_stream_to` / `open_stream_verified` decrypt from a reader into
 whole, so a call that fails or is dropped leaves the destination alone. What follows from that, with the drivers of
 this crate:
 
-- The destination's directory has to accept new files, and have room for the object while the old file is there.
+- The destination's directory has to accept new files, be readable, and have room for the object while the old file is
+  there.
+- The new file is synced before the rename and the directory after it, so a power cut leaves the old file or the whole
+  new one. A sync that fails is an error and leaves the old file; only if the last one fails, that of the directory, is
+  the new file there all the same, and the error says so. A file system that can't sync a directory, such as an SMB
+  share, is refused with nothing written (`ErrorKind::Config`). The same goes for `seal_stream` and `open_stream`.
 - A replaced file keeps its owner and group only as far as the process may set them (`root` can, another user
   only the group, and only to one of its own). It loses its hard links, whose other names keep the old content, its ACLs
   and its other extended attributes.

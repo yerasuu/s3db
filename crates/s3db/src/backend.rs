@@ -170,14 +170,19 @@ pub(crate) async fn open_upload(key: &str, path: &Path) -> Result<(Arc<std::fs::
     }
 }
 
-/// The error of a download that couldn't begin. One that was to write over what it reads is the caller's.
+/// The error of writing a download. A destination that is refused is the caller's doing.
 #[cfg(feature = "streaming")]
 pub(crate) fn download_refused(error: std::io::Error, doing: String) -> anyhow::Error {
-    let is_invalid = error.kind() == std::io::ErrorKind::InvalidInput;
+    let class = match error.kind() {
+        std::io::ErrorKind::InvalidInput => Some(ErrorKind::InvalidInput),
+        // A file system that can't sync a directory: as for one that a bucket is on.
+        std::io::ErrorKind::Unsupported => Some(ErrorKind::Config),
+        _ => None,
+    };
     let error = anyhow::Error::new(error).context(doing);
-    match is_invalid {
-        true => ErrorKind::InvalidInput.tag(permanent(error)),
-        false => error,
+    match class {
+        Some(class) => class.tag(permanent(error)),
+        None => error,
     }
 }
 
@@ -800,8 +805,11 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// call that fails leaves part of the object, and one that is dropped may
     /// still truncate `dest` or write to it afterwards.
     ///
-    /// For any other, the directory of `dest` has to accept new files and have room for the
-    /// object while the old file is still there. A replaced file keeps
+    /// For any other, the directory of `dest` has to accept new files, be readable and have
+    /// room for the object while the old file is still there. The new file is synced before
+    /// the rename and the directory after it: a sync that fails is an error, which leaves
+    /// `dest` as it was unless it is the last one, and then says so. A file system that
+    /// can't sync a directory is [`ErrorKind::Config`], with nothing written. A replaced file keeps
     /// its owner and group only as far as the process may set them, and it loses
     /// its hard links (other names keep the old content), ACLs and other
     /// extended attributes.
@@ -813,8 +821,8 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// the directory. Delete them when nothing is downloading there.
     ///
     /// The `local` driver fails with [`ErrorKind::InvalidInput`] for a `dest`
-    /// that is the file it reads the object from: the object's own file with
-    /// `files`, the database with `redb`.
+    /// inside its bucket, by whatever name leads there, and for one written in
+    /// place that has several hard links.
     async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
         let _ = dest;
         Err(no_streaming(key, "get_stream"))

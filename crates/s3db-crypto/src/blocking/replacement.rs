@@ -13,13 +13,20 @@
 //! point. [`Replacement::begin_whole`] refuses those.
 //!
 //! What the body is read from is never the destination, whatever name leads to it: writing
-//! it would destroy what is being read, or the only copy of it.
+//! it would destroy what is being read, or the only copy of it. Nor is anything inside a
+//! directory that the caller keeps out, see [`Tree`].
+//!
+//! The body is synced before it takes its name, and the directory after: a name that outlived
+//! a power cut would otherwise lead to an empty file.
 
 use super::files::create;
-use super::on_path;
+use super::tree::Tree;
+use super::{on_path, run_io};
 use std::fs::{File, Metadata, Permissions};
 use std::io::{self, ErrorKind};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tempfile::TempPath;
 
 const PREFIX: &str = ".s3db-download-";
@@ -50,13 +57,22 @@ impl FileId {
 
 pub struct Replacement {
     file: File,
-    /// The new file and what it replaces. `None` when writing straight to a destination
-    /// that a rename can't replace.
-    staged: Option<(TempPath, PathBuf)>,
+    /// `None` when writing straight to a destination that a rename can't replace.
+    staged: Option<Staged>,
     /// The file being replaced, as it was found.
     replaced: Option<Metadata>,
     /// What `finish` gives the file. Until then only its owner has access.
     permissions: Option<Permissions>,
+}
+
+/// The new file, in the order in which they are dropped: the path of `temp` goes through `dir`.
+struct Staged {
+    temp: TempPath,
+    /// What `temp` replaces.
+    target: PathBuf,
+    /// Held so that the paths above keep leading to the directory that was looked at, and to
+    /// sync it.
+    dir: File,
 }
 
 impl Replacement {
@@ -67,18 +83,41 @@ impl Replacement {
     ///
     /// `source` is the file the body comes from, if it comes from one: a `dest` that leads
     /// to it is an [`ErrorKind::InvalidInput`], with nothing written.
+    ///
+    /// A file system that can't sync the directory of `dest` is an [`ErrorKind::Unsupported`].
     pub async fn begin(dest: &Path, permissions: Option<Permissions>, source: Option<FileId>) -> io::Result<Self> {
-        let wanted = permissions.clone();
-        match on_path(dest, move |dest| Self::staged(&dest, wanted, source)).await? {
+        Self::open(dest, permissions, source, None).await
+    }
+
+    /// [`Self::begin`] for a `dest` that must not be inside the directory `root` either, by any
+    /// name that leads there: an [`ErrorKind::InvalidInput`], with nothing written.
+    pub async fn begin_outside(
+        dest: &Path,
+        permissions: Option<Permissions>,
+        source: Option<FileId>,
+        root: &Path,
+    ) -> io::Result<Self> {
+        let tree = on_path(root, |root| Tree::of(&root)).await?;
+        Self::open(dest, permissions, source, Some(Arc::new(tree))).await
+    }
+
+    async fn open(
+        dest: &Path,
+        permissions: Option<Permissions>,
+        source: Option<FileId>,
+        tree: Option<Arc<Tree>>,
+    ) -> io::Result<Self> {
+        let (wanted, kept) = (permissions.clone(), tree.clone());
+        match on_path(dest, move |dest| Self::staged(&dest, wanted, source, kept.as_deref())).await? {
             Some(staged) => Ok(staged),
-            None => Self::straight_to(dest, permissions, source).await,
+            None => Self::straight_to(dest, permissions, source, tree).await,
         }
     }
 
     /// [`Self::begin`] for what must not be found in part at `dest`: where only writing to
     /// `dest` itself would do, it is an [`ErrorKind::InvalidInput`] and nothing is written.
     pub async fn begin_whole(dest: &Path, source: FileId) -> io::Result<Self> {
-        on_path(dest, move |dest| Self::staged(&dest, None, Some(source)))
+        on_path(dest, move |dest| Self::staged(&dest, None, Some(source), None))
             .await?
             .ok_or_else(|| {
                 io::Error::new(
@@ -89,9 +128,28 @@ impl Replacement {
     }
 
     /// `None` if `dest` can only be written to itself. Blocks.
-    fn staged(dest: &Path, permissions: Option<Permissions>, source: Option<FileId>) -> io::Result<Option<Self>> {
+    fn staged(
+        dest: &Path,
+        permissions: Option<Permissions>,
+        source: Option<FileId>,
+        tree: Option<&Tree>,
+    ) -> io::Result<Option<Self>> {
+        if let Some(tree) = tree {
+            tree.keep_name_out(dest)?;
+        }
         let Some(target) = follow_links(dest) else {
             return Ok(None);
+        };
+        // Also before what is written in place: a mount point in the directory shows as an
+        // object of it, wherever it is mounted from.
+        let kept_out = match tree {
+            Some(tree) => {
+                tree.keep_name_out(&target)?;
+                let dir = File::open(directory_of(&target))?;
+                tree.keep_dir_out(&dir)?;
+                Some(dir)
+            }
+            None => None,
         };
         // Before looking at `target`: a file that another download puts there in between is
         // then taken for what it is, and not for one that only `dest` leads to.
@@ -117,7 +175,19 @@ impl Replacement {
                 }
             }
         }
-        let dir = directory_of(&target);
+        // A name that ends in `..` is left for the kernel to turn down.
+        let Some(name) = target.file_name() else {
+            return Ok(None);
+        };
+        let dir = match kept_out {
+            Some(dir) => dir,
+            None => File::open(directory_of(&target))?,
+        };
+        // Now, while there is nothing to undo: nothing could be confirmed where this fails.
+        sync_dir(&dir)?;
+        // The directory that was looked at, whatever its path leads to by now.
+        let within = through(&dir, directory_of(&target), tree.is_some())?;
+        let target = within.join(name);
         let mut builder = tempfile::Builder::new();
         builder.prefix(PREFIX);
         // What creating the destination itself would give, under the umask. Otherwise it is
@@ -126,7 +196,7 @@ impl Replacement {
         if found.is_none() && permissions.is_none() {
             builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
         }
-        let (file, temp) = builder.tempfile_in(dir)?.into_parts();
+        let (file, temp) = builder.tempfile_in(&within)?.into_parts();
         if let Some(found) = &found {
             // First, or what the mode gives the old file's group would go to this process's.
             keep_group(&file, found)?;
@@ -136,7 +206,7 @@ impl Replacement {
         }
         Ok(Some(Replacement {
             file,
-            staged: Some((temp, target)),
+            staged: Some(Staged { temp, target, dir }),
             replaced: found,
             permissions,
         }))
@@ -144,11 +214,17 @@ impl Replacement {
 
     /// Opens `dest` itself, so that it is the kernel that finds where it leads. A dropped
     /// call may still truncate it or go on writing, and a failed one leaves part of a body.
-    async fn straight_to(dest: &Path, permissions: Option<Permissions>, source: Option<FileId>) -> io::Result<Self> {
+    async fn straight_to(
+        dest: &Path,
+        permissions: Option<Permissions>,
+        source: Option<FileId>,
+        tree: Option<Arc<Tree>>,
+    ) -> io::Result<Self> {
         // Emptied only once it is known not to be the source: by what was opened, as the
         // name may lead elsewhere by now.
-        let file = create(dest, move |found| {
-            source.map_or(Ok(()), |source| source.keep_from(found))
+        let file = create(dest, move |file, found| {
+            source.map_or(Ok(()), |source| source.keep_from(found))?;
+            tree.as_ref().map_or(Ok(()), |tree| tree.keep_file_out(file, found))
         })
         .await?;
         // Before the body is in it. Those of a pipe or a device aren't the object's to set.
@@ -187,20 +263,77 @@ impl Replacement {
         Ok(self.len()? == 0)
     }
 
-    /// Puts the body at the destination. Only once every write has landed.
-    pub fn finish(self) -> io::Result<()> {
-        let Some((temp, target)) = self.staged else {
-            return Ok(());
+    /// Puts the body at the destination, for good. Only once every write has landed.
+    ///
+    /// An error leaves a staged destination as it was, but for one: if its directory can't be
+    /// synced after the rename, the whole body is there and a power cut may still bring back
+    /// what was there before. The error says so.
+    pub async fn finish(self) -> io::Result<()> {
+        let file = self.file;
+        let Some(staged) = self.staged else {
+            // In place, what was there is gone already. A pipe or a character device has
+            // nothing to sync.
+            return run_io(move || {
+                use std::os::unix::fs::FileTypeExt;
+                let kind = file.metadata()?.file_type();
+                if kind.is_file() || kind.is_block_device() {
+                    file.sync_all()?;
+                }
+                Ok(())
+            })
+            .await;
         };
-        if let Some(permissions) = self.permissions {
-            self.file.set_permissions(permissions)?;
-        }
-        // After the permissions, which only the owner may change.
-        if let Some(replaced) = &self.replaced {
-            keep_owner(&self.file, replaced)?;
-        }
-        drop(self.file);
-        temp.persist(target).map_err(|e| e.error)
+        let (permissions, replaced) = (self.permissions, self.replaced);
+        run_io(move || {
+            if let Some(permissions) = permissions {
+                file.set_permissions(permissions)?;
+            }
+            // After the permissions, which only the owner may change.
+            if let Some(replaced) = &replaced {
+                keep_owner(&file, replaced)?;
+            }
+            file.sync_all()
+        })
+        .await?;
+        // From the future itself: a call that was dropped meanwhile never gets here.
+        staged.temp.persist(&staged.target).map_err(|e| e.error)?;
+        let dir = staged.dir;
+        run_io(move || sync_dir(&dir)).await.map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("the new file is at the destination, but a power cut may undo that: {e}"),
+            )
+        })
+    }
+}
+
+/// Makes the names in `dir` durable.
+fn sync_dir(dir: &File) -> io::Result<()> {
+    dir.sync_all().map_err(|e| match e.kind() {
+        // What a file system says that syncs no directory, as SMB shares do.
+        ErrorKind::InvalidInput | ErrorKind::Unsupported => io::Error::new(
+            ErrorKind::Unsupported,
+            "the file system of the destination refuses to sync a directory, so a power cut could take away \
+             what is written there",
+        ),
+        _ => e,
+    })
+}
+
+/// A path to the open `dir` that no change of `path` turns elsewhere. Without `/proc` there
+/// is only `path`, which `must` not do where a directory is kept out.
+fn through(dir: &File, path: &Path, must: bool) -> io::Result<PathBuf> {
+    let open = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    let id = FileId::of(&dir.metadata()?);
+    if std::fs::metadata(&open).is_ok_and(|found| FileId::of(&found) == id) {
+        Ok(open)
+    } else if must {
+        Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "/proc isn't there to hold on to the directory of the destination",
+        ))
+    } else {
+        Ok(path.to_path_buf())
     }
 }
 
@@ -276,7 +409,6 @@ fn names_a_descriptor(_path: &Path, found: &Metadata) -> bool {
 /// Whether `file`, open from `path`, is mounted there by itself, as containers do with a
 /// single file: the kernel refuses to rename over it. `false` where that can't be told.
 fn is_mount_point(file: &File, path: &Path) -> bool {
-    use std::os::fd::AsRawFd;
     let mount_of = |file: &File| {
         let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).ok()?;
         let id = info.lines().find_map(|line| line.strip_prefix("mnt_id:"))?;

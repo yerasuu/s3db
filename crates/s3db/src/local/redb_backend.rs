@@ -764,12 +764,13 @@ impl Backend for RedbBackend {
             crate::error::fail!(NotFound, "{key} doesn't exist in local storage");
         }
         let writing = || format!("writing {}", dest.display());
-        // Every object is in the database file, which the download must not replace.
+        // Every object is in the database file, which the download must not replace by any
+        // name, nor write anything else next to it.
         let path = self.root.join(DB_FILENAME);
         let database = blocking::on_path(&path, std::fs::metadata)
             .await
             .with_context(|| format!("looking at {}", path.display()))?;
-        let download = Replacement::begin(dest, None, Some(FileId::of(&database)))
+        let download = Replacement::begin_outside(dest, None, Some(FileId::of(&database)), &self.root)
             .await
             .map_err(|e| download_refused(e, writing()))?;
         let mut file = download.file().with_context(writing)?;
@@ -784,7 +785,7 @@ impl Backend for RedbBackend {
             file.write_all(&body).await.with_context(writing)?;
             file.flush().await.with_context(writing)?;
         }
-        download.finish().with_context(writing)
+        download.finish().await.map_err(|e| download_refused(e, writing()))
     }
 
     /// Buffers the whole object, for the reason given in [`Self::put_stream`].
