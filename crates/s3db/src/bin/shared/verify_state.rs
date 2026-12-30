@@ -47,14 +47,15 @@ pub(crate) fn open_whole(cipher: &Cipher, key: &str, stored: &[u8]) -> Result<Ve
     Ok(plain)
 }
 
-/// An error if `plain`, what is inside the seal of `key`, is the `FORMAT` of a database that nobody ended making. What it
-/// lacks is reported too, as if it had been lost.
+/// What to say of the `FORMAT` of a database that nobody ended making.
+pub(crate) const UNFINISHED: &str = "its database is being made out of a copy, and it isn't whole yet, so what it \
+    lacks isn't reported: nothing of it was lost. Run `adopt-database` again to go on with it, or `destroy-database` to \
+    give it up";
+
+/// An error if `plain`, what is inside the seal of `key`, is the `FORMAT` of such a database.
 pub(crate) fn is_made(key: &str, plain: &[u8]) -> Result<()> {
     if forms::root_of_format(key).is_some() && forms::format_number(plain).is_ok_and(|format| format == ADOPTING) {
-        bail!(
-            "its database is being made out of a copy, and it isn't whole yet, so nothing that is missing below was \
-             lost: run `adopt-database` again to go on with it, or `destroy-database` to give it up"
-        );
+        bail!(UNFINISHED);
     }
     Ok(())
 }
@@ -88,6 +89,8 @@ pub(crate) struct States {
     /// The positions of each log whose records were read whole and decoded on the way, so that they aren't read
     /// again: without a checkpoint it is all of the log. Only of the databases that the listing hasn't left behind.
     read: BTreeMap<String, Range<u64>>,
+    /// Whether each of them is still being made out of a copy.
+    unfinished: BTreeMap<String, bool>,
 }
 
 impl States {
@@ -104,6 +107,26 @@ impl States {
             }
             _ => Ok(Vec::new()),
         }
+    }
+
+    /// The root of the database that `key` is an object of, if nobody ended making it, and whether this is the first
+    /// time that it is told.
+    pub(crate) async fn unfinished<'a>(
+        &mut self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        key: &'a str,
+    ) -> Result<Option<(&'a str, bool)>> {
+        self.unfinished.retain(|root, _| !verify_log::is_behind(root, key));
+        let Some(root) = forms::root_of_data(key) else {
+            return Ok(None);
+        };
+        if let Some(is_unfinished) = self.unfinished.get(root) {
+            return Ok(is_unfinished.then_some((root, false)));
+        }
+        let is_unfinished = format_of(backend, cipher, root).await? == Some(ADOPTING);
+        self.unfinished.insert(root.to_string(), is_unfinished);
+        Ok(is_unfinished.then_some((root, true)))
     }
 
     /// Whether `key` is a record that was found to be whole while its database was looked into.

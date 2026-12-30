@@ -226,7 +226,8 @@
   after it for that, and reads each of those once, not once more to check them. It prints `SKIP`, not that an object is missing, when it
   couldn't read the log to its end (a record that is damaged or of a newer version), for a database of a newer format,
   and for what was deleted since it was listed, as a trim or a sweep does meanwhile. A record of a log that is gone
-  still fails. It looks for 131072 objects with rows of a database at most, and says how many more are named.
+  still fails. Of a database that is still being made out of a copy it says so, and no longer lists what it lacks
+  as lost. It looks for 131072 objects with rows of a database at most, and says how many more are named.
 - **The files that a spool set aside are gone over a thousand at a time**, and those still queued or in use are no
   longer all listed in memory before the reports keep the first thousand. What the reports count is unchanged.
 - **`s3db-inspect get` says what an SST or a part of a large value is**, and to check it with `verify`, instead of

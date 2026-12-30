@@ -226,3 +226,31 @@ async fn a_checkpoint_behind_very_many_damaged_ones_is_found() {
         &text[text.len().saturating_sub(2000)..]
     );
 }
+
+/// Its objects are copied before its records, so one that was left there looks like a database that lost its log.
+#[tokio::test]
+async fn what_a_database_that_is_being_adopted_lacks_is_not_called_lost() {
+    let seeded = seeded().await;
+    seeded.row(b"v".to_vec()).await;
+    assert!(seeded.database.flush(WAIT).await.unwrap());
+    for key in of(&seeded.fake, "app/main/") {
+        let copy = key.replacen("app/main/", "app/copy/", 1);
+        seeded.fake.store(&copy, &stored(&seeded.fake, &key));
+    }
+    let s3 = seeded.fake.connect();
+    seeded
+        .fake
+        .next("PUT app/new/log/*", Mishap::Answer(403, "AccessDenied"));
+    let adopted = Database::adopt(s3, Arc::new(seeded.cipher.clone()), "app/new", "app/copy", "app/main");
+    adopted.await.unwrap_err();
+    assert!(!of(&seeded.fake, "app/new/sst/").is_empty());
+
+    // With its `FORMAT` among what is verified, and without.
+    for prefix in ["app/new/", "app/new/sst/"] {
+        let (text, is_ok) = verify(&seeded.fake, prefix).await;
+        assert!(!is_ok, "{text}");
+        assert_eq!(text.matches("FAIL ").count(), 1, "{text}");
+        assert!(text.contains("FAIL app/new/FORMAT: "), "{text}");
+        assert!(!text.contains("restore it"), "{text}");
+    }
+}
