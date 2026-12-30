@@ -647,6 +647,7 @@ dependencies = [
  "block-buffer",
  "crypto-common 0.2.2",
  "inout",
+ "zeroize",
 ]
 
 [[package]]
@@ -2006,7 +2007,9 @@ dependencies = [
  "aes-gcm",
  "anyhow",
  "argon2",
+ "chacha20",
  "chacha20poly1305",
+ "ctr",
  "getrandom 0.4.4",
  "hmac",
  "serde",

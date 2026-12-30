@@ -1175,15 +1175,15 @@ fn has_encrypted_header(sealed: &[u8]) -> bool {
 
 /// How many places are looked at before asking for more of the log.
 const SEARCHED_AT_ONCE: usize = 64 * 1024;
-/// How much of what looks like a frame is looked into before it is read whole: the lengths of a record, after a key
-/// of up to some hundred bytes.
+/// How much of what looks like a frame is looked into at first. It has the lengths of a record with a key of up to some
+/// hundred bytes; past a longer one, only the length there is read.
 const PEEKED_LEN: usize = 512;
 
 /// Where the first whole frame of this log starts after `from`.
 ///
 /// Sealed data read as a length is a possible one every few hundred bytes, and reading and authenticating what each
 /// claims to cover adds up to the cube of the tail's size, and takes the memory of the largest record. So a frame
-/// is only read whole if the start of what is in it is that of a record of its length, see [`may_be_frame`].
+/// is only read whole if the lengths in it are those of a record that fills it, see [`may_be_frame`].
 fn next_intact_frame(log: &mut LogReader, from: u64, cipher: &Cipher, aad: &str) -> Result<Option<u64>> {
     let mut from = from + 1;
     while from < log.len() {
@@ -1210,57 +1210,78 @@ fn next_intact_frame(log: &mut LogReader, from: u64, cipher: &Cipher, aad: &str)
 
 /// Whether what looks like a frame of `len` bytes at `at` is one.
 fn is_intact_frame(log: &mut LogReader, at: u64, len: usize, cipher: &Cipher, aad: &str) -> Result<bool> {
-    // The header may be a byte of what comes after a shorter frame.
-    if len <= SEALED_HEADER_AT || !may_be_frame(&log.peek(at + 4, len.min(PEEKED_LEN))?, len, cipher) {
+    if !may_be_frame(log, at + 4, len, cipher)? {
         return Ok(false);
     }
     // From its first byte on, as the search goes on from the next one.
     let opened = cipher.open(aad, &log.get(at, 4 + len)?[4..]);
     // Without copying the record, which may be large.
-    Ok(opened.is_ok_and(|record| is_whole_record(&record, record.len())))
+    match opened {
+        Ok(record) => is_whole_record(&record, record.len(), |_| Ok(None)),
+        Err(_) => Ok(false),
+    }
 }
 
-/// Whether the sealed frame of `len` bytes that starts with `start` can hold a record. It never says no to one that
-/// does: it goes by the length that sealing gives, and by the start of the record, read without authenticating it.
-fn may_be_frame(start: &[u8], len: usize, cipher: &Cipher) -> bool {
+/// Whether the sealed part of a frame, `len` bytes from `at` on, can hold a record. It never says no to one that does:
+/// it goes by the length that sealing gives, and by the lengths in the record, read without authenticating them.
+///
+/// All of them have to be right, also one far from the start. Noise that is let through because its key seems to reach
+/// past what was looked at is rare, but in a large log it is there now and then, and it is read whole.
+fn may_be_frame(log: &LogReader, at: u64, len: usize, cipher: &Cipher) -> Result<bool> {
+    const RECORD_AT: usize = SEALED_HEADER_AT + 1;
     let tag_len = match cipher.mode() {
         EncryptionMode::Disabled => 0,
         _ => SEAL_TAG_LEN,
     };
-    let Some(record_len) = len.checked_sub(SEALED_HEADER_AT + 1 + tag_len) else {
-        return false;
+    // The header may be a byte of what comes after a shorter frame.
+    let Some(record_len) = len.checked_sub(RECORD_AT + tag_len) else {
+        return Ok(false);
     };
-    cipher.unauthenticated_start(start).iter().any(|record| {
-        // What follows the record in the frame isn't part of it.
-        let record = record.get(..record_len).unwrap_or(record);
-        is_whole_record(record, record_len)
-    })
+    let start = log.peek(at, (RECORD_AT + record_len).min(PEEKED_LEN))?;
+    let Some((sealed_start, record)) = start.split_at_checked(RECORD_AT) else {
+        return Ok(false);
+    };
+    for (key, record) in cipher.unauthenticated_part(sealed_start, 0, record).iter().enumerate() {
+        let far = |place: usize| {
+            let sealed = log.peek(at + (RECORD_AT + place) as u64, 4)?;
+            let parts = cipher.unauthenticated_part(sealed_start, place as u64, &sealed);
+            Ok(parts.get(key).and_then(|part| u32_in(part, 0)))
+        };
+        if is_whole_record(record, record_len, far)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the opened frame of `len` bytes that starts with `start` is all one record, as [`parse_whole_record`]
-/// tells with all of it. Lengths that are past `start` count as right.
-fn is_whole_record(start: &[u8], len: usize) -> bool {
+/// tells with all of it. `far` reads the number at a place of the frame that `start` doesn't reach.
+fn is_whole_record(start: &[u8], len: usize, far: impl FnOnce(usize) -> Result<Option<usize>>) -> Result<bool> {
     let (number, record) = split_number(start);
-    let len = len - if number.is_some() { NUMBER_LEN } else { 0 };
-    let u32_at = |at: usize| {
-        let bytes = record.get(at..)?.first_chunk::<4>()?;
-        Some(u32::from_le_bytes(*bytes) as usize)
-    };
-    match record.first() {
+    let record_at = if number.is_some() { NUMBER_LEN } else { 0 };
+    let len = len - record_at;
+    Ok(match record.first() {
         Some(&TAG_MARK) => len == MARK_LEN,
         Some(&TAG_HEADER) => len == HEADER_LEN,
-        Some(&TAG_DELETE) => u32_at(1).and_then(|key| key.checked_add(5)) == Some(len),
+        Some(&TAG_DELETE) => u32_in(record, 1).and_then(|key| key.checked_add(5)) == Some(len),
         Some(&TAG_PUT) => {
-            let Some(before_value) = u32_at(1).and_then(|key| key.checked_add(9)) else {
-                return false;
+            let before_value = u32_in(record, 1).and_then(|key| key.checked_add(9));
+            let Some(before_value) = before_value.filter(|&before_value| before_value <= len) else {
+                return Ok(false);
             };
-            match u32_at(before_value - 4) {
-                Some(value) => before_value.checked_add(value) == Some(len),
-                None => before_value <= len,
-            }
+            let value = match u32_in(record, before_value - 4) {
+                Some(value) => Some(value),
+                None => far(record_at + before_value - 4)?,
+            };
+            value.and_then(|value| before_value.checked_add(value)) == Some(len)
         }
         _ => false,
-    }
+    })
+}
+
+/// The number that `bytes` has at `at`, if it is all there.
+fn u32_in(bytes: &[u8], at: usize) -> Option<usize> {
+    Some(u32::from_le_bytes(*bytes.get(at..)?.first_chunk::<4>()?) as usize)
 }
 
 /// One complete frame.

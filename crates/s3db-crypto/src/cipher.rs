@@ -8,6 +8,7 @@
 use crate::algorithm::{self, CipherAlgorithm, EncryptionMode, Keyed, NONCE_FIELD_LEN, Scheme, Sealer};
 use crate::compression::{self, CompressionStrategy};
 use crate::kdf;
+use crate::keystream::KeystreamKey;
 use crate::reseal_nonce::ResealNonceKey;
 use crate::sealed_format::SealedFormat;
 use crate::stream;
@@ -44,6 +45,7 @@ struct Keys {
     /// [`CipherAlgorithm::index`].
     aeads: [Keyed; CipherAlgorithm::ALL.len()],
     reseal_nonce: ResealNonceKey,
+    keystream: KeystreamKey,
 }
 
 impl Keys {
@@ -51,6 +53,7 @@ impl Keys {
         Keys {
             aeads: CipherAlgorithm::ALL.map(|algorithm| Keyed::new(algorithm, key)),
             reseal_nonce: ResealNonceKey::new(key),
+            keystream: KeystreamKey::new(key),
         }
     }
 }
@@ -480,20 +483,23 @@ impl Cipher {
         compression::decompress_up_to(compression_code, payload, max_decompressed_bytes)
     }
 
-    /// What a [`Self::seal`] object may start with, given only its first bytes: one answer for each key that this
-    /// cipher opens with, for the bytes that follow the header. Empty if [`Self::open`] would refuse the header.
+    /// What a [`Self::seal`] object may hold in one place, given only its first bytes and those there. `part` is what
+    /// the object has from `at` bytes after its header on, and there is one answer for each key that this cipher opens
+    /// with, always in the same order. Empty if [`Self::open`] would refuse the header. It takes no more time or
+    /// memory far into the object than at its start.
     ///
     /// **Nothing here is authenticated**: neither the key, nor the `aad`, nor whether this is a sealed object at all
     /// has been checked, so an answer may be noise, or whatever whoever wrote the bytes wanted it to be. It serves
     /// to rule out cheaply what can't be what is looked for, and everything else has to go through [`Self::open`].
-    /// Never act on it otherwise, or show it. Of a compressed object these are the compressed bytes.
+    /// Never act on it otherwise, or show it. Of a compressed object these are the compressed bytes, and of the tag at
+    /// its end, noise.
     #[doc(hidden)]
     #[must_use]
-    pub fn unauthenticated_start(&self, sealed_start: &[u8]) -> Vec<Vec<u8>> {
+    pub fn unauthenticated_part(&self, sealed_start: &[u8], at: u64, part: &[u8]) -> Vec<Vec<u8>> {
         let Some((nonce_field, rest)) = sealed_start.split_first_chunk::<NONCE_LEN>() else {
             return Vec::new();
         };
-        let Some((&header, body)) = rest.split_first() else {
+        let Some(&header) = rest.first() else {
             return Vec::new();
         };
         let (code, _) = algorithm::unpack_header(header);
@@ -504,19 +510,11 @@ impl Cipher {
             return Vec::new();
         }
         let (Inner::Encrypting { keys, retired, .. }, Sealer::Aead(scheme)) = (&self.0, sealer) else {
-            return vec![body.to_vec()];
+            return vec![part.to_vec()];
         };
-        // Both algorithms add a stream to the plaintext, which what they make of zeros is. The tag after it goes.
-        let zeros = vec![0; body.len()];
         std::iter::once(keys)
             .chain(retired)
-            .map(|keys| {
-                let stream = keys.aeads[scheme.algorithm().index()].encrypt(nonce_field, &zeros, &[]);
-                body.iter()
-                    .zip(stream)
-                    .map(|(sealed, stream)| sealed ^ stream)
-                    .collect()
-            })
+            .filter_map(|keys| keys.keystream.decrypt(scheme.algorithm(), nonce_field, at, part))
             .collect()
     }
 

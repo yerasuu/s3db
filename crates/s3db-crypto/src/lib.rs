@@ -33,6 +33,7 @@ pub mod blocking;
 mod cipher;
 mod compression;
 mod kdf;
+mod keystream;
 mod reseal_nonce;
 mod sealed_format;
 mod stream;

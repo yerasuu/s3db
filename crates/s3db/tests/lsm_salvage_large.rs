@@ -1,7 +1,11 @@
 //! What searching a damaged log for the next frame costs with large rows: little over reading them. In one test, as
 //! what is measured is of the whole process.
 
-use s3db::{Acknowledge, Backend, Cipher, LocalBackend, LocalEngine, LocalParams, Table, TableConfig, WriterAccess};
+use s3db::{
+    Acknowledge, Backend, Cipher, CompressionStrategy, LocalBackend, LocalEngine, LocalParams, Table, TableConfig,
+    WriterAccess,
+};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,11 +13,14 @@ use std::time::{Duration, Instant};
 const MIB: usize = 1 << 20;
 const ROW: usize = 24 * MIB;
 
+fn cipher() -> Cipher {
+    Cipher::from_key(&[7; 32], Default::default())
+}
+
 fn config(dir: &Path) -> TableConfig {
     let params = LocalParams::new(dir.join("bucket").to_string_lossy().into_owned(), LocalEngine::Redb);
     let backend: Arc<dyn Backend> = Arc::new(LocalBackend::new(&params));
-    let cipher = Cipher::from_key(&[7; 32], Default::default());
-    TableConfig::new(backend, cipher, "t", dir.join("t.wal"))
+    TableConfig::new(backend, cipher(), "t", dir.join("t.wal"))
 }
 
 async fn log_of(dir: &Path, rows: &[(&str, usize)]) {
@@ -29,6 +36,15 @@ fn flip(log: &Path, at: usize) {
     let mut bytes = std::fs::read(log).unwrap();
     bytes[at] ^= 0xFF;
     std::fs::write(log, bytes).unwrap();
+}
+
+/// The start of a frame of `len` bytes that can't be told from a put's by it: the key's length is one that fits, and
+/// where the value's would be is past what is here.
+fn start_of_a_put(len: usize) -> Vec<u8> {
+    let key_len = u32::try_from(len / 2).unwrap().to_le_bytes();
+    let record = [&[0][..], &key_len, &[b'k'; 8 << 10]].concat();
+    let sealed = cipher().seal("", &record, CompressionStrategy::None).unwrap();
+    [&u32::try_from(len).unwrap().to_le_bytes()[..], &sealed].concat()
 }
 
 /// The most memory the process has had since this was asked to start again.
@@ -65,6 +81,9 @@ async fn searching_past_a_damaged_large_row_costs_little() {
     }
     drop(bytes);
     flip(&log, at + 3);
+    // Sealed data is random, so one of these is in one of twenty such rows by itself. That one was read whole.
+    let file = std::fs::OpenOptions::new().write(true).open(&log).unwrap();
+    file.write_all_at(&start_of_a_put(ROW), (at + MIB) as u64).unwrap();
     let (rows, _, memory) = salvage(dir.path()).await;
     assert_eq!(rows, 1);
     assert!(memory < 16 * MIB, "{memory} bytes to find a row of one byte");

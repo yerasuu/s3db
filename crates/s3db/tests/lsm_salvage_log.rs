@@ -488,3 +488,26 @@ async fn a_large_row_between_two_damaged_frames_is_found() {
     let salvaged = Table::salvage_log(&config(dir.path())).await.unwrap();
     assert_eq!(salvaged.rows.keys().collect::<Vec<_>>(), [b"large".as_slice()]);
 }
+
+/// Older versions took keys of any length, and what tells a row from noise comes after the key.
+#[tokio::test]
+async fn a_row_with_a_key_of_an_older_version_is_found_after_damage() {
+    let long = vec![b'k'; 1 << 20];
+    let aes = Cipher::from_key(&[7; 32], CipherAlgorithm::Aes256Gcm);
+    let rotated = Cipher::from_key(&[9; 32], Default::default())
+        .with_retired_keys([&aes])
+        .unwrap();
+    let clear = Cipher::disabled();
+    for (writer, reader) in [(&cipher(), &cipher()), (&aes, &aes), (&aes, &rotated), (&clear, &clear)] {
+        let dir = tempfile::tempdir().unwrap();
+        let written = [(b"a".to_vec(), b"1".to_vec()), (long.clone(), vec![5; 700])];
+        let mut log = forged_log::log_of(writer, "t", &written);
+        // The tag of the row, after the length, the nonce and the header.
+        log[4 + 25] ^= 0xFF;
+        std::fs::write(dir.path().join("t.wal"), log).unwrap();
+        let mut config = config(dir.path());
+        config.cipher = reader.clone();
+        let salvaged = Table::salvage_log(&config).await.unwrap();
+        assert_eq!(salvaged.rows.keys().collect::<Vec<_>>(), [&long], "{:?}", reader.mode());
+    }
+}
