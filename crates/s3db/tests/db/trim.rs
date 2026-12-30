@@ -227,9 +227,10 @@ async fn a_trim_goes_on_where_another_one_stopped() {
         assert_eq!(opened.trim().await.unwrap(), 3 + 39);
         assert_eq!(trimmed(backend.as_ref()).await, 151);
         // Both checkpoints and the record of the older one, the search, a read of each from 16 before what it found, the writes, the
-        // listing of the checkpoints, and that of the SSTs with the footer of the only one.
+        // listing of the checkpoints, and that of the SSTs with the footer of the only one and its block. Before that, up
+        // to 33 more to find the first one that is left.
         let requests = store.requests() - before;
-        assert!(requests < 3 + 5 + 39 + 32 + 42 + 2 + 2, "{requests}");
+        assert!(requests < 3 + 5 + 39 + 32 + 42 + 2 + 3 + 33, "{requests}");
         // This one knows by now.
         let before = store.requests();
         assert_eq!(opened.trim().await.unwrap(), 0);
@@ -516,7 +517,7 @@ async fn nothing_is_trimmed_if_the_checkpoint_is_not_what_it_was() {
 #[tokio::test(start_paused = true)]
 async fn nothing_is_trimmed_while_an_sst_is_not_what_it_was() {
     type Damage = fn(&[u8]) -> Option<Vec<u8>>;
-    let cases: [(&str, Damage); 5] = [
+    let cases: [(&str, Damage); 6] = [
         ("missing", |_| None),
         ("empty", |_| Some(Vec::new())),
         ("cut short", |sound| Some(sound[..sound.len() - 9].to_vec())),
@@ -524,6 +525,12 @@ async fn nothing_is_trimmed_while_an_sst_is_not_what_it_was() {
             let mut body = sound.to_vec();
             let at = body.len() - 20;
             body[at] ^= 1;
+            Some(body)
+        }),
+        // The footer has nothing wrong.
+        ("with another byte in a block", |sound| {
+            let mut body = sound.to_vec();
+            body[40] ^= 1;
             Some(body)
         }),
         ("replaced", |sound| Some(vec![b'x'; sound.len()])),

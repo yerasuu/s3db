@@ -1072,12 +1072,18 @@ del bucket. Si alguna falta o está dañada, `Corrupt` con su clave, y no se toc
 
 - **Las que tienen filas de los registros que se van a recortar** (`oldest` no pasa del último y `newest` llega al
   primero): se lee el pie del almacén, no el que esté en memoria, y se comprueba como al leer una fila, con su `digest`,
-  que da el registro. Los bloques no se leen: uno dañado con el pie intacto no se detecta aquí.
+  que da el registro. Después se leen **todos sus bloques**, tampoco de la memoria (sección 7.4), y se comprueba el `digest`
+  de cada uno. Un bloque dañado con el pie intacto son filas que después no estarían en ningún otro sitio. No se abren ni
+  se descodifican: los bytes son los que subió quien tenía las filas. Van en partes de 4 MiB, o de un bloque si es mayor,
+  y de 4 SST a la vez, así que la memoria no depende de su tamaño.
 - **Las demás**, cuyos registros ya no existen, solo tienen que estar, según un listado de `sst/`; la que no salga se
   comprueba por su nombre, porque algunos almacenes esconden claves. Recortar no empeora lo que les pase, pero si una se
   ha borrado, lo que la borró puede ir a por las otras, y entonces el registro es lo que salva sus filas.
 
-Así el coste no crece con la base, salvo un listado por cada 1 000 objetos, y no hace falta recordar qué se comprobó.
+Así cada SST se lee entera una vez, cuando se recortan sus registros, que también hay que leer enteros para sustituirlos. El
+coste no crece con la base, salvo un listado por cada 1 000 objetos, y no hace falta recordar qué se comprobó. Para no
+repetirlo con las de la vez anterior, antes se busca el primer registro que no es ya un resto: la bisección de abajo
+puede dar una posición de hasta 16 antes.
 Las reglas de ciclo de vida no se pueden consultar: `Backend` no las da.
 
 1. Para cada LSN `m ≤ flushed(P)` que aún sea un registro: sustituirlo por su resto con `If-Match` del etag leído. Si
@@ -1319,7 +1325,7 @@ anterior.
 | Vaciar | 1 `GET` que contesta «no está», 1 `PUT` por SST y 1 `PUT`; solo el `GET` si no hay nada que hacer. Por cada `data`, además, 1 `GET` del pie y los de sus bloques, varios por petición |
 | Punto de control | 1 `GET` que contesta «no está» y 1 `PUT`; si ya estaba, 1 `GET` más; y si estaba dañado, en total 3 `GET` y 2 `PUT` |
 | Abrir | 4 `GET`, 2 listados y un `GET` por registro desde `flushed`, y los que se piden de más como en la lectura al día. Por cada punto de control dañado, 1 `GET` y 1 listado más. Sin ningún registro, 1 listado más |
-| Recorte | 1 `GET` y 1 `PUT` por registro. Además, 1 `GET` de cada uno de los dos puntos de control, 1 del registro del más viejo, 1 listado, 1 borrado si hay anteriores, y como mucho unos 20 `GET` para encontrar dónde seguir y 32 de restos. Si hay algo que recortar, 1 listado de `sst/` por cada 1 000 objetos y 1 `GET` del pie de cada SST con filas de esos registros |
+| Recorte | 1 `GET` y 1 `PUT` por registro. Además, 1 `GET` de cada uno de los dos puntos de control, 1 del registro del más viejo, 1 listado, 1 borrado si hay anteriores, y como mucho unos 20 `GET` para encontrar dónde seguir y 32 de restos. Si hay algo que recortar, hasta 33 `GET` más para encontrar el primer registro, 1 listado de `sst/` por cada 1 000 objetos y, de cada SST con filas de esos registros, 1 `GET` del pie y 1 por cada 4 MiB: se descarga entera |
 | Borrar la base | Unos `2·log2(n)` `GET` para encontrar el final, 2 `GET` y 2 `PUT` para el cierre y `FORMAT`, y, por directorio listado, 1 `PUT` y 1 borrado de más. Con `destroy`, 1 `GET` y 1 `PUT` por registro sin recortar, y dos listados de `log/`. Con `destroy_leaving_nothing`, 1 `GET` y 1 borrado por cada 1 000 posiciones |
 
 Un resto pesa del orden de 150 a 250 bytes con su sello, más lo que cueste su clave (cálculo, no medida).

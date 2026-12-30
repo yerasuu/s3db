@@ -126,6 +126,8 @@ database.trim().await?;                         // drops the commits that nobody
 - `trim` fails with `Corrupt`, and drops nothing, while an object under `sst/` that the database needs is missing or
   damaged: the log may be the last thing that has its rows. The error names the object. Restore it from a backup, or from
   an old version if the bucket keeps them, and call `trim` again.
+- To know, `trim` downloads each object that `flush` stored once, before it drops the commits with the same rows. It takes
+  16 MiB of memory or little more, however large they are.
 - **Check that no lifecycle rule of the bucket expires objects under the root.** Once the log is trimmed, the objects under
   `sst/` are the only ones with the rows, however old they are. A rule for the whole bucket, or for a prefix above the
   root, counts too. `s3db` can't see the rules, so nothing warns of them before an object is gone. One that only aborts

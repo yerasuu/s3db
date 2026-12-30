@@ -571,6 +571,9 @@ impl Database {
     /// flush before the older [`Self::checkpoint`], and with one alone it does nothing: the commits of a
     /// flush are dropped the next time around. The checkpoints before those two are deleted.
     ///
+    /// Before that it reads from the store, whole and some 4 MiB at a time, the objects with the rows of those
+    /// commits, as from then on nothing else has them.
+    ///
     /// Each commit leaves an object of some 200 bytes in its place for good, so that no write that
     /// arrives late takes it.
     ///

@@ -178,8 +178,8 @@
   write to an unencrypted bucket can still forge one. Checkpoints stored by earlier builds of this unreleased version
   count as damaged.
 - **`Database::trim` drops nothing while an object with flushed rows is missing or damaged.** It looks for every object
-  under `sst/` that the database names, and reads the footer of those with rows of the commits that it is about to drop:
-  the log may be the last thing that has them. It fails with `ErrorKind::Corrupt` and names the object. Lifecycle rules
+  under `sst/` that the database names, and reads whole, some 4 MiB at a time, those with rows of the commits that it is
+  about to drop: the log may be the last thing that has them. It fails with `ErrorKind::Corrupt` and names the object. Lifecycle rules
   that expire objects must not cover the root of a database, and `s3db` can't see them.
 - **A database that lost its log doesn't open as an empty one** if `flush` or a large batch had stored any object under
   `sst/`: `Database::open` and `open_or_create` fail with `ErrorKind::Corrupt`, also with `FORMAT` gone, and nothing is

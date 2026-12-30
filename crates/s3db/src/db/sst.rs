@@ -12,6 +12,7 @@ use super::bin::{Bin, Digest, Id};
 use super::blocks::BlockId;
 use super::format::decode;
 use super::log::Log;
+use super::patience::insist;
 use super::record::{At, Data, Place, Sst, SstName, at};
 use super::relay::Relay;
 use super::rows::Gathered;
@@ -47,6 +48,8 @@ const TAIL_BYTES: u64 = 8;
 /// lengths may be anybody's.
 const MAX_FOOTER_BYTES: u32 = 256 * 1024 * 1024;
 const MAX_SEALED_BLOCK_BYTES: u32 = 64 * 1024 * 1024;
+/// How much of an SST is read at once to check it: enough that the requests are few, some 16 for a full one.
+const MAX_CHECKED_BYTES: u64 = 4 * 1024 * 1024;
 /// A footer that is larger than this, more or less, takes too long to seal for the thread of the caller: some
 /// 10 ms for 4 MiB. It can't be done in parts, as it is sealed as a whole.
 const SEALED_HERE: usize = 256 * 1024;
@@ -505,29 +508,14 @@ impl Live {
         turns: Option<&Mutex<()>>,
     ) -> Result<Vec<Row>> {
         let key = log.root.sst(&self.sst.name);
-        let blocks = footer.blocks.get(numbers.clone()).unwrap_or_default();
-        let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else {
-            anyhow::bail!("{key} has no blocks {numbers:?}");
-        };
-        check!(
-            Corrupt,
-            blocks.iter().all(|block| block.len <= MAX_SEALED_BLOCK_BYTES),
-            "{key} has a block that it can't have"
-        );
-        // One goes right after another, which was checked with the footer.
-        let len = last.offset + u64::from(last.len) - first.offset;
-        let stored = self.read(log, &key, first.offset, len).await?;
-        let mut rest = stored.as_slice();
+        let stored = self.read_blocks(log, &key, footer, numbers.clone()).await?;
         let mut found = Gathered::default();
-        for (number, block) in numbers.zip(blocks) {
+        for (number, (block, sealed)) in numbers.zip(stored.each()) {
             let turn = match turns {
                 Some(turns) => Some(turns.lock().await),
                 None => None,
             };
-            let sealed;
-            (sealed, rest) = rest.split_at_checked(block.len as usize).unwrap_or_default();
             check_digest(&key, sealed, block.digest)?;
-            rest = rest.get(LENGTH_BYTES as usize..).unwrap_or_default();
             let rows: Vec<Row> = decode(&key, &open(log, &key, &block_aad(&key, number), sealed)?)?;
             let ends = (rows.first().map(Row::at), rows.last().map(Row::at));
             check!(
@@ -548,6 +536,49 @@ impl Live {
         Ok(std::mem::take(&mut found.0))
     }
 
+    /// An error unless all the blocks in the store are the ones that were stored, from a footer that was just
+    /// read there. No more than [`MAX_CHECKED_BYTES`] of them are in memory at once, or a single block.
+    ///
+    /// It goes by their digests alone: whoever stored these bytes had the rows in memory, and what is inside
+    /// can't have changed if they didn't.
+    pub(super) async fn check_blocks(&self, log: &Log, footer: &Footer) -> Result<()> {
+        let key = log.root.sst(&self.sst.name);
+        let mut next = 0;
+        while next < footer.blocks.len() {
+            let numbers = footer.run(next, usize::MAX, MAX_CHECKED_BYTES);
+            next = numbers.end;
+            let stored = insist(&key, || self.read_blocks(log, &key, footer, numbers.clone())).await?;
+            for (block, sealed) in stored.each() {
+                check_digest(&key, sealed, block.digest)?;
+                tokio::task::yield_now().await;
+            }
+        }
+        Ok(())
+    }
+
+    /// The blocks with these `numbers`, sealed and unchecked, in one request.
+    async fn read_blocks<'a>(
+        &self,
+        log: &Log,
+        key: &str,
+        footer: &'a Footer,
+        numbers: Range<usize>,
+    ) -> Result<Sealed<'a>> {
+        let blocks = footer.blocks.get(numbers.clone()).unwrap_or_default();
+        let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else {
+            anyhow::bail!("{key} has no blocks {numbers:?}");
+        };
+        check!(
+            Corrupt,
+            blocks.iter().all(|block| block.len <= MAX_SEALED_BLOCK_BYTES),
+            "{key} has a block that it can't have"
+        );
+        // One goes right after another, which was checked with the footer.
+        let len = last.offset + u64::from(last.len) - first.offset;
+        let stored = self.read(log, key, first.offset, len).await?;
+        Ok(Sealed { blocks, stored })
+    }
+
     fn may_be_its_own(&self, row: &Row) -> bool {
         match self.written {
             Some(_) => row.version == NO_VERSION && self.covers(row.at()),
@@ -563,6 +594,24 @@ impl Live {
             // The range is right for the object that the log names, so this is a shorter one.
             ErrorKind::InvalidInput => ErrorKind::Corrupt.context(error, format!("{key} is cut short")),
             _ => error,
+        })
+    }
+}
+
+/// Some blocks one right after another, as they are stored.
+struct Sealed<'a> {
+    blocks: &'a [Block],
+    stored: Vec<u8>,
+}
+
+impl Sealed<'_> {
+    /// What is stored of each. Less than its length if the store gave less.
+    fn each(&self) -> impl Iterator<Item = (&Block, &[u8])> {
+        let mut rest = self.stored.as_slice();
+        self.blocks.iter().map(move |block| {
+            let (sealed, behind) = rest.split_at_checked(block.len as usize).unwrap_or_default();
+            rest = behind.get(LENGTH_BYTES as usize..).unwrap_or_default();
+            (block, sealed)
         })
     }
 }

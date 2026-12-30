@@ -25,6 +25,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 const MAX_TRIMS: u64 = 16;
 /// How many footers of SSTs are read at once.
 const MAX_FOOTERS: usize = 16;
+/// How many SSTs are read whole at once, each a part at a time.
+const MAX_WHOLE: usize = 4;
 
 /// What is sealed of a remnant, behind [`REMNANT`].
 #[derive(Serialize, Deserialize)]
@@ -110,6 +112,13 @@ pub(super) fn missing(key: &str) -> anyhow::Error {
     ))
 }
 
+/// How much of an SST is checked.
+#[derive(Clone, Copy)]
+enum Extent {
+    Footer,
+    Whole,
+}
+
 impl Log {
     /// The identifier and the digest of the record that left the remnant `stored` at the position `lsn`.
     pub(super) fn name_in_remnant(&self, key: &str, stored: &[u8], lsn: u64) -> Result<(Id, Digest)> {
@@ -139,7 +148,7 @@ impl Log {
             self.root.checkpoint(older.applied),
             self.root.checkpoint(newest.applied)
         );
-        let next = self.first_untrimmed(end).await?;
+        let next = self.first_record(end).await?;
         if next <= end {
             // The newest one says where the rows are now.
             self.check_ssts(&newest.sst, next, end).await?;
@@ -186,7 +195,7 @@ impl Log {
     }
 
     /// An error unless all of `ssts` are there, and those with rows of the records from `next` to `end`, which
-    /// are about to be nowhere else, are the ones that were stored.
+    /// are about to be nowhere else, are the ones that were stored, to the last byte.
     ///
     /// The others are only looked for in a listing, which costs next to nothing. Their records are gone, but
     /// whatever deletes them, such as a lifecycle rule, may get to the rest: then the log is what has the rows.
@@ -201,23 +210,33 @@ impl Log {
             }
             from = page.next_after;
         }
+        let has_rows = |sst: &&Sst| sst.oldest.0 <= end && sst.newest.0 >= next;
+        let (with_rows, others): (Vec<_>, Vec<_>) = ssts.iter().partition(has_rows);
         // Also what isn't listed is asked for by its name, as some stores leave keys out.
-        let has_rows = |sst: &Sst| sst.oldest.0 <= end && sst.newest.0 >= next;
-        let to_read = ssts.iter();
-        let to_read = to_read.filter(|sst| has_rows(sst) || unseen.contains(&self.root.sst(&sst.name)));
-        for some in to_read.collect::<Vec<_>>().chunks(MAX_FOOTERS) {
-            try_join_all(some.iter().map(|sst| self.check_sst(sst))).await?;
+        let unlisted = others.iter().filter(|sst| unseen.contains(&self.root.sst(&sst.name)));
+        for some in unlisted.collect::<Vec<_>>().chunks(MAX_FOOTERS) {
+            try_join_all(some.iter().map(|sst| self.check_sst(sst, Extent::Footer))).await?;
+        }
+        for some in with_rows.chunks(MAX_WHOLE) {
+            try_join_all(some.iter().map(|sst| self.check_sst(sst, Extent::Whole))).await?;
         }
         Ok(())
     }
 
-    /// An error unless the footer of `sst` is in the store, and is the one that the log names.
-    async fn check_sst(&self, sst: &Sst) -> Result<()> {
+    /// An error unless `sst` is in the store, and is the one that the log names, as far as `extent` goes.
+    async fn check_sst(&self, sst: &Sst, extent: Extent) -> Result<()> {
         let key = self.root.sst(&sst.name);
         // Not the one that the state has: that one may have been read long ago.
         let live = Live::new(sst.clone());
-        let read = insist(&key, || live.read_footer(self)).await;
-        read.map(drop).map_err(|error| match ErrorKind::of(&error) {
+        let read = async {
+            let footer = insist(&key, || live.read_footer(self)).await?;
+            match extent {
+                Extent::Footer => Ok(()),
+                // Not by the blocks that this handle keeps, for the same reason.
+                Extent::Whole => live.check_blocks(self, &footer).await,
+            }
+        };
+        read.await.map_err(|error| match ErrorKind::of(&error) {
             ErrorKind::NotFound | ErrorKind::Corrupt => ErrorKind::Corrupt.context(
                 error,
                 format!(
@@ -294,6 +313,33 @@ impl Log {
         }
         // Somebody may have died among the last ones.
         Ok(known.max(trimmed.saturating_sub(MAX_TRIMS)) + 1)
+    }
+
+    /// The first position up to `end` that isn't a remnant, or the one after it. [`Self::first_untrimmed`] may give one
+    /// some before it, and then whoever calls this now and then would read again the SSTs of the last time.
+    async fn first_record(&self, end: u64) -> Result<u64> {
+        let mut next = self.first_untrimmed(end).await?;
+        // One at first: whoever trimmed the last time knows where to go on, and a record is read again to trim it.
+        let mut width = 1;
+        while next <= end {
+            let last = end.min(next.saturating_add(width - 1));
+            width = MAX_TRIMS;
+            let found = try_join_all((next..=last).map(|lsn| async move {
+                let key = self.root.log(lsn);
+                let (stored, etag) = insist(&key, || self.backend.get_uncached(&key)).await?;
+                match etag {
+                    Some(_) => Ok((!is_remnant(&stored)).then_some(lsn)),
+                    None => Err(missing(&key)),
+                }
+            }));
+            if let Some(first) = found.await?.into_iter().flatten().min() {
+                return Ok(first);
+            }
+            next = last + 1;
+        }
+        let mut known = self.past.lock();
+        known.trimmed = known.trimmed.max(end);
+        Ok(next)
     }
 
     /// Leaves a remnant at the position `lsn`. `false` if there was one already.
