@@ -13,9 +13,8 @@ use crate::error::{ErrorKind, check, fail};
 use anyhow::Result;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::{Duration, Instant};
-use tokio::runtime::Handle;
 
 /// How long whoever goes over all the rows lets others go first each time, at most. Waking up takes
 /// far less, unless the machine is so busy that there is no point in waiting for them.
@@ -43,54 +42,15 @@ struct Sweeping {
     is_asked_for: bool,
 }
 
-/// The only one that sweeps. It is over once it is dropped.
-struct Pass {
-    state: Arc<Shared>,
-    /// Where to go on. `None` between one time over all the rows and the next.
-    next: Option<Sweep>,
-    is_over: bool,
-}
-
-impl Pass {
-    /// `None` if there is one already, which goes over the rows again.
-    fn start(state: &Arc<Shared>) -> Option<Self> {
-        let mut sweeping = state.sweeping();
-        sweeping.is_asked_for = true;
-        if std::mem::replace(&mut sweeping.is_running, true) {
-            return None;
-        }
-        Some(Pass {
-            state: Arc::clone(state),
-            next: None,
-            is_over: false,
-        })
-    }
-
-    /// Goes over some rows. `false` if there was nothing left to do.
-    fn step(&mut self) -> bool {
-        let start = match self.next.take() {
-            Some(next) => next,
-            None => {
-                let mut sweeping = self.state.sweeping();
-                if !std::mem::take(&mut sweeping.is_asked_for) {
-                    // Without unlocking it first, or whoever asks in between would count on this one.
-                    sweeping.is_running = false;
-                    self.is_over = true;
-                    return false;
-                }
-                Sweep::new()
-            }
+/// Goes on with a pass from `next`, and with others for as long as anybody asks for them. It doesn't keep
+/// the state for itself: without a handle nobody needs it.
+fn go_on_sweeping(state: &Weak<Shared>, mut next: Option<Sweep>) {
+    while let Some(state) = state.upgrade() {
+        next = match next {
+            Some(start) => state.sweep_some(start),
+            None if state.ends_sweeping() => return,
+            None => state.sweep_some(Sweep::new()),
         };
-        self.next = self.state.sweep_some(start);
-        true
-    }
-}
-
-impl Drop for Pass {
-    /// Does what is left. Here, as a runtime that is shut down drops what it hasn't started, and with one
-    /// for each job nobody else might ever do it.
-    fn drop(&mut self) {
-        while !self.is_over && self.step() {}
     }
 }
 
@@ -403,21 +363,37 @@ impl Shared {
     /// released meanwhile had: that is up to whoever releases it.
     ///
     /// Nobody waits for the end of it. Whoever dropped a snapshot can't, and one who left halfway would
-    /// leave the rows there.
+    /// leave the rows there. Only the first step is done here, and the rest in a thread of its own: those of
+    /// a runtime may all be taken, or shut down before they get to it.
     fn sweep(self: &Arc<Self>) {
-        let Some(mut pass) = Pass::start(self) else { return };
-        // Most of the time there are few, which isn't worth another thread.
-        while pass.step() {
-            if pass.next.is_none() {
-                continue;
+        {
+            let mut sweeping = self.sweeping();
+            // Whoever is at it goes over the rows again.
+            sweeping.is_asked_for = sweeping.is_running;
+            if std::mem::replace(&mut sweeping.is_running, true) {
+                return;
             }
-            match Handle::try_current() {
-                Ok(runtime) => drop(runtime.spawn_blocking(move || drop(pass))),
-                // A snapshot may be dropped anywhere.
-                Err(_) => drop(pass),
-            }
+        }
+        // Most of the time there are few, which isn't worth a thread.
+        let next = self.sweep_some(Sweep::new());
+        if next.is_none() && self.ends_sweeping() {
             return;
         }
+        let state = Arc::downgrade(self);
+        let thread = std::thread::Builder::new().name("s3db-sweep".to_string());
+        if let Err(error) = thread.spawn(move || go_on_sweeping(&state, next)) {
+            // The rows only take up memory until somebody asks again.
+            self.sweeping().is_running = false;
+            tracing::warn!(target: "s3db::db", %error, "no thread to free the rows that were flushed");
+        }
+    }
+
+    /// Whether nobody has asked for another pass since the last one started. Then the next one to ask starts it.
+    fn ends_sweeping(&self) -> bool {
+        // Without unlocking it in between, or whoever asked then would count on this one.
+        let mut sweeping = self.sweeping();
+        sweeping.is_running = std::mem::take(&mut sweeping.is_asked_for);
+        !sweeping.is_running
     }
 
     /// Where to go on, or `None` at the end.

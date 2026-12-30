@@ -7,7 +7,6 @@ use super::record::{At, Place, Sst, at};
 use super::sst::Row;
 use std::collections::BTreeMap;
 use std::ops::Bound;
-use tokio::runtime::Handle;
 
 /// How many rows are gone over without letting others at them.
 pub(super) const AT_ONCE: usize = 1024;
@@ -58,11 +57,12 @@ impl Sweep {
     }
 }
 
-/// Drops something that has up to millions of rows without keeping the thread of a runtime for it.
+/// Drops something that has up to millions of rows without keeping the thread of a runtime for it. Nor one
+/// of those for what blocks: they may all be taken, and then the memory would be too.
 pub(super) fn drop_apart<T: Send + 'static>(rows: T) {
-    if let Ok(runtime) = Handle::try_current() {
-        runtime.spawn_blocking(move || drop(rows));
-    }
+    let thread = std::thread::Builder::new().name("s3db-drop".to_string());
+    // Without a thread they are dropped here, with the closure.
+    let _ = thread.spawn(move || drop(rows));
 }
 
 impl Drop for Rows {
