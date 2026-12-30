@@ -1,4 +1,5 @@
-//! What the `r2` driver sends along with an upload or a batch delete so that R2 can tell whether it arrived as it left.
+//! What the `r2` driver sends along with an upload or a batch delete so that R2 can tell whether it arrived as it left,
+//! and how it tells the same of a download.
 //!
 //! The driver only talks to Cloudflare's hosts. So each test runs itself again as another process, whose environment
 //! names a proxy, which is a stub on this machine, and the one certificate to trust, which is the stub's
@@ -7,7 +8,7 @@
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use md5::{Digest, Md5};
-use s3db::{Backend, BackendConfig, Cas, R2Params, RetryBackend, build_backend};
+use s3db::{Backend, BackendConfig, Cas, ErrorKind, R2Params, RetryBackend, build_backend};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
@@ -34,13 +35,15 @@ struct Put {
 }
 
 /// R2 as far as these requests go. It damages the first body for a path that has `damaged` in it, and the first batch
-/// delete of such a key.
+/// delete of such a key. Of a path with `spoilt` in it, it damages the first download, and with `rotten` all of them.
 #[derive(Default)]
 struct R2 {
     objects: Mutex<HashMap<String, Vec<u8>>>,
     puts: Mutex<Vec<Put>>,
     /// The heads of the batch deletes, and whether each was answered with a `400 BadDigest`.
     batches: Mutex<Vec<(String, bool)>>,
+    /// The path of each `GET`.
+    gets: Mutex<Vec<String>>,
 }
 
 fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
@@ -153,7 +156,30 @@ impl R2 {
                 objects.remove(&path);
                 return b"HTTP/1.1 204 No Content\r\n\r\n".to_vec();
             }
-            (_, Some(etag)) => ("200 OK", etag, objects[&path].clone()),
+            (_, Some(etag)) => {
+                let mut sent = objects[&path].clone();
+                let mut fields = etag;
+                if method == "GET" {
+                    let mut gets = self.gets.lock().unwrap();
+                    if path.contains("rotten") || path.contains("spoilt") && !gets.contains(&path) {
+                        *sent.last_mut().unwrap() ^= 1;
+                    }
+                    gets.push(path.clone());
+                    // Healthy ones, whose etag isn't the MD5 of what is sent.
+                    let other = "0123456789abcdef0123456789abcdef";
+                    fields = match path.as_str() {
+                        "/b/in-parts" => format!("ETag: \"{other}-2\"\r\n"),
+                        "/b/weak" => format!("ETag: W/\"{other}\"\r\n"),
+                        "/b/opaque" => "ETag: \"some-version\"\r\n".to_string(),
+                        "/b/encoded" => format!("ETag: \"{other}\"\r\nContent-Encoding: gzip\r\n"),
+                        "/b/own-key" => {
+                            format!("ETag: \"{other}\"\r\nx-amz-server-side-encryption-customer-algorithm: AES256\r\n")
+                        }
+                        _ => fields,
+                    };
+                }
+                ("200 OK", fields, sent)
+            }
             (_, None) => ("404 Not Found", String::new(), Vec::new()),
         };
         let answer = format!("HTTP/1.1 {status}\r\n{fields}Content-Length: {}\r\n\r\n", sent.len());
@@ -308,4 +334,95 @@ fn a_streamed_upload_has_the_md5_of_the_file() {
         r2.uploads(),
         expected.map(|(path, refused)| (path.to_string(), refused))
     );
+}
+
+/// How many times each path was downloaded.
+#[track_caller]
+fn assert_downloads(r2: &R2, expected: &[(&str, usize)]) {
+    let gets = r2.gets.lock().unwrap();
+    for (path, times) in expected {
+        assert_eq!(gets.iter().filter(|got| got == path).count(), *times, "{path}");
+    }
+}
+
+#[test]
+fn a_download_damaged_on_its_way_is_not_returned_and_is_repeated() {
+    let r2 = against_a_stub(
+        "a_download_damaged_on_its_way_is_not_returned_and_is_repeated",
+        async |bare| {
+            let r2 = RetryBackend::new(bare.clone(), 2, Duration::from_millis(1));
+            for (key, body) in [("spoilt", b"value".to_vec()), ("spoilt-large", large())] {
+                assert_eq!(r2.put_cas(key, body.clone(), None).await.unwrap(), Cas::Ok);
+                assert!(r2.get(key).await.unwrap().0 == body, "{key}");
+            }
+            assert_eq!(r2.put_cas("rotten", b"value".to_vec(), None).await.unwrap(), Cas::Ok);
+            let error = bare.get("rotten").await.unwrap_err();
+            assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");
+            assert!(!s3db::backend::is_permanent(&error), "{error:#}");
+        },
+    );
+    let Some(r2) = r2 else { return };
+    assert_downloads(&r2, &[("/b/spoilt", 2), ("/b/spoilt-large", 2), ("/b/rotten", 1)]);
+}
+
+const NO_MD5: [&str; 5] = ["in-parts", "weak", "opaque", "encoded", "own-key"];
+
+#[test]
+fn an_object_whose_etag_is_no_md5_of_it_is_read() {
+    let r2 = against_a_stub("an_object_whose_etag_is_no_md5_of_it_is_read", async |r2| {
+        for key in NO_MD5 {
+            assert_eq!(r2.put_cas(key, b"value".to_vec(), None).await.unwrap(), Cas::Ok);
+            assert_eq!(r2.get(key).await.unwrap().0, b"value", "{key}");
+            #[cfg(feature = "streaming")]
+            {
+                let mut passed_on = Vec::new();
+                r2.get_stream_to(key, &mut passed_on).await.unwrap();
+                assert_eq!(passed_on, b"value", "{key}");
+            }
+        }
+        assert_eq!(r2.put_cas("empty", Vec::new(), None).await.unwrap(), Cas::Ok);
+        assert!(r2.get("empty").await.unwrap().1.is_some());
+    });
+    let Some(r2) = r2 else { return };
+    assert_downloads(&r2, &[("/b/empty", 1)]);
+}
+
+#[cfg(feature = "streaming")]
+#[test]
+fn a_streamed_download_damaged_on_its_way_is_repeated_if_it_can_be() {
+    let r2 = against_a_stub(
+        "a_streamed_download_damaged_on_its_way_is_repeated_if_it_can_be",
+        async |r2| {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("dest");
+            for key in ["spoilt-file", "rotten-file", "spoilt-writer", "spoilt-device"] {
+                assert_eq!(r2.put_cas(key, large(), None).await.unwrap(), Cas::Ok);
+            }
+            r2.get_stream("spoilt-file", &dest).await.unwrap();
+            assert!(std::fs::read(&dest).unwrap() == large());
+
+            std::fs::write(&dest, "old").unwrap();
+            let error = r2.get_stream("rotten-file", &dest).await.unwrap_err();
+            assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");
+            assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+
+            // What these got can't be taken back.
+            let mut passed_on = Vec::new();
+            let error = r2.get_stream_to("spoilt-writer", &mut passed_on).await.unwrap_err();
+            assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");
+            let error = r2
+                .get_stream("spoilt-device", Path::new("/dev/null"))
+                .await
+                .unwrap_err();
+            assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");
+        },
+    );
+    let Some(r2) = r2 else { return };
+    let expected = [
+        ("/b/spoilt-file", 2),
+        ("/b/rotten-file", 4),
+        ("/b/spoilt-writer", 1),
+        ("/b/spoilt-device", 1),
+    ];
+    assert_downloads(&r2, &expected);
 }

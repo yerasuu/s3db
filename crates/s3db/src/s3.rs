@@ -99,6 +99,12 @@
 //! documentation has. As that goes before the body, [`Backend::put_stream`] reads the file twice
 //! there. Batch deletes carry the same as uploads.
 //!
+//! What arrives damaged isn't returned either. The SDK compares downloads with the checksum that S3
+//! has of the object. R2 gives none, so there it is the MD5 in the ETag, unless that has another
+//! form, as for an object uploaded in parts. [`Backend::get`] fails, for a decorator to retry,
+//! [`Backend::get_stream`] downloads it again and [`Backend::get_stream_to`] fails, though the
+//! writer has the bytes by then. A range can't be checked.
+//!
 //! No more than 8 MiB of a page of a listing or of the answer to a batch delete is read into memory, and 1 MiB of any
 //! other answer that isn't an object, errors included, which is more than S3 has to say. A longer page of a listing is
 //! a permanent error. After any other request it is one that leaves in doubt whether it was carried out.
@@ -164,7 +170,6 @@ use aws_sdk_s3::config::{
 };
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::operation::delete_objects::DeleteObjectsOutput;
-#[cfg(feature = "streaming")]
 use aws_sdk_s3::operation::get_object::GetObjectOutput;
 use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output;
 use aws_sdk_s3::operation::list_objects_v2::builders::ListObjectsV2FluentBuilder;
@@ -174,6 +179,8 @@ use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_smithy_runtime_api::client::result::SdkError;
 use bytes::Bytes;
 use conditional_delete::Verdict;
+#[cfg(feature = "streaming")]
+use md5::Md5;
 use sha2::{Digest, Sha256};
 #[cfg(feature = "streaming")]
 use std::path::Path;
@@ -237,8 +244,9 @@ pub struct S3Backend {
     /// [`Backend::hides_nested_keys`], once a probe has told.
     hides_nested_keys: OnceLock<bool>,
     max_get_bytes: u64,
-    /// Whether uploads and batch deletes carry a [`content_md5`], as the checksums of the SDK aren't for this store.
-    sends_md5: bool,
+    /// Whether uploads and batch deletes carry a [`content_md5`], as the checksums of the SDK aren't for this store,
+    /// and downloads are checked against the ETag, as those have none.
+    uses_md5: bool,
 }
 
 /// Written out rather than derived: the client's own `Debug` is pages of SDK
@@ -314,7 +322,7 @@ impl S3Backend {
         )?
         .limit_reads(cfg.max_get_bytes)?;
         Ok(S3Backend {
-            sends_md5: true,
+            uses_md5: true,
             ..backend
         })
     }
@@ -339,6 +347,11 @@ impl S3Backend {
             Err(err) if is_not_found(&err) => crate::error::fail!(NotFound, "{key} doesn't exist in S3"),
             Err(err) => Err(err).with_context(|| format!("couldn't read {key} from S3")),
         }
+    }
+
+    /// What a download can be checked against, if anything.
+    fn expected_md5(&self, object: &GetObjectOutput) -> Option<content_md5::Expected> {
+        content_md5::Expected::of(object).filter(|_| self.uses_md5)
     }
 
     /// [`Backend::get_range`] of no bytes, which no `Range` header can ask for:
@@ -456,7 +469,7 @@ impl S3Backend {
             conditional_delete: conditional_delete::ConditionalDelete::default(),
             hides_nested_keys: OnceLock::new(),
             max_get_bytes: MIN_MAX_GET_BYTES,
-            sends_md5: false,
+            uses_md5: false,
         })
     }
 
@@ -479,9 +492,14 @@ impl S3Backend {
                          (check the S3 endpoint/proxy)"
                     )));
                 };
+                let md5 = self.expected_md5(&out);
                 let body = body::up_to(limit, out.body, out.content_length)
                     .await
                     .with_context(|| format!("reading body of {key}"))?;
+                let body = match (body, md5) {
+                    (Some(body), Some(md5)) => Some(md5.check(body).await?.ok_or_else(|| damaged(key))?),
+                    (body, _) => body,
+                };
                 Ok((body, Some(etag)))
             }
             Err(err) if is_not_found(&err) => Ok((None, None)),
@@ -564,7 +582,7 @@ impl S3Backend {
             .delete(delete)
             .customize()
             .interceptor(attempts.clone());
-        if self.sends_md5 {
+        if self.uses_md5 {
             req = req.interceptor(content_md5::InsteadOfCrc32);
         }
         Self::leave_retries_above(req).send().await.map_err(|err| {
@@ -756,7 +774,7 @@ impl Backend for S3Backend {
             .await
             .with_context(|| format!("couldn't write {key} to S3"))?;
         let body = Bytes::from(body);
-        let md5 = match self.sends_md5 {
+        let md5 = match self.uses_md5 {
             true => Some(content_md5::of_bytes(&body).await?),
             false => None,
         };
@@ -1005,7 +1023,7 @@ impl Backend for S3Backend {
         }
         let mut attempts_left = MAX_RETRY_ATTEMPTS;
         loop {
-            let md5 = match self.sends_md5 {
+            let md5 = match self.uses_md5 {
                 true => Some(content_md5::of_file(source, expected_len).await?),
                 false => None,
             };
@@ -1085,20 +1103,43 @@ impl Backend for S3Backend {
 
     #[cfg(feature = "streaming")]
     async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
-        // Before creating `dest`, so that a missing key doesn't leave a file.
-        let object = self.start_download(key).await?;
-        let creating = || format!("creating {}", dest.display());
-        let download = Download::begin(dest, None).await.with_context(creating)?;
-        let mut file = blocking::FileWriter::new(download.file().with_context(creating)?);
-        copy_body(key, object, &mut file, dest.display()).await?;
-        download.finish().with_context(|| format!("writing {}", dest.display()))
+        let mut attempts_left = MAX_RETRY_ATTEMPTS;
+        loop {
+            // Before creating `dest`, so that a missing key doesn't leave a file.
+            let object = self.start_download(key).await?;
+            let md5 = self.expected_md5(&object);
+            let creating = || format!("creating {}", dest.display());
+            let download = Download::begin(dest, None).await.with_context(creating)?;
+            let mut file = blocking::FileWriter::new(download.file().with_context(creating)?);
+            if copy_body(key, object, md5, &mut file, dest.display()).await? == Copied::AsStored {
+                return download.finish().with_context(|| format!("writing {}", dest.display()));
+            }
+            attempts_left -= 1;
+            if attempts_left == 0 || !download.is_staged() {
+                return Err(damaged(key));
+            }
+        }
     }
 
     #[cfg(feature = "streaming")]
     async fn get_stream_to(&self, key: &str, dest: &mut (dyn AsyncWrite + Send + Unpin)) -> Result<()> {
         let object = self.start_download(key).await?;
-        copy_body(key, object, dest, "to the given writer").await
+        let md5 = self.expected_md5(&object);
+        match copy_body(key, object, md5, dest, "to the given writer").await? {
+            Copied::AsStored => Ok(()),
+            // `dest` has it already, so it can't be sent again.
+            Copied::Damaged => Err(damaged(key)),
+        }
     }
+}
+
+#[cfg(feature = "streaming")]
+#[derive(Clone, Copy, PartialEq)]
+#[must_use]
+enum Copied {
+    /// As far as can be told.
+    AsStored,
+    Damaged,
 }
 
 /// Copies a download's body to `dest` chunk by chunk as it arrives instead of
@@ -1108,9 +1149,10 @@ impl Backend for S3Backend {
 async fn copy_body(
     key: &str,
     mut object: GetObjectOutput,
+    md5: Option<content_md5::Expected>,
     dest: &mut (dyn AsyncWrite + Send + Unpin),
     dest_name: impl std::fmt::Display,
-) -> Result<()> {
+) -> Result<Copied> {
     // S3's own declared size for this object — checked against what actually
     // arrived below. Without this, a body stream that ends early (a dropped
     // connection, a proxy in front of the endpoint cutting the response
@@ -1121,9 +1163,13 @@ async fn copy_body(
     // pack's ciphertext with "early eof").
     let expected_len = object.content_length();
     let mut actual_len: i64 = 0;
+    let mut md5 = md5.map(|expected| (expected, Md5::new()));
     while let Some(chunk) = object.body.next().await {
         let chunk = chunk.with_context(|| format!("reading body of {key}"))?;
         actual_len += chunk.len() as i64;
+        if let Some((_, digest)) = &mut md5 {
+            digest.update(&chunk);
+        }
         dest.write_all(&chunk)
             .await
             .with_context(|| format!("writing {dest_name}"))?;
@@ -1140,7 +1186,9 @@ async fn copy_body(
     // `FileWriter::poll_write` returns once the bytes are taken, not once they land
     // — without this, the last `write_all` above can still be in flight when this
     // returns, racing whatever reads the file next (e.g. `Cipher::open_stream`).
-    dest.flush().await.with_context(|| format!("writing {dest_name}"))
+    dest.flush().await.with_context(|| format!("writing {dest_name}"))?;
+    let is_damaged = md5.is_some_and(|(expected, digest)| !expected.is_of(digest));
+    Ok(if is_damaged { Copied::Damaged } else { Copied::AsStored })
 }
 
 struct Listed {
@@ -1267,6 +1315,14 @@ fn ensure_listable(key: &str) -> Result<()> {
     Err(crate::backend::refused(anyhow::anyhow!(
         "{key:?}: S3 can't list a key holding a character XML 1.0 doesn't allow"
     )))
+}
+
+/// Not permanent, so that [`crate::resilience::RetryBackend`] reads it again. Nor is it
+/// [`ErrorKind::Corrupt`], which would say that what is stored is.
+fn damaged(key: &str) -> anyhow::Error {
+    ErrorKind::Unconfirmed.tag(anyhow::anyhow!(
+        "damaged download of {key}: the MD5 of what arrived isn't the one in the ETag of the object"
+    ))
 }
 
 fn no_such_object(key: &str) -> anyhow::Error {

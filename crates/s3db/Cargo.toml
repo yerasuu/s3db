@@ -117,7 +117,7 @@ http-body-util = "0.1"
 # (and any other type whose Serialize depends on `is_human_readable`) does:
 # serialize as raw bytes in MessagePack.
 serde_bytes = "0.11"
-# For the stub that `tests/r2_uploads.rs` has in place of R2, which is only reached over
+# For the stub that `tests/r2_checksums.rs` has in place of R2, which is only reached over
 # TLS. Already in the tree through the AWS SDK.
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 # Only `tests/commit_log_model`, which checks every interleaving of the protocol

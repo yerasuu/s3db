@@ -111,6 +111,11 @@ impl Download {
         self.file.try_clone()
     }
 
+    /// Whether the destination hasn't been touched yet, so that dropping this leaves it as it was.
+    pub(crate) fn is_staged(&self) -> bool {
+        self.staged.is_some()
+    }
+
     /// Puts the body at the destination. Only once every write has landed.
     pub(crate) fn finish(self) -> io::Result<()> {
         let Some((temp, target)) = self.staged else {

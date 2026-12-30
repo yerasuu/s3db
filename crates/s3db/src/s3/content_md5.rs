@@ -1,14 +1,20 @@
 //! The `Content-MD5` of an upload or a batch delete: the store compares it with what arrived, and does nothing if they
-//! differ.
+//! differ. And the MD5 that a download has to have.
 //!
 //! Only for R2, whose documentation has that header for `PutObject` and none of the checksums that the SDK can add by
 //! itself. For `DeleteObjects` it names neither, but S3 asked for this header before there was any other, so it is what
-//! a server compatible with S3 knows. It has been seen to refuse a request with both, so one that has this has no other. MD5 is enough for damage
-//! on the way; against somebody who makes it on purpose there is TLS, and the seal of the object.
+//! a server compatible with S3 knows. R2 has been seen to refuse a request with both, so one that has this has no other.
+//!
+//! A download is compared with the ETag, which is the MD5 of an object stored with one `PutObject`.
+//!
+//! MD5 is enough for damage on the way; against somebody who makes it on purpose there is TLS, and the seal of the
+//! object.
 
 use crate::blocking;
 use anyhow::{Context, Result};
 use aws_sdk_s3::config::ConfigBag;
+use aws_sdk_s3::operation::get_object::GetObjectOutput;
+use aws_sdk_s3::types::ServerSideEncryption;
 use aws_smithy_runtime_api::box_error::BoxError;
 use aws_smithy_runtime_api::client::interceptors::context::BeforeTransmitInterceptorContextMut;
 use aws_smithy_runtime_api::client::interceptors::{Intercept, dyn_dispatch_hint};
@@ -43,6 +49,50 @@ pub(super) async fn of_file(path: &std::path::Path, len: u64) -> Result<String> 
     let digest = blocking::fold_file(path, len, Md5::new(), |digest, part| digest.update(part)).await;
     let reading = || format!("computing the MD5 of {}", path.display());
     Ok(header(digest.with_context(reading)?))
+}
+
+/// The MD5 that the body of a download has if it is as it was stored.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Expected([u8; 16]);
+
+impl Expected {
+    /// `None` if the ETag isn't one, or may not be: a healthy object must never be taken for a damaged one. It isn't for
+    /// an object uploaded in parts, whose ETag ends in their number, nor for one under a key of the caller's or of a
+    /// KMS. And a proxy that undoes a compression on the way passes on a body that was never stored.
+    pub(super) fn of(object: &GetObjectOutput) -> Option<Self> {
+        let is_as_stored = object.content_encoding().is_none_or(str::is_empty)
+            && object.content_range().is_none()
+            && object.content_length().is_some();
+        let is_encrypted_otherwise = object.sse_customer_algorithm().is_some()
+            || object
+                .server_side_encryption()
+                .is_some_and(|encryption| *encryption != ServerSideEncryption::Aes256);
+        if !is_as_stored || is_encrypted_otherwise {
+            return None;
+        }
+        let digits = object.e_tag()?.strip_prefix('"')?.strip_suffix('"')?;
+        if digits.len() != 32 || !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+            return None;
+        }
+        u128::from_str_radix(digits, 16)
+            .ok()
+            .map(|md5| Expected(md5.to_be_bytes()))
+    }
+
+    /// `body`, or `None` if it is damaged.
+    pub(super) async fn check(self, body: Vec<u8>) -> Result<Option<Vec<u8>>> {
+        let is_short = body.len() <= DIGESTED_HERE;
+        let check = move || (Md5::digest(&body)[..] == self.0).then_some(body);
+        if is_short {
+            return Ok(check());
+        }
+        blocking::run(check).await.context("computing the MD5 of a download")
+    }
+
+    #[cfg(feature = "streaming")]
+    pub(super) fn is_of(self, digest: Md5) -> bool {
+        digest.finalize()[..] == self.0
+    }
 }
 
 /// Puts the header in the place of the CRC32 that the SDK adds to a request it takes to need a checksum, whatever its

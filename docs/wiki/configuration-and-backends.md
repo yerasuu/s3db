@@ -71,6 +71,13 @@ CRC32 of the AWS SDK. With `r2` it is a `Content-MD5`, the one that
 file twice for it, once to compute it and once to send it. Batch deletes carry the same checksum as uploads, and nothing
 is deleted if they arrive damaged.
 
+Downloads are checked too. With `s3` the SDK compares them with the checksum that the store has of the object, if any.
+With `r2` it is the MD5 in the ETag, where that is one: not for an object uploaded in parts, stored with a
+`Content-Encoding` or encrypted with a key of your own, which are read without this check. A damaged download fails with
+`ErrorKind::Unconfirmed`: `RetryBackend` repeats a `get`, and `get_stream` repeats it by itself, unless it writes to a
+pipe or a device. `get_stream_to` can't, as the writer has the bytes by then. Neither store checks a `get_range`; what
+this crate seals is authenticated when it is opened, however it was read.
+
 ### `local` parameters and engines
 
 `bucket` is the directory. `engine` selects the on-disk format:
