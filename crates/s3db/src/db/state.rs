@@ -3,7 +3,7 @@
 //! have different databases.
 
 use super::Version;
-use super::bin::{Digest, Id};
+use super::bin::{Bin, Digest, Id};
 use super::checkpoint::{Checkpoint, Kept, Retired, Table};
 use super::lookup::{Objects, Ssts};
 use super::record::{At, Data, Edit, IdempotencyKey, Place, Record, Sst, SstName, VERSION, at};
@@ -12,10 +12,21 @@ use super::sst::{Live, Row};
 use crate::error::{ErrorKind, check, fail};
 use anyhow::Result;
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
+
+/// How long whoever goes over all the rows lets others go first each time, at most. Waking up takes
+/// far less, unless the machine is so busy that there is no point in waiting for them.
+const MAX_COURTESY: Duration = Duration::from_millis(1);
 
 /// The state of a handle, shared with its snapshots.
-pub(super) struct Shared(RwLock<State>);
+pub(super) struct Shared {
+    state: RwLock<State>,
+    /// How many times somebody found it locked and had to wait, and how many of them got it since.
+    waited: AtomicU64,
+    got_it: AtomicU64,
+}
 
 pub(super) struct State {
     applied: u64,
@@ -147,7 +158,7 @@ impl Remembered {
 impl Shared {
     /// Of a database without records.
     pub(super) fn new(key_window: u64, retention: u64) -> Self {
-        Shared(RwLock::new(State {
+        let state = State {
             applied: 0,
             digest: Digest::NONE,
             tables: Arc::default(),
@@ -163,16 +174,47 @@ impl Shared {
             data: Arc::default(),
             retired: VecDeque::new(),
             uploads: HashSet::new(),
-        }))
+        };
+        Shared {
+            state: RwLock::new(state),
+            waited: AtomicU64::new(0),
+            got_it: AtomicU64::new(0),
+        }
     }
 
     // Not poisoned for good: `State::apply` changes nothing until it can't fail.
     fn read(&self) -> RwLockReadGuard<'_, State> {
-        self.0.read().unwrap_or_else(PoisonError::into_inner)
+        if let Ok(state) = self.state.try_read() {
+            return state;
+        }
+        self.waited.fetch_add(1, Ordering::Relaxed);
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        self.got_it.fetch_add(1, Ordering::Relaxed);
+        state
     }
 
     fn write(&self) -> RwLockWriteGuard<'_, State> {
-        self.0.write().unwrap_or_else(PoisonError::into_inner)
+        if let Ok(state) = self.state.try_write() {
+            return state;
+        }
+        self.waited.fetch_add(1, Ordering::Relaxed);
+        let state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        self.got_it.fetch_add(1, Ordering::Relaxed);
+        state
+    }
+
+    /// Lets those who wait for the state have it. Unlocking it isn't enough: the lock isn't fair, and
+    /// whoever locks it again at once does so before the others wake up, time after time.
+    fn give_way(&self) {
+        let waited = self.waited.load(Ordering::Relaxed);
+        let is_anybody_left = || self.got_it.load(Ordering::Relaxed) < waited;
+        if !is_anybody_left() {
+            return;
+        }
+        let start = Instant::now();
+        while is_anybody_left() && start.elapsed() < MAX_COURTESY {
+            std::thread::yield_now();
+        }
     }
 
     pub(super) fn applied(&self) -> u64 {
@@ -196,10 +238,61 @@ impl Shared {
     ///
     /// Nothing is applied.
     pub(super) fn apply(&self, key: &str, record: Record, digest: Digest) -> Result<()> {
-        let mut state = self.write();
-        match record.lsn <= state.applied {
-            true => Ok(()),
-            false => state.apply(key, record, digest),
+        // Before the state is locked for the others, as it may go over millions of rows. It still
+        // holds then: only the next record changes the answer, and that is this one.
+        let mut losing = Vec::new();
+        for (number, edit) in record.edits.iter().enumerate() {
+            if let Edit::Tables { from, to, add, .. } = edit
+                && self.would_lose(key, &record, (*from, *to), add)?
+            {
+                losing.push(number);
+            }
+        }
+        let is_flushed = {
+            let mut state = self.write();
+            if record.lsn <= state.applied {
+                return Ok(());
+            }
+            let flushed = state.rows.flushed();
+            state.apply(key, record, digest, &losing)?;
+            state.rows.flushed() > flushed
+        };
+        if is_flushed {
+            self.sweep();
+        }
+        Ok(())
+    }
+
+    /// [`Rows::would_lose`], if `record` is the next one, letting others at the state every so often.
+    fn would_lose(&self, key: &str, record: &Record, moved: (u64, u64), add: &[Sst]) -> Result<bool> {
+        let mut after = None;
+        loop {
+            let state = self.read();
+            if record.lsn <= state.applied {
+                // Another call has applied it meanwhile.
+                return Ok(false);
+            }
+            state.check_next(key, record)?;
+            let is_replaced = |row: At<'_>, version| replaces(&state.data, row, version);
+            if let Some(answer) = state.rows.would_lose(&mut after, moved, add, is_replaced) {
+                return Ok(answer);
+            }
+            drop(state);
+            self.give_way();
+        }
+    }
+
+    /// Frees the rows that nobody needs in memory any more, letting others at the state every so
+    /// often. What is written meanwhile needs no sweeping, and neither does what a snapshot that is
+    /// released meanwhile had: that is up to whoever releases it.
+    fn sweep(&self) {
+        let mut start = (0, Bin(Vec::new()));
+        loop {
+            let swept = self.write().rows.sweep(start);
+            // Not dropped until the state is unlocked.
+            let Some((_rows, next)) = swept else { return };
+            start = next;
+            self.give_way();
         }
     }
 
@@ -254,7 +347,10 @@ impl Shared {
     }
 
     pub(super) fn release(&self, view: &View) {
-        self.write().rows.release(view.lsn);
+        let is_to_sweep = self.write().rows.release(view.lsn);
+        if is_to_sweep {
+            self.sweep();
+        }
     }
 
     /// The row as `view` has it, which is held: its version, and its value if it wasn't deleted.
@@ -301,6 +397,8 @@ impl Shared {
         // What was stored and not named is forgotten with the rest: it may have been announced for
         // deletion in a record that nobody can read any more.
         *state = State { rows, ..later };
+        drop(state);
+        self.sweep();
     }
 
     pub(super) fn forget_uploads(&self, names: &[SstName]) {
@@ -467,13 +565,20 @@ impl State {
         })
     }
 
-    fn apply(&mut self, key: &str, mut record: Record, digest: Digest) -> Result<()> {
-        let lsn = record.lsn;
+    fn check_next(&self, key: &str, record: &Record) -> Result<()> {
         check!(
             Corrupt,
-            self.applied.checked_add(1) == Some(lsn) && record.previous == self.digest,
+            self.applied.checked_add(1) == Some(record.lsn) && record.previous == self.digest,
             "{key} doesn't follow the record before it: one of them was replaced"
         );
+        Ok(())
+    }
+
+    /// `losing` are the numbers of the edits that move rows of [`Self::rows`] out of the log and to no SST.
+    /// The rows that nobody needs any more after it are to be [swept](Rows::sweep).
+    fn apply(&mut self, key: &str, mut record: Record, digest: Digest, losing: &[usize]) -> Result<()> {
+        let lsn = record.lsn;
+        self.check_next(key, &record)?;
 
         // The next one is always asked for. Only a checkpoint that was forged gets anywhere near.
         check!(Corrupt, lsn < u64::MAX, "{key} is past the end of any log");
@@ -484,7 +589,7 @@ impl State {
         let mut ssts = Arc::clone(&self.ssts);
         let mut retired = Vec::new();
         let mut announced = Vec::new();
-        for edit in record.edits {
+        for (number, edit) in record.edits.into_iter().enumerate() {
             // Whoever wrote the record knew all of the log before it, so an edit that doesn't
             // hold is a mistake of theirs. Passed over the same way by every process.
             let holds = match edit {
@@ -524,10 +629,7 @@ impl State {
                     if holds {
                         check!(
                             Corrupt,
-                            !self
-                                .rows
-                                .would_lose(from, to, &add, |row, version| replaces(&self.data, row, version))
-                                && !self.would_lose_data(from, to, &add),
+                            !losing.contains(&number) && !self.would_lose_data(from, to, &add),
                             "{key} moves rows out of the log, and names no SST that has them"
                         );
                         flushed = to;

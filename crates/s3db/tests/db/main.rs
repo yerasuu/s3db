@@ -14,6 +14,7 @@ mod format_bytes;
 mod group_commit;
 mod large;
 mod log;
+mod many_rows;
 mod open;
 mod open_faults;
 mod outcomes;
