@@ -430,8 +430,8 @@ final      longitud del pie sellado (u64, little endian), 8 bytes
 - **Lo que un lector admite**: un pie de hasta 256 MiB y un bloque de hasta 64 MiB, ya sellados. Más es `Corrupt`, sin
   pedirlo: se leen enteros en memoria, y sin cifrado esos números los puede poner cualquiera.
 - **Leer una clave**: `get_range` del pie con `bytes` y `footer`, que da el estado; comprobar su `digest`; mirar el
-  filtro; `get_range` del bloque y comprobar el suyo. El pie se guarda en memoria, y los últimos bloques
-  también (sección 7.4). Todo lo que no cuadre, `Corrupt`:
+  filtro; `get_range` del bloque y comprobar el suyo. Los últimos pies y bloques
+  se guardan en memoria (sección 7.4). Todo lo que no cuadre, `Corrupt`:
   - En el pie: `database`; `rows`, `min` y `max` iguales a los del registro; los bloques, uno detrás de otro desde el
     principio hasta el pie, y en orden. Un `format` mayor es `Config`, y se mira antes de descodificar el resto.
   - En el bloque: el orden, que empiece y acabe donde dice el índice, y versiones entre `oldest` y `newest`.
@@ -1025,8 +1025,8 @@ lectura atrasada que conviene repetir. En F2 no se borra ningún objeto, así qu
 
 ### 7.4 Bloques en memoria
 
-Un manejador guarda en memoria los últimos bloques que leyó al buscar filas, para `get` y para las condiciones, hasta
-32 MiB entre todos los objetos si `Options::with_max_block_cache_bytes` no dice otra cosa; con 0 no guarda ninguno. Es
+Un manejador guarda en memoria los últimos bloques que leyó al buscar filas, para `get` y para las condiciones, y los pies
+de sus objetos, hasta 32 MiB entre todos si `Options::with_max_block_cache_bytes` no dice otra cosa; con 0 no guarda ninguno. Es
 una opción del proceso, porque no cambia lo que se lee. Al llenarse sale el que lleva más tiempo sin usarse. Se cuenta lo que ocupan ya
 descodificados. Cada manejador tiene los suyos, y sus clones los comparten.
 
@@ -1034,13 +1034,19 @@ descodificados. Cada manejador tiene los suyos, y sus clones los comparten.
   versión que se da a sus filas si es un `data`, su `oldest` y su `newest`, y su número. Esos dos no los dice el objeto:
   si un punto de control le da otros, el bloque se vuelve a comprobar. Un objeto no cambia bajo su nombre, así que un
   bloque guardado no caduca. Lo que falla no se guarda: se vuelve a pedir cada vez.
+- **Los pies cuentan en el mismo límite.** Hay uno por SST, con unos 10 a 20 bits de filtro por fila y una entrada por
+  bloque: sin límite crecen con la base. Se usan antes que cualquier bloque suyo, así que salen los últimos. Si los que
+  hacen falta una y otra vez no caben, cada lectura los vuelve a pedir: es el momento de subir el límite. Uno que no cabe, o con límite 0,
+  lo comparten los que lo esperan a la vez, y un vaciado lo conserva mientras copia su objeto.
+- **Una lectura pide los pies de 16 en 16, y hasta 16 MiB cada vez**, empezando por los objetos más nuevos, y solo pasa a
+  los siguientes si aún le falta alguna fila. Más pies a la vez serían memoria sin límite.
 - **Qué filas valen lo sigue diciendo el estado**, que decide en qué objetos se mira. Un bloque de un objeto que el estado
   ya no nombra solo lo puede leer una instantánea que aún lo nombra.
 - **Una lectura puede acertar aunque el objeto ya no esté, o esté dañado.** Se admite: lo que da es lo que el registro
   nombra, comprobado cuando se leyó, y nunca una fila de menos. Lo mismo vale para una condición: la decisión es la
   correcta, porque depende de la versión de la fila y no de que el objeto siga ahí. A cambio, el daño se descubre más
   tarde, al leer un bloque que no está en memoria o desde otro manejador. Leer filas nunca fue una forma de comprobar el
-  almacén: el pie ya se guardaba, y una fila en memoria no pide nada. Igual con una instantánea atrasada: puede acertar
+  almacén: una fila en memoria no pide nada. Igual con una instantánea atrasada: puede acertar
   donde sin esto sería `SnapshotTooOld`.
 - **Vaciar no los usa ni los llena.** Copia un `data` entero y lo retira, así que lo lee siempre del almacén: si falta o
   está dañado tiene que decirlo antes. Guardar un punto de control, recortar y aclarar un `Unknown` no leen filas.
@@ -1400,7 +1406,7 @@ anterior.
 | Commit que pierde `k` veces | `k+1` `PUT` y `k` `GET` |
 | Commit con una condición rota | 1 `GET` que contesta «no está», salvo que choque con otra de su registro |
 | Lectura al día | 1 `GET` que contesta «no está», y 1 por registro que falte, con hasta 15 más que contestan «no está» por leer varios a la vez. A partir de 16, unos `2·log2` de los que falten, entre 64, para saber dónde parar |
-| Leer una fila vaciada, o de un commit de más de 64 KiB | 1 `GET` del bloque por cada objeto cuyo filtro no la descarta, hasta dar con la última versión; ninguno si el bloque sigue en memoria (sección 7.4). La primera vez, además, 1 `GET` del pie de cada uno que abarca la clave |
+| Leer una fila vaciada, o de un commit de más de 64 KiB | 1 `GET` del bloque por cada objeto cuyo filtro no la descarta, hasta dar con la última versión; ninguno si el bloque sigue en memoria (sección 7.4). Además, 1 `GET` del pie de cada uno que abarca la clave si no está en memoria |
 | Commit con condiciones sobre filas vaciadas | Lo mismo que leerlas, y cada bloque una vez para todo el lote |
 | Vaciar | 1 `GET` que contesta «no está», 1 `PUT` por SST y 1 `PUT`; solo el `GET` si no hay nada que hacer. Por cada `data`, además, 1 `GET` del pie y los de sus bloques, varios por petición |
 | Punto de control | 1 `GET` que contesta «no está» y 1 `PUT`; si ya estaba, 1 `GET` más; y si estaba dañado, en total 3 `GET` y 2 `PUT`. Si no era nuevo, 1 `GET` más, y con el registro recortado, 1 listado y otros 2 `GET`, y 2 más por cada uno anterior que no valga |
@@ -1576,7 +1582,7 @@ S1 y S2 del [plan](s3db-f2-plan.md).
 | P14 | `flush` devuelve `bool`: `false` si no había nada que hacer o se adelantó otro. Sin filas, pero con otros registros que dejar listos para el recorte, es `true` | Un informe con filas y bytes sería otro tipo público |
 | P15 | `checkpoint` no lleva plazo y devuelve el LSN, 0 si no hay registros | Un `Option` distinguiría el 0; un plazo lo pone quien llama con `tokio::time::timeout`, sin dejar nada en duda |
 | P16 | `trim` no lleva plazo y devuelve cuántos registros recortó esta llamada | Devolver hasta dónde está recortado diría más, y no si hizo algo |
-| P17 | Los bloques leídos se guardan en memoria, hasta 32 MiB por manejador (sección 7.4). **Decidido por el dueño: con una opción, `Options::with_max_block_cache_bytes`, y ese valor por defecto** | La mitad de lo que admite la cola por defecto, y unos 500 bloques. Quien abra muchas bases en un proceso lo querrá menor |
+| P17 | Los bloques leídos y los pies se guardan en memoria, hasta 32 MiB por manejador (sección 7.4). **Decidido por el dueño: con una opción, `Options::with_max_block_cache_bytes`, y ese valor por defecto** | La mitad de lo que admite la cola por defecto, y unos 500 bloques. Quien abra muchas bases en un proceso lo querrá menor |
 | P18 | Borrar una base (sección 9.1): `Database::destroy` es una función sin manejador, pide el `id`, y deja siempre ocupado el registro. No dejar nada es otra función, `Database::destroy_leaving_nothing`. **Decidido por el dueño: lo más seguro, sin parámetro** | Elegir en cada llamada, como al principio, pone lo peligroso a la misma altura que lo seguro |
 | P19 | Al llegar al límite de filas sin vaciar, 256 MiB por defecto, `commit` espera y da `Overloaded`; nada se vacía solo (sección 5.8) | Que el manejador vacíe por su cuenta evitaría que una base sin mantener deje de escribir, a cambio de memoria y trabajo repetido en cada proceso. Se puede añadir con F4 |
 

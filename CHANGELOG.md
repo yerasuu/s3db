@@ -212,7 +212,8 @@
   conditions go on working on them, with a request or two each: `Snapshot::get` can now fail as `Unconfirmed`, `Refused`,
   `Corrupt`, `Config` or `Conflict` (the snapshot is too old), and never says that there is no row because one of those
   objects is damaged or missing. A handle keeps what it read last of them, up to 32 MiB, and doesn't ask for it again:
-  `Options::with_max_block_cache_bytes` changes the limit, and 0 keeps nothing.
+  `Options::with_max_block_cache_bytes` changes the limit, and 0 keeps nothing. What tells which rows each object has is
+  within it too.
   Nothing calls `flush` by itself.
 - **`Database::flush` also takes care of commits without rows**, such as those that create a table, so that `trim` can drop
   them: the log of a database that only had tables could never get any shorter. It returns `true` then, and `false` only if

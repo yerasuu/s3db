@@ -112,6 +112,9 @@ process opens many databases, and raise it if it reads much of one:
 let options = Options::default().with_max_block_cache_bytes(256 * 1024 * 1024); // 0 keeps nothing
 ```
 
+The limit includes what tells which rows each object has, some 2 bytes for each row and a few hundred for each 64 KiB.
+Without room for that of all the objects that you read, each read asks for it again.
+
 ## Maintenance
 
 Nothing runs by itself. What isn't flushed stays in the memory of every process, opening the database reads all of it

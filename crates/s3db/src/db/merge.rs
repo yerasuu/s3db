@@ -7,13 +7,14 @@ use super::lookup::MAX_READS;
 use super::patience::insist;
 use super::record::Place;
 use super::rows::drop_apart;
-use super::sst::{Live, MAX_BLOCK_BYTES, Row};
+use super::sst::{Footer, Live, MAX_BLOCK_BYTES, Row};
 use super::state::View;
 use crate::error::check;
 use anyhow::Result;
 use futures::future::try_join_all;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::sync::Arc;
 use tokio::sync::Mutex;
 
 /// How much is read ahead of the objects, all of them together. A block of each is read at least.
@@ -52,6 +53,8 @@ enum Origin<'a> {
     Memory(Option<Place>),
     Object {
         live: &'a Live,
+        /// Once it was read. The handle may not have room to keep it, and it is needed for each run of blocks.
+        footer: Option<Arc<Footer>>,
         /// The first block that wasn't read.
         block: usize,
         /// How many are read at once.
@@ -67,6 +70,7 @@ impl<'a> Merge<'a> {
         let run = READ_AHEAD_BYTES / MAX_BLOCK_BYTES / data.len().max(1);
         let objects = data.iter().map(|live| Origin::Object {
             live,
+            footer: None,
             block: 0,
             run: run.max(1),
             rows: 0,
@@ -175,9 +179,18 @@ impl Origin<'_> {
                 }
                 Ok(Vec::new())
             }
-            Origin::Object { live, block, run, rows } => {
+            Origin::Object {
+                live,
+                footer,
+                block,
+                run,
+                rows,
+            } => {
                 let name = live.sst.name.as_str();
-                let footer = insist(name, || live.footer(log)).await?;
+                let footer = match footer {
+                    Some(footer) => footer,
+                    None => footer.insert(insist(name, || live.footer(log)).await?),
+                };
                 let numbers = footer.run(*block, *run, (*run * MAX_BLOCK_BYTES) as u64);
                 if numbers.is_empty() {
                     // What it lacks would be lost once it isn't needed any more.

@@ -249,6 +249,10 @@ impl Options {
     ///
     /// It goes by blocks of some 64 KiB, or as large as a row that has more. One that takes more than all of this
     /// isn't kept. A read has the block that it needs in memory anyway, whatever the limit.
+    ///
+    /// What tells which rows an object has counts too, and is needed to look for a row in it: some 2 bytes for each
+    /// row, and two keys and 150 bytes for each block. If the limit has no room for that of all the objects that are
+    /// read, a read asks the store for it again: raise it for a database of many gigabytes.
     #[must_use]
     pub fn with_max_block_cache_bytes(mut self, bytes: usize) -> Self {
         self.max_block_cache_bytes = bytes;

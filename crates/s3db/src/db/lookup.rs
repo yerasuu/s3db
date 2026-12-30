@@ -7,14 +7,17 @@ use super::record::{At, at};
 use super::sst::{Live, Missing, Row};
 use crate::error::{ErrorKind, find};
 use anyhow::Result;
-use futures::StreamExt;
-use futures::future::try_join_all;
+use futures::future::{join_all, try_join_all};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// How many requests there are at once at most. With the largest blocks that this version writes,
 /// it takes some 16 MiB.
 pub(super) const MAX_READS: usize = 16;
+
+/// What the footers that are read at once take in the store at most, but for one that is larger. They are all in
+/// memory until the rows were looked for in each.
+const MAX_FOOTERS_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The SSTs with rows of a state, the one with the newest rows first.
 pub(super) type Ssts = Arc<Vec<Arc<Live>>>;
@@ -111,31 +114,64 @@ impl Log {
         keep: impl Fn(&Row) -> T,
     ) -> Result<Found<T>> {
         let mut found: Found<T> = rows.iter().map(|_| None).collect();
-        let all = objects.newest_first();
-        let needed: Vec<&Arc<Live>> = all.filter(|live| live.wanted(rows).next().is_some()).collect();
-        if needed.len() > 1 {
-            // Only once for each handle, but one after another it would be slow. Whether one fails
-            // only matters if it turns out to be needed.
-            let footers = futures::stream::iter(&needed);
-            footers
-                .for_each_concurrent(MAX_READS, |live| async move {
-                    let _ = live.footer(self).await;
+        let mut needed = objects
+            .newest_first()
+            .filter(|live| live.wanted(rows).next().is_some())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .peekable();
+        while needed.peek().is_some() {
+            let mut some = Vec::new();
+            let mut bytes = 0;
+            while some.len() < MAX_READS
+                && let Some(live) = needed.next_if(|live| {
+                    bytes += u64::from(live.sst.footer);
+                    some.is_empty() || bytes <= MAX_FOOTERS_BYTES
                 })
-                .await;
+            {
+                some.push(live);
+            }
+            self.find_in(&some, rows, &mut found, &keep).await?;
         }
-        for live in needed {
+        Ok(found)
+    }
+
+    /// [`Self::find`] in `some` of the objects, for what is `found` in none that is newer.
+    async fn find_in<T>(
+        &self,
+        some: &[&Arc<Live>],
+        rows: &[Wanted<'_>],
+        found: &mut Found<T>,
+        keep: &impl Fn(&Row) -> T,
+    ) -> Result<()> {
+        let pending = |live: &Live, found: &Found<T>| -> Vec<usize> {
             let newest = live.newest();
-            let mut wanted: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
             let pending = live.wanted(rows).filter(|&number| {
                 let known: &Option<(Version, T)> = &found[number];
                 known.as_ref().is_none_or(|(version, _)| *version < newest)
             });
             // Not the iterator itself: no future that holds it could be sent to another thread.
-            let pending: Vec<usize> = pending.collect();
+            pending.collect()
+        };
+        let mut needed: Vec<_> = some.iter().map(|live| (*live, None)).collect();
+        needed.retain(|(live, _)| !pending(live, found).is_empty());
+        if needed.len() > 1 {
+            // One after another would be slow. Whether one fails only matters if it turns out to be needed.
+            join_all(needed.iter_mut().map(|(live, footer)| async {
+                *footer = live.footer(self).await.ok();
+            }))
+            .await;
+        }
+        for (live, footer) in needed {
+            let mut wanted: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+            let pending = pending(live, found);
             if pending.is_empty() {
                 continue;
             }
-            let footer = live.footer(self).await?;
+            let footer = match footer {
+                Some(footer) => footer,
+                None => live.footer(self).await?,
+            };
             for number in pending {
                 if let Some(block) = footer.block_of(rows[number].at) {
                     wanted.entry(block).or_default().push(number);
@@ -143,7 +179,7 @@ impl Log {
             }
             let wanted: Vec<_> = wanted.into_iter().collect();
             for some in wanted.chunks(MAX_READS) {
-                let blocks = some.iter().map(|(block, _)| live.block(self, footer, *block));
+                let blocks = some.iter().map(|(block, _)| live.block(self, &footer, *block));
                 let blocks = try_join_all(blocks).await?;
                 for ((_, numbers), block) in some.iter().zip(blocks) {
                     for &number in numbers {
@@ -160,6 +196,6 @@ impl Log {
                 }
             }
         }
-        Ok(found)
+        Ok(())
     }
 }

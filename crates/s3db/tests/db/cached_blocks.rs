@@ -10,6 +10,7 @@ use crate::open::{open, open_with};
 use crate::outcomes::assert_not_stored;
 use crate::sst::{key as sst_key, named};
 use crate::store::Store;
+use futures::future::join_all;
 use s3db::db::{Batch, Database, Options};
 use s3db::{Backend, ErrorKind};
 use std::sync::Arc;
@@ -147,9 +148,9 @@ async fn the_memory_for_blocks_has_a_limit() {
 async fn the_limit_can_be_changed() {
     let (_dir, backend, store, database) = through_store().await;
     let at = two_blocks(&backend, &database).await;
-    // What each read after the first of `a` asks for: the footer is kept in any case.
+    // What each read after the first of `a` asks for: the footer takes little.
     for (bytes, expected) in [
-        (0, [("a", 1), ("a", 1)]),
+        (0, [("a", 2), ("a", 2)]),
         (32 * 1024, [("a", 1), ("a", 1)]),
         // One of the two.
         (64 * 1024, [("a", 0), ("b", 1)]),
@@ -162,9 +163,109 @@ async fn the_limit_can_be_changed() {
             let value = some(&key.repeat(48 * 1024));
             assert_eq!(cost(&store, &opened, key).await, (value, requests), "{bytes}: {key}");
         }
-        let again = usize::from(bytes < MIB);
+        let again = match bytes {
+            0 => 2,
+            MIB => 0,
+            _ => 1,
+        };
         assert_eq!(cost(&store, &opened, "a").await.1, again, "{bytes}");
     }
+}
+
+/// So many SSTs with a row each, `k00` and so on, and a handle that keeps no more than `bytes` of them.
+async fn many_ssts(count: usize, bytes: usize) -> (tempfile::TempDir, Arc<Store>, Database) {
+    let (dir, _, store, database) = through_store().await;
+    for number in 0..count {
+        put_row(&database, &format!("k{number:02}"), "v").await;
+        assert!(database.flush(WAIT).await.unwrap());
+    }
+    let options = Options::default().with_max_block_cache_bytes(bytes);
+    let opened = open_with(store.clone(), options).await.unwrap();
+    (dir, store, opened)
+}
+
+/// There is one for each SST, and a database has as many as it was flushed times.
+#[tokio::test(start_paused = true)]
+async fn the_footers_are_within_the_limit_too() {
+    let (_dir, store, database) = many_ssts(24, 8 * 1024).await;
+    for round in 0..2 {
+        for number in 0..24 {
+            let key = format!("k{number:02}");
+            assert_eq!(cost(&store, &database, &key).await, (some("v"), 2), "{key}, {round}");
+            assert_eq!(cost(&store, &database, &key).await, (some("v"), 0), "{key}, {round}");
+        }
+    }
+    let (_dir, store, database) = many_ssts(24, MIB).await;
+    for expected in [2, 0] {
+        for number in 0..24 {
+            let key = format!("k{number:02}");
+            assert_eq!(cost(&store, &database, &key).await, (some("v"), expected), "{key}");
+        }
+    }
+}
+
+/// Those that need it at once don't read it one after another, also if there is no room to keep it.
+#[tokio::test(start_paused = true)]
+async fn a_footer_without_room_is_shared_by_those_who_wait() {
+    let (_dir, store, database) = many_ssts(1, 0).await;
+    let snapshot = database.snapshot();
+    let before = store.requests();
+    let reads = (0..8).map(|_| read(&snapshot, "t", "k00"));
+    assert_eq!(join_all(reads).await, vec![some("v"); 8]);
+    assert_eq!(store.requests() - before, 1 + 8, "a footer, and a block each");
+    assert_eq!(
+        cost(&store, &database, "k00").await,
+        (some("v"), 2),
+        "it isn't kept for them"
+    );
+}
+
+/// Each footer is asked for once in a read, however little is kept, and those of older objects only if the row isn't
+/// in the newer ones.
+#[tokio::test(start_paused = true)]
+async fn a_read_over_many_objects_asks_for_each_footer_once() {
+    let (_dir, _, store, database) = through_store().await;
+    put_row(&database, "m", "old").await;
+    assert!(database.flush(WAIT).await.unwrap());
+    for number in 0..39 {
+        let mut batch = one("t", "a", &number.to_string());
+        batch.put("t", "z", "");
+        if number == 30 {
+            batch.put("t", "n", "new");
+        }
+        database.commit(batch, WAIT).await.unwrap();
+        assert!(database.flush(WAIT).await.unwrap());
+    }
+    for bytes in [0, MIB] {
+        let options = Options::default().with_max_block_cache_bytes(bytes);
+        let opened = open_with(store.clone(), options).await.unwrap();
+        assert_eq!(cost(&store, &opened, "n").await, (some("new"), 16 + 1), "{bytes}");
+        let kept = if bytes == 0 { 0 } else { 16 };
+        assert_eq!(
+            cost(&store, &opened, "m").await,
+            (some("old"), 40 + 1 - kept),
+            "{bytes}"
+        );
+        assert_eq!(cost(&store, &opened, "x").await.0, None, "{bytes}");
+    }
+}
+
+/// Moving the rows of large transactions takes a footer of each, for as many requests as it makes for their blocks.
+#[tokio::test(start_paused = true)]
+async fn a_flush_without_room_for_footers_asks_for_each_once() {
+    let mut requests = Vec::new();
+    for bytes in [0, MIB] {
+        let (_dir, _, store, _) = through_store().await;
+        let options = Options::default().with_max_block_cache_bytes(bytes);
+        let database = open_with(store.clone(), options).await.unwrap();
+        for key in ["a", "b", "c"] {
+            database.commit(large(key, "v"), WAIT).await.unwrap();
+        }
+        let before = store.requests();
+        assert!(database.flush(WAIT).await.unwrap());
+        requests.push(store.requests() - before);
+    }
+    assert_eq!(requests[0], requests[1]);
 }
 
 /// Neither as data nor as absence, however many times it is read, and it is read again once it is
