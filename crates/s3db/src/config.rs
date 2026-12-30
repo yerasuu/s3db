@@ -107,7 +107,8 @@ pub struct S3Params {
     ///
     /// Raise it for a bucket with more objects than that. [`crate::Backend::list_page`] isn't
     /// limited, as it holds one page, but what this crate gathers from several is, such as the
-    /// members that [`crate::MultiIndex::members`] returns.
+    /// members that [`crate::MultiIndex::members`] returns, and also the values that
+    /// [`crate::Collection::list_all`] and [`crate::MultiIndex::members_with`] load.
     #[serde(default = "default_max_list_bytes")]
     pub max_list_bytes: u64,
 }

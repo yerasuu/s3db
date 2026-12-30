@@ -66,7 +66,8 @@ could list new ones for ever. Each key takes its length and 32 bytes, so by defa
 the whole bucket that way, so raise the limit for a bucket with more objects than that. `list_page` holds one page and has
 no such limit, but what s3db gathers from several pages has the same one: the members of one value of a `MultiIndex`, the
 names that `find_hidden` finds, the entries of earlier secrets that `clear_unhashed` compares, the collections that
-[the browser](rest-browser.md) shows. The `local` engines have the same limit, see [below](#local-parameters-and-engines).
+[the browser](rest-browser.md) shows. So do, apart from the names, the values that `list_all`, `find_all` and
+`members_with` load. The `local` engines have the same limit, see [below](#local-parameters-and-engines).
 Versions up to 0.8.1 refuse a config that has it.
 
 A listing also has to advance. A page with a key at or before one already listed, or one that isn't in ascending order,

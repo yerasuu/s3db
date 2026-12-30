@@ -38,6 +38,11 @@
   `LocalParams` has the same `max_list_bytes`, with the same default. Raise it for a bucket with more than some 8 million
   keys that you list at once, or run `reencrypt` or `scan_key_usage` on. `s3db-local-migrate` and `s3db-inspect` still
   list any number of them. With `files`, `list_page` no longer holds every name of the directories that it goes into.
+- **The values that `Collection::list_all`, `find_all` and `MultiIndex::members_with` return have the same limit**, apart
+  from the names: over `max_list_bytes` they fail with `ErrorKind::Refused` and return nothing. They kept them all, up to
+  the whole bucket. Each counts what it was decoded from and the size of its type. For more, load each `list_names_page`
+  with `get_many`, or raise the limit. `find_all` only keeps, and counts, what the predicate accepts. The three now stop
+  at the first entry that can't be read instead of reading the rest before failing.
 - **A listing of the `s3` and `r2` drivers that doesn't advance is an error**, `ErrorKind::Refused`: a key that is at or
   before one already listed or before the start of the page, or over 1000 pages in a row without keys. A server that sent
   the same pages in turns, or took no notice of `start-after`, kept `list_prefix`, and whatever goes page by page, busy

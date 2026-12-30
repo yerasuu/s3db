@@ -2638,6 +2638,11 @@ impl Collection {
     /// key. To get at the rest, load [`Self::list_names`] with [`Self::get_many`],
     /// which gives a result per name.
     ///
+    /// [`ErrorKind::Refused`] when the values take more memory than
+    /// [`Backend::max_list_bytes`], each what it was decoded from and the size of a `T`. For a
+    /// collection as large as that, load the names of each [`Self::list_names_page`] with
+    /// [`Self::get_many`].
+    ///
     /// Concurrency is bounded by [`MemoryBudget::default`]. Use
     /// [`Self::list_all_with_budget`] to size it for the memory the calling
     /// process can actually spare.
@@ -2670,13 +2675,7 @@ impl Collection {
     where
         T: DeserializeOwned + Default + Send + 'static,
     {
-        let names = self.list_names(backend.as_ref()).await?;
-        let mut keys = Vec::with_capacity(names.len());
-        for name in &names {
-            keys.push(self.key(name)?);
-        }
-        let loaded = BatchLoader::new(budget).load_listed::<T>(backend, cipher, keys).await?;
-        Ok(loaded.into_iter().flatten().collect())
+        self.find_all_with_budget(backend, cipher, budget, |_| true).await
     }
 
     /// [`Self::list_all`] plus an in-memory filter. **O(n) in the
@@ -2686,7 +2685,8 @@ impl Collection {
     /// collections. A field that needs fast lookup by value belongs behind
     /// a [`crate::SecondaryIndex`] instead, maintained on write, not
     /// scanned on read. Fails like [`Self::list_all`], whatever the predicate
-    /// would have said of the entry.
+    /// would have said of the entry, except that only what it says yes to is
+    /// kept in memory and counts towards the limit.
     pub async fn find_all<T>(
         &self,
         backend: &Arc<dyn Backend>,
@@ -2712,12 +2712,15 @@ impl Collection {
     where
         T: DeserializeOwned + Default + Send + 'static,
     {
-        Ok(self
-            .list_all_with_budget::<T>(backend, cipher, budget)
-            .await?
-            .into_iter()
-            .filter(predicate)
-            .collect())
+        let names = self.list_names(backend.as_ref()).await?;
+        let mut keys = Vec::with_capacity(names.len());
+        for name in names {
+            keys.push(self.key(&name)?);
+        }
+        let loaded = BatchLoader::new(budget)
+            .load_listed::<T>(backend, cipher, keys, predicate)
+            .await?;
+        Ok(loaded.into_iter().map(|(_, value)| value).collect())
     }
 }
 

@@ -223,6 +223,25 @@ pub(crate) fn open_json<T: DeserializeOwned + Default>(
     Ok((decode(key, &open(key, &sealed, cipher)?)?, etag))
 }
 
+/// [`get_json`] for a key that was listed, and how many bytes the value was decoded from. `None`
+/// for one deleted since, which only the store can say: a cache may still remember as absent a key
+/// created since.
+pub(crate) async fn get_listed_json<T: DeserializeOwned>(
+    backend: &dyn Backend,
+    key: &str,
+    cipher: &Cipher,
+) -> Result<Option<(T, usize)>> {
+    let mut found = backend.get(key).await?;
+    if found.1.is_none() {
+        found = backend.get_uncached(key).await?;
+    }
+    let (sealed, Some(_)) = found else {
+        return Ok(None);
+    };
+    let plain = open(key, &sealed, cipher)?;
+    Ok(Some((decode(key, &plain)?, plain.len())))
+}
+
 /// Reads back what [`encode`] made of a value.
 pub(crate) fn decode<T: DeserializeOwned>(key: &str, plain: &[u8]) -> Result<T> {
     // Nothing else starts as an index entry with its value does, so whoever has

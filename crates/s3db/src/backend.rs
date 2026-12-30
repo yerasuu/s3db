@@ -667,7 +667,8 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>>;
     /// How much memory the keys that one [`Self::list_prefix`] returns may take, each its length
     /// and 32 bytes. What this crate gathers from the pages of [`Self::list_page`] has the same
-    /// limit, and fails with [`ErrorKind::Refused`] over it.
+    /// limit, and fails with [`ErrorKind::Refused`] over it. So do the values that
+    /// [`crate::Collection::list_all`] and [`crate::MultiIndex::members_with`] load, by themselves.
     ///
     /// The drivers of this crate give what their config sets, as
     /// [`max_list_bytes`](crate::S3Params::max_list_bytes) of `s3`. The provided body gives 1 GiB. A
