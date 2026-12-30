@@ -5,9 +5,11 @@
 
 use super::super::LsmKey;
 use super::super::memtable::MemValue;
+use super::reading::LogReader;
 use super::{Header, Record, log_files, next_frame, next_intact_frame, parse_whole_record, split_number};
+use crate::blocking;
 use crate::cipher::Cipher;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -45,13 +47,20 @@ pub struct LogGap {
 /// See [`super::super::Table::salvage_log`].
 pub(in crate::lsm) async fn salvage_log(path: &Path, cipher: &Cipher, aad: &str) -> Result<SalvagedLog> {
     let (_lock, files) = log_files(path).await?;
+    let (path, cipher, aad) = (path.to_path_buf(), cipher.clone(), aad.to_string());
+    blocking::run(move || salvage(&path, files, &cipher, &aad))
+        .await
+        .context("salvaging a log panicked")?
+}
+
+fn salvage(path: &Path, files: Vec<LogReader>, cipher: &Cipher, aad: &str) -> Result<SalvagedLog> {
     let mut rows = BTreeMap::new();
     let mut gaps = Vec::new();
-    let mut readable = files.iter().all(|(_, bytes)| bytes.is_empty());
+    let mut readable = files.iter().all(|log| log.len() == 0);
     // Oldest first, so that newer rows replace them.
-    for (file, bytes) in files {
+    for mut log in files {
         let mut reader = Salvage {
-            file,
+            file: log.path().to_path_buf(),
             rows: &mut rows,
             gaps: &mut gaps,
             header: None,
@@ -59,7 +68,7 @@ pub(in crate::lsm) async fn salvage_log(path: &Path, cipher: &Cipher, aad: &str)
             last_number: None,
             unread: None,
         };
-        readable |= reader.read(&bytes, cipher, aad);
+        readable |= reader.read(&mut log, cipher, aad)?;
     }
     // Not an empty answer, which would pass for a log with nothing worth keeping.
     crate::error::check!(
@@ -82,18 +91,17 @@ struct Salvage<'a> {
     before: Option<u64>,
     last_number: Option<u64>,
     /// What was gone over since the last frame that could be read.
-    unread: Option<Range<usize>>,
+    unread: Option<Range<u64>>,
 }
 
 impl Salvage<'_> {
     /// Whether anything in `log` could be read.
-    fn read(&mut self, log: &[u8], cipher: &Cipher, aad: &str) -> bool {
+    fn read(&mut self, log: &mut LogReader, cipher: &Cipher, aad: &str) -> Result<bool> {
         let mut readable = false;
         let mut pos = 0;
         while pos < log.len() {
-            let rest = &log[pos..];
             let opened =
-                next_frame(rest).and_then(|frame| Some((frame.consumed, cipher.open(aad, frame.sealed).ok()?)));
+                next_frame(log, pos)?.and_then(|frame| Some((frame.consumed, cipher.open(aad, frame.sealed).ok()?)));
             let whole =
                 opened.and_then(|(len, opened)| Some((len, split_number(&opened).0, parse_whole_record(&opened)?)));
             let len = match whole {
@@ -115,10 +123,10 @@ impl Salvage<'_> {
                     len
                 }
                 Some((_, _, Record::Header(_))) | None => {
-                    let len = next_intact_frame(rest, cipher, aad).unwrap_or(rest.len());
+                    let next = next_intact_frame(log, pos, cipher, aad)?.unwrap_or(log.len());
                     let start = self.unread.take().map_or(pos, |unread| unread.start);
-                    self.unread = Some(start..pos + len);
-                    pos += len;
+                    self.unread = Some(start..next);
+                    pos = next;
                     continue;
                 }
             };
@@ -126,12 +134,12 @@ impl Salvage<'_> {
             pos += len;
         }
         self.finish(log.len());
-        readable
+        Ok(readable)
     }
 
     /// Takes note of the frame at `pos` and of what is missing right before it.
     /// `false` if it is out of place, behind ones that were written later.
-    fn place(&mut self, pos: usize, number: Option<u64>) -> bool {
+    fn place(&mut self, pos: u64, number: Option<u64>) -> bool {
         let last_number = std::mem::replace(&mut self.last_number, number);
         let numbered_from = self.header.map(|header| header.carried);
         match (self.before, numbered_from, number) {
@@ -171,7 +179,7 @@ impl Salvage<'_> {
     }
 
     /// Whatever is missing at the end of the file, `len` bytes long.
-    fn finish(&mut self, len: usize) {
+    fn finish(&mut self, len: u64) {
         let missing = self
             .header
             .zip(self.before)
@@ -188,11 +196,11 @@ impl Salvage<'_> {
         }
     }
 
-    fn gap(&mut self, pos: usize, missing_records: Option<u64>) {
+    fn gap(&mut self, pos: u64, missing_records: Option<u64>) {
         let bytes = self.unread.take().unwrap_or(pos..pos);
         self.gaps.push(LogGap {
             file: self.file.clone(),
-            bytes: bytes.start as u64..bytes.end as u64,
+            bytes,
             missing_records,
         });
     }

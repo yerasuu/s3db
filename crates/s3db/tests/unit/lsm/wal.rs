@@ -17,7 +17,12 @@ async fn open_log(path: PathBuf, cipher: Cipher, aad: String) -> Result<Wal> {
 
 /// The rows a log describes, without cutting off its torn tail.
 async fn replay(path: &Path, cipher: &Cipher, aad: &str) -> Result<BTreeMap<LsmKey, MemValue>> {
-    Ok(decode_log(path, &tokio::fs::read(path).await?, cipher, aad)?.rows)
+    let mut rows = BTreeMap::new();
+    let mut log = LogReader::open(path)?.context("no log")?;
+    decode_log(&mut log, cipher, aad, |key, value| {
+        rows.insert(key, value);
+    })?;
+    Ok(rows)
 }
 
 /// Simulates a crash mid-append: the file ends with a record that declares

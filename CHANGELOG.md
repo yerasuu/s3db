@@ -96,6 +96,11 @@
   `SkipReason::TooLarge`, and `forget_key` refuses. If it does hold a write, raise `max_queued_bytes`. What is in the
   `order` directory is read a line at a time.
 
+- **The local log of an LSM table is read a stretch at a time.** `Table::open`, `Table::read_log`, `Table::salvage_log` and
+  a `flush` after one that failed took both files of the log whole, the first and the last of them twice over. Now a log
+  of any size takes the memory of the rows left in it, and that of its largest record. No limit applies to the log
+  itself, as it holds accepted writes.
+
 ### Disk cache
 
 - **`CacheBacking::disk` checks what it reads back.** If a file of it had changed on disk, `get` returned those bytes as the
