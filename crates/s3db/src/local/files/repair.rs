@@ -2,15 +2,14 @@
 //! nothing in the bucket tells whether damage is one bad file or a disk that is failing.
 
 use super::{
-    DB_FILENAME, FILE_TIME_STEP, FLOOR_KEY, FilesBackend, Links, REV_SUFFIX, clock_version, holds_object, in_one_step,
-    is_reserved, locks, read_counter, read_rev, replace_file, visit_files, with_suffix,
+    DB_FILENAME, FILE_TIME_STEP, FLOOR_KEY, FilesBackend, Links, REV_SUFFIX, clock_version, holds_object, is_reserved,
+    locks, read_counter, read_rev, replace_file, visit_files, with_suffix,
 };
-use crate::blocking;
 use crate::capped::Capped;
 use crate::error::is_corrupt;
 use crate::gathered::Gathered;
 use crate::local::MAX_VERSION;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -104,25 +103,25 @@ impl FilesBackend {
 
     async fn go_over_counters(&self, mode: Mode) -> Result<CounterReport> {
         self.check_directory().await?;
-        let root = self.root.clone();
         let gathered = Gathered::up_to(self.max_list_bytes, "the keys without a good version counter");
-        let Found { suspects, highest, .. } = blocking::run(move || find(&root, gathered))
-            .await
-            .context("version counter scan panicked")??;
+        let (Found { suspects, highest, .. }, floor) = self
+            .run(move |files| Ok((find(&files.root, gathered)?, files.recorded_floor()?)))
+            .await?;
         let mut report = CounterReport {
             // Releases up to 0.7.1 didn't record the versions ahead of the clock.
-            floor: self
-                .recorded_floor()
-                .await?
-                .is_none_or(|floor| floor < highest && highest > clock_version()),
+            floor: floor.is_none_or(|floor| floor < highest && highest > clock_version()),
             ..Default::default()
         };
         if mode == Mode::Repair && (report.floor || !suspects.is_empty()) {
-            self.check_writable(FLOOR_KEY).await?;
             // Before any number is given, since each starts above this. Versions ahead of the
             // clock go up one by one, so the lost one is a bit above what is left of them.
             let step = u64::try_from(FILE_TIME_STEP.as_micros()).unwrap_or(0);
-            self.raise_floor(highest.saturating_add(step)).await?;
+            let lowest = highest.saturating_add(step);
+            self.attempt(None, move |attempt| {
+                attempt.check_writable(FLOOR_KEY)?;
+                attempt.raise_floor(lowest)
+            })
+            .await?;
         }
         for key in suspects {
             match self.go_over_counter(&key, mode).await {
@@ -144,26 +143,31 @@ impl FilesBackend {
             Mode::Check => locks::Mode::Shared,
             Mode::Repair => locks::Mode::Exclusive,
         };
-        if mode == Mode::Repair {
-            self.check_writable(key).await?;
-        }
-        let Some(lock_file) = self.lock_existing(key, lock).await? else {
-            return Ok(None);
-        };
-        let rev_path = self.rev_path(key);
-        let fault = match read_rev(&rev_path).await {
-            Ok(Some(version)) if version <= MAX_VERSION => return Ok(None),
-            Ok(Some(_)) => Fault::Damaged,
-            Ok(None) if !holds_object(&self.data_path(key)).await? => return Ok(None),
-            Ok(None) => Fault::Missing,
-            Err(e) if is_corrupt(&e) => Fault::Damaged,
-            Err(e) => return Err(e),
-        };
-        if mode == Mode::Repair {
-            let version = self.version_after(key, None).await?;
-            in_one_step(move || lock_file.change(|| replace_file(&rev_path, version.to_string().as_bytes()))).await?;
-        }
-        Ok(Some(fault))
+        let key_owned = key.to_string();
+        self.attempt(Some((key, lock)), move |attempt| {
+            let key = &key_owned;
+            if mode == Mode::Repair {
+                attempt.check_writable(key)?;
+            }
+            let Some(lock_file) = attempt.lock_existing(key, lock)? else {
+                return Ok(None);
+            };
+            let rev_path = attempt.rev_path(key);
+            let fault = match read_rev(&rev_path) {
+                Ok(Some(version)) if version <= MAX_VERSION => return Ok(None),
+                Ok(Some(_)) => Fault::Damaged,
+                Ok(None) if !holds_object(&attempt.data_path(key))? => return Ok(None),
+                Ok(None) => Fault::Missing,
+                Err(e) if is_corrupt(&e) => Fault::Damaged,
+                Err(e) => return Err(e),
+            };
+            if mode == Mode::Repair {
+                let version = attempt.version_after(key, None)?;
+                lock_file.change(|| replace_file(&rev_path, version.to_string().as_bytes()))?;
+            }
+            Ok(Some(fault))
+        })
+        .await
     }
 }
 

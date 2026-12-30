@@ -571,6 +571,11 @@ use `block_on`.
 That goes for looking up the host of an S3 or R2 endpoint, and for the files of `Cipher::seal_stream` and
 `Cipher::open_stream`, too. The connections that a backend opens at once share one lookup.
 
+A runtime of a single thread stands still once its `block_on` returns, with the calls it had halfway. The locks of the
+local drivers, the cache, the spool file and the LSM tables aren't kept by such a call: work under a lock gets to its
+end without the runtime, and a place in a queue is lost after half a second or so without anybody going on with the
+call.
+
 A download into a pipe that nobody opens or reads takes no thread while it waits. What still needs a free thread of the
 pool are 16 pieces of work or more that can't go on by themselves, such as files on a network share that doesn't answer.
 

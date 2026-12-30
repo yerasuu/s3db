@@ -10,8 +10,10 @@
 //! Whoever waits for something can't look after that alone, as its own runtime may have no timer, or a paused one. A
 //! thread does it, see [`watch`], there only while somebody waits.
 
+use anyhow::Result;
 use std::future::poll_fn;
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Waker};
 use std::thread;
@@ -107,6 +109,34 @@ impl Drop for Polling<'_> {
         let mut state = self.0.state();
         state.is_being_polled = false;
         state.polled = Instant::now();
+    }
+}
+
+/// Whether the future of a call was dropped, for the job of that call to know.
+///
+/// To be asked with the lock held that the job works under: whoever dropped it may have gone on to change the same thing,
+/// and this must not come after that. If it is dropped later, what they do waits for the lock.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GivenUp(Arc<AtomicBool>);
+
+/// Has the call given up when dropped.
+pub(crate) struct Caller(GivenUp);
+
+impl GivenUp {
+    /// For the future of the call to keep.
+    pub(crate) fn unless_kept(&self) -> Caller {
+        Caller(self.clone())
+    }
+
+    pub(crate) fn refuse(&self) -> Result<()> {
+        anyhow::ensure!(!self.0.load(Ordering::Acquire), "nobody waits for this call any more");
+        Ok(())
+    }
+}
+
+impl Drop for Caller {
+    fn drop(&mut self) {
+        self.0.0.store(true, Ordering::Release);
     }
 }
 

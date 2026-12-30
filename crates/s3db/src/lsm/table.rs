@@ -21,13 +21,15 @@ use crate::blocking::{self, Reach};
 use crate::cipher::Cipher;
 use crate::error::ErrorKind;
 use crate::naming::validate_table_root;
+use crate::permits::Permits;
+use crate::pulse::{GivenUp, Pulse};
 use anyhow::{Context, Result};
+use futures::FutureExt;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// 4 MiB — big enough that flushing doesn't dominate write cost, small
 /// enough that a crash's un-flushed tail (bounded by this, since the WAL
@@ -52,6 +54,8 @@ const MAX_PUBLISH_ATTEMPTS: u32 = 10;
 /// has the next one wait. A flush takes longer than that read, so the first retry nearly
 /// always does.
 const FREE_SNAPSHOT_ATTEMPTS: u32 = 3;
+/// All the permits of [`Table::drain_gate`].
+const WHOLE: usize = 1 << 20;
 
 #[non_exhaustive]
 pub struct TableConfig {
@@ -174,11 +178,8 @@ pub struct LogContents {
 /// `start <= key < end`, `None` for no bound.
 pub(super) type KeyRange<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
 
+/// The unflushed rows and how far flushing them is.
 struct State {
-    /// `None` in a read-only table: there is nothing to log, and creating a
-    /// WAL file in a reader would be the first step towards it accidentally
-    /// becoming a second writer.
-    wal: Option<Wal>,
     memtable: Memtable,
     /// Rows a [`Table::flush`] took out of `memtable` and hasn't recorded in
     /// the manifest yet: acknowledged, and until then found nowhere else a
@@ -186,6 +187,14 @@ struct State {
     /// cancelled leaves them here for the next one to take along.
     flushing: Option<Arc<Memtable>>,
     progress: Progress,
+}
+
+/// What a flush took out of the memtable, to publish.
+struct Drained {
+    rows: Arc<Memtable>,
+    rotating_path: PathBuf,
+    /// [`Progress::drains`] with this one.
+    number: u64,
 }
 
 /// What a scan merges, all of it from one moment.
@@ -225,30 +234,39 @@ pub struct Table {
     flush_threshold_bytes: usize,
     rows_per_block: usize,
     schema: Option<Schema>,
-    state: Mutex<State>,
+    /// `None` in a read-only table: there is nothing to log, and creating a
+    /// WAL file in a reader would be the first step towards it accidentally
+    /// becoming a second writer.
+    ///
+    /// Only jobs lock it, for all that they do to the log and to `state` with it: they get to
+    /// their end, and a future may be left halfway for good with whatever it has.
+    log: Arc<Mutex<Option<Wal>>>,
+    /// Whose turn it is for `log`. A place in here keeps nobody safe, see [`crate::permits`].
+    log_turns: Permits,
+    /// Never locked for longer than it takes to look, or to change something in memory. Changes
+    /// that go with one in the log are made with that locked.
+    state: Arc<Mutex<State>>,
     /// Set by [`Table::open_read_only`]. Every write path checks it.
     read_only: bool,
     acknowledge: Acknowledge,
     /// Behind a `Mutex` rather than plain, so [`Table::release_lease`] and
     /// [`Table::renew_lease`] can move the lease through a `&self` — which is
-    /// how every other method here is called.
+    /// how every other method here is called. Never locked during a request.
     lease: Mutex<LeaseState>,
-    /// Serializes the *entire* [`Self::flush`] call, network I/O included —
-    /// not just the drain+rotate step `state`'s own lock already covers.
+    /// So that a release waits for a renewal under way, and they don't get in each other's.
+    renewal_turns: Permits,
+    /// Has one [`Self::flush`] at a time, network I/O included. That is all
+    /// this does: whoever has the turn loses it if nobody goes on with its call
+    /// (see [`crate::permits`]), and somebody may do so after the next one has begun.
+    ///
     /// [`Wal::rotate`] always renames to the same fixed `.rotating` sibling
-    /// name, on the assumption that only one flush is ever mid-flight; that
-    /// assumption used to be nothing but a comment, so two concurrent
-    /// `flush()` calls (a manual flush racing a maintenance tick, or two
-    /// overlapping ticks) could each rotate, with the second's rename
-    /// silently clobbering the first's not-yet-durable backup. A crash
-    /// before the first flush's manifest update completed would then lose
-    /// that flush's whole WAL generation — an already-fsync'd, acknowledged
-    /// write — permanently, since [`super::wal::heal_rotating_wal`] only
-    /// ever finds the survivor. This mutex makes the assumption real.
-    flush_lock: Mutex<()>,
-    /// Held to write by a flush while it takes the rows out of the memtable, and to read
-    /// by a scan that needs none to do so while it reads the manifest.
-    drain_gate: RwLock<()>,
+    /// name, and the next one folds what it finds there into the log. So the rows of
+    /// a flush are only its own to publish, and the rotated file to remove, for as long as
+    /// no other one has taken them along: see [`Self::ensure_latest_drain`].
+    flush_turns: Permits,
+    /// All of it for a flush while it takes the rows out of the memtable, and one permit
+    /// for a scan that needs none to do so while it reads the manifest.
+    drain_gate: Permits,
     /// [`Generation::flushes`] of the manifest as this handle last left it, or
     /// found it when it opened.
     flushes: AtomicU64,
@@ -396,12 +414,13 @@ impl Table {
             flush_threshold_bytes: config.flush_threshold_bytes,
             rows_per_block: config.rows_per_block,
             schema: config.schema,
-            state: Mutex::new(State {
-                wal: Some(recovered.wal),
+            log: Arc::new(Mutex::new(Some(recovered.wal))),
+            log_turns: Permits::new(1),
+            state: Arc::new(Mutex::new(State {
                 memtable,
                 flushing: None,
                 progress: Progress::default(),
-            }),
+            })),
             read_only: false,
             acknowledge,
             lease: Mutex::new(if leased {
@@ -409,8 +428,9 @@ impl Table {
             } else {
                 LeaseState::Unleased
             }),
-            flush_lock: Mutex::new(()),
-            drain_gate: RwLock::new(()),
+            renewal_turns: Permits::new(1),
+            flush_turns: Permits::new(1),
+            drain_gate: Permits::new(WHOLE),
             flushes: AtomicU64::new(generation.flushes),
             writer: generation.writer,
         })
@@ -503,18 +523,20 @@ impl Table {
             flush_threshold_bytes: config.flush_threshold_bytes,
             rows_per_block: config.rows_per_block,
             schema: config.schema,
-            state: Mutex::new(State {
-                wal: None,
+            log: Arc::default(),
+            log_turns: Permits::new(1),
+            state: Arc::new(Mutex::new(State {
                 memtable: Memtable::default(),
                 flushing: None,
                 progress: Progress::default(),
-            }),
+            })),
             read_only: true,
             // Of no write: there are none.
             acknowledge: Acknowledge::InLocalLog,
             lease: Mutex::new(LeaseState::Unleased),
-            flush_lock: Mutex::new(()),
-            drain_gate: RwLock::new(()),
+            renewal_turns: Permits::new(1),
+            flush_turns: Permits::new(1),
+            drain_gate: Permits::new(WHOLE),
             flushes: AtomicU64::new(0),
             writer: 0,
         })
@@ -533,11 +555,11 @@ impl Table {
     /// that acking into a local WAL exists to avoid. So it proves nothing about
     /// other writers: what does is the manifest that a flush replaces (see
     /// [`super::manifest`]).
-    async fn ensure_writable(&self) -> Result<()> {
+    fn ensure_writable(&self) -> Result<()> {
         if self.read_only {
             crate::error::fail!(InvalidInput, "{}: this table was opened read-only", self.root);
         }
-        match &*self.lease.lock().await {
+        match &*lock(&self.lease) {
             LeaseState::Unleased => Ok(()),
             LeaseState::Replaced => self.refuse_replaced(),
             LeaseState::Held(lease) if lease.looks_valid() => Ok(()),
@@ -574,9 +596,27 @@ impl Table {
             return Ok(());
         }
         self.ensure_not_replaced().await?;
-        match &mut *self.lease.lock().await {
-            LeaseState::Held(lease) => lease.renew(self.backend.as_ref(), &self.cipher).await,
-            LeaseState::Unleased | LeaseState::Replaced => Ok(()),
+        let pulse = Pulse::new();
+        pulse.follow(self.renew_held(&pulse)).await
+    }
+
+    async fn renew_held(&self, pulse: &Arc<Pulse>) -> Result<()> {
+        let _turn = self.renewal_turns.acquire(pulse).await;
+        let mut renewed = match &*lock(&self.lease) {
+            LeaseState::Held(lease) => lease.to_renew(),
+            other => return self.unrenewable(other),
+        };
+        let done = renewed.renew(self.backend.as_ref(), &self.cipher).await;
+        if let LeaseState::Held(lease) = &mut *lock(&self.lease) {
+            lease.take_from(renewed);
+        }
+        done
+    }
+
+    /// The answer to renewing a lease that isn't held.
+    fn unrenewable(&self, state: &LeaseState) -> Result<()> {
+        match state {
+            LeaseState::Held(_) | LeaseState::Unleased | LeaseState::Replaced => Ok(()),
             LeaseState::Released => {
                 crate::error::fail!(
                     InvalidInput,
@@ -590,7 +630,7 @@ impl Table {
     /// Fails if this handle has no lease and another writer opened the table after
     /// it. One with a lease learns that from renewing it.
     async fn ensure_not_replaced(&self) -> Result<()> {
-        match &*self.lease.lock().await {
+        match &*lock(&self.lease) {
             LeaseState::Unleased => {}
             LeaseState::Replaced => return self.refuse_replaced(),
             LeaseState::Held(_) | LeaseState::Released => return Ok(()),
@@ -602,7 +642,7 @@ impl Table {
         if last_opened == self.writer {
             return Ok(());
         }
-        self.stop_writing().await;
+        self.stop_writing();
         self.refuse_replaced()
     }
 
@@ -615,8 +655,8 @@ impl Table {
     }
 
     /// For when the bucket shows that a later writer has the table.
-    async fn stop_writing(&self) {
-        let mut state = self.lease.lock().await;
+    fn stop_writing(&self) {
+        let mut state = lock(&self.lease);
         match &mut *state {
             LeaseState::Held(lease) => lease.lose(),
             LeaseState::Unleased => *state = LeaseState::Replaced,
@@ -633,11 +673,16 @@ impl Table {
     /// Waits for a flush under way: one that landed after the next writer opened
     /// the table would put older rows on top of its own.
     pub async fn release_lease(&self) {
-        let _flush_guard = self.flush_lock.lock().await;
-        let mut state = self.lease.lock().await;
-        if let LeaseState::Held(lease) = std::mem::replace(&mut *state, LeaseState::Released) {
-            lease.release(self.backend.as_ref(), &self.cipher).await;
-        }
+        let pulse = Pulse::new();
+        let release = async {
+            let _flush = self.flush_turns.acquire(&pulse).await;
+            let _renewal = self.renewal_turns.acquire(&pulse).await;
+            let released = std::mem::replace(&mut *lock(&self.lease), LeaseState::Released);
+            if let LeaseState::Held(lease) = released {
+                lease.release(self.backend.as_ref(), &self.cipher).await;
+            }
+        };
+        pulse.follow(release).await;
     }
 
     /// Who currently holds this table's writer lease, per the bucket. `None`
@@ -698,25 +743,52 @@ impl Table {
     /// [`Self::put`] and [`Self::delete`], once the row is known to be something a flush
     /// can encode.
     async fn write(&self, key: LsmKey, value: MemValue) -> Result<()> {
-        self.ensure_writable().await?;
-        let ticket = {
-            let mut state = self.state.lock().await;
-            let wal = state.wal.as_mut().expect("a writable table always has a WAL");
-            let logged = match &value {
-                MemValue::Put(bytes) => wal.append_put(&key, bytes).await,
-                MemValue::Tombstone => wal.append_delete(&key).await,
-            };
-            logged.map_err(|error| self.unlogged(error))?;
+        self.ensure_writable()?;
+        let pulse = Pulse::new();
+        let write = async {
+            let ticket = self.log_write(&pulse, key, value).await?;
+            match self.acknowledge {
+                Acknowledge::InLocalLog => Ok(()),
+                Acknowledge::InBucket => self.wait_published(&pulse, ticket).await,
+            }
+        };
+        pulse.follow(write).await
+    }
+
+    async fn log_write(&self, pulse: &Arc<Pulse>, key: LsmKey, value: MemValue) -> Result<Ticket> {
+        let _turn = self.log_turns.acquire(pulse).await;
+        let state = Arc::clone(&self.state);
+        let logged = self.with_log(move |wal| {
+            match &value {
+                MemValue::Put(bytes) => here(wal.append_put(&key, bytes))?,
+                MemValue::Tombstone => here(wal.append_delete(&key))?,
+            }
+            let mut state = lock(&state);
             match value {
                 MemValue::Put(bytes) => state.memtable.put(key, bytes),
                 MemValue::Tombstone => state.memtable.delete(key),
             }
-            state.progress.ticket()
-        };
-        match self.acknowledge {
-            Acknowledge::InLocalLog => Ok(()),
-            Acknowledge::InBucket => self.wait_published(ticket).await,
-        }
+            Ok(state.progress.ticket())
+        });
+        logged.await.map_err(|error| self.unlogged(error))
+    }
+
+    /// Runs `work` on the log, as one job that nobody else gets in between of. Not if this future is dropped before it
+    /// begins, and to its end if it is later.
+    async fn with_log<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Wal) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let given_up = GivenUp::default();
+        let _caller = given_up.unless_kept();
+        let log = Arc::clone(&self.log);
+        blocking::run(move || {
+            let mut log = lock(&log);
+            given_up.refuse()?;
+            work(log.as_mut().context("a table open to read has no log")?)
+        })
+        .await
+        .context("a job on the log didn't get to its end")?
     }
 
     /// The error of a write that didn't get into the log, for all this process knows: a
@@ -742,10 +814,10 @@ impl Table {
     /// Whoever gets the lock first flushes for all the writes logged by then, and the
     /// others find theirs published. Nobody is appointed to do it, so that a call dropped
     /// halfway leaves nobody waiting for it.
-    async fn wait_published(&self, ticket: Ticket) -> Result<()> {
-        let _flush_guard = self.flush_lock.lock().await;
+    async fn wait_published(&self, pulse: &Arc<Pulse>, ticket: Ticket) -> Result<()> {
+        let _turn = self.flush_turns.acquire(pulse).await;
         {
-            let state = self.state.lock().await;
+            let state = lock(&self.state);
             if state.progress.is_published(ticket) {
                 return Ok(());
             }
@@ -753,10 +825,14 @@ impl Table {
                 return Err(state.progress.unpublished(&self.root, ticket, cause));
             }
         }
-        match self.flush_alone().await {
+        match self.flush_alone(pulse).await {
             Ok(_) => Ok(()),
             Err(cause) => {
-                let state = self.state.lock().await;
+                let state = lock(&self.state);
+                // By another flush, that this one was passed over for.
+                if state.progress.is_published(ticket) {
+                    return Ok(());
+                }
                 Err(state.progress.unpublished(&self.root, ticket, cause))
             }
         }
@@ -769,7 +845,7 @@ impl Table {
     /// flush window without paying for a manifest fetch, and for this
     /// module's own tests.
     pub async fn get_unflushed(&self, key: &[u8]) -> Option<MemValue> {
-        self.state.lock().await.get(key).cloned()
+        lock(&self.state).get(key).cloned()
     }
 
     /// [`Self::put`] for a table with a declared [`TableConfig::schema`] --
@@ -987,7 +1063,8 @@ impl Table {
         ranges: &[KeyRange<'_>],
         predicates: &[query::Predicate],
     ) -> Result<BTreeMap<LsmKey, MemValue>> {
-        let Snapshot { manifest, unflushed } = self.snapshot(ranges).await?;
+        let pulse = Pulse::new();
+        let Snapshot { manifest, unflushed } = pulse.follow(self.snapshot(&pulse, ranges)).await?;
         let mut merged = self.scan_sstables_merged(&manifest, ranges, predicates).await?;
         // Applied last so it overrides whatever any older SSTable had for the
         // same key, tombstones included.
@@ -1002,35 +1079,38 @@ impl Table {
     /// from before it, they would be there without the writes that came before them, or
     /// under a value they replaced. The other way round, with the manifest first, a flush
     /// could take rows out of both. So it only counts if no flush began in between.
-    async fn snapshot(&self, ranges: &[KeyRange<'_>]) -> Result<Snapshot> {
-        for _ in 0..FREE_SNAPSHOT_ATTEMPTS {
-            let (unflushed, drains) = self.unflushed(ranges).await;
+    async fn snapshot(&self, pulse: &Arc<Pulse>, ranges: &[KeyRange<'_>]) -> Result<Snapshot> {
+        let mut attempts = 0;
+        loop {
+            // Not from the start: a bucket that is slow to answer a scan would hold up every
+            // flush.
+            let _no_drain = match attempts < FREE_SNAPSHOT_ATTEMPTS {
+                true => None,
+                false => Some(self.drain_gate.acquire(pulse).await),
+            };
+            attempts += 1;
+            let (unflushed, drains) = self.unflushed(ranges);
             let (manifest, _) = self.load_manifest().await?;
-            if self.state.lock().await.progress.drains == drains {
-                return self.snapshot_of(manifest, unflushed).await;
+            // With the gate too: a flush doesn't wait for a scan that nobody goes on with.
+            if lock(&self.state).progress.drains == drains {
+                return self.snapshot_of(manifest, unflushed);
             }
         }
-        // Not from the start: a bucket that is slow to answer a scan would hold up every
-        // flush.
-        let _no_drain = self.drain_gate.read().await;
-        let (unflushed, _) = self.unflushed(ranges).await;
-        let (manifest, _) = self.load_manifest().await?;
-        self.snapshot_of(manifest, unflushed).await
     }
 
-    async fn unflushed(&self, ranges: &[KeyRange<'_>]) -> (Vec<(LsmKey, MemValue)>, u64) {
-        let state = self.state.lock().await;
+    fn unflushed(&self, ranges: &[KeyRange<'_>]) -> (Vec<(LsmKey, MemValue)>, u64) {
+        let state = lock(&self.state);
         let rows = ranges.iter().flat_map(|&(start, end)| state.range(start, end));
         (rows.collect(), state.progress.drains)
     }
 
-    async fn snapshot_of(&self, manifest: Manifest, unflushed: Vec<(LsmKey, MemValue)>) -> Result<Snapshot> {
+    fn snapshot_of(&self, manifest: Manifest, unflushed: Vec<(LsmKey, MemValue)>) -> Result<Snapshot> {
         // Those of a replaced writer never get into the table, and may be older than what
         // the later one put in it.
         if !unflushed.is_empty()
             && let Err(replaced) = manifest::ensure_not_replaced(&self.root, &manifest, self.writer)
         {
-            self.stop_writing().await;
+            self.stop_writing();
             return Err(replaced);
         }
         Ok(Snapshot { manifest, unflushed })
@@ -1076,9 +1156,7 @@ impl Table {
     /// Rows an earlier flush took and never published. `None` while a flush
     /// is running: the ones in `State::flushing` are being dealt with then.
     fn left_unpublished<'a>(&self, state: &'a State) -> Option<&'a Memtable> {
-        if self.flush_lock.try_lock().is_err() {
-            return None;
-        }
+        self.flush_turns.try_acquire(&Pulse::new())?;
         state.flushing.as_deref()
     }
 
@@ -1089,7 +1167,7 @@ impl Table {
     /// [`super::maintenance::LsmMaintenanceConfig::flush_even_if_small`])
     /// needs to tell "nothing to do" apart from "not yet worth it".
     pub async fn is_empty(&self) -> bool {
-        let state = self.state.lock().await;
+        let state = lock(&self.state);
         state.memtable.is_empty() && self.left_unpublished(&state).is_none()
     }
 
@@ -1100,7 +1178,7 @@ impl Table {
         if self.acknowledge == Acknowledge::InBucket {
             return !self.is_empty().await;
         }
-        let state = self.state.lock().await;
+        let state = lock(&self.state);
         let left_unpublished = self.left_unpublished(&state).map_or(0, Memtable::approx_bytes);
         state.memtable.approx_bytes() + left_unpublished >= self.flush_threshold_bytes
     }
@@ -1111,10 +1189,9 @@ impl Table {
     /// row count (see the module doc). `Ok(None)` if there was nothing to
     /// flush.
     ///
-    /// The whole call is serialized by `flush_lock` — a second concurrent
-    /// `flush()` waits rather than racing this one's WAL rotation (see that
-    /// field's doc). Within that, the drain and the WAL rotation happen
-    /// under `state`'s lock, but the SSTable build and the two network calls
+    /// A second concurrent `flush()` waits rather than racing this one's WAL
+    /// rotation (see `flush_turns`). Within that, the drain and the WAL rotation happen
+    /// under the log's lock, but the SSTable build and the two network calls
     /// (`put_cas`, then the manifest's) run *after* releasing it:
     /// rotation (see `super::wal`'s module doc) hands the WAL's current
     /// file off to a `.rotating` sibling and puts a fresh, empty one in its
@@ -1153,63 +1230,34 @@ impl Table {
     ///
     /// With [`Acknowledge::InBucket`] every write does this by itself.
     pub async fn flush(&self) -> Result<Option<FlushedSSTable>> {
-        self.ensure_writable().await?;
-        // Held for this whole call, including the network I/O below --
-        // see the field doc on `flush_lock` for why a second concurrent
-        // flush racing this one is the actual bug being closed here.
-        let _flush_guard = self.flush_lock.lock().await;
-        self.flush_alone().await
+        self.ensure_writable()?;
+        let pulse = Pulse::new();
+        let flush = async {
+            let _turn = self.flush_turns.acquire(&pulse).await;
+            self.flush_alone(&pulse).await
+        };
+        pulse.follow(flush).await
     }
 
-    /// [`Self::flush`] for whoever holds `flush_lock`, leaving a failure for the writes
+    /// [`Self::flush`] for whoever has the turn for it, leaving a failure for the writes
     /// that were waiting for it.
-    async fn flush_alone(&self) -> Result<Option<FlushedSSTable>> {
-        self.state.lock().await.progress.begin();
-        let flushed = self.drain_and_publish().await;
+    async fn flush_alone(&self, pulse: &Arc<Pulse>) -> Result<Option<FlushedSSTable>> {
+        let attempt = lock(&self.state).progress.begin();
+        let flushed = self.drain_and_publish(pulse).await;
         if let Err(error) = &flushed {
-            self.state.lock().await.progress.fail(error);
+            lock(&self.state).progress.fail(attempt, error);
         }
         flushed
     }
 
-    async fn drain_and_publish(&self) -> Result<Option<FlushedSSTable>> {
-        self.ensure_writable().await?;
+    async fn drain_and_publish(&self, pulse: &Arc<Pulse>) -> Result<Option<FlushedSSTable>> {
+        self.ensure_writable()?;
         let generation = Generation::next(self.flushes.load(Ordering::Relaxed), self.writer)?;
-        let (flushing, rotating_path) = {
-            let _drain = self.drain_gate.write().await;
-            let mut state = self.state.lock().await;
-            if state.memtable.is_empty() && state.flushing.is_none() {
-                return Ok(None);
-            }
-            // Before touching the rows: if this fails or is cancelled they
-            // are still where they were.
-            let wal = state.wal.as_mut().expect("a writable table always has a WAL");
-            let rotating_path = wal.rotate().await?;
-            // Before publishing: a process that dies right after that has to
-            // recognise the manifest it finds as its own doing.
-            wal.append_mark(&generation).await?;
-            // The rotated file now also holds an unpublished earlier flush's
-            // records, so this one has to publish those rows too.
-            state.restore_flushing();
-            let flushing = Arc::new(std::mem::take(&mut state.memtable));
-            state.flushing = Some(Arc::clone(&flushing));
-            state.progress.drains += 1;
-            (flushing, rotating_path)
+        let Some(drained) = self.drain(pulse, generation).await? else {
+            return Ok(None);
         };
-
-        let (entry, row_count) = self.publish(&flushing, generation).await?;
-
-        {
-            let mut state = self.state.lock().await;
-            state.flushing = None;
-            state.progress.publish();
-        }
-        // Durable: this rotated file's records are now redundant with the
-        // new manifest entry -- best-effort cleanup, same tolerance as
-        // every other "leaked file, not a correctness problem" path in this
-        // crate (if this fails, the next rotation or `Table::open` folds it
-        // in correctly). Blocking on purpose, see `super::wal`'s module doc.
-        let _ = std::fs::remove_file(&rotating_path);
+        let (entry, row_count) = self.publish(&drained, generation).await?;
+        self.clean_up(drained).await?;
 
         Ok(Some(FlushedSSTable {
             key: entry.key,
@@ -1221,7 +1269,75 @@ impl Table {
         }))
     }
 
-    /// Uploads `rows` as one SSTable and lists it in the manifest, returning
+    /// Takes the rows out of the memtable, and what they are in out of the log. `None` if there are none.
+    async fn drain(&self, pulse: &Arc<Pulse>, generation: Generation) -> Result<Option<Drained>> {
+        let _drain = self.drain_gate.acquire_many(pulse, WHOLE).await;
+        let _turn = self.log_turns.acquire(pulse).await;
+        let state = Arc::clone(&self.state);
+        self.with_log(move |wal| {
+            {
+                let state = lock(&state);
+                if state.memtable.is_empty() && state.flushing.is_none() {
+                    return Ok(None);
+                }
+            }
+            // Before touching the rows: if this fails they are still where they were.
+            let rotating_path = here(wal.rotate())?;
+            // Before publishing: a process that dies right after that has to
+            // recognise the manifest it finds as its own doing.
+            here(wal.append_mark(&generation))?;
+            let mut state = lock(&state);
+            // The rotated file now also holds an unpublished earlier flush's
+            // records, so this one has to publish those rows too.
+            state.restore_flushing();
+            let rows = Arc::new(std::mem::take(&mut state.memtable));
+            state.flushing = Some(Arc::clone(&rows));
+            state.progress.drains += 1;
+            Ok(Some(Drained {
+                rows,
+                rotating_path,
+                number: state.progress.drains,
+            }))
+        })
+        .await
+    }
+
+    /// Fails if a flush after the one of `drain` has taken its rows along. That one goes on if this was left halfway, and may
+    /// have published them with newer ones, which these would replace.
+    ///
+    /// To be asked with the manifest loaded that is about to be replaced. If the other one begins right after, that manifest
+    /// is still the one there or this can't replace it, and the rows of the other one go on top.
+    fn ensure_latest_drain(&self, drain: u64) -> Result<()> {
+        crate::error::check!(
+            Unconfirmed,
+            lock(&self.state).progress.drains == drain,
+            "{}: this flush was held up, and another one has taken over its rows since. Flush again to know that they are \
+             published",
+            self.root
+        );
+        Ok(())
+    }
+
+    /// Lets go of rows that the manifest lists. They are durable: the rotated file's records
+    /// are now redundant with the new manifest entry.
+    async fn clean_up(&self, drained: Drained) -> Result<()> {
+        let state = Arc::clone(&self.state);
+        self.with_log(move |_| {
+            let mut state = lock(&state);
+            state.progress.publish(drained.number);
+            // Otherwise what is there is of a later flush, which has these rows too.
+            if state.progress.drains == drained.number {
+                state.flushing = None;
+                // Not a correctness problem if this fails: the next rotation or
+                // `Table::open` folds it in correctly.
+                let _ = std::fs::remove_file(&drained.rotating_path);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Uploads the rows of `drained` as one SSTable and lists it in the manifest, returning
     /// its entry and how many rows it holds. `generation` is the one the log
     /// already names as the flush of these rows.
     ///
@@ -1230,9 +1346,10 @@ impl Table {
     /// it may have deleted that one as an orphan (see [`super::manifest`]). Only
     /// a compaction running during the flush does this, so the extra upload is
     /// rare.
-    async fn publish(&self, rows: &Memtable, generation: Generation) -> Result<(ManifestEntry, usize)> {
+    async fn publish(&self, drained: &Drained, generation: Generation) -> Result<(ManifestEntry, usize)> {
         for _ in 0..MAX_PUBLISH_ATTEMPTS {
             let (mut manifest, etag) = self.load_manifest().await?;
+            self.ensure_latest_drain(drained.number)?;
             // Decided before building: every block and the footer bind this
             // key into their own AAD (see `sstable`'s module doc), so `build`
             // needs to know it up front, not after sealing.
@@ -1241,7 +1358,7 @@ impl Table {
                 &self.cipher,
                 &key,
                 self.schema.as_ref(),
-                rows.entries(),
+                drained.rows.entries(),
                 self.rows_per_block,
             )?;
             let entry = ManifestEntry {
@@ -1258,8 +1375,8 @@ impl Table {
             // handle's own that it was told had failed.
             let flushes = manifest::flushes_after(manifest.generation.flushes)?;
             if let Err(replaced) = manifest::ensure_not_replaced(&self.root, &manifest, self.writer) {
-                self.stop_writing().await;
-                self.state.lock().await.progress.shut_out();
+                self.stop_writing();
+                lock(&self.state).progress.shut_out();
                 return Err(replaced);
             }
             manifest.generation = Generation { flushes, ..generation };
@@ -1280,9 +1397,11 @@ impl Table {
             // the table changes the manifest first. The handle may have been told
             // meanwhile that its lease is gone, and a writer of v0.7.x says that it has
             // the table in the lease only.
-            self.ensure_writable().await?;
+            self.ensure_writable()?;
             self.ensure_not_replaced().await?;
-            self.state.lock().await.progress.offer();
+            // As above, before it is sent for nothing.
+            self.ensure_latest_drain(drained.number)?;
+            lock(&self.state).progress.offer(drained.number);
             // If this fails, the object stays in the bucket unreferenced
             // until a compaction sweeps it. Not deleted here: an error leaves
             // open whether the manifest was written after all.
@@ -1296,7 +1415,7 @@ impl Table {
             .await?;
             match listed {
                 Cas::Ok => {
-                    self.flushes.store(flushes, Ordering::Relaxed);
+                    self.flushes.fetch_max(flushes, Ordering::Relaxed);
                     return Ok((entry, meta.row_count));
                 }
                 Cas::Conflict => continue,
@@ -1338,7 +1457,7 @@ impl Table {
     /// Fails with an [`ErrorKind::Conflict`], changing
     /// nothing, once another writer has opened the table.
     pub async fn compact(&self) -> Result<CompactionReport> {
-        self.ensure_writable().await?;
+        self.ensure_writable()?;
         compactor::compact_as(
             self.backend.as_ref(),
             &self.cipher,
@@ -1372,7 +1491,7 @@ impl Table {
     /// can't be read for any other reason; and in the cases where
     /// [`Self::compact`] fails.
     pub async fn recover_oversized(&self, max_block_bytes: usize) -> Result<CompactionReport> {
-        self.ensure_writable().await?;
+        self.ensure_writable()?;
         compactor::recover_oversized(
             self.backend.as_ref(),
             &self.cipher,
@@ -1384,6 +1503,17 @@ impl Table {
         )
         .await
     }
+}
+
+/// For what is never left halfway, a panic aside: a job makes all of its changes.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The end of `step`, something that the log does in jobs. Within one, it has them done on the spot.
+fn here<T>(step: impl Future<Output = Result<T>>) -> Result<T> {
+    step.now_or_never()
+        .unwrap_or_else(|| Err(anyhow::anyhow!("a step on the log didn't end within its job")))
 }
 
 /// Makes this the writer of the table: accepts `log` against the manifest there is, and

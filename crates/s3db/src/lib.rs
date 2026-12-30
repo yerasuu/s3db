@@ -79,6 +79,7 @@ mod naming;
 mod nesting;
 pub mod ordinal;
 pub mod payload;
+mod permits;
 mod pulse;
 pub mod range;
 mod record_format;

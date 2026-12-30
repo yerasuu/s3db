@@ -91,6 +91,8 @@ use crate::payload::{get_record_or_default, open_record};
 use crate::record_format::RecordFormat;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// How often a write of the lease starts over because the record was only sealed
@@ -277,6 +279,8 @@ pub struct WriterLease {
     generation: u64,
     last_opened: u64,
     acquisition_id: [u8; 16],
+    /// Shared with what [`Self::to_renew`] makes.
+    is_released: Arc<AtomicBool>,
 }
 
 impl WriterLease {
@@ -395,6 +399,7 @@ it can't be opened as the only writer; open it read-only to read it",
                     generation: record.generation,
                     last_opened: record.last_opened,
                     acquisition_id: record.acquisition_id,
+                    is_released: Arc::default(),
                 });
             }
             // The one this was going to replace, only sealed again. Anyone who took
@@ -431,6 +436,25 @@ it can't be opened as the only writer; open it read-only to read it",
         self.write_record(backend, cipher, now).await?;
         self.renewed_at_ms = now;
         Ok(())
+    }
+
+    /// A copy to [`Self::renew`], and then for [`Self::take_from`]. For a table, whose writes look at the lease meanwhile,
+    /// and which releases it whatever becomes of the renewal.
+    pub(super) fn to_renew(&self) -> Self {
+        WriterLease {
+            root: self.root.clone(),
+            holder_id: self.holder_id.clone(),
+            etag: self.etag.clone(),
+            is_released: Arc::clone(&self.is_released),
+            ..*self
+        }
+    }
+
+    /// Takes over what a renewal found, which may not be the last one: that has only a later time.
+    pub(super) fn take_from(&mut self, renewed: Self) {
+        self.etag = renewed.etag;
+        self.renewed_at_ms = self.renewed_at_ms.max(renewed.renewed_at_ms);
+        self.lost |= renewed.lost;
     }
 
     /// Moves this lease past every generation the table remembers, up to
@@ -473,11 +497,19 @@ it can't be opened as the only writer; open it read-only to read it",
     /// Replaces this holder's own record.
     async fn write_record(&mut self, backend: &dyn Backend, cipher: &Cipher, renewed_at_ms: u64) -> Result<()> {
         let key = lease_key(&self.root);
-        let record = LeaseRecord {
+        let mut record = LeaseRecord {
             renewed_at_ms,
             ..self.record()
         };
         for _ in 0..MAX_STORE_ATTEMPTS {
+            // The record given up keeps the id of this acquisition, so nothing else would tell a renewal that was left
+            // halfway meanwhile. If it is given up after this, that changes the etag.
+            crate::error::check!(
+                Conflict,
+                !self.is_released.load(Ordering::Acquire),
+                "{}: the writer lease was released while it was being renewed",
+                self.root
+            );
             let object = store(backend, cipher, &key, &record, Some(&self.etag)).await?;
             // Set until the record there turns out to be this holder's: one that
             // can't be read isn't.
@@ -493,6 +525,8 @@ it can't be opened as the only writer; open it read-only to read it",
             };
             self.lost = false;
             self.etag = etag;
+            // Another renewal of this holder may have got there first, for longer.
+            record.renewed_at_ms = record.renewed_at_ms.max(stored.renewed_at_ms);
             if stored == record {
                 return Ok(());
             }
@@ -525,6 +559,7 @@ it can't be opened as the only writer; open it read-only to read it",
     ///
     /// Written over and not deleted: see [`LeaseRecord`].
     async fn try_release(&mut self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
+        self.is_released.store(true, Ordering::Release);
         let key = lease_key(&self.root);
         let released = self.record().released();
         for _ in 0..MAX_STORE_ATTEMPTS {

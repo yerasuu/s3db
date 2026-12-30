@@ -94,6 +94,8 @@ produce again, or can afford to lose since the last flush.
   is only in this one's log, for `Table::read_log` |
 
 - A write dropped halfway, by a timeout say, is like an `Unconfirmed` one.
+- A flush left halfway in a runtime that nobody drives any more keeps nobody out: the next one takes its rows along. If
+  somebody goes on with the first one later, it publishes nothing and fails with `Unconfirmed`.
 - A handle reads its own writes from the moment they are logged, before they are published.
 
 With `InLocalLog` you can still make sure of a batch: once a `flush` called after the writes returns `Ok` (`Ok(None)`

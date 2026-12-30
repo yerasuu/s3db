@@ -592,13 +592,13 @@ impl RedbCache {
             Ok(body)
         };
         let done = self.lease().await?.run(move |db| read(db)).await;
-        self.give_up_if_failed(done).await
+        self.give_up_if_failed(done)
     }
 
     /// After any error: with one row lost there is no telling what else is, and the store has it all.
-    async fn give_up_if_failed<T>(&self, done: Result<T>) -> Result<T> {
+    fn give_up_if_failed<T>(&self, done: Result<T>) -> Result<T> {
         if done.is_err() {
-            self.db.give_up().await;
+            self.db.give_up();
         }
         done
     }
@@ -632,7 +632,7 @@ impl RedbCache {
             written
         };
         let done = self.lease().await?.run(|db| insert(db)).await;
-        self.give_up_if_failed(done).await
+        self.give_up_if_failed(done)
     }
 }
 

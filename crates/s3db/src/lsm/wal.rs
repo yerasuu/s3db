@@ -85,10 +85,12 @@
 //! back all the same, and the file is kept as `<path>.damaged-<n>`, which nothing
 //! here reads or removes again.
 //!
-//! The renames and removals of those two files are plain blocking calls, not
-//! [`crate::blocking`] ones: such a job still runs after its future is
-//! dropped, so one from a cancelled flush could land on a *later* rotation's
-//! file. They touch only directory entries, so they don't hold a worker up.
+//! [`super::Table`] runs each append and each rotation whole within one job of
+//! [`crate::blocking`], with the log locked, so that no future ever has it: one can
+//! be left halfway for good. Before that, while a table opens, the renames and removals of
+//! those two files are plain blocking calls, not jobs: such a job still runs after its
+//! future is dropped, and could land on a *later* rotation's file. They touch only
+//! directory entries, so they don't hold a worker up.
 //!
 //! A file's own fsync says nothing about its name: after a power loss, a log
 //! just created or renamed into place may not be there. So no write is
@@ -131,12 +133,8 @@ const HEADER_LEN: usize = 1 + 8 + 8;
 
 /// The one fixed sibling name [`Wal::rotate`] hands the current file off
 /// to. A single fixed name (not a generation counter) is enough because
-/// [`super::Table`] never has more than one flush in flight at a time --
-/// its own `flush_lock` serializes the entire flush call, rotation
-/// included, so no second attempt can rename over this one before it
-/// either finishes or aborts. (The `state` lock alone doesn't give this:
-/// it's released after rotation, before the flush's network I/O, which is
-/// exactly the window `flush_lock` covers instead.)
+/// [`Wal::rotate`] first folds back whatever is still there, and [`super::Table`]
+/// only removes the file if no other flush has rotated the log since.
 fn rotating_path(path: &Path) -> PathBuf {
     let mut p = path.as_os_str().to_owned();
     p.push(".rotating");

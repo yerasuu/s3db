@@ -231,7 +231,7 @@ async fn a_schema_less_tables_blocks_have_no_column_stats() {
 /// `Wal::rotate` always hands the live file off to the same fixed
 /// `.rotating` sibling name, which is only safe if `Table` really does
 /// serialize whole `flush()` calls (network I/O included) rather than just
-/// the drain+rotate step. Before `flush_lock` existed, two concurrent
+/// the drain+rotate step. Without that, two concurrent
 /// `flush()` calls could each rotate, with the second's rename silently
 /// clobbering the first's still-in-flight backup -- a crash before the
 /// first flush's manifest update completed would then lose that flush's

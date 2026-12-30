@@ -209,6 +209,14 @@
   down for good. Now those that wait get the permit within about a second.
 - **Nor does `WriteCoalescer::write_confirmed` wait for good for a task of such a runtime.** Another call for the key goes
   on with it. Those whose value was already being sent get `ErrorKind::Unconfirmed`.
+- **Nor does anything keep a lock of the `local` engines, the `redb` cache, the spool file or an LSM table for a call left
+  halfway in such a runtime** (CWE-833). With `files`, every other call on the key waited for good, in this process and in
+  others, and so did every creation and deletion in the bucket if that call was changing the record of versions. With
+  `redb`, it was all of them if the file was being opened; with a `Table`, its writes, flushes, scans and
+  `release_lease`. Now a lock is only taken by work that gets to its end by itself, and whoever only has the turn
+  loses it once nobody goes on with the call. If somebody does later, it undoes nothing of what was written meanwhile: a
+  flush that another one has taken over fails with `ErrorKind::Unconfirmed`.
+- **`Table::get` and the scans no longer wait for a write or a flush that is syncing the local log.**
 
 ### Key rotation
 

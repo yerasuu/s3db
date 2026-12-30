@@ -96,25 +96,32 @@ impl Progress {
         }
     }
 
-    pub(super) fn begin(&mut self) {
+    /// Returns which attempt it is, for [`Self::fail`].
+    pub(super) fn begin(&mut self) -> u64 {
         self.attempts += 1;
+        self.attempts
     }
 
-    pub(super) fn offer(&mut self) {
-        self.offered = self.drains;
+    /// The rows of `drain` are about to be in a manifest.
+    pub(super) fn offer(&mut self, drain: u64) {
+        self.offered = self.offered.max(drain);
     }
 
-    pub(super) fn publish(&mut self) {
-        self.published = self.drains;
+    pub(super) fn publish(&mut self, drain: u64) {
+        self.published = self.published.max(drain);
     }
 
     pub(super) fn shut_out(&mut self) {
         self.shut_out = true;
     }
 
-    pub(super) fn fail(&mut self, error: &anyhow::Error) {
+    pub(super) fn fail(&mut self, attempt: u64, error: &anyhow::Error) {
+        // It was left halfway, and the one after it says how things are.
+        if attempt != self.attempts {
+            return;
+        }
         self.failure = Some(Failure {
-            attempt: self.attempts,
+            attempt,
             cause: format!("{error:#}"),
         });
     }

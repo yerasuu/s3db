@@ -177,7 +177,7 @@ fn steps_losing_v2(call: impl Fn(Arc<FilesBackend>, String) -> Call) -> Vec<(usi
             store_v2(&other, dir.path());
             abandoned.let_it_run();
         }) {
-            assert!(step > 3, "the call wasn't cut anywhere");
+            assert!(step > 0, "the call wasn't cut anywhere");
             return lost;
         }
         let (body, etag) = other.block_on(open(dir.path()).get(KEY)).unwrap();
