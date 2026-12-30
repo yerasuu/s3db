@@ -185,7 +185,15 @@ pub struct RedbBackend {
     /// blocking call, not an async one, but the "don't fail at
     /// construction" principle is the same as every other driver's `new()`.
     root: PathBuf,
-    db: OnceCell<Arc<SharedDatabase>>,
+    db: OnceCell<Opened>,
+}
+
+#[derive(Debug)]
+struct Opened {
+    db: Arc<SharedDatabase>,
+    /// Whether the file system syncs directories. Where it doesn't, the name of the database
+    /// may never have got to disk, and no commit can be confirmed. Reading it is fine.
+    takes_writes: bool,
 }
 
 impl RedbBackend {
@@ -197,20 +205,42 @@ impl RedbBackend {
     }
 
     async fn database(&self) -> Result<&Arc<SharedDatabase>> {
-        self.open(FilesData::Refuse).await
+        Ok(&self.open(FilesData::Refuse).await?.db)
     }
 
-    async fn open(&self, files_data: FilesData) -> Result<&Arc<SharedDatabase>> {
+    /// [`Self::database`], to write to it.
+    async fn writable_database(&self) -> Result<&Arc<SharedDatabase>> {
+        self.open_to_write(FilesData::Refuse).await
+    }
+
+    async fn open_to_write(&self, files_data: FilesData) -> Result<&Arc<SharedDatabase>> {
+        let opened = self.open(files_data).await?;
+        if opened.takes_writes {
+            Ok(&opened.db)
+        } else {
+            Err(durable_dir::refusal(&self.root))
+        }
+    }
+
+    async fn open(&self, files_data: FilesData) -> Result<&Opened> {
         self.db
             .get_or_try_init(|| async {
                 let root = self.root.clone();
                 tokio::task::spawn_blocking(move || {
-                    create_dir_private(&root).with_context(|| format!("creating {}", root.display()))?;
                     let path = root.join(DB_FILENAME);
+                    let is_missing = || std::fs::metadata(&path).map_or(true, |found| found.len() == 0);
+                    let syncs = durable_dir::require_sync(&root);
+                    let takes_writes = syncs.is_ok();
+                    // Before creating anything: the next attempt would take it for one that
+                    // was there.
+                    if is_missing() {
+                        syncs?;
+                    }
+                    create_dir_private(&root).with_context(|| format!("creating {}", root.display()))?;
                     let refuses = files_data == FilesData::Refuse;
                     // Before creating anything: the new file would make the
                     // `files` engine's side look migrated.
-                    let missing = std::fs::metadata(&path).map_or(true, |found| found.len() == 0);
+                    let missing = is_missing();
                     if refuses && missing && files::holds_data(&root)? {
                         return Err(refusal(&root));
                     }
@@ -236,7 +266,10 @@ impl RedbBackend {
                     if refuses && !missing && !has_table(&*db)? && files::holds_data(&root)? {
                         return Err(refusal(&root));
                     }
-                    Ok(Arc::new(db))
+                    Ok(Opened {
+                        db: Arc::new(db),
+                        takes_writes,
+                    })
                 })
                 .await
                 .context("redb open task panicked")?
@@ -278,7 +311,7 @@ impl RedbBackend {
         entries: Vec<(String, Vec<u8>, Option<String>)>,
         etag_floor: u64,
     ) -> Result<usize> {
-        let db = self.open(FilesData::Migrating).await?.clone();
+        let db = self.open_to_write(FilesData::Migrating).await?.clone();
         tokio::task::spawn_blocking(move || load(&db, etag_floor, entries.into_iter().map(Ok)))
             .await
             .context("redb bulk-load task panicked")?
@@ -420,7 +453,7 @@ impl Backend for RedbBackend {
     }
 
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
-        let db = self.database().await?.clone();
+        let db = self.writable_database().await?.clone();
         let key = key.to_string();
         let expected_etag = expected_etag.map(str::to_string);
         let second = second_key_of(&key).filter(|_| expected_etag.is_none());
@@ -459,7 +492,7 @@ impl Backend for RedbBackend {
     }
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
-        let db = self.database().await?.clone();
+        let db = self.writable_database().await?.clone();
         let key = key.to_string();
         let key_for_log = key.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<()> {
@@ -490,7 +523,7 @@ impl Backend for RedbBackend {
     }
 
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
-        let db = self.database().await?.clone();
+        let db = self.writable_database().await?.clone();
         let key = key.to_string();
         let expected_etag = expected_etag.to_string();
         tokio::task::spawn_blocking(move || {
@@ -523,7 +556,7 @@ impl Backend for RedbBackend {
         if keys.is_empty() {
             return Ok(DeleteOutcome::default());
         }
-        let db = self.database().await?.clone();
+        let db = self.writable_database().await?.clone();
         let attempted = keys.len();
         let keys = keys.to_vec();
         // Unlike every other driver, this doesn't need to chunk at a
@@ -650,7 +683,7 @@ impl Backend for RedbBackend {
         let body = tokio::fs::read(source)
             .await
             .with_context(|| format!("reading {}", source.display()))?;
-        let db = self.database().await?.clone();
+        let db = self.writable_database().await?.clone();
         let key = key.to_string();
         tokio::task::spawn_blocking(move || -> Result<()> {
             let write_txn = db.begin_write().context("beginning redb write transaction")?;
@@ -715,7 +748,7 @@ impl AtomicBackend for RedbBackend {
     /// own condition did hold and every `Delete`, exactly the "all or
     /// nothing" [`AtomicBackend`] promises.
     async fn commit_batch(&self, ops: Vec<BatchOp>) -> Result<BatchOutcome> {
-        let db = self.database().await?.clone();
+        let db = self.writable_database().await?.clone();
         tokio::task::spawn_blocking(move || -> Result<BatchOutcome> {
             let write_txn = db.begin_write().context("beginning redb write transaction")?;
             let outcome = {

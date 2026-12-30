@@ -179,6 +179,9 @@ pub enum LocalEngine {
     /// reinterpret it as `Redb`), but deprecated: migrate an existing
     /// directory with `s3db-local-migrate` and point new deployments at
     /// [`LocalEngine::Redb`] instead.
+    ///
+    /// Takes no writes on a file system that refuses to sync directories, as
+    /// [`LocalEngine::Redb`].
     #[default]
     #[deprecated(
         note = "one real file plus two CAS sidecars per key -- migrate with `s3db-local-migrate` to `LocalEngine::Redb` (a single file, real ACID CAS)"
@@ -189,8 +192,8 @@ pub enum LocalEngine {
     /// Several processes can have it open and write to it.
     ///
     /// Needs a file system that syncs directories. On one that refuses to, such as an SMB
-    /// share, creating the database fails, but one that is there opens with a warning in the
-    /// log: a power loss can take it away.
+    /// share, every write fails with [`crate::ErrorKind::Config`], as a power loss could take
+    /// the database away. One that is there can be read, with a warning in the log.
     ///
     /// It refuses a directory with data of the [`Self::Files`] engine, told by its version
     /// counters, its lock files or `.conf/encryption.json`. Any other file is taken for an

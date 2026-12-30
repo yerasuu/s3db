@@ -76,10 +76,15 @@ A write is confirmed once it is on disk, its name included, which takes syncing 
 local file system that does both, such as ext4, XFS or Btrfs. This also goes for the directories of the
 [write spool](cache-and-spool.md#write-spool) and of the log of [LSM tables](lsm-tables.md).
 
-- **One that refuses to sync a directory**, as SMB shares do, can lose files after a power loss, even those of confirmed
-  writes. Creating anything there that needs such a sync fails. Data that was there already still opens, with a
-  warning in the log, "the file system refuses to sync a directory": move it to another file system. The path is in the
-  debug log of `s3db::detail`, since it can have parts of a key.
+- **One that refuses to sync a directory**, as SMB shares can, could lose files after a power loss, even those of
+  confirmed writes, so nothing is written there. Every write and delete fails with `ErrorKind::Config` before it changes
+  anything, and so do queueing a write and opening an LSM table for writing. What is stored can still be read, with a
+  warning in the log, "the file system refuses to sync a directory", whose path is in the debug log of `s3db::detail`,
+  since it can have parts of a key. Move the directory to another file system, with every process that uses it stopped.
+  - `s3db-local-migrate` writes in the bucket's own directory, so move that first.
+  - A bucket mounted, or reached by a link, below a directory of such a file system does take writes, with the warning:
+    only the mount point or the link is at risk.
+- **On Windows** directories can't be synced and nothing is refused: only the files are.
 - **One that takes the sync and does nothing**, as some FUSE file systems and disks do, can't be told apart. There is no
   warning.
 

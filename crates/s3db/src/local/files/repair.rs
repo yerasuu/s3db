@@ -112,6 +112,7 @@ impl FilesBackend {
             ..Default::default()
         };
         if mode == Mode::Repair && (report.floor || !suspects.is_empty()) {
+            self.check_writable(FLOOR_KEY).await?;
             // Before any number is given, since each starts above this. Versions ahead of the
             // clock go up one by one, so the lost one is a bit above what is left of them.
             let step = u64::try_from(FILE_TIME_STEP.as_micros()).unwrap_or(0);
@@ -137,6 +138,9 @@ impl FilesBackend {
             Mode::Check => locks::Mode::Shared,
             Mode::Repair => locks::Mode::Exclusive,
         };
+        if mode == Mode::Repair {
+            self.check_writable(key).await?;
+        }
         let Some(lock_file) = self.lock_existing(key, lock).await? else {
             return Ok(None);
         };

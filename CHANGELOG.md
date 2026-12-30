@@ -293,10 +293,9 @@
   on it, and find it gone after a power loss. The next call on that key now syncs the directory first, and fails if it
   can't. Other reads don't sync and cost the same; a write and a listing do slightly more work. A delete left that way
   can still be missing from a listing, and what a process of 0.8.1 or older leaves isn't noticed.
-- **A file system that refuses to sync directories, such as an SMB share, is now warned about.** With either engine, the
-  write spool or the log of an LSM table there, a power loss can take away files whose write was confirmed. Creating
-  them there already failed, but those that existed were used without a word. They still work: move them to a local
-  file system such as ext4, XFS or Btrfs if the log says "the file system refuses to sync a directory".
+- **A bucket on a file system that refuses to sync directories, such as an SMB share, takes no more writes**: see
+  [Breaking changes](#breaking-changes). Reading one logs a warning, "the file system refuses to sync a directory".
+
 ### Retries
 
 - **A write that may have landed is no longer reported as refused.** If an attempt got no answer and a later one was
@@ -350,6 +349,14 @@
 
 ### Breaking changes
 
+- **Nothing is written on a file system that refuses to sync directories, as SMB shares can.** A power loss there can take
+  away files whose write was confirmed. With either local engine, every write and delete now fails with
+  `ErrorKind::Config` before anything is changed; so do `SpooledBackend::enqueue`, `Table::open` if the log of the table
+  is there, and `FilesBackend::repair_counters` if there is something to repair. Until now the `files` engine failed
+  halfway, with the old value under a new version, and `redb` wrote to a database that was there. What is stored can
+  still be read, and `Table::read_log` still reads a log. **Before upgrading, move such a directory to a local file
+  system** such as ext4, XFS or Btrfs, with every process that uses it stopped. Nothing changes on Windows, where
+  directories aren't synced.
 - **A write that returns an error is never applied later.** With the resilience stack, or a `SpooledBackend` of your own,
   every failed `put_cas` used to stay in a local queue, and a later `recover_pending` delivered it: a write its caller had
   been told had failed, or a creation that brought back a key deleted from another machine meanwhile. Now a write

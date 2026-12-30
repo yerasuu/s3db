@@ -4,13 +4,81 @@
 //! each is an entry of the directory above, which has to be synced too. Without that a
 //! write that was acknowledged can go with the whole directory it is in.
 //!
-//! Some file systems, SMB shares among them, refuse to sync a directory. What this process
-//! creates there fails, but what it finds may have been there for years, so that only gets
-//! a warning. One that takes the sync and does nothing can't be told from the others.
+//! Some file systems, SMB shares among them, refuse to sync a directory. No write can be
+//! confirmed there, so whoever is about to make one asks [`require_sync`] first, while there
+//! is nothing to undo yet. What is there already can still be read, with a warning. One that
+//! takes the sync and does nothing can't be told from the others.
 
+use crate::backend::permanent;
+use crate::error::ErrorKind as Class;
+use anyhow::Result;
+use std::collections::HashSet;
 use std::fs::{DirBuilder, File};
 use std::io::{self, ErrorKind};
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
+
+/// Fails, for good, if the file system that `dir` is in, or would be created in, refuses to
+/// sync directories. Any other trouble is left for the write itself to find.
+pub(crate) fn require_sync(dir: &Path) -> Result<()> {
+    SyncingFileSystems::default().require(dir)
+}
+
+/// The file systems that were seen to sync a directory, by device: asking costs an fsync, and
+/// one answer goes for all the directories of each.
+#[derive(Debug, Default)]
+pub(crate) struct SyncingFileSystems(Mutex<HashSet<u64>>);
+
+impl SyncingFileSystems {
+    /// [`require_sync`], once for each file system.
+    pub(crate) fn require(&self, dir: &Path) -> Result<()> {
+        let found = dir.ancestors().map(or_current).find_map(|dir| {
+            let found = std::fs::metadata(dir).ok().filter(std::fs::Metadata::is_dir)?;
+            Some((dir, device_of(&found)))
+        });
+        let Some((dir, device)) = found else {
+            return Ok(());
+        };
+        // Not held during the sync, which can take long: at worst it is done twice.
+        if self.0.lock().unwrap_or_else(PoisonError::into_inner).contains(&device) {
+            return Ok(());
+        }
+        match sync_dir(dir) {
+            Ok(()) => {
+                self.0.lock().unwrap_or_else(PoisonError::into_inner).insert(device);
+                Ok(())
+            }
+            Err(e) if is_unsyncable(&e) => Err(refusal(dir)),
+            Err(_) => Ok(()),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn device_of(found: &std::fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::dev(found)
+}
+
+/// All the same one, as [`sync_dir`] never fails here.
+#[cfg(not(unix))]
+fn device_of(_found: &std::fs::Metadata) -> u64 {
+    0
+}
+
+/// What a write ends in where [`require_sync`] fails. `Config`, and not refused by the store:
+/// moving the directory mends it, so what is queued for it must be kept.
+pub(crate) fn refusal(dir: &Path) -> anyhow::Error {
+    Class::Config.tag(permanent(anyhow::anyhow!(
+        "the file system of {} refuses to sync a directory, so a power loss could take away what is written \
+         there: nothing was written. Move the data to a local file system such as ext4, XFS or Btrfs; what is \
+         there can still be read",
+        dir.display()
+    )))
+}
+
+fn is_unsyncable(error: &io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported)
+}
 
 /// Creates `dir` and its missing parents with `builder` (not a recursive one), and makes
 /// their names durable, that of `dir` also if it was there already.
@@ -64,12 +132,13 @@ pub(crate) fn sync_found(dir: &Path) -> io::Result<()> {
     }
 }
 
-/// [`sync_dir`], except that a file system which syncs no directory only gets a warning.
+/// [`sync_dir`], except that a file system which syncs no directory only gets a warning. For
+/// reads, and for the directory above one that is on another file system.
 pub(crate) fn sync_if_possible(dir: &Path) -> io::Result<()> {
     match sync_dir(dir) {
         // Nothing is waiting to be written there.
         Err(e) if e.kind() == ErrorKind::ReadOnlyFilesystem => Ok(()),
-        Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => {
+        Err(e) if is_unsyncable(&e) => {
             // Its path can have the parts of a key in it, see `redact`.
             tracing::debug!(target: "s3db::detail", dir = %dir.display(), "the directory of the next warning");
             tracing::warn!(

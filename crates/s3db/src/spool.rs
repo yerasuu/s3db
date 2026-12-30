@@ -400,6 +400,8 @@ impl WriteSpool {
                 let path = self.root.join(format!("{stem}.{DB_EXTENSION}"));
                 let root = self.root.clone();
                 tokio::task::spawn_blocking(move || -> Result<(PathBuf, Arc<Database>)> {
+                    // Before creating a database that nobody would use.
+                    durable_dir::require_sync(&root)?;
                     durable_dir::create_dir(&root, &std::fs::DirBuilder::new())
                         .with_context(|| format!("creating {}", root.display()))?;
                     let db = Database::create(&path).with_context(|| format!("opening {}", path.display()))?;

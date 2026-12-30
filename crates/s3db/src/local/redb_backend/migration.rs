@@ -38,7 +38,7 @@ impl RedbBackend {
             engine: LocalEngine::Files,
         });
         let etag_floor = files.etag_floor().await.context("reading the etag floor")?;
-        let db = self.open(FilesData::Migrating).await?.clone();
+        let db = self.open_to_write(FilesData::Migrating).await?.clone();
         let runtime = Handle::current();
         let (loaded, read) = tokio::task::spawn_blocking(move || -> Result<(usize, Vec<Read>)> {
             let mut read = Vec::with_capacity(keys.len());

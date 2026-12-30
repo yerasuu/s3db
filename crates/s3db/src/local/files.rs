@@ -72,7 +72,7 @@ use crate::bootstrap::ENCRYPTION_META_KEY;
 use crate::config::LocalParams;
 #[cfg(feature = "streaming")]
 use crate::download::Download;
-use crate::durable_dir;
+use crate::durable_dir::{self, SyncingFileSystems};
 use crate::error::ErrorKind;
 use crate::error::is_corrupt;
 use anyhow::{Context, Result};
@@ -262,6 +262,7 @@ fn is_redb_file(path: &Path) -> Result<bool> {
 pub struct FilesBackend {
     root: PathBuf,
     durable_dirs: DurableDirs,
+    syncing: Arc<SyncingFileSystems>,
     queues: Queues,
 }
 
@@ -277,6 +278,7 @@ impl FilesBackend {
         FilesBackend {
             root: PathBuf::from(&cfg.bucket),
             durable_dirs: DurableDirs::default(),
+            syncing: Arc::default(),
             queues: Queues::default(),
         }
     }
@@ -288,6 +290,22 @@ impl FilesBackend {
         tokio::task::spawn_blocking(move || refuse_redb_data(&root))
             .await
             .context("directory check task panicked")?
+    }
+
+    /// [`Self::check_directory`] for a call that is about to change the files of `key`. Also
+    /// fails where no directory can be synced, which would only come out once they are changed.
+    async fn check_writable(&self, key: &str) -> Result<()> {
+        let root = self.root.clone();
+        let data_path = self.data_path(key);
+        let syncing = self.syncing.clone();
+        tokio::task::spawn_blocking(move || {
+            refuse_redb_data(&root)?;
+            // The root for the floor. A directory below it can be on another file system.
+            syncing.require(&root)?;
+            data_path.parent().map_or(Ok(()), |dir| syncing.require(dir))
+        })
+        .await
+        .context("directory check task panicked")?
     }
 
     fn data_path(&self, key: &str) -> PathBuf {
@@ -1143,7 +1161,7 @@ impl Backend for FilesBackend {
 
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         validate_key(key)?;
-        self.check_directory().await?;
+        self.check_writable(key).await?;
         let lock_file = if expected_etag.is_none() {
             ensure_creatable(key)?;
             self.refuse_at_second_key(key).await?;
@@ -1182,7 +1200,7 @@ impl Backend for FilesBackend {
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         validate_key(key)?;
-        self.check_directory().await?;
+        self.check_writable(key).await?;
         refuse_alias(key)?;
         let lock_file = match self.lock_existing(key, Mode::Exclusive).await {
             Ok(Some(f)) => f,
@@ -1226,7 +1244,7 @@ impl Backend for FilesBackend {
     /// key [`Self::get`] already reports as missing.
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
         validate_key(key)?;
-        self.check_directory().await?;
+        self.check_writable(key).await?;
         let Some(lock_file) = self.lock_existing(key, Mode::Exclusive).await? else {
             return Ok(Cas::Conflict);
         };
@@ -1277,7 +1295,7 @@ impl Backend for FilesBackend {
     #[cfg(feature = "streaming")]
     async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
         validate_key(key)?;
-        self.check_directory().await?;
+        self.check_writable(key).await?;
         ensure_creatable(key)?;
         self.create_parents(key, &[]).await?;
         let lock_file = self.lock_key(&self.lock_path(key), Mode::Exclusive).await?;

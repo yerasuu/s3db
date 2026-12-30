@@ -192,6 +192,15 @@ async fn create_dir_synced(dir: &Path) -> Result<()> {
         .with_context(|| format!("creating {}", dir.display()))
 }
 
+/// Fails if the file system of the log at `path` can't keep the names of its files, before
+/// anything is created or moved there.
+pub(super) async fn require_sync(path: &Path) -> Result<()> {
+    let dir = dir_of(path).to_path_buf();
+    tokio::task::spawn_blocking(move || durable_dir::require_sync(&dir))
+        .await
+        .context("checking the WAL's directory panicked")?
+}
+
 /// The right to use the WAL at one path, given up when dropped (or by the
 /// kernel, if the process dies).
 ///

@@ -348,6 +348,8 @@ impl Table {
         // Every WAL frame is sealed under this table's own key — see
         // `super::wal`'s module doc for why the log can't sit in the clear.
         let aad = super::wal::wal_aad(&config.root);
+        // Not in `acquire`: a log that can't be written to can still be read.
+        super::wal::require_sync(&config.wal_path).await?;
         // Before healing, which already replaces the file.
         let lock = WalLock::acquire(&config.wal_path).await?;
         // Before the table is claimed: an open that claimed it and then refused the

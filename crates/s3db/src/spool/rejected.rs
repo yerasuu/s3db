@@ -242,6 +242,7 @@ impl WriteSpool {
                 order: (pending.order > 0).then_some(pending.order),
                 other: serde_json::Map::new(),
             };
+            crate::durable_dir::require_sync(&dir)?;
             std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
             store(&path, &write, None, || Ok(true))?;
             // The directory's own name included.

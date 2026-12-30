@@ -22,7 +22,7 @@ fn status(err: &anyhow::Error) -> u16 {
 | `ErrorKind` | Meaning |
 |---|---|
 | `InvalidInput` | the call is at fault (bad name, value, argument, write through a read-only handle); nothing written |
-| `Config` | passphrase, mode, bucket or settings don't match; data from a newer version; wrong local engine |
+| `Config` | passphrase, mode, bucket or settings don't match; data from a newer version; wrong local engine; a write to a directory on a file system that can't keep it safe |
 | `NotFound` | what was asked for isn't stored (reads that can answer `None` don't use it) |
 | `Conflict` | a lease, a snapshot, a run or a value held by someone else; reading again and retrying may work |
 | `Refused` | this will be turned down again: key too long, unsupported operation, bad credential, a database of `s3db::db` that the call would break, or one that was [destroyed](databases.md#delete-a-database) |
