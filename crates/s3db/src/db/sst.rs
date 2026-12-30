@@ -171,12 +171,15 @@ fn filtered((table, key): At<'_>) -> Vec<u8> {
 /// may be none left until this ends, if those who wait for it have them all. Nor in one of its own: a clock
 /// that is paused would go on to the timeout of the caller, as nobody knows of that work. Only a large footer
 /// goes there, as nothing else keeps the thread for long.
+///
+/// With `turns`, of all that share them only one builds a block at a time: those that go on at once would do one each
+/// before anybody else.
 pub(super) async fn build(
     rows: &[Row],
     name: SstName,
     key: &str,
-    database: Id,
-    cipher: &Arc<Cipher>,
+    (database, cipher): (Id, &Arc<Cipher>),
+    turns: Option<&Mutex<()>>,
 ) -> Result<(Vec<u8>, Sst)> {
     let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
         anyhow::bail!("{key} would have no rows");
@@ -187,6 +190,10 @@ pub(super) async fn build(
     let (mut oldest, mut newest) = (first.written(), first.written());
     let mut rest = rows;
     while let Some((first, more)) = rest.split_first() {
+        let turn = match turns {
+            Some(turns) => Some(turns.lock().await),
+            None => None,
+        };
         let mut bytes = first.size();
         let fit = more.iter().take_while(|row| {
             bytes += row.size();
@@ -214,6 +221,8 @@ pub(super) async fn build(
         });
         object.extend_from_slice(&sealed);
         tokio::task::yield_now().await;
+        // Not before others had the thread, or the next one would build its block ahead of them.
+        drop(turn);
     }
 
     let index = Index {

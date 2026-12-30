@@ -307,6 +307,9 @@
   the limit, 16 MiB at least. A row takes up its key, its value and some 230 bytes, so those are some million small rows.
   Any process can flush. Reads, `flush`, `create_table` and `settle` don't wait. Nothing
   flushes by itself, so a database that nobody maintains stops taking commits.
+- **Large commits no longer keep the thread of the runtime from other tasks.** With 500 waiting that had 10 000 conditions
+  each, judging and freeing them kept it for some 300 ms, and for 1.5 s if their rows were flushed. It is up to 3 ms now,
+  and so it is with 16 large batches stored at once, which took 19 ms.
 - **It is not for real data yet.** Nothing merges or deletes the objects that
   `flush` stores.
 - **It doesn't work on the `files` engine**, bare or under any decorator of this crate: it fails with

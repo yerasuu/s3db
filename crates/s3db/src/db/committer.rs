@@ -10,30 +10,30 @@
 //! left. A thread of the handle would need no watching, but then the requests, waits and timeouts of a call
 //! would go by another clock and another runtime than the call.
 
-use super::batch::{Batch, Resolved, Writes, validate_table_name};
+use super::batch::{Batch, Resolved, Writes, free_apart, validate_table_name};
 use super::bin::{Digest, Id};
 use super::drive::{Drive, here, in_runtime, shut_down, sleep};
 use super::error::{Unknown, not_stored, same_failure};
 use super::log::Log;
-use super::lookup::{Failure, Objects, Wanted};
+use super::lookup::{Failure, Found, Objects, Wanted};
 use super::patience::{answered, is_definitive, pause};
 use super::queue::{Post, Queue, Size, Step, Watched};
-use super::record::{Edit, Opened, Record, Txn, VERSION, is_remnant};
-use super::rows::drop_apart;
-use super::state::{Current, Flushed, Tail};
+use super::record::{At, Edit, Opened, Record, Txn, VERSION, is_remnant};
+use super::state::{Current, Flushed, Shared, Tail};
 use super::ticket::{Done, Flush, Ticket, Work};
 use super::trim::missing;
+use super::upload::Limit;
 use super::{Options, Version};
 use crate::backend::{Cas, is_permanent, is_unsent, never_deleted};
 use crate::error::{ErrorKind, check, fail};
 use anyhow::{Context, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasher, RandomState};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::runtime::Handle;
-use tokio::sync::Semaphore;
 
 const MAX_TABLES: usize = 4096;
 /// How many large transactions are stored at once, before the records that name them.
@@ -41,11 +41,20 @@ const MAX_UPLOADS_AT_ONCE: usize = 16;
 /// How many writes and conditions are resolved without letting others at the thread. A record may have a
 /// thousand transactions with ten thousand of them each.
 const RESOLVED_AT_ONCE: usize = 4096;
+/// How many conditions are read from the objects at once, or those of a single transaction. All that they need is in
+/// memory meanwhile, and part of the work on them can't be done in smaller parts.
+const READ_AT_ONCE: usize = 10_000;
+/// How many objects with rows it takes as long to go over as to look for a row in memory, more or less.
+const OBJECTS_FOR_ONE: usize = 8;
+/// See [`Written`]: how many rows each of its parts has, more or less, and how many of those are freed without letting
+/// others at the thread.
+const WRITTEN_IN_PART: usize = 1024;
+const PARTS_AT_ONCE: usize = 64;
 
 pub(super) struct Committer {
     pub(super) log: Arc<Log>,
     queue: Arc<Queue>,
-    uploads: Arc<Semaphore>,
+    uploads: Arc<Limit>,
     /// The last position where what was found is the remnant of a record, or 0 if that was looked into
     /// since.
     trimmed: AtomicU64,
@@ -129,6 +138,8 @@ enum Need {
     Rows,
     /// Its own rows, stored in an object.
     Upload,
+    /// To be judged again: it went by one before it whose caller has left since.
+    Another,
 }
 
 impl Committer {
@@ -137,7 +148,7 @@ impl Committer {
         Committer {
             log,
             queue,
-            uploads: Arc::new(Semaphore::new(MAX_UPLOADS_AT_ONCE)),
+            uploads: Arc::new(Limit::new(MAX_UPLOADS_AT_ONCE)),
             trimmed: AtomicU64::new(0),
         }
     }
@@ -317,24 +328,33 @@ impl Committer {
     /// What becomes of each of `tickets`, in their order, in the next record. It
     /// stops short at the first one that needs something from the store: those behind it can't
     /// overtake it. `looked` is as in [`Turn`].
-    fn judge(&self, tickets: &[Ticket], looked: u64) -> (Vec<Verdict>, Need) {
+    ///
+    /// There may be millions of conditions, so it lets others at the thread every so often. That is why it takes none
+    /// of `tickets` for the record: their callers may leave meanwhile, and so may whoever drives this. It is
+    /// [`Self::take_in`] that does it. What the log says may change too: whatever holds in a later state than the one
+    /// that the record goes after is judged again, as that position is taken by then.
+    async fn judge(&self, tickets: &[Ticket], looked: u64) -> (Vec<Verdict>, Need) {
         let resolved = tickets.iter().filter_map(|ticket| match &ticket.work {
             Work::Write(resolved) => Some((ticket, resolved)),
             _ => None,
         });
         let has_conditions = resolved.clone().any(|(_, resolved)| !resolved.conditions.is_empty());
-        // Whether each row that the ones before write is there after them.
-        let mut written = BTreeMap::new();
+        let rows = resolved.clone().map(|(_, resolved)| resolved.writes.len());
+        let mut written = Written::new(if has_conditions { rows.sum() } else { 0 });
         let mut verdicts = Vec::with_capacity(tickets.len());
-        for (ticket, Resolved { writes, conditions }) in resolved {
+        let mut turns = Turns::of(&self.log.state);
+        let mut need = Need::Nothing;
+        'tickets: for (ticket, Resolved { writes, conditions }) in resolved {
             let mut verdict = Verdict::Holds;
             for condition in conditions {
-                let holds = match written.get(&(condition.table, condition.key.as_slice())) {
+                turns.condition().await;
+                let holds = match written.get(condition.at()) {
                     // The version it would have is of a commit that nobody has been told of.
                     Some(is_there) => condition.version.is_none() && !is_there,
                     None => {
                         let Current::Known(version) = self.log.state.version(condition.at(), condition.flushed) else {
-                            return (verdicts, Need::Rows);
+                            need = Need::Rows;
+                            break 'tickets;
                         };
                         if version != condition.version {
                             verdict = Verdict::Broken;
@@ -348,15 +368,50 @@ impl Committer {
                 }
             }
             match verdict {
-                Verdict::Broken if ticket.number >= looked => return (verdicts, Need::Log),
-                Verdict::Holds if !writes.is_ready(&self.log.state) => return (verdicts, Need::Upload),
-                Verdict::Holds if !ticket.caller.goes_in() => verdict = Verdict::Gone,
-                Verdict::Holds if has_conditions => written.extend(writes.written()),
+                Verdict::Broken if ticket.number >= looked => {
+                    need = Need::Log;
+                    break;
+                }
+                Verdict::Holds if !writes.is_ready(&self.log.state) => {
+                    need = Need::Upload;
+                    break;
+                }
+                Verdict::Holds if ticket.caller.is_gone() => verdict = Verdict::Gone,
+                Verdict::Holds if has_conditions => {
+                    for (row, is_there) in writes.written() {
+                        turns.row().await;
+                        written.insert(row, is_there);
+                    }
+                }
                 Verdict::Holds | Verdict::Beaten | Verdict::Broken | Verdict::Gone => {}
             }
             verdicts.push(verdict);
         }
-        (verdicts, Need::Nothing)
+        written.free().await;
+        (verdicts, need)
+    }
+
+    /// Takes those of `tickets` that hold for the record that is put together right after this, but for the callers
+    /// who left since they were judged. Without waiting for anything until then: see [`Caller::goes_in`].
+    ///
+    /// Whoever comes after one of those may have been judged by what that one was to write, which nobody will ever
+    /// write. So if it has conditions it has no verdict any more, and neither have those behind it.
+    ///
+    /// [`Caller::goes_in`]: super::ticket::Caller::goes_in
+    fn take_in(tickets: &[Ticket], verdicts: &mut Vec<Verdict>, need: Need) -> Need {
+        let mut has_left = false;
+        for (number, ticket) in tickets.iter().enumerate().take(verdicts.len()) {
+            let has_conditions = matches!(&ticket.work, Work::Write(resolved) if !resolved.conditions.is_empty());
+            if has_left && has_conditions {
+                verdicts.truncate(number);
+                return Need::Another;
+            }
+            if matches!(verdicts[number], Verdict::Holds) && !ticket.caller.goes_in() {
+                verdicts[number] = Verdict::Gone;
+                has_left = true;
+            }
+        }
+        need
     }
 
     /// Sends `proposal` until its position is decided, for as long as anybody in `group` or in the
@@ -439,6 +494,87 @@ impl Committer {
     }
 }
 
+/// When to let others at the thread, for whoever goes over the conditions of a whole record.
+struct Turns {
+    /// Of [`RESOLVED_AT_ONCE`], what looking for a row takes.
+    each: usize,
+    passed: usize,
+}
+
+impl Turns {
+    /// Each object that is not flushed, or that is, may have to be asked whether it covers the row.
+    fn of(state: &Shared) -> Self {
+        let (_, Objects { ssts, data }) = state.objects();
+        Turns {
+            each: 1 + (ssts.len() + data.len()) / OBJECTS_FOR_ONE,
+            passed: 0,
+        }
+    }
+
+    async fn condition(&mut self) {
+        self.pass(self.each).await;
+    }
+
+    async fn row(&mut self) {
+        self.pass(1).await;
+    }
+
+    async fn pass(&mut self, count: usize) {
+        self.passed += count;
+        if self.passed >= RESOLVED_AT_ONCE {
+            self.passed = 0;
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+/// Whether each row that some transactions write is there after them.
+///
+/// In many small parts, each freed in one go. There may be millions of rows, and a single map would keep the thread
+/// each time that it grew, and at the end.
+struct Written<'a> {
+    hasher: RandomState,
+    parts: Vec<HashMap<At<'a>, bool>>,
+}
+
+impl<'a> Written<'a> {
+    /// For `rows` at most.
+    fn new(rows: usize) -> Self {
+        let mut parts = Vec::new();
+        parts.resize_with(rows.div_ceil(WRITTEN_IN_PART), HashMap::new);
+        Written {
+            hasher: RandomState::new(),
+            parts,
+        }
+    }
+
+    fn part_of(&self, row: At<'_>) -> Option<usize> {
+        let parts = self.parts.len() as u64;
+        let part = self.hasher.hash_one(row).checked_rem(parts)?;
+        usize::try_from(part).ok()
+    }
+
+    fn get(&self, row: At<'a>) -> Option<bool> {
+        self.parts.get(self.part_of(row)?)?.get(&row).copied()
+    }
+
+    fn insert(&mut self, row: At<'a>, is_there: bool) {
+        if let Some(part) = self.part_of(row).and_then(|part| self.parts.get_mut(part)) {
+            part.insert(row, is_there);
+        }
+    }
+
+    /// Lets others at the thread meanwhile.
+    async fn free(self) {
+        for (number, part) in (1_usize..).zip(self.parts) {
+            drop(part);
+            if number.is_multiple_of(PARTS_AT_ONCE) {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+}
+
 /// Some rows that have to be read, by table and key, and the version after which one matters.
 type Unread = BTreeMap<(u32, Vec<u8>), Option<Version>>;
 
@@ -454,28 +590,85 @@ fn wanted(rows: &Unread) -> Vec<Wanted<'_>> {
     .collect()
 }
 
+fn versions_of(rows: Unread, found: Found<bool>) -> Versions {
+    rows.into_keys().zip(found).collect()
+}
+
 impl Log {
-    /// The rows that `tickets` have conditions on and that only the objects can tell of.
-    fn unread(&self, tickets: &[Ticket]) -> Unread {
-        let resolved = tickets.iter().filter_map(|ticket| match &ticket.work {
-            Work::Write(resolved) => Some(resolved),
-            _ => None,
-        });
-        let conditions = resolved.flat_map(|resolved| &resolved.conditions);
-        conditions
-            .filter_map(
-                |condition| match self.state.version(condition.at(), condition.flushed) {
-                    Current::Unread(after) => Some(((condition.table, condition.key.clone()), after)),
-                    Current::Known(_) => None,
-                },
-            )
-            .collect()
+    /// The rows that `works` have conditions on and that only the objects can tell of.
+    async fn unread(&self, works: &[&mut Resolved], turns: &mut Turns) -> Unread {
+        let mut unread = Unread::new();
+        for condition in works.iter().flat_map(|resolved| &resolved.conditions) {
+            turns.condition().await;
+            if let Current::Unread(after) = self.state.version(condition.at(), condition.flushed) {
+                unread.insert((condition.table, condition.key.clone()), after);
+            }
+        }
+        unread
     }
 
-    /// The versions of `rows`, asking the store once for each thing.
-    async fn versions(&self, objects: &Objects, rows: &Unread) -> Result<Versions> {
-        let found = self.find(objects, &wanted(rows), |row| row.value.is_some()).await?;
-        Ok(rows.keys().cloned().zip(found).collect())
+    /// Tells the conditions of `first`, and of all the others if it can be done at once, what `objects` have of their
+    /// rows. Those are the objects as of `as_of`.
+    ///
+    /// Some [`READ_AT_ONCE`] at a time, each asking the store once for each thing. What was told stays if this is
+    /// dropped halfway.
+    ///
+    /// # Errors
+    ///
+    /// Only what keeps `first` from being told. What fails for another one may be of no matter by its turn.
+    async fn read_conditions(
+        &self,
+        (as_of, objects): (Flushed, &Objects),
+        first: &mut Work,
+        others: &mut [Ticket],
+    ) -> Result<()> {
+        let works = std::iter::once(first).chain(others.iter_mut().map(|ticket| &mut ticket.work));
+        let mut works: Vec<&mut Resolved> = works
+            .filter_map(|work| match work {
+                Work::Write(resolved) => Some(resolved),
+                _ => None,
+            })
+            .collect();
+        let mut turns = Turns::of(&self.state);
+        let mut rest = works.as_mut_slice();
+        let mut has_first = true;
+        while !rest.is_empty() {
+            let mut count = 0;
+            let fit = rest.iter().take_while(|resolved| {
+                count += resolved.conditions.len();
+                count <= READ_AT_ONCE
+            });
+            let fit = fit.count().max(1);
+            let (mut some, behind) = std::mem::take(&mut rest).split_at_mut(fit);
+            rest = behind;
+            let unread = self.unread(some, &mut turns).await;
+            let read = self.find(objects, &wanted(&unread), |row| row.value.is_some()).await;
+            let versions = match read {
+                Ok(found) => versions_of(unread, found),
+                Err(_) if has_first => {
+                    // Nor is it known whether the first one needs what failed.
+                    (some, rest) = (some.split_at_mut(1).0, &mut []);
+                    let unread = self.unread(some, &mut turns).await;
+                    let read = self.look_up(objects, &wanted(&unread), |row| row.value.is_some()).await;
+                    match read {
+                        Ok(found) => versions_of(unread, found),
+                        // The state has gone on, so the next time others are read.
+                        Err(Failure::TooOld) => return Ok(()),
+                        Err(Failure::Other(error)) => return Err(error),
+                    }
+                }
+                Err(_) => return Ok(()),
+            };
+            has_first = false;
+            for condition in some.iter_mut().flat_map(|resolved| &mut resolved.conditions) {
+                turns.condition().await;
+                // Only if it was asked for. That it isn't there is an answer too.
+                if let Some(&found) = versions.get(&(condition.table, condition.key.clone())) {
+                    condition.flushed = Some(Flushed { found, ..as_of });
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -501,9 +694,9 @@ struct Turn {
     full: u32,
     /// The next one, while there is no room.
     look: Option<Look>,
-    /// Large transactions whose callers have their answer. Freeing the rows of each takes up to a millisecond,
-    /// and there may be many of them, so others are let at the thread in between. Not in a task or a thread
-    /// apart while there are more: it would fight for the allocator with this one, and commits would take longer.
+    /// Transactions whose callers have their answer. Freeing the rows and the conditions of each takes up to a
+    /// millisecond, and there may be many of them, so others are let at the thread in between. Not in a task or a
+    /// thread apart while there are more: it would fight for the allocator with this one, and commits would take longer.
     done: Vec<Resolved>,
     is_over: bool,
 }
@@ -536,23 +729,6 @@ fn conflict() -> anyhow::Error {
     ))
 }
 
-/// Gives the same `error` to all of `tickets`.
-fn fail_each(mut tickets: Vec<Ticket>, error: anyhow::Error) {
-    let last = tickets.pop();
-    for ticket in tickets {
-        ticket.caller.answer(Err(same_failure(&error)));
-    }
-    if let Some(last) = last {
-        last.caller.answer(Err(error));
-    }
-}
-
-fn leave_unknown(tickets: Vec<Ticket>, name: Unknown, cause: impl std::fmt::Display) {
-    for ticket in tickets {
-        ticket.caller.answer(Err(name.because(&cause)));
-    }
-}
-
 impl Turn {
     async fn run(mut self) {
         loop {
@@ -568,18 +744,14 @@ impl Turn {
                     (self.is_over, self.look) = (true, None);
                     // Only now that the next commit starts another task: nobody may drive the runtime of this
                     // one any more, as all have their answer.
-                    drop(self.done.pop());
-                    if !self.done.is_empty() {
-                        drop_apart(std::mem::take(&mut self.done));
-                    }
+                    self.free_some();
+                    free_apart(std::mem::take(&mut self.done));
                     return;
                 }
                 Step::Leave => {
                     (self.is_over, self.look) = (true, None);
-                    if !self.done.is_empty() {
-                        // Here it might stay in memory for as long as nobody drives the runtime.
-                        drop_apart(std::mem::take(&mut self.done));
-                    }
+                    // Here it might stay in memory for as long as nobody drives the runtime.
+                    free_apart(std::mem::take(&mut self.done));
                     return;
                 }
             }
@@ -625,8 +797,14 @@ impl Turn {
         // the record to a position that is taken, and is looked at again. The other way round it
         // would pass over a commit.
         let tail = log.state.tail();
-        let (mut tickets, behind) = self.resolve(queue.take(), &tail).await;
-        let (verdicts, need) = committer.judge(&tickets, self.looked);
+        let (tickets, behind) = self.resolve(queue.take(), &tail).await;
+        // Here, as in [`Self::resolve`]: this can be dropped while they are judged.
+        (self.hand, self.unresolved) = (tickets, behind.into_iter());
+        let (mut verdicts, need) = committer.judge(&self.hand, self.looked).await;
+        // Nothing may be waited for from here on until the record is sent.
+        let need = Committer::take_in(&self.hand, &mut verdicts, need);
+        let mut tickets = std::mem::take(&mut self.hand);
+        let behind = std::mem::take(&mut self.unresolved);
         let mut behind: Vec<Ticket> = tickets.split_off(verdicts.len()).into_iter().chain(behind).collect();
         let judged = tickets.iter().zip(&verdicts);
         let held = judged.filter_map(|(ticket, verdict)| match verdict {
@@ -638,8 +816,8 @@ impl Turn {
             for (ticket, verdict) in tickets.into_iter().zip(verdicts) {
                 match verdict {
                     Verdict::Holds | Verdict::Beaten => behind.push(ticket),
-                    Verdict::Broken => ticket.caller.answer(Err(conflict())),
-                    Verdict::Gone => {}
+                    Verdict::Broken => self.answer(ticket, Err(conflict())),
+                    Verdict::Gone => self.leave_for_later(ticket.work),
                 }
             }
             return queue.give_back(behind);
@@ -668,8 +846,8 @@ impl Turn {
                     group.sent.push(ticket);
                 }
                 Verdict::Beaten => group.beaten.push(ticket),
-                Verdict::Broken => ticket.caller.answer(Err(conflict())),
-                Verdict::Gone => {}
+                Verdict::Broken => self.answer(ticket, Err(conflict())),
+                Verdict::Gone => self.leave_for_later(ticket.work),
             }
         }
         if !group.sent.is_empty() {
@@ -679,6 +857,7 @@ impl Turn {
         match need {
             Need::Rows => self.read(behind).await,
             Need::Upload => self.upload(behind).await,
+            Need::Another => queue.give_back(behind),
             // Without a need, those behind have to find their tables.
             Need::Log | Need::Nothing => self.look(behind).await,
         }
@@ -874,41 +1053,18 @@ impl Turn {
     async fn read(&mut self, tickets: Vec<Ticket>) {
         let Committer { log, queue, .. } = self.committer.as_ref();
         let (as_of, objects) = log.state.objects();
-        let all = log.unread(&tickets);
         self.hand = tickets;
-        let Some(first) = self.hand.first_mut() else { return };
-        let its = log.unread(std::slice::from_ref(first));
-        let read = async {
-            // Without insisting: what fails may be of no matter to the first one.
-            if let Ok(found) = log.versions(&objects, &all).await {
-                return Ok(found);
-            }
-            let found = log.look_up(&objects, &wanted(&its), |row| row.value.is_some()).await?;
-            Ok(its.keys().cloned().zip(found).collect())
+        let Some((Ticket { work, caller, .. }, others)) = self.hand.split_first_mut() else {
+            return;
         };
-        let read: Option<Result<Versions, Failure>> = tokio::select! {
+        let read = tokio::select! {
             biased;
-            read = read => Some(read),
-            () = first.caller.gone() => None,
+            read = log.read_conditions((as_of, &objects), work, others) => read,
+            () = caller.gone() => Ok(()),
         };
         let mut tickets = std::mem::take(&mut self.hand);
-        match read {
-            Some(Ok(versions)) => {
-                for ticket in &mut tickets {
-                    let Work::Write(resolved) = &mut ticket.work else {
-                        continue;
-                    };
-                    for condition in &mut resolved.conditions {
-                        // Only if it was asked for. That it isn't there is an answer too.
-                        if let Some(&found) = versions.get(&(condition.table, condition.key.clone())) {
-                            condition.flushed = Some(Flushed { found, ..as_of });
-                        }
-                    }
-                }
-            }
-            // The state has gone on, so the next time others are read.
-            None | Some(Err(Failure::TooOld)) => {}
-            Some(Err(Failure::Other(error))) => tickets.remove(0).caller.answer(Err(not_stored(error))),
+        if let Err(error) = read {
+            tickets.remove(0).caller.answer(Err(not_stored(error)));
         }
         queue.give_back(tickets);
     }
@@ -955,19 +1111,64 @@ impl Turn {
             }
             Err(error) => {
                 self.committer.queue.give_back(group.beaten);
-                fail_each(group.sent, not_stored(error));
+                self.fail_each(group.sent, not_stored(error));
             }
         }
     }
 
-    /// Frees `work`, whose record is decided, or keeps it in [`Self::done`].
+    /// Keeps `work`, which is over, in [`Self::done`].
     fn leave_for_later(&mut self, work: Work) {
-        if let Work::Write(mut resolved) = work
-            && let Writes::Apart(apart) = &mut resolved.writes
-        {
-            // At once, as the rows may stay for as long as nobody drives the runtime.
-            apart.forget_upload();
+        if let Work::Write(mut resolved) = work {
+            if let Writes::Apart(apart) = &mut resolved.writes {
+                // At once, as the rows may stay for as long as nobody drives the runtime.
+                apart.forget_upload();
+            }
             self.done.push(resolved);
+        }
+    }
+
+    fn answer(&mut self, ticket: Ticket, answer: Result<Done>) {
+        ticket.caller.answer(answer);
+        self.leave_for_later(ticket.work);
+    }
+
+    /// Frees what is in [`Self::done`] for as long as the thread may be kept. Returns how much that was, out of
+    /// [`RESOLVED_AT_ONCE`].
+    fn free_some(&mut self) -> usize {
+        let mut freed = 0;
+        while freed < RESOLVED_AT_ONCE
+            && let Some(resolved) = self.done.pop()
+        {
+            // One at least for each, as there may be thousands with nothing left in them.
+            freed += resolved.count().max(1);
+        }
+        freed
+    }
+
+    /// With nobody else waiting this has to end first, without letting go of the thread: what is left is up to
+    /// [`Self::run`] then.
+    async fn free_done(&mut self) {
+        while !self.done.is_empty() && self.committer.queue.goes_on() {
+            if self.free_some() >= RESOLVED_AT_ONCE {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    /// Gives the same `error` to all of `tickets`.
+    fn fail_each(&mut self, mut tickets: Vec<Ticket>, error: anyhow::Error) {
+        let last = tickets.pop();
+        for ticket in tickets {
+            self.answer(ticket, Err(same_failure(&error)));
+        }
+        if let Some(last) = last {
+            self.answer(last, Err(error));
+        }
+    }
+
+    fn leave_unknown(&mut self, tickets: Vec<Ticket>, name: Unknown, cause: impl std::fmt::Display) {
+        for ticket in tickets {
+            self.answer(ticket, Err(name.because(&cause)));
         }
     }
 
@@ -1003,31 +1204,20 @@ impl Turn {
             if let Err(error) = applied {
                 // It is stored, so no error may say that it isn't.
                 queue.give_back(beaten);
-                return leave_unknown(sent, name, error);
+                return self.leave_unknown(sent, name, error);
             }
             for (index, mut ticket) in (0..).zip(sent) {
                 let lsn = name.lsn();
                 // Or the caller would have to free them.
                 ticket.gets_back();
-                ticket.caller.answer(Ok(Done {
-                    at: Version { lsn, index },
-                    is_written: true,
-                }));
-                self.leave_for_later(ticket.work);
+                let at = Version { lsn, index };
+                self.answer(ticket, Ok(Done { at, is_written: true }));
             }
             for mut ticket in beaten {
                 ticket.gets_back();
-                ticket.caller.answer(Err(conflict()));
-                self.leave_for_later(ticket.work);
+                self.answer(ticket, Err(conflict()));
             }
-            // With nobody else waiting this has to end first, without letting go of the thread.
-            while queue.goes_on()
-                && let Some(resolved) = self.done.pop()
-            {
-                drop(resolved);
-                tokio::task::yield_now().await;
-            }
-            return;
+            return self.free_done().await;
         }
 
         queue.sends(false);
@@ -1039,24 +1229,24 @@ impl Turn {
             Fate::Won | Fate::Left => {}
             Fate::InDoubt(error) => {
                 queue.fail_all(&error);
-                leave_unknown(sent, name, error);
+                self.leave_unknown(sent, name, error);
             }
             Fate::Altered => {
                 self.in_doubt = None;
-                leave_unknown(sent, name, "its record was altered, and may say something else");
+                self.leave_unknown(sent, name, "its record was altered, and may say something else");
             }
             Fate::Nameless(error) => {
                 self.in_doubt = None;
-                leave_unknown(sent, name, error);
+                self.leave_unknown(sent, name, error);
             }
             Fate::NotSent(error) => {
                 self.in_doubt = None;
-                fail_each(sent, not_stored(error));
+                self.fail_each(sent, not_stored(error));
             }
             Fate::Blocked(error) => {
                 self.in_doubt = None;
                 queue.fail_all(&error);
-                fail_each(sent, error);
+                self.fail_each(sent, error);
             }
             Fate::Lost => {
                 let txns = self.in_doubt.take().map(|in_doubt| in_doubt.proposal.record.txns);
@@ -1068,6 +1258,7 @@ impl Turn {
                 queue.give_back(sent);
             }
         }
+        self.free_done().await;
     }
 }
 
@@ -1080,9 +1271,7 @@ impl Drop for Turn {
         let tickets = std::mem::take(&mut self.hand).into_iter();
         let tickets = tickets.chain(std::mem::take(&mut self.unresolved));
         self.committer.queue.abandon(self.post, self.in_doubt.take(), tickets);
-        if !self.done.is_empty() {
-            // Whoever drops this has a runtime to go on with.
-            drop_apart(std::mem::take(&mut self.done));
-        }
+        // Whoever drops this has a runtime to go on with.
+        free_apart(std::mem::take(&mut self.done));
     }
 }

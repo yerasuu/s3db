@@ -509,7 +509,8 @@ con las transacciones de la cola, hasta llenar un lote o agotar la espera (5 ms,
   `id` y otros bytes tampoco contesta `true`, ni `false`, porque ninguna de las dos sería cierta.
 - **Las filas de un `data` se suben entre el paso 1 y el 2.** La primera transacción que aún no las tiene subidas detiene
   el lote, como la que espera una lectura: las que van delante se envían antes, y las de detrás esperan con ella. Las
-  subidas de las que esperan van a la vez, hasta 16, y siguen mientras se envían otros registros. Si una falla, solo falla
+  subidas de las que esperan van a la vez, hasta 16, y siguen mientras se envían otros registros. Sus bloques se sellan de
+  uno en uno entre todas, dejando paso después de cada uno: si no, serían 16 seguidos. Si una falla, solo falla
   su transacción. Quien se va cancela la suya. Al perder una posición no se repite: vale mientras no salga en un
   `Candidates` (sección 9) ni haya que saltar a un punto de control (sección 5.3), y se comprueba antes de cada intento.
 - **El lote se valida contra sí mismo.** Dos transacciones del mismo registro que leyeron la misma fila y la
@@ -520,6 +521,15 @@ con las transacciones de la cola, hasta llenar un lote o agotar la espera (5 ms,
 - **El último registro conocido se fija antes de validar.** Una lectura al día puede avanzar el estado a mitad: validar
   contra uno más nuevo solo lleva a una posición ocupada, y a validar otra vez; al revés se saltaría un commit.
 - Al perder se revalida **todo** lo que lee o tiene condición.
+- **Validar deja paso a las demás tareas del ejecutor**, cada 4 096 condiciones o filas más o menos: un registro lleva
+  hasta mil transacciones con diez mil cada una. Por eso va en dos pasos:
+  1. Se decide qué cumple cada una **sin meter a ninguna en R**. Mientras tanto quien llama puede irse, y se le dice con
+     razón que no se escribió nada. También puede avanzar el estado, que está previsto en el punto anterior, y puede
+     desaparecer el ejecutor: las transacciones siguen al alcance de otro (sección 5.5).
+  2. De una vez, sin esperar a nada hasta que `R` sale, se mete en él a las que valen y siguen esperando. **Si una se fue
+     entre medias, la primera de detrás que tenga condiciones no tiene ya decisión**, ni las que la siguen: pudo juzgarse
+     por lo que aquella iba a escribir. Van en el registro siguiente.
+- Lo que ya tiene su respuesta se libera también por partes, y al acabar, o si quien espera se va, en un hilo aparte.
 - **La cola es estricta**: nada adelanta a lo que llegó antes, salvo un cambio a los commits que no caben en memoria
   (sección 5.8). El turno se toma antes de buscar las tablas (sección
   4.4): si no, un commit pedido después podría pasar por delante de uno que sigue la cola para encontrar la suya. Si la
@@ -768,8 +778,9 @@ que leerlo de las SST, y la lectura puede tardar y fallar.
   aplicado un `data` que abarca la clave**: puede haberla escrito, y sus filas no están en memoria. Una compactación no
   obliga a leer.
 - Las que van delante de la primera que tiene que leer se envían antes, como en la sección 6.1. Se lee para todas las
-  que esperan en el lote de una vez, y cada bloque una sola vez. Si algo falla, solo se insiste con lo que necesita la
-  primera: el error de otra le llegará cuando sea su turno.
+  que esperan en el lote, en tandas de transacciones enteras con hasta 10 000 condiciones, y en cada tanda cada bloque una
+  sola vez. Con más a la vez, lo que se busca no tendría límite en memoria ni dejaría paso a otras tareas. Si algo falla,
+  solo se insiste con lo que necesita la primera: el error de otra le llegará cuando sea su turno.
 - Una SST que falta porque la limpieza la borró (sección 7.3) no es un error: el estado ya ha avanzado, y se valida
   contra él.
 - Un error pasajero se repite (sección 5.7) hasta el plazo: `Unavailable`. Uno definitivo es `Refused`, y una SST dañada
@@ -1407,7 +1418,7 @@ anterior.
 | Commit con una condición rota | 1 `GET` que contesta «no está», salvo que choque con otra de su registro |
 | Lectura al día | 1 `GET` que contesta «no está», y 1 por registro que falte, con hasta 15 más que contestan «no está» por leer varios a la vez. A partir de 16, unos `2·log2` de los que falten, entre 64, para saber dónde parar |
 | Leer una fila vaciada, o de un commit de más de 64 KiB | 1 `GET` del bloque por cada objeto cuyo filtro no la descarta, hasta dar con la última versión; ninguno si el bloque sigue en memoria (sección 7.4). Además, 1 `GET` del pie de cada uno que abarca la clave si no está en memoria |
-| Commit con condiciones sobre filas vaciadas | Lo mismo que leerlas, y cada bloque una vez para todo el lote |
+| Commit con condiciones sobre filas vaciadas | Lo mismo que leerlas, y cada bloque una vez por cada 10 000 condiciones, si no sigue en memoria |
 | Vaciar | 1 `GET` que contesta «no está», 1 `PUT` por SST y 1 `PUT`; solo el `GET` si no hay nada que hacer. Por cada `data`, además, 1 `GET` del pie y los de sus bloques, varios por petición |
 | Punto de control | 1 `GET` que contesta «no está» y 1 `PUT`; si ya estaba, 1 `GET` más; y si estaba dañado, en total 3 `GET` y 2 `PUT`. Si no era nuevo, 1 `GET` más, y con el registro recortado, 1 listado y otros 2 `GET`, y 2 más por cada uno anterior que no valga |
 | Abrir | 4 `GET`, 2 listados y un `GET` por registro desde `flushed`, y los que se piden de más como en la lectura al día. Por cada punto de control dañado, 1 `GET` y 1 listado más. Sin ningún registro, 1 listado más |

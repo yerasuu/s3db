@@ -97,7 +97,7 @@ impl Log {
                 taken <= MAX_SST_BYTES
             });
             rest = Gathered(rows.0.split_off(fit.count().max(1)));
-            add.push(self.store(&rows.0, uploads).await.map_err(Failure::Other)?);
+            add.push(self.store(&rows.0, uploads, None).await.map_err(Failure::Other)?);
         }
         add.sort_by(|a, b| (a.level, &a.name).cmp(&(b.level, &b.name)));
         Ok(add)

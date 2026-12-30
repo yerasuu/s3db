@@ -8,6 +8,7 @@ use super::drive::sleep;
 use super::error::Unknown;
 use super::queue::{Lack, Queue, Size};
 use super::record::Sst;
+use super::rows::{AT_ONCE, drop_apart};
 use super::upload::{Apart, Lent, Running};
 use crate::error::ErrorKind;
 use anyhow::Result;
@@ -44,6 +45,15 @@ impl Work {
         }
     }
 
+    /// How many writes and conditions there are to free.
+    fn count(&self) -> usize {
+        match self {
+            Work::Commit(batch) => batch.count(),
+            Work::Write(resolved) => resolved.count(),
+            Work::CreateTable(_) | Work::Close(_) | Work::Flush(_) => 0,
+        }
+    }
+
     /// The rows that go in an object of their own.
     fn apart(&mut self) -> Option<&mut Apart> {
         match self {
@@ -68,6 +78,16 @@ impl Work {
     /// The upload of its rows if there is one on its way, which is to be started again.
     pub(super) fn stop_upload(&mut self) -> Option<Running> {
         self.apart()?.stop()
+    }
+}
+
+/// Frees `works`, which nobody waits for any more, in a thread apart if it takes longer than starting one does. Their
+/// uploads stop at once.
+pub(super) fn free_all(mut works: Vec<Work>) {
+    let uploads: Vec<_> = works.iter_mut().filter_map(Work::stop_upload).collect();
+    drop(uploads);
+    if works.iter().map(Work::count).sum::<usize>() > AT_ONCE {
+        drop_apart(works);
     }
 }
 

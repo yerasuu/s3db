@@ -11,10 +11,27 @@ use crate::backend::Cas;
 use anyhow::{Context, Result};
 use futures::FutureExt;
 use std::sync::Arc;
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinHandle;
 
 const MAX_UPLOADS: u32 = 5;
+
+/// What the large transactions of a handle share to store their objects.
+pub(super) struct Limit {
+    at_once: Semaphore,
+    /// To build a block of one. Each lets others at the thread after a block, but without this each of them would do
+    /// one before anybody else.
+    turns: Mutex<()>,
+}
+
+impl Limit {
+    pub(super) fn new(at_once: usize) -> Self {
+        Limit {
+            at_once: Semaphore::new(at_once),
+            turns: Mutex::new(()),
+        }
+    }
+}
 
 /// The names under which something was stored, or may have been, while no record names them. The
 /// state watches over them until this is dropped.
@@ -47,13 +64,13 @@ impl Drop for Uploads {
 
 impl Log {
     /// Stores `rows` as one object. Each request has a name of its own: one without an answer may
-    /// still arrive, and nobody names that object.
-    pub(super) async fn store(&self, rows: &[Row], uploads: &mut Uploads) -> Result<Sst> {
+    /// still arrive, and nobody names that object. `turns` is as for [`build`].
+    pub(super) async fn store(&self, rows: &[Row], uploads: &mut Uploads, turns: Option<&Mutex<()>>) -> Result<Sst> {
         let mut turn = 0;
         loop {
             let name = uploads.new_name()?;
             let key = self.root.sst(&name);
-            let (object, sst) = build(rows, name, &key, self.database, &self.cipher).await?;
+            let (object, sst) = build(rows, name, &key, (self.database, &self.cipher), turns).await?;
             let len = object.len();
             let error = match answered(self.backend.put_cas(&key, object, None), len).await {
                 Ok(Cas::Ok) => return Ok(sst),
@@ -133,6 +150,10 @@ impl Apart {
         self.rows.iter().map(|row| (row.at(), row.value.is_some()))
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
     /// Hands out the rows while a record names the object, when nothing here needs them.
     pub(super) fn lend(&mut self) -> Lent {
         std::mem::take(&mut self.rows)
@@ -163,16 +184,16 @@ impl Apart {
 
     /// Stores the object in the background, unless that was done already or is being done. No
     /// more of them at once than `limit` allows.
-    pub(super) fn start(&mut self, log: &Arc<Log>, limit: &Arc<Semaphore>) {
+    pub(super) fn start(&mut self, log: &Arc<Log>, limit: &Arc<Limit>) {
         if matches!(self.upload, Upload::Running(_)) || self.is_ready(&log.state) {
             return;
         }
         let (rows, log, limit) = (Arc::clone(&self.rows), Arc::clone(log), Arc::clone(limit));
         let work = Arc::new(Reachable::new(PATIENCE));
         work.put(async move {
-            let _permit = limit.acquire().await?;
+            let _permit = limit.at_once.acquire().await?;
             let mut uploads = Uploads::new(&log);
-            let sst = log.store(&rows, &mut uploads).await?;
+            let sst = log.store(&rows, &mut uploads, Some(&limit.turns)).await?;
             Ok(Stored {
                 data: as_data(sst, &rows),
                 _uploads: uploads,
