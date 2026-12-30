@@ -59,9 +59,9 @@ use crate::backend::{
 };
 use crate::cache::{CacheConfig, CachedBackend};
 use crate::metrics::SharedMetrics;
+use crate::permits::Permits;
 use crate::pulse::Pulse;
 use anyhow::Result;
-use permits::Permits;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::num::NonZeroU64;
@@ -78,8 +78,6 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 #[cfg(feature = "streaming")]
 use tokio::io::AsyncWrite;
-
-mod permits;
 
 /// Sizing/policy for the whole stack. Connection-pool sizing for the
 /// underlying HTTP client (`s3`'s own driver construction)

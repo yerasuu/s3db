@@ -81,8 +81,8 @@ async fn is_committed(database: &Database, batch: Batch) -> anyhow::Result<bool>
 - `Snapshot::get` reads flushed rows from the store, and those of a batch over 64 KiB. If it can't, it is an error and
   never `None`: `Corrupt` if an object is damaged or missing, `Unconfirmed` if the store kept failing, and `Conflict` if
   the snapshot is so old that what it needs was deleted. Take another snapshot then.
-- Every call that may need the store has to be made in a tokio runtime. Outside of one it is `InvalidInput` and does
-  nothing. If the runtime is shut down it is `Unconfirmed`, or `Unavailable` for a commit that wasn't sent.
+- Every call that may need the store has to be made in a tokio runtime with its timers enabled (`enable_time` or
+  `enable_all`). Outside of one it is `InvalidInput` and does nothing. If the runtime is shut down it is `Unconfirmed`, or `Unavailable` for a commit that wasn't sent.
 - Don't repeat a commit that ended `Unconfirmed` without settling it, unless writing it twice is fine.
 - Dropping the call before it returns is like running out of time, without the error that tells which.
 

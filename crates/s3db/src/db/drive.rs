@@ -4,8 +4,9 @@
 //! returns. Its tasks are then left halfway, holding whatever they hold, and not even aborting one frees it.
 //! So the work of one that others depend on is kept where any thread gets at it.
 
-use crate::error::ErrorKind;
+use crate::error::{ErrorKind, check};
 use anyhow::Result;
+use std::cell::Cell;
 use std::future::poll_fn;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::{Pin, pin};
@@ -23,10 +24,33 @@ pub(super) const PATIENCE: Duration = Duration::from_millis(250);
 ///
 /// # Errors
 ///
-/// If there is none. Asking tokio for it would panic, and whoever does may have something locked.
+/// If there is none, or it has no timers. Asking tokio for either would panic, and whoever does may have something locked.
 pub(super) fn here() -> Result<Handle> {
-    Handle::try_current()
-        .map_err(|error| ErrorKind::InvalidInput.context(error, "the call isn't polled in a runtime of tokio"))
+    let here = Handle::try_current()
+        .map_err(|error| ErrorKind::InvalidInput.context(error, "the call isn't polled in a runtime of tokio"))?;
+    check!(
+        InvalidInput,
+        has_timers(here.id()),
+        "the runtime of tokio that the call is polled in has no timers: build it with `enable_time` or `enable_all`"
+    );
+    Ok(here)
+}
+
+/// Whether timers were enabled in the runtime `here`, which is that of this thread. Tokio only tells by a panic, so it is
+/// asked once for each runtime that a thread goes to: this is called each time that a call is polled.
+fn has_timers(here: runtime::Id) -> bool {
+    thread_local! {
+        static LAST: Cell<Option<(runtime::Id, bool)>> = const { Cell::new(None) };
+    }
+    match LAST.get() {
+        Some((last, has_timers)) if last == here => has_timers,
+        _ => {
+            // Only made, not polled: that would be a panic too in a runtime that was shut down.
+            let has_timers = catch_unwind(|| drop(tokio::time::sleep(Duration::ZERO))).is_ok();
+            LAST.set(Some((here, has_timers)));
+            has_timers
+        }
+    }
 }
 
 /// Tells whether a runtime was shut down, which nothing of tokio does: whoever polls a timer of one that was finds out by

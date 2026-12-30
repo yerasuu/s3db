@@ -95,7 +95,7 @@ impl FilesBackend {
         }
         let mut walk = Walk {
             scan: Arc::new(Scan {
-                root: self.root.clone(),
+                root: self.files.root.clone(),
                 prefix: prefix.as_bytes().to_vec(),
                 after: after.map(|after| after.as_bytes().to_vec()),
             }),
@@ -105,7 +105,7 @@ impl FilesBackend {
             waiting: 0,
         };
         // The walk refuses the links it comes to, but it starts below those of the prefix.
-        let (root, start) = (self.root.clone(), self.root.join(dir));
+        let (root, start) = (self.files.root.clone(), self.files.root.join(dir));
         blocking::run(move || refuse_links_below(&root, &start))
             .await
             .context("symbolic link check task panicked")??;

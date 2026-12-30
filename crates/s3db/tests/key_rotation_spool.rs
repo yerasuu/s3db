@@ -6,9 +6,9 @@ use s3db::key_rotation::{
     KeyRing, forget_key, forget_key_unchecked, get_or_create_keyring, reencrypt, rotate, scan_key_usage,
 };
 use s3db::{
-    Backend, CacheConfig, CachedBackend, Cas, Cipher, CompressionStrategy, DeleteOutcome, LocalBackend, LocalEngine,
-    LocalParams, MeteredBackend, NoopMetrics, RecoveryReport, RequestCache, ResilienceConfig, RetryBackend,
-    SpooledBackend, ThrottledBackend, build_resilient_backend,
+    Backend, CacheConfig, CachedBackend, Cas, Cipher, CompressionStrategy, DeleteOutcome, ErrorKind, LocalBackend,
+    LocalEngine, LocalParams, MeteredBackend, NoopMetrics, RecoveryReport, RequestCache, ResilienceConfig,
+    RetryBackend, SpooledBackend, ThrottledBackend, build_resilient_backend,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -292,6 +292,43 @@ async fn a_write_that_was_given_up_is_waited_for() {
         "{refused:#}"
     );
     assert_eq!(old_cipher.open(KEY, &store.get(KEY).await.unwrap().0).unwrap(), b"v");
+}
+
+/// The store may have the request and apply it yet, and nobody is left to be told.
+#[test]
+fn a_write_cut_off_with_its_runtime_blocks_forgetting() {
+    let runtime = || tokio::runtime::Runtime::new().unwrap();
+    for is_given_up in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, writers) = (runtime(), runtime());
+        let (store, ring, old, old_cipher) = own.block_on(rotated(dir.path()));
+        let backend = Arc::new(SpooledBackend::new(store.clone(), dir.path().join("spool")));
+        // One that got its answer leaves no doubt.
+        let (writer, body) = (backend.clone(), sealed(&old_cipher));
+        let answered = writers.block_on(async move { writer.put_cas(KEY, body, None).await });
+        assert_eq!(answered.unwrap(), Cas::Ok);
+        own.block_on(backend.delete(KEY)).unwrap().ensure_complete().unwrap();
+
+        store.slow.store(true, Ordering::SeqCst);
+        let (writer, body) = (backend.clone(), sealed(&old_cipher));
+        let write = writers.spawn(async move { writer.put_cas(KEY, body, None).await });
+        own.block_on(store.entered.notified());
+        store.slow.store(false, Ordering::SeqCst);
+        if is_given_up {
+            write.abort();
+            assert!(own.block_on(write).unwrap_err().is_cancelled());
+        }
+        drop(writers);
+
+        let refused = own.block_on(forget_key(backend.as_ref(), &ring, &old)).unwrap_err();
+        assert_eq!(ErrorKind::of(&refused), ErrorKind::Conflict, "{refused:#}");
+        assert!(format!("{refused:#}").contains("shut down"), "{refused:#}");
+        // The spool goes on.
+        let (writer, body) = (backend.clone(), sealed(ring.active_only()));
+        assert_eq!(own.block_on(writer.put_cas(KEY, body, None)).unwrap(), Cas::Ok);
+        own.block_on(forget_key_unchecked(backend.as_ref(), &ring, &old))
+            .unwrap();
+    }
 }
 
 /// What it holds may need the key, and nobody can tell until its owner lets go of it.

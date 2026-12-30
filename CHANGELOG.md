@@ -16,6 +16,10 @@
   didn't look for. **A bucket with stream-sealed objects now always gives 2**: accept that status only if you check them
   some other way. 0 means that all was verified and 1 that something failed, as before. A line that says `INCOMPLETE`
   counts what wasn't verified. An object deleted while it ran and a file that isn't an object are still `SKIP` with 0.
+- **The `redb` engine starts no bucket in a directory with a symbolic link below it that leads to a directory, or to
+  nothing.** With all the objects of a `files` bucket behind such links, and no encryption config, it opened as an empty
+  bucket. It is `ErrorKind::Config` now, with the path of the link: take it out, or put what it leads to in its place. A
+  bucket that already has data opens as before, and the directory itself and `s3db.redb` may be links.
 - **`Cipher::seal_stream` and `open_stream` only read regular files.** A pipe, a device or anything else fails at once,
   with nothing written. `seal_stream` took the length from the file's metadata, `0` for a pipe, so it sealed an empty
   stream and returned `Ok`: **check what you sealed from a pipe, a device or a file of `/proc`.** It also fails now for a
@@ -225,6 +229,14 @@
   down for good. Now those that wait get the permit within about a second.
 - **Nor does `WriteCoalescer::write_confirmed` wait for good for a task of such a runtime.** Another call for the key goes
   on with it. Those whose value was already being sent get `ErrorKind::Unconfirmed`.
+- **Nor does anything keep a lock of the `local` engines, the `redb` cache, the spool file or an LSM table for a call left
+  halfway in such a runtime** (CWE-833). With `files`, every other call on the key waited for good, in this process and in
+  others, and so did every creation and deletion in the bucket if that call was changing the record of versions. With
+  `redb`, it was all of them if the file was being opened; with a `Table`, its writes, flushes, scans and
+  `release_lease`. Now a lock is only taken by work that gets to its end by itself, and whoever only has the turn
+  loses it once nobody goes on with the call. If somebody does later, it undoes nothing of what was written meanwhile: a
+  flush that another one has taken over fails with `ErrorKind::Unconfirmed`.
+- **`Table::get` and the scans no longer wait for a write or a flush that is syncing the local log.**
 
 ### Key rotation
 
@@ -238,6 +250,10 @@
   over for both, under the same rule. Without a cipher or `sealed_formats` entries aren't read, and it is still counted.
 - **`compat::check` no longer counts the epoch record of a sharded index as evidence of `IndexEntries`.** A hashed index
   keeps `.shard-epoch.json` in its own directory, and it isn't an entry.
+- **`forget_key` no longer misses a write that the store applies after its runtime was shut down** (CWE-367). The request
+  was sent, and with its runtime gone nobody waited for its answer, so the key could be dropped right before a value sealed
+  under it landed: that value would never open again. Now `forget_key`, `reencrypt`, `scan_key_usage` and what else looks
+  at the queue of a spool fail with `ErrorKind::Conflict` for 16 minutes after that, through the same backend.
 
 ### New engine, under construction
 
@@ -296,12 +312,12 @@
 - **A handle can be used from several runtimes, also if one of them is shut down or left without anybody driving it**, as
   one of a single thread is once its `block_on` returns. If it was committing, a call that waits in another runtime goes on
   with all that was asked for: at once if it was shut down or all of its own calls had ended, and after half a second or so
-  otherwise. Objects that were stored by then aren't stored again. The rows of a large batch are freed as soon as nobody
-  waits for it, also if nobody drives its runtime.
+  otherwise. Objects that were stored by then aren't stored again. The rows and the conditions of a large batch are freed
+  as soon as nobody waits for it, or half a second or so later if others still wait, also if nobody drives its runtime.
 - **A write asked of `s3db::db` outside of a tokio runtime fails with `ErrorKind::InvalidInput`**, instead of a panic that
   left the handle locked for everybody. One that is polled there halfway ends as if its time were over. So does any other
   call that needs a runtime, such as `Database::open`, `latest`, `checkpoint`, `trim`, `destroy` or a `Snapshot::get` of
-  rows that aren't in memory.
+  rows that aren't in memory. The same goes for a runtime that was built without timers (`enable_time` or `enable_all`).
 - **A call of `s3db::db` in a runtime that is shut down fails instead of panicking**, whether it was so from the start or
   it happens halfway: `ErrorKind::Unconfirmed`, or `Unavailable` for a write that wasn't sent.
 - **Reads are of a `Snapshot`**, which never changes: `Database::snapshot` is what the handle knows, without any

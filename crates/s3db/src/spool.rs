@@ -17,6 +17,10 @@
 //! - Whoever has to wait for another call, [`crate::key_rotation::forget_key`] included, fails with
 //!   [`crate::ErrorKind::Conflict`] after some 5 seconds if nobody goes on with that one: its future
 //!   isn't polled any more, or its runtime isn't driven.
+//! - A runtime that is shut down takes the changes on their way in it along, also those that were given up, and the
+//!   store may still apply what it got of them. For 16 minutes after that, longer than S3 and R2 take a signed request
+//!   for, [`crate::key_rotation::forget_key`] fails with [`crate::ErrorKind::Conflict`] through the same backend: a
+//!   value sealed under the key could be about to land. Another process, or a backend made later, doesn't know of it.
 //! - [`SpooledBackend::enqueue`] returns once the write is in a local `redb` file, `fsync`ed.
 //!   It is then *accepted*, not *confirmed*: it reaches the store when
 //!   [`SpooledBackend::recover_pending`] delivers it, and is lost if that disk is.
@@ -233,7 +237,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Notify;
 
 mod body;
@@ -346,6 +350,8 @@ struct Claims {
     given_up_bytes: AtomicUsize,
     /// Those changes.
     late: Mutex<LateByKey>,
+    /// When a change was last cut off by the end of its runtime, which leaves nobody to be told how it ended.
+    cut_off: Mutex<Option<Instant>>,
 }
 
 /// What the claim of a write that is on its way to the store starts with.
@@ -429,7 +435,8 @@ impl WriteSpool {
     }
 
     /// Waits for the writes that are on their way to the store, but not for those that begin
-    /// meanwhile, or in a busy process it would never end. Fails if nobody goes on with one.
+    /// meanwhile, or in a busy process it would never end. Fails if nobody goes on with one, and while one that was
+    /// cut off may still get there.
     async fn writes_ended(&self) -> Result<()> {
         let writing: Vec<String> = {
             let claimed = self.claims.held.lock().unwrap_or_else(PoisonError::into_inner);
@@ -438,7 +445,8 @@ impl WriteSpool {
         for id in writing {
             self.claim_waiting(&id).await?;
         }
-        Ok(())
+        // After waiting: it could have happened to one of them.
+        self.ensure_none_cut_off()
     }
 
     fn owned_name(&self, id: &str) -> String {

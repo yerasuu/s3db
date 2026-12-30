@@ -30,8 +30,8 @@
 //! listing does the same for the objects it gives, but doesn't notice one that is missing
 //! because of a delete that ended that way.
 //!
-//! No call is cut in the middle of a change by dropping its future either: see
-//! [`in_one_step`].
+//! No call is cut in the middle of a change by dropping its future either, nor does one that
+//! nobody goes on with keep a lock: see [`FilesBackend::attempt`].
 //!
 //! Deleting a key removes its counter with it, so the version it had is
 //! first folded into one bucket-wide floor ([`FLOOR_KEY`]) that every later
@@ -69,11 +69,12 @@
 //! name it. A copy that changed the encoding of the names leaves such files, though, and then
 //! it is data. So a listing that comes to one fails: see [`listing`].
 
+mod attempt;
 mod listing;
 mod locks;
 mod repair;
 
-use super::{DB_FILENAME, MAX_VERSION, UNNUMBERED_PREFIX, clock_version, next_version, redb_backend, version_at};
+use super::{DB_FILENAME, MAX_VERSION, UNNUMBERED_PREFIX, clock_version, redb_backend, version_at};
 use crate::backend::{
     Backend, Cas, DeleteOutcome, ListPage, at_second_key, clash, clash_for_good, displaced, get_limit, is_refused,
     over_the_limit, permanent, refused, second_key_of,
@@ -89,13 +90,15 @@ use crate::durable_dir::{self, SyncingFileSystems};
 use crate::error::ErrorKind;
 use crate::error::is_corrupt;
 use crate::migrate::{digest, digest_of};
+use crate::pulse::{GivenUp, Pulse};
 use crate::redb_file;
 use anyhow::{Context, Result};
-use locks::{KeyLock, Mode, Queues, Turn};
+use attempt::Attempt;
+use locks::{Busy, Mode, Queues};
 use redb::DatabaseError;
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
 use std::os::unix::ffi::OsStrExt;
@@ -128,6 +131,9 @@ const FILE_TIME_STEP: Duration = Duration::from_secs(2);
 /// something even though this is all local disk (no network round trip to
 /// hide behind).
 const DELETE_CONCURRENCY: usize = 8;
+/// How long a job waits for the lock of the floor: several times what one who has it takes, and little enough to spare
+/// a thread for.
+const FLOOR_PATIENCE: Duration = Duration::from_millis(100);
 /// How many directories [`DurableDirs`] remembers: some keys have one each.
 const DURABLE_DIRS: usize = 1024;
 
@@ -142,11 +148,17 @@ const REDB_MAGIC: &[u8] = b"redb\x1a\x0a\xa9\x0d\x0a";
 /// bucket opened through [`crate::bootstrap`] or [`crate::key_rotation`] has. Any other
 /// file may be a stray one, and refusing those would keep `redb` out of a directory that
 /// was never a bucket.
+///
+/// # Errors
+///
+/// If there is no such object, but one may be behind a symbolic link: it leads to a directory, which isn't followed,
+/// or to nothing that is there now. One to a file counts as a file.
 pub(super) fn holds_data(root: &Path) -> Result<bool> {
     if root.join(ENCRYPTION_META_KEY).is_file() {
         return Ok(true);
     }
     let database = root.join(DB_FILENAME);
+    let mut blind = None;
     let found = visit_files(root, Links::Visited, |path| {
         let name = path.to_str();
         let counted = name.and_then(|name| name.strip_suffix(REV_SUFFIX));
@@ -156,9 +168,20 @@ pub(super) fn holds_data(root: &Path) -> Result<bool> {
         if counted.or(locked).is_some_and(|object| Path::new(object).is_file()) {
             return ControlFlow::Break(());
         }
+        if blind.is_none() && path != database && path.is_symlink() && !path.is_file() {
+            blind = Some(path.to_path_buf());
+        }
         ControlFlow::Continue(())
     })?;
-    Ok(found.is_break())
+    match blind {
+        Some(link) if found.is_continue() => Err(ErrorKind::Config.tag(permanent(anyhow::anyhow!(
+            "{link:?} is a symbolic link, and there may be objects of the `files` engine behind it: opening {} with \
+             engine = \"redb\", which has no data there, could show an empty bucket. Take the link out, or put what it \
+             leads to in its place",
+            root.display()
+        )))),
+        _ => Ok(found.is_break()),
+    }
 }
 
 /// The highest version that a counter under `root` has, `0` if there is none. One that
@@ -327,12 +350,18 @@ fn is_redb_file(path: &Path) -> Result<bool> {
 
 #[derive(Debug)]
 pub struct FilesBackend {
-    root: PathBuf,
-    durable_dirs: DurableDirs,
-    syncing: Arc<SyncingFileSystems>,
+    files: Arc<Files>,
     queues: Queues,
     max_get_bytes: u64,
     max_list_bytes: u64,
+}
+
+/// The bucket as a job sees it: everything in here blocks.
+#[derive(Debug)]
+struct Files {
+    root: PathBuf,
+    durable_dirs: DurableDirs,
+    syncing: SyncingFileSystems,
 }
 
 impl FilesBackend {
@@ -346,9 +375,11 @@ impl FilesBackend {
         );
         blocking::keep_out(Path::new(&cfg.bucket), Reach::Below);
         FilesBackend {
-            root: PathBuf::from(&cfg.bucket),
-            durable_dirs: DurableDirs::default(),
-            syncing: Arc::default(),
+            files: Arc::new(Files {
+                root: PathBuf::from(&cfg.bucket),
+                durable_dirs: DurableDirs::default(),
+                syncing: SyncingFileSystems::default(),
+            }),
             queues: Queues::default(),
             max_get_bytes: cfg.max_get_bytes.max(MIN_MAX_GET_BYTES),
             max_list_bytes: cfg.max_list_bytes.max(MIN_MAX_LIST_BYTES),
@@ -358,36 +389,195 @@ impl FilesBackend {
     /// Run by every operation, not once: a migration can happen under a
     /// running process, whose writes would then go to the stale tree.
     async fn check_directory(&self) -> Result<()> {
-        let root = self.root.clone();
-        blocking::run(move || refuse_redb_data(&root))
-            .await
-            .context("directory check task panicked")?
+        self.run(|files| refuse_redb_data(&files.root)).await
     }
 
-    /// [`Self::check_directory`] for a call that is about to change the files of `key`. Also
-    /// fails where no directory can be synced, which would only come out once they are changed.
-    async fn check_writable(&self, key: &str) -> Result<()> {
-        let root = self.root.clone();
-        let data_path = self.data_path(key);
-        let syncing = self.syncing.clone();
-        self.refuse_links(key).await?;
-        blocking::run(move || {
-            refuse_redb_data(&root)?;
-            // The root for the floor. A directory below it can be on another file system.
-            syncing.require(&root)?;
-            data_path.parent().map_or(Ok(()), |dir| syncing.require(dir))
+    fn lock_path(&self, key: &str) -> PathBuf {
+        self.files.lock_path(key)
+    }
+
+    async fn run<T: Send + 'static>(&self, work: impl FnOnce(&Files) -> Result<T> + Send + 'static) -> Result<T> {
+        let files = Arc::clone(&self.files);
+        in_one_step(move || work(&files)).await
+    }
+
+    /// Runs `work`, all that a call does with the files of a key, as one job, once it is the call's turn for `key` in the
+    /// way that `mode` says. `None` if it is for the floor alone.
+    ///
+    /// Every lock is taken in the job and is gone by its end. A future may be left halfway for good, by a runtime that
+    /// nobody drives any more, and one that had a lock would keep everybody out. What a future has is only its turn, which
+    /// others may lose patience with, see [`crate::permits`]. The locks are what sees to it that nothing is torn.
+    ///
+    /// A job can't wait long for a lock, see [`locks`]. It ends in [`Busy`] instead, before it has changed anything of the
+    /// key, and `work` is run again from the start: what the call went by may be different by then.
+    async fn attempt<T: Send + 'static>(
+        &self,
+        turn: Option<(&str, Mode)>,
+        work: impl FnMut(&Attempt) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let pulse = Pulse::new();
+        pulse.follow(self.insist(&pulse, turn, work)).await
+    }
+
+    async fn insist<T: Send + 'static>(
+        &self,
+        pulse: &Arc<Pulse>,
+        turn: Option<(&str, Mode)>,
+        mut work: impl FnMut(&Attempt) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let _turn = match turn {
+            Some((key, mode)) => Some(self.queues.turn(pulse, &self.lock_path(key), mode).await),
+            None => None,
+        };
+        let given_up = GivenUp::default();
+        let _caller = given_up.unless_kept();
+        let mut floor_turn = None;
+        loop {
+            let attempt = Attempt {
+                files: Arc::clone(&self.files),
+                given_up: given_up.clone(),
+                has_floor_turn: floor_turn.is_some(),
+            };
+            let done;
+            (work, done) = in_one_step(move || {
+                let done = work(&attempt);
+                Ok((work, done))
+            })
+            .await?;
+            let error = match done {
+                Ok(done) => return Ok(done),
+                Err(error) => error,
+            };
+            match error.downcast::<Busy>()? {
+                Busy::Key(lock) => {
+                    // Others may get by meanwhile: they wait for the floor, and this for somebody else.
+                    floor_turn = None;
+                    lock.wait().await?;
+                }
+                Busy::Floor if floor_turn.is_some() => locks::nap().await?,
+                Busy::Floor => {
+                    let lock_path = self.lock_path(FLOOR_KEY);
+                    floor_turn = Some(self.queues.turn(pulse, &lock_path, Mode::Exclusive).await);
+                }
+            }
+        }
+    }
+
+    /// What [`Backend::get`] reads, without looking for `redb` data first: the migration
+    /// reads each object while the database it is filling is open, which that check can
+    /// take for one already in use. An object of more than `limit` bytes is an error.
+    pub(super) async fn read_object(&self, key: &str, limit: u64) -> Result<(Vec<u8>, Option<String>)> {
+        self.read(key, limit, |_| Ok(())).await
+    }
+
+    async fn read(
+        &self,
+        key: &str,
+        limit: u64,
+        check: impl Fn(&Files) -> Result<()> + Send + 'static,
+    ) -> Result<(Vec<u8>, Option<String>)> {
+        validate_key(key)?;
+        let key_owned = key.to_string();
+        // Not known in a job.
+        let is_before_creating = crate::backend::is_before_creating();
+        let committing = crate::backend::committing();
+        let second = second_key_of(key);
+        self.attempt(Some((key, Mode::Shared)), move |attempt| {
+            check(attempt)?;
+            let key = &key_owned;
+            // Even if something is there: under an alias it is another key's object,
+            // which must not be taken for this one's.
+            if is_before_creating {
+                ensure_creatable(key)?;
+            }
+            if let Some(batch) = &committing {
+                attempt.refuse_no_room(key)?;
+                attempt.refuse_clash(key, batch)?;
+            }
+            attempt.refuse_at_second_key(key, second.as_deref())?;
+            let Some(_lock_file) = attempt.lock_existing(key, Mode::Shared)? else {
+                return Ok((Vec::new(), None));
+            };
+            let data_path = attempt.data_path(key);
+            let bytes = match blocking::read_up_to_here(&data_path, limit) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return Err(over_the_limit(key, limit, "read it by ranges or as a stream")),
+                // A directory holds other keys: this one was deleted, or its
+                // creation failed on it, which leaves the lock file read above.
+                Err(e) if is_absent(&e) || e.kind() == std::io::ErrorKind::IsADirectory => {
+                    return Ok((Vec::new(), None));
+                }
+                Err(e) => return Err(e).with_context(|| format!("reading {}", data_path.display())),
+            };
+            let etag = match read_rev(&attempt.rev_path(key))? {
+                Some(version) => version.to_string(),
+                None => unnumbered_etag(&bytes),
+            };
+            Ok((bytes, Some(etag)))
         })
         .await
-        .context("directory check task panicked")?
+    }
+
+    /// The file of `key`, open. Whoever reads it needs no lock: a write replaces it rather than changing it, so an open
+    /// handle keeps one version whole. And they may go at the pace of somebody else.
+    #[cfg(feature = "streaming")]
+    async fn open_object(&self, key: &str) -> Result<File> {
+        validate_key(key)?;
+        let key_owned = key.to_string();
+        self.attempt(Some((key, Mode::Shared)), move |attempt| {
+            refuse_redb_data(&attempt.root)?;
+            let key = &key_owned;
+            let Some(_lock_file) = attempt.lock_existing(key, Mode::Shared)? else {
+                crate::error::fail!(NotFound, "{key} doesn't exist in local storage");
+            };
+            let data_path = attempt.data_path(key);
+            match File::open(&data_path) {
+                Ok(file) => Ok(file),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    crate::error::fail!(NotFound, "{key} doesn't exist in local storage")
+                }
+                Err(e) => Err(e).with_context(|| format!("opening {}", data_path.display())),
+            }
+        })
+        .await
+    }
+
+    /// The version that a new engine has to start above, `0` if any will do. Public for
+    /// `s3db-local-migrate`: no less than the highest version that a delete in this
+    /// bucket has recorded, nor than those of the objects that have lost their counter,
+    /// as far as the time of their files tells. Goes through the whole bucket.
+    ///
+    /// If the record of the deletes is damaged, what is left of the bucket stands in for
+    /// it. The next create or delete stores that.
+    pub async fn etag_floor(&self) -> Result<u64> {
+        self.run(|files| {
+            let floor = match files.recorded_floor()? {
+                Some(floor) => floor,
+                None => files.floor_from_the_rest()?,
+            };
+            Ok(floor.max(highest_lost(&files.root)?))
+        })
+        .await
+    }
+}
+
+impl Files {
+    /// [`FilesBackend::check_directory`] for a call that is about to change the files of `key`. Also
+    /// fails where no directory can be synced, which would only come out once they are changed.
+    fn check_writable(&self, key: &str) -> Result<()> {
+        self.refuse_links(key)?;
+        refuse_redb_data(&self.root)?;
+        // The root for the floor. A directory below it can be on another file system.
+        self.syncing.require(&self.root)?;
+        self.data_path(key)
+            .parent()
+            .map_or(Ok(()), |dir| self.syncing.require(dir))
     }
 
     /// [`refuse_links_below`] for all the files of `key`, which has been validated.
-    async fn refuse_links(&self, key: &str) -> Result<()> {
-        let root = self.root.clone();
+    fn refuse_links(&self, key: &str) -> Result<()> {
         let paths = [self.data_path(key), self.rev_path(key), self.lock_path(key)];
-        blocking::run(move || paths.iter().try_for_each(|path| refuse_links_below(&root, path)))
-            .await
-            .context("symbolic link check task panicked")?
+        paths.iter().try_for_each(|path| refuse_links_below(&self.root, path))
     }
 
     fn data_path(&self, key: &str) -> PathBuf {
@@ -402,53 +592,14 @@ impl FilesBackend {
         with_suffix(&self.data_path(key), LOCK_SUFFIX)
     }
 
-    /// What [`Backend::get`] reads, without looking for `redb` data first: the migration
-    /// reads each object while the database it is filling is open, which that check can
-    /// take for one already in use. `key` must have been validated. An object of more than
-    /// `limit` bytes is an error.
-    pub(super) async fn read_object(&self, key: &str, limit: u64) -> Result<(Vec<u8>, Option<String>)> {
-        validate_key(key)?;
-        // Even if something is there: under an alias it is another key's object,
-        // which must not be taken for this one's.
-        if crate::backend::is_before_creating() {
-            ensure_creatable(key)?;
-        }
-        if let Some(batch) = crate::backend::committing() {
-            self.refuse_no_room(key).await?;
-            self.refuse_clash(key, &batch).await?;
-        }
-        self.refuse_at_second_key(key).await?;
-        let Some(lock_file) = self.lock_existing(key, Mode::Shared).await? else {
-            return Ok((Vec::new(), None));
-        };
-        let data_path = self.data_path(key);
-        let bytes = match blocking::read_up_to(&data_path, limit).await {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => return Err(over_the_limit(key, limit, "read it by ranges or as a stream")),
-            // A directory holds other keys: this one was deleted, or its
-            // creation failed on it, which leaves the lock file read above.
-            Err(e) if is_absent(&e) || e.kind() == std::io::ErrorKind::IsADirectory => {
-                drop(lock_file);
-                return Ok((Vec::new(), None));
-            }
-            Err(e) => return Err(e).with_context(|| format!("reading {}", data_path.display())),
-        };
-        let etag = match read_rev(&self.rev_path(key)).await? {
-            Some(version) => version.to_string(),
-            None => unnumbered_etag(&bytes),
-        };
-        drop(lock_file);
-        Ok((bytes, Some(etag)))
-    }
-
     /// Whether anything of `key` is on disk, its lock file aside.
-    async fn has_files(&self, key: &str) -> Result<bool> {
-        Ok(holds_object(&self.data_path(key)).await? || exists(&self.rev_path(key)).await?)
+    fn has_files(&self, key: &str) -> Result<bool> {
+        Ok(holds_object(&self.data_path(key))? || exists(&self.rev_path(key))?)
     }
 
     /// Fails, refused, if the file system can't hold the path of the temporary file
     /// that a write of `key` fills. For who can't turn back by the time it writes.
-    async fn refuse_no_room(&self, key: &str) -> Result<()> {
+    fn refuse_no_room(&self, key: &str) -> Result<()> {
         if let Some(dir) = self.data_path(key).parent() {
             // Of the length `tempfile` gives it, which makes the path absolute first.
             // Too long a path is told before looking for it, so nothing has to be there.
@@ -460,7 +611,7 @@ impl FilesBackend {
                     .context("finding the current directory")?
                     .join(dir)
             };
-            metadata(&dir.join(name)).await?;
+            metadata(&dir.join(name))?;
         }
         Ok(())
     }
@@ -469,31 +620,31 @@ impl FilesBackend {
     /// directory: `a` and `a/b` can't both be objects, whether the other one is
     /// stored or about to be, in `batch` (sorted). A directory outlives the
     /// objects in it, so its name stays taken after they are deleted.
-    async fn refuse_clash(&self, key: &str, batch: &[String]) -> Result<()> {
+    fn refuse_clash(&self, key: &str, batch: &[String]) -> Result<()> {
         // Looking only upwards is enough within the batch: of two keys that
         // clash, the longer one finds the other.
         for (end, _) in key.match_indices('/') {
             let parent = &key[..end];
             if batch.binary_search_by(|other| other.as_str().cmp(parent)).is_ok()
-                || holds_object(&self.data_path(parent)).await?
+                || holds_object(&self.data_path(parent))?
             {
                 return Err(clash(object_in_the_way(key, parent)));
             }
         }
-        if self.is_directory(key).await? {
+        if self.is_directory(key)? {
             return Err(clash_for_good(directory_in_the_way(key)));
         }
         Ok(())
     }
 
-    /// Fails if nothing is at `key` and what it is for is at its second key, see
+    /// Fails if nothing is at `key` and what it is for is at `second`, its second key: see
     /// [`crate::backend::or_at_second_key`].
-    async fn refuse_at_second_key(&self, key: &str) -> Result<()> {
-        if let Some(second) = second_key_of(key)
-            && holds_object(&self.data_path(&second)).await?
-            && !holds_object(&self.data_path(key)).await?
+    fn refuse_at_second_key(&self, key: &str, second: Option<&str>) -> Result<()> {
+        if let Some(second) = second
+            && holds_object(&self.data_path(second))?
+            && !holds_object(&self.data_path(key))?
         {
-            return Err(at_second_key(key, &second));
+            return Err(at_second_key(key, second));
         }
         Ok(())
     }
@@ -505,18 +656,18 @@ impl FilesBackend {
     ///
     /// Only goes by what is stored, unlike [`Self::refuse_clash`]: the other key
     /// of the batch may be the one that is never written.
-    async fn refuse_displaced(&self, key: &str, batch: &[String]) -> Result<()> {
+    fn refuse_displaced(&self, key: &str, batch: &[String]) -> Result<()> {
         for (end, _) in key.match_indices('/') {
             let parent = &key[..end];
             if batch.binary_search_by(|other| other.as_str().cmp(parent)).is_ok()
-                && holds_object(&self.data_path(parent)).await?
+                && holds_object(&self.data_path(parent))?
             {
                 return Err(displaced(anyhow::anyhow!(
                     "can't create {key:?}: the `files` engine can't hold it together with {parent:?}, of the same batch"
                 )));
             }
         }
-        if self.is_directory(key).await? {
+        if self.is_directory(key)? {
             return Err(displaced(directory_in_the_way(key)));
         }
         Ok(())
@@ -524,13 +675,13 @@ impl FilesBackend {
 
     /// Fails if a transaction is about to write a key that `key` would be below,
     /// told by its lock. Not one in `batch` (sorted), whose locks are the caller's.
-    async fn refuse_locked_above(&self, key: &str, batch: &[String]) -> Result<()> {
+    fn refuse_locked_above(&self, key: &str, batch: &[String]) -> Result<()> {
         for (end, _) in key.match_indices('/') {
             let parent = &key[..end];
             // With a directory there it is too late for that key.
             if batch.binary_search_by(|other| other.as_str().cmp(parent)).is_err()
-                && !self.is_directory(parent).await?
-                && self.is_locked_by_transaction(parent).await?
+                && !self.is_directory(parent)?
+                && self.is_locked_by_transaction(parent)?
             {
                 return Err(clash(anyhow::anyhow!(
                     "can't create {key:?}: the `files` engine can't hold it together with {parent:?}, which a transaction is writing"
@@ -540,9 +691,9 @@ impl FilesBackend {
         Ok(())
     }
 
-    async fn is_locked_by_transaction(&self, key: &str) -> Result<bool> {
+    fn is_locked_by_transaction(&self, key: &str) -> Result<bool> {
         let lock = crate::txn_update::lock_key(key)?;
-        match exists(&self.data_path(&lock)).await {
+        match exists(&self.data_path(&lock)) {
             Ok(found) => Ok(found),
             // A name too long for a lock, so `key` can't have one.
             Err(error) if is_refused(&error) => Ok(false),
@@ -550,82 +701,14 @@ impl FilesBackend {
         }
     }
 
-    /// Creates the directory of `key`, unless that takes the place of a key that
-    /// a transaction other than `batch`'s has locked.
-    ///
-    /// Before the key's own lock is taken: that one is in the directory, and
-    /// [`Self::raise_floor`] takes the floor's while holding a key's.
-    async fn create_parents(&self, key: &str, batch: &[String]) -> Result<()> {
-        let Some((parent, _)) = key.rsplit_once('/') else {
-            return Ok(());
-        };
-        if self.is_directory(parent).await? {
-            return Ok(());
-        }
-        // Looking for the lock and creating the directory have to be one step
-        // for `reserve`. The floor's lock because the bucket has no other.
-        let lock_file = self.lock_key(&self.lock_path(FLOOR_KEY), Mode::Exclusive).await?;
-        self.refuse_locked_above(key, batch).await?;
-        let dir = self.data_path(parent);
-        // Under the lock to its end: a directory that came up later could take the place of
-        // a key that a transaction has committed since.
-        let durable_dirs = self.durable_dirs.clone();
-        let (lock_file, created) = in_one_step(move || {
-            let created = durable_dirs.create(&dir);
-            Ok((lock_file, created))
-        })
-        .await?;
-        if let Err(error) = created {
-            // Not a failure of the disk, and no retry helps while that object is there.
-            for (end, _) in key.match_indices('/') {
-                if holds_object(&self.data_path(&key[..end])).await? {
-                    return Err(clash(object_in_the_way(key, &key[..end])));
-                }
-            }
-            return Err(error);
-        }
-        drop(lock_file);
-        Ok(())
-    }
-
-    /// Makes sure that no other key takes the place of those of `batch` (sorted
-    /// and locked), which is about to be committed, or fails if one has.
-    ///
-    /// Of two transactions that clash, the one with the lower key gives way to the
-    /// lock of the other, unless it was here first and left its directory.
-    async fn reserve(&self, batch: &[String]) -> Result<()> {
-        // Whoever creates a directory after this has seen the locks of `batch`,
-        // and what was created before is seen here.
-        let lock_file = self.lock_key(&self.lock_path(FLOOR_KEY), Mode::Exclusive).await?;
-        for key in batch {
-            self.refuse_no_room(key).await?;
-            self.refuse_clash(key, batch).await?;
-            self.refuse_locked_above(key, batch).await?;
-        }
-        // Once all of them are known to fit: a directory is never removed.
-        let parents = batch.iter().filter_map(|key| key.rsplit_once('/'));
-        let dirs: Vec<PathBuf> = parents.map(|(parent, _)| self.data_path(parent)).collect();
-        let durable_dirs = self.durable_dirs.clone();
-        in_one_step(move || {
-            for dir in &dirs {
-                durable_dirs.create(dir)?;
-            }
-            drop(lock_file);
-            Ok(())
-        })
-        .await
-    }
-
-    async fn is_directory(&self, key: &str) -> Result<bool> {
-        Ok(metadata(&self.data_path(key))
-            .await?
-            .is_some_and(|found| found.is_dir()))
+    fn is_directory(&self, key: &str) -> Result<bool> {
+        Ok(metadata(&self.data_path(key))?.is_some_and(|found| found.is_dir()))
     }
 
     /// Whether `key` names one of this engine's own files instead of an
     /// object. An object stored under such a name by an older version is told
     /// apart by its counter, which the engine's own files never have.
-    async fn is_internal(&self, key: &str) -> Result<bool> {
+    fn is_internal(&self, key: &str) -> Result<bool> {
         let path = Path::new(key);
         if path == Path::new(FLOOR_KEY) {
             // The one name whose counter isn't an object's.
@@ -633,167 +716,26 @@ impl FilesBackend {
         }
         let reserved =
             path == Path::new(DB_FILENAME) || path.file_name().and_then(|name| name.to_str()).is_some_and(is_reserved);
-        Ok(reserved && !exists(&self.rev_path(key)).await?)
-    }
-
-    /// Opens (creating if missing) and locks `<key>.s3dblock`, serializing
-    /// access to this one key — across processes on this machine (see module
-    /// doc), and across tasks within this one. A
-    /// writer needs [`Backend::put_cas`]/[`Backend::delete`] to be the only
-    /// one touching the key, a reader ([`Backend::get`] and friends) only needs
-    /// to keep a writer from being mid-way through its own two-file update —
-    /// concurrent readers don't conflict with each other, so they take the
-    /// shared lock instead and never wait on one another.
-    ///
-    /// Waits for it without a thread: see [`locks`].
-    async fn lock_key(&self, lock_path: &Path, mode: Mode) -> Result<KeyLock> {
-        let turn = self.queues.turn(lock_path, mode).await?;
-        self.create_lock(lock_path, turn).await
-    }
-
-    async fn create_lock(&self, lock_path: &Path, turn: Turn) -> Result<KeyLock> {
-        // Before anything is created, which a link would let happen outside the bucket.
-        let (root, checked) = (self.root.clone(), lock_path.to_path_buf());
-        blocking::run(move || refuse_links_below(&root, &checked))
-            .await
-            .context("symbolic link check task panicked")??;
-        if let Some(dir) = lock_path.parent() {
-            let dir = dir.to_path_buf();
-            let durable_dirs = self.durable_dirs.clone();
-            in_one_step(move || durable_dirs.create(&dir)).await?;
-        }
-        let mut options = OpenOptions::new();
-        options.create(true).truncate(false).read(true).write(true);
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options
-            .open(lock_path)
-            .map_err(|e| path_error(e, lock_path, "opening"))?;
-        lock_settled(turn, file, lock_path).await
-    }
-
-    /// Locks `key` for an operation that has nothing to do when it isn't
-    /// there, which is what `None` means. Only an attempt to write may
-    /// leave a lock file (and its directories) behind: they are never removed,
-    /// so creating them here would let anyone probing for names grow the
-    /// bucket, and would make reading need write access.
-    async fn lock_existing(&self, key: &str, mode: Mode) -> Result<Option<KeyLock>> {
-        // Also where the answer would be that nothing is there, as behind a link to a disk
-        // that isn't mounted.
-        self.refuse_links(key).await?;
-        if self.is_internal(key).await? {
-            return Ok(None);
-        }
-        let lock_path = self.lock_path(key);
-        let turn = self.queues.turn(&lock_path, mode).await?;
-        let mut options = OpenOptions::new();
-        match mode {
-            Mode::Exclusive => options.read(true).write(true),
-            Mode::Shared => options.read(true),
-        };
-        match options.open(&lock_path) {
-            Ok(file) => lock_settled(turn, file, &lock_path).await.map(Some),
-            // Every write creates the lock file first, so without one the key
-            // was either never written or was copied here without it. Below
-            // another key's file there is nothing either.
-            Err(e) if is_absent(&e) => {
-                if self.has_files(key).await? {
-                    self.create_lock(&lock_path, turn).await.map(Some)
-                } else {
-                    Ok(None)
-                }
-            }
-            Err(e) => Err(path_error(e, &lock_path, "opening")),
-        }
+        Ok(reserved && !exists(&self.rev_path(key))?)
     }
 
     /// The [`unnumbered_etag`] of what is stored at `key`, `None` if nothing is. For a
     /// key known to have no counter, with its lock held.
-    async fn stored_unnumbered_etag(&self, key: &str) -> Result<Option<String>> {
+    fn stored_unnumbered_etag(&self, key: &str) -> Result<Option<String>> {
         let path = self.data_path(key);
         // Not limited as a read is, or an object over the limit couldn't be replaced or deleted.
-        match blocking::on_path(&path, |path| digest_of(File::open(path)?)).await {
+        match File::open(&path).and_then(digest_of) {
             Ok(digest) => Ok(Some(unnumbered(&digest))),
             Err(e) if is_absent(&e) || e.kind() == std::io::ErrorKind::IsADirectory => Ok(None),
             Err(e) => Err(path_error(e, &path, "reading")),
         }
     }
 
-    /// Stores what `fill` writes as the body of `key`, under `version`, and lets go of its
-    /// lock.
-    ///
-    /// The counter goes first. Whatever ends the process in between, or fails, then leaves
-    /// the old body under a new version, which only costs whoever read it a conflict. The
-    /// other way round it would be the new body under the old version, and a writer who
-    /// had read the old one would replace the new one without knowing.
-    async fn store(
-        &self,
-        key: &str,
-        fill: impl FnOnce(&mut File) -> std::io::Result<()> + Send + 'static,
-        version: u64,
-        lock_file: KeyLock,
-    ) -> Result<()> {
-        let data_path = self.data_path(key);
-        let rev_path = self.rev_path(key);
-        let staged = {
-            let data_path = data_path.clone();
-            // A step of its own, so that a dropped call stores nothing it was still copying:
-            // the caller may go on to change the file that comes from.
-            in_one_step(move || stage(&data_path, fill)).await?
-        };
-        let in_the_way = directory_in_the_way(key);
-        in_one_step(move || {
-            // Would only fail once the counter is there.
-            if data_path.is_dir() {
-                return Err(clash_for_good(in_the_way));
-            }
-            lock_file.change(|| {
-                replace_file(&rev_path, version.to_string().as_bytes())?;
-                put_in_place(staged, &data_path)
-            })
-        })
-        .await
-    }
-
-    /// Removes a key's body and counter, body first (see [`Self::delete_cas`]), and lets go
-    /// of its lock.
-    async fn remove_files(&self, key: &str, lock_file: KeyLock) -> Result<()> {
-        let data_path = self.data_path(key);
-        let rev_path = self.rev_path(key);
-        in_one_step(move || {
-            lock_file.change(|| {
-                remove_if_present(&data_path)?;
-                remove_if_present(&rev_path)?;
-                // Without this a power loss can bring a confirmed delete back.
-                data_path.parent().map_or(Ok(()), fsync_dir)
-            })
-        })
-        .await
-    }
-
-    /// The version that a new engine has to start above, `0` if any will do. Public for
-    /// `s3db-local-migrate`: no less than the highest version that a delete in this
-    /// bucket has recorded, nor than those of the objects that have lost their counter,
-    /// as far as the time of their files tells. Goes through the whole bucket.
-    ///
-    /// If the record of the deletes is damaged, what is left of the bucket stands in for
-    /// it. The next create or delete stores that.
-    pub async fn etag_floor(&self) -> Result<u64> {
-        let floor = match self.recorded_floor().await? {
-            Some(floor) => floor,
-            None => self.floor_from_the_rest().await?,
-        };
-        let root = self.root.clone();
-        let lost = blocking::run(move || highest_lost(&root))
-            .await
-            .context("lost version scan panicked")??;
-        Ok(floor.max(lost))
-    }
-
     /// The highest version a delete in this bucket has recorded, `0` if none has, or
     /// `None` if that record is damaged. Every key created from now on gets a version
     /// above it.
-    async fn recorded_floor(&self) -> Result<Option<u64>> {
-        match read_rev(&self.rev_path(FLOOR_KEY)).await {
+    fn recorded_floor(&self) -> Result<Option<u64>> {
+        match read_rev(&self.rev_path(FLOOR_KEY)) {
             Ok(floor) => Ok(Some(floor.unwrap_or(0)).filter(|floor| *floor <= MAX_VERSION)),
             Err(e) if is_corrupt(&e) => Ok(None),
             Err(e) => Err(e),
@@ -803,103 +745,26 @@ impl FilesBackend {
     /// What stands in for a damaged floor. A deleted version was given by the clock
     /// before the floor was written with it, or counted on from another that was ahead
     /// of the clock. After those, all there is to go by is the versions still stored.
-    async fn floor_from_the_rest(&self) -> Result<u64> {
-        let root = self.root.clone();
-        let highest = blocking::run(move || highest_counter(&root))
-            .await
-            .context("version counter scan panicked")??;
-        let written = version_when_written(&self.rev_path(FLOOR_KEY)).await?;
+    fn floor_from_the_rest(&self) -> Result<u64> {
+        let highest = highest_counter(&self.root)?;
+        let written = version_when_written(&self.rev_path(FLOOR_KEY))?;
         Ok(highest.max(written).max(clock_version()))
-    }
-
-    /// The version the next write of a key gets, `current` being the one it
-    /// has now. The caller holds the key's exclusive lock, which is all the
-    /// floor read needs: a delete of this same key can't be half recorded,
-    /// and the floor file itself is only ever replaced whole.
-    ///
-    /// A `current` above [`MAX_VERSION`] is taken for lost. What it was before the damage
-    /// is covered by [`Self::lost_version`] or, if it was ahead of the clock, the floor.
-    ///
-    /// The floor goes up with every version that is ahead of the clock, as they are after
-    /// that was set back. Should this key lose its counter, neither the clock nor
-    /// [`Self::lost_version`] would tell that it had them.
-    async fn version_after(&self, key: &str, current: Option<u64>) -> Result<u64> {
-        let previous = match current.filter(|version| *version <= MAX_VERSION) {
-            Some(version) => version,
-            None => {
-                let floor = match self.recorded_floor().await? {
-                    Some(floor) => floor,
-                    // Stored, since finding it out again takes going through the whole
-                    // bucket.
-                    None => self.raise_floor(0).await?,
-                };
-                floor.max(self.lost_version(key).await?)
-            }
-        };
-        let next = next_version(previous)?;
-        if next > clock_version() {
-            self.raise_floor(next).await?;
-        }
-        Ok(next)
     }
 
     /// A version no lower than the one that `key`, whose counter is lost or damaged, got
     /// from the clock, `0` if nothing of it is stored. Its files were written right after
     /// that, by the same clock.
-    async fn lost_version(&self, key: &str) -> Result<u64> {
-        let body = version_when_written(&self.data_path(key)).await?;
-        let counter = version_when_written(&self.rev_path(key)).await?;
+    fn lost_version(&self, key: &str) -> Result<u64> {
+        let body = version_when_written(&self.data_path(key))?;
+        let counter = version_when_written(&self.rev_path(key))?;
         Ok(body.max(counter))
-    }
-
-    /// Records `version`, one deleted or about to be stored, in the floor and returns
-    /// what that is then. Runs before the counter is removed or written, so a crash in
-    /// between leaves a floor that is too high, never too low. The floor has its own lock
-    /// because different keys share it; always taken after a key's lock, never before one.
-    ///
-    /// A damaged floor is replaced: it is one for the whole bucket, where nothing could
-    /// be created or deleted any more.
-    async fn raise_floor(&self, version: u64) -> Result<u64> {
-        let lock_file = self.lock_key(&self.lock_path(FLOOR_KEY), Mode::Exclusive).await?;
-        let recorded = self.recorded_floor().await?;
-        let floor = match recorded {
-            Some(floor) => floor.max(version),
-            None => {
-                let floor = self.floor_from_the_rest().await?.max(version);
-                tracing::warn!(target: "s3db::local::files", floor, "the record of the highest version deleted was damaged, it was made again from the rest of the bucket");
-                floor
-            }
-        };
-        if recorded != Some(floor) {
-            let floor_path = self.rev_path(FLOOR_KEY);
-            in_one_step(move || lock_file.change(|| replace_file(&floor_path, floor.to_string().as_bytes()))).await?;
-        }
-        Ok(floor)
-    }
-
-    /// [`Self::raise_floor`] with whatever version `key` has, or [`Self::lost_version`].
-    /// An unreadable counter doesn't stop the delete, which is the only way to recover
-    /// that key. One above [`MAX_VERSION`] would leave no version for the keys created later.
-    async fn record_deleted_version(&self, key: &str) -> Result<()> {
-        let version = match read_rev(&self.rev_path(key)).await {
-            Ok(Some(version)) if version <= MAX_VERSION => version,
-            Ok(_) => self.lost_version(key).await?,
-            Err(e) => {
-                tracing::warn!(target: "s3db::local::files", key = %crate::redact::key(key), cause = %crate::redact::cause(e.as_ref()), "deleting a key with an unreadable version counter");
-                self.lost_version(key).await?
-            }
-        };
-        if version > 0 {
-            self.raise_floor(version).await?;
-        }
-        Ok(())
     }
 }
 
 /// The directories known to be durable, as seen by one backend: syncing the one above them
 /// for every new key would cost another fsync each time.
-#[derive(Debug, Clone, Default)]
-struct DurableDirs(Arc<Mutex<HashSet<PathBuf>>>);
+#[derive(Debug, Default)]
+struct DurableDirs(Mutex<HashSet<PathBuf>>);
 
 impl DurableDirs {
     /// `create_dir_all`, but durable, and owner-only.
@@ -1017,13 +882,13 @@ fn directory_in_the_way(key: &str) -> anyhow::Error {
     anyhow::anyhow!("can't create {key:?}: the `files` engine has a directory of that name, for the keys under it")
 }
 
-async fn exists(path: &Path) -> Result<bool> {
-    Ok(metadata(path).await?.is_some())
+fn exists(path: &Path) -> Result<bool> {
+    Ok(metadata(path)?.is_some())
 }
 
 /// Whether the body of a key is at `path`, and not the directory of others.
-async fn holds_object(path: &Path) -> Result<bool> {
-    Ok(metadata(path).await?.is_some_and(|found| !found.is_dir()))
+fn holds_object(path: &Path) -> Result<bool> {
+    Ok(metadata(path)?.is_some_and(|found| !found.is_dir()))
 }
 
 /// Whether `error` says that nothing is at a path: no such name, or a file in
@@ -1034,8 +899,8 @@ fn is_absent(error: &std::io::Error) -> bool {
 }
 
 /// What is at `path`, `None` if nothing is, see [`is_absent`].
-async fn metadata(path: &Path) -> Result<Option<std::fs::Metadata>> {
-    match blocking::on_path(path, std::fs::metadata).await {
+fn metadata(path: &Path) -> Result<Option<std::fs::Metadata>> {
+    match std::fs::metadata(path) {
         Ok(metadata) => Ok(Some(metadata)),
         Err(e) if is_absent(&e) => Ok(None),
         Err(e) => Err(path_error(e, path, "checking")),
@@ -1057,12 +922,12 @@ fn path_error(error: std::io::Error, path: &Path, doing: &str) -> anyhow::Error 
 
 /// Reads the decimal counter in `path`, or `None` if it doesn't exist yet. One
 /// that isn't a number is damage, not a failure of the disk: no retry reads it.
-async fn read_rev(path: &Path) -> Result<Option<u64>> {
+fn read_rev(path: &Path) -> Result<Option<u64>> {
     let invalid = |error: anyhow::Error| {
         let error = error.context(format!("{}: invalid version counter", path.display()));
         ErrorKind::Corrupt.tag(error)
     };
-    match blocking::on_path(path, |path| read_counter(&path)).await {
+    match read_counter(path) {
         Ok(digits) => digits
             .trim()
             .parse()
@@ -1076,8 +941,8 @@ async fn read_rev(path: &Path) -> Result<Option<u64>> {
 
 /// A version no lower than any that the clock had given when the file at `path` was
 /// written, `0` if there is none.
-async fn version_when_written(path: &Path) -> Result<u64> {
-    Ok(metadata(path).await?.map_or(0, |found| version_by_time_of(&found)))
+fn version_when_written(path: &Path) -> Result<u64> {
+    Ok(metadata(path)?.map_or(0, |found| version_by_time_of(&found)))
 }
 
 fn version_by_time_of(file: &std::fs::Metadata) -> u64 {
@@ -1112,30 +977,12 @@ fn fsync_dir(dir: &Path) -> Result<()> {
     durable_dir::sync_dir(dir).with_context(|| format!("syncing {}", dir.display()))
 }
 
-/// Runs `change`, which has to own the lock it is made under, whole or not at all,
-/// whatever becomes of the caller.
-///
-/// A job in [`blocking`] goes on after its future is dropped. Were the lock the future's,
-/// dropping that would let go of it with the job still to come, and a file could be
-/// removed that somebody else had just stored under the lock.
+/// Runs `change`, which has to take the lock it is made under, whole or not at all,
+/// whatever becomes of the caller: a job in [`blocking`] goes on after its future is dropped.
 async fn in_one_step<T: Send + 'static>(change: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     blocking::run(change)
         .await
         .context("a change to the files didn't get to its end")?
-}
-
-/// Locks `file`, the one at `lock_path`, and makes sure that what is there of its key stays
-/// there, whatever became of the last write.
-async fn lock_settled(turn: Turn, file: File, lock_path: &Path) -> Result<KeyLock> {
-    let lock_file = turn
-        .lock(file)
-        .await
-        .with_context(|| format!("locking {}", lock_path.display()))?;
-    if !lock_file.is_unsynced()? {
-        return Ok(lock_file);
-    }
-    let lock_path = lock_path.to_path_buf();
-    in_one_step(move || lock_file.settle(&lock_path).map(|()| lock_file)).await
 }
 
 /// Creates the file in `dir` that a write fills. Its path can be too long where that
@@ -1206,20 +1053,20 @@ impl Backend for FilesBackend {
                  s3db-local-migrate, and set engine = \"redb\""
             ))));
         }
-        validate_key(key)?;
-        self.check_directory().await?;
-        self.read_object(key, get_limit(self.max_get_bytes)).await
+        let limit = get_limit(self.max_get_bytes);
+        self.read(key, limit, |files| refuse_redb_data(&files.root)).await
     }
 
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
         validate_key(key)?;
-        self.check_directory().await?;
-        let Some(lock_file) = self.lock_existing(key, Mode::Shared).await? else {
-            crate::error::fail!(NotFound, "{key} doesn't exist in local storage");
-        };
-        let data_path = self.data_path(key);
-        let key = key.to_string();
-        let buf = blocking::run(move || {
+        let key_owned = key.to_string();
+        self.attempt(Some((key, Mode::Shared)), move |attempt| {
+            refuse_redb_data(&attempt.root)?;
+            let key = &key_owned;
+            let Some(_lock_file) = attempt.lock_existing(key, Mode::Shared)? else {
+                crate::error::fail!(NotFound, "{key} doesn't exist in local storage");
+            };
+            let data_path = attempt.data_path(key);
             let mut file = File::open(&data_path).with_context(|| format!("opening {}", data_path.display()))?;
             let size = file
                 .metadata()
@@ -1240,117 +1087,104 @@ impl Backend for FilesBackend {
             Ok(buf)
         })
         .await
-        .context("reading a range panicked")??;
-        drop(lock_file);
-        Ok(buf)
     }
 
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         validate_key(key)?;
-        self.check_writable(key).await?;
-        let lock_file = if expected_etag.is_none() {
-            ensure_creatable(key)?;
-            self.refuse_at_second_key(key).await?;
-            let batch = crate::backend::finishing_batch();
-            if let Some(batch) = &batch {
-                self.refuse_displaced(key, batch).await?;
+        let (key_owned, expected_etag) = (key.to_string(), expected_etag.map(str::to_string));
+        // Not known in a job.
+        let finishing = crate::backend::finishing_batch();
+        let committing = crate::backend::committing();
+        let second = second_key_of(key);
+        self.attempt(Some((key, Mode::Exclusive)), move |attempt| {
+            let key = &key_owned;
+            attempt.check_writable(key)?;
+            let lock_file = if expected_etag.is_none() {
+                ensure_creatable(key)?;
+                attempt.refuse_at_second_key(key, second.as_deref())?;
+                if let Some(batch) = &finishing {
+                    attempt.refuse_displaced(key, batch)?;
+                }
+                attempt.create_parents(key, finishing.as_deref().unwrap_or_default())?;
+                attempt.lock_key(key)?
+            } else {
+                // Not there, so it doesn't have that version. Its directory must not
+                // be created to find out: it could take the place of another key.
+                match attempt.lock_existing(key, Mode::Exclusive)? {
+                    Some(lock_file) => lock_file,
+                    None => return Ok(Cas::Conflict),
+                }
+            };
+            let counter = read_rev(&attempt.rev_path(key))?;
+            // A delete or a creation that died halfway leaves a counter with no body. `get`
+            // reports that key as missing, so it has to be possible to create it.
+            let current_etag = match counter {
+                Some(version) => exists(&attempt.data_path(key))?.then(|| version.to_string()),
+                None => attempt.stored_unnumbered_etag(key)?,
+            };
+            if expected_etag != current_etag {
+                return Ok(Cas::Conflict);
             }
-            self.create_parents(key, batch.as_deref().unwrap_or_default()).await?;
-            self.lock_key(&self.lock_path(key), Mode::Exclusive).await?
-        } else {
-            // Not there, so it doesn't have that version. Its directory must not
-            // be created to find out: it could take the place of another key.
-            match self.lock_existing(key, Mode::Exclusive).await? {
-                Some(lock_file) => lock_file,
-                None => return Ok(Cas::Conflict),
+            if let Some(batch) = &committing {
+                attempt.reserve(batch)?;
             }
-        };
-        let counter = read_rev(&self.rev_path(key)).await?;
-        // A delete or a creation that died halfway leaves a counter with no body. `get`
-        // reports that key as missing, so it has to be possible to create it.
-        let current_etag = match counter {
-            Some(version) => exists(&self.data_path(key)).await?.then(|| version.to_string()),
-            None => self.stored_unnumbered_etag(key).await?,
-        };
-        if expected_etag != current_etag.as_deref() {
-            return Ok(Cas::Conflict);
-        }
-        if let Some(batch) = crate::backend::committing() {
-            self.reserve(&batch).await?;
-        }
-        let next = self.version_after(key, counter).await?;
-        self.store(key, move |file| file.write_all(&body), next, lock_file)
-            .await?;
-        Ok(Cas::Ok)
+            let next = attempt.version_after(key, counter)?;
+            attempt.store(key, |file| file.write_all(&body), next, lock_file)?;
+            Ok(Cas::Ok)
+        })
+        .await
     }
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         validate_key(key)?;
-        self.check_writable(key).await?;
-        refuse_alias(key)?;
-        let lock_file = match self.lock_existing(key, Mode::Exclusive).await {
-            Ok(Some(f)) => f,
-            Ok(None) => {
-                return Ok(DeleteOutcome {
-                    attempted: 1,
-                    confirmed: 1,
-                });
+        let key_owned = key.to_string();
+        let deleted = self.attempt(Some((key, Mode::Exclusive)), move |attempt| {
+            let key = &key_owned;
+            attempt.check_writable(key)?;
+            refuse_alias(key)?;
+            let deleted = attempt
+                .lock_existing(key, Mode::Exclusive)
+                .and_then(|lock_file| lock_file.map_or(Ok(()), |lock_file| attempt.remove(key, lock_file)));
+            match deleted {
+                Err(e) if e.is::<Busy>() => Err(e),
+                deleted => Ok(deleted),
             }
+        });
+        let confirmed = match deleted.await? {
+            Ok(()) => 1,
             Err(e) => {
                 tracing::warn!(target: "s3db::local::files", key = %crate::redact::key(key), cause = %crate::redact::cause(e.as_ref()), "couldn't delete key");
-                return Ok(DeleteOutcome {
-                    attempted: 1,
-                    confirmed: 0,
-                });
+                0
             }
         };
-        if let Err(e) = self.record_deleted_version(key).await {
-            tracing::warn!(target: "s3db::local::files", key = %crate::redact::key(key), cause = %crate::redact::cause(e.as_ref()), "couldn't record the version being deleted, key kept");
-            return Ok(DeleteOutcome {
-                attempted: 1,
-                confirmed: 0,
-            });
-        }
-        if let Err(e) = self.remove_files(key, lock_file).await {
-            tracing::warn!(target: "s3db::local::files", key = %crate::redact::key(key), cause = %crate::redact::cause(e.as_ref()), "couldn't delete key");
-            return Ok(DeleteOutcome {
-                attempted: 1,
-                confirmed: 0,
-            });
-        }
         Ok(DeleteOutcome {
             attempted: 1,
-            confirmed: 1,
+            confirmed,
         })
     }
 
     /// Same exclusive lock as [`Self::put_cas`], so the version check and the
-    /// removal are one step for every writer on this machine. Body before
-    /// version, in [`Self::delete`]'s order: a crash between the two leaves a
-    /// key [`Self::get`] already reports as missing.
+    /// removal are one step for every writer on this machine.
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
         validate_key(key)?;
-        self.check_writable(key).await?;
-        let Some(lock_file) = self.lock_existing(key, Mode::Exclusive).await? else {
-            return Ok(Cas::Conflict);
-        };
-        let Some(current) = read_rev(&self.rev_path(key)).await? else {
-            if self.stored_unnumbered_etag(key).await?.as_deref() != Some(expected_etag) {
+        let (key_owned, expected_etag) = (key.to_string(), expected_etag.to_string());
+        self.attempt(Some((key, Mode::Exclusive)), move |attempt| {
+            let key = &key_owned;
+            attempt.check_writable(key)?;
+            let Some(lock_file) = attempt.lock_existing(key, Mode::Exclusive)? else {
+                return Ok(Cas::Conflict);
+            };
+            let current_etag = match read_rev(&attempt.rev_path(key))? {
+                Some(version) => exists(&attempt.data_path(key))?.then(|| version.to_string()),
+                None => attempt.stored_unnumbered_etag(key)?,
+            };
+            if current_etag.as_ref() != Some(&expected_etag) {
                 return Ok(Cas::Conflict);
             }
-            self.record_deleted_version(key).await?;
-            self.remove_files(key, lock_file).await?;
-            return Ok(Cas::Ok);
-        };
-        if current.to_string() != expected_etag {
-            return Ok(Cas::Conflict);
-        }
-        if !exists(&self.data_path(key)).await? {
-            return Ok(Cas::Conflict);
-        }
-        self.record_deleted_version(key).await?;
-        self.remove_files(key, lock_file).await?;
-        Ok(Cas::Ok)
+            attempt.remove(key, lock_file)?;
+            Ok(Cas::Ok)
+        })
+        .await
     }
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
@@ -1384,23 +1218,28 @@ impl Backend for FilesBackend {
         if !blocking::run_io(move || blocking::ends_at(&checked, len)).await? {
             return Err(upload_changed(key, source));
         }
-        self.check_writable(key).await?;
-        ensure_creatable(key)?;
-        self.create_parents(key, &[]).await?;
-        let lock_file = self.lock_key(&self.lock_path(key), Mode::Exclusive).await?;
-        let next = self.version_after(key, read_rev(&self.rev_path(key)).await?).await?;
         let changed = Arc::new(AtomicBool::new(false));
         let found_changed = Arc::clone(&changed);
-        let copy = move |staged: &mut File| {
-            // One byte more than it had, to notice that it grew.
-            let copied = std::io::copy(&mut Read::take(file.as_ref(), len.saturating_add(1)), staged)?;
-            if copied == len && blocking::ends_at(&file, len)? {
-                return Ok(());
-            }
-            found_changed.store(true, Ordering::Relaxed);
-            Err(std::io::Error::other("the source changed while it was copied"))
-        };
-        let stored = self.store(key, copy, next, lock_file).await;
+        let key_owned = key.to_string();
+        let stored = self.attempt(Some((key, Mode::Exclusive)), move |attempt| {
+            let key = &key_owned;
+            attempt.check_writable(key)?;
+            ensure_creatable(key)?;
+            attempt.create_parents(key, &[])?;
+            let lock_file = attempt.lock_key(key)?;
+            let next = attempt.version_after(key, read_rev(&attempt.rev_path(key))?)?;
+            let copy = |staged: &mut File| {
+                // One byte more than it had, to notice that it grew.
+                let copied = std::io::copy(&mut Read::take(file.as_ref(), len.saturating_add(1)), staged)?;
+                if copied == len && blocking::ends_at(&file, len)? {
+                    return Ok(());
+                }
+                found_changed.store(true, Ordering::Relaxed);
+                Err(std::io::Error::other("the source changed while it was copied"))
+            };
+            attempt.store(key, copy, next, lock_file)
+        });
+        let stored = stored.await;
         match changed.load(Ordering::Relaxed) {
             true => Err(upload_changed(key, source)),
             false => stored,
@@ -1409,21 +1248,7 @@ impl Backend for FilesBackend {
 
     #[cfg(feature = "streaming")]
     async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
-        validate_key(key)?;
-        self.check_directory().await?;
-        let Some(lock_file) = self.lock_existing(key, Mode::Shared).await? else {
-            crate::error::fail!(NotFound, "{key} doesn't exist in local storage");
-        };
-        let data_path = self.data_path(key);
-        let mut source = match blocking::on_path(&data_path, File::open).await {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                crate::error::fail!(NotFound, "{key} doesn't exist in local storage")
-            }
-            Err(e) => return Err(e).with_context(|| format!("reading {}", data_path.display())),
-        };
-        // As in `get_stream_to`: the open handle keeps one version whole.
-        drop(lock_file);
+        let mut source = self.open_object(key).await?;
         let writing = || format!("writing {}", dest.display());
         // A missing destination directory has always been `NotFound` from this driver, and
         // callers may branch on it.
@@ -1433,7 +1258,7 @@ impl Backend for FilesBackend {
         };
         let found = source
             .metadata()
-            .with_context(|| format!("reading the permissions of {}", data_path.display()))?;
+            .with_context(|| format!("reading the permissions of {key}"))?;
         let download = Replacement::begin(dest, Some(found.permissions()), Some(FileId::of(&found)))
             .await
             .map_err(failed)?;
@@ -1452,23 +1277,7 @@ impl Backend for FilesBackend {
 
     #[cfg(feature = "streaming")]
     async fn get_stream_to(&self, key: &str, dest: &mut (dyn tokio::io::AsyncWrite + Send + Unpin)) -> Result<()> {
-        validate_key(key)?;
-        self.check_directory().await?;
-        let Some(lock_file) = self.lock_existing(key, Mode::Shared).await? else {
-            crate::error::fail!(NotFound, "{key} doesn't exist in local storage");
-        };
-        let data_path = self.data_path(key);
-        let file = match blocking::on_path(&data_path, File::open).await {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                crate::error::fail!(NotFound, "{key} doesn't exist in local storage")
-            }
-            Err(e) => return Err(e).with_context(|| format!("opening {}", data_path.display())),
-        };
-        // Not held while copying: `dest` goes at its consumer's pace, which
-        // would block every writer of this key. A write replaces the file
-        // rather than changing it, so the open handle keeps one version whole.
-        drop(lock_file);
+        let file = self.open_object(key).await?;
         blocking::copy_to(file, dest)
             .await
             .with_context(|| format!("passing on the body of {key}"))

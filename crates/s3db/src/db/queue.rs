@@ -7,8 +7,9 @@ use super::committer::{Group, InDoubt};
 use super::drive::{PATIENCE, Reachable};
 use super::error::same_failure;
 use super::state::Shared;
-use super::ticket::{Ticket, Waiter, Work, free_all};
+use super::ticket::{Held, Ticket, Waiter, Work, free_all};
 use crate::error::ErrorKind;
+use crate::pulse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{AddAssign, SubAssign};
 use std::pin::Pin;
@@ -61,6 +62,10 @@ struct Inner {
     taken: u32,
     /// Those of the tickets, wherever they are.
     waiters: usize,
+    /// What the task had of callers who left when they did, with others still waiting.
+    held: Vec<Held>,
+    /// Whether [`Queue::look`] is called every so often, for as long as there is something in `held`.
+    is_watched: bool,
 }
 
 /// The place of the task that serves the queue. There is one at most: the work of the one before is over, or
@@ -438,10 +443,24 @@ impl Queue {
     /// of them in memory. So what it was doing is dropped here, unless it is sending: a request on its way is to
     /// end, and those who left it took their rows along. Nor if it is being polled right now, which is how it
     /// notices by itself.
-    pub(super) fn has_one_less(&self) {
+    ///
+    /// With others left it may be them that the runtime is of, and then they don't notice either. So if there is something
+    /// `held` of the one who is gone, a thread sees to it that it doesn't stay.
+    pub(super) fn has_one_less(self: &Arc<Self>, held: Option<Held>) {
         let mut inner = self.lock();
         inner.waiters -= 1;
         if inner.waiters > 0 {
+            // Of one that is being sent there is nothing but what was lent, and that is gone.
+            if let Some(held) = held.filter(|_| inner.post.as_ref().is_some_and(|post| !post.is_sending)) {
+                inner.held.push(held);
+                if !std::mem::replace(&mut inner.is_watched, true) {
+                    drop(inner);
+                    if !pulse::watch(Arc::clone(self) as Arc<dyn pulse::Watched>) {
+                        // The next one to leave tries again.
+                        self.lock().is_watched = false;
+                    }
+                }
+            }
             return;
         }
         let post = inner.post.as_mut().filter(|post| !post.is_sending);
@@ -619,5 +638,33 @@ impl Queue {
         let waiting = inner.clear();
         drop(inner);
         drop((waiting, group));
+    }
+}
+
+impl pulse::Watched for Queue {
+    /// Drops what the task was doing if its runtime doesn't go on with it and it has something of callers who left.
+    /// Another task goes on with the rest, once one of those who wait is polled.
+    fn look(&self) -> bool {
+        let mut inner = self.lock();
+        inner.held.retain(|held| !held.is_freed());
+        let is_held = !inner.held.is_empty();
+        let post = inner.post.as_mut();
+        // One that is sending has given up all it had of them.
+        let post = post.filter(|post| is_held && !post.is_sending && !post.is_unwanted);
+        let mut stopped = None;
+        if let Some(post) = post {
+            let Ok(work) = post.work.take_if_stopped() else {
+                return true;
+            };
+            // As in `has_one_less`.
+            post.is_unwanted = true;
+            stopped = Some(work);
+            inner.taken = inner.taken.saturating_add(1);
+        }
+        inner.held.clear();
+        inner.is_watched = false;
+        drop(inner);
+        drop(stopped);
+        false
     }
 }

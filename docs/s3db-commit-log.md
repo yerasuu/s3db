@@ -659,11 +659,18 @@ nuevo; si resulta que el ejecutor se para, queda el relevo. Tampoco si nunca esp
 cambió de ejecutor, y la volvería a arrancar sin haber avanzado.
 
 **Ninguna llamada entra en pánico por su ejecutor.** Las que lo necesitan lo comprueban al empezar, y fuera de uno
-devuelven `InvalidInput` sin haber hecho nada. Tokio no dice si un ejecutor se apagó: mirar un temporizador de uno apagado
-es un pánico, y eso puede pasar con un `block_on` de otro hilo. Por eso cada llamada tiene en su ejecutor una tarea que no
+devuelven `InvalidInput` sin haber hecho nada, igual que en uno sin temporizadores. Tokio no dice si un
+ejecutor se apagó: mirar un temporizador de uno apagado es un pánico, y eso puede pasar con un `block_on` de otro hilo. Por eso cada llamada tiene en su ejecutor una tarea que no
 acaba nunca, y mira si se la han destruido: tokio destruye las tareas antes de parar los temporizadores. Lo apagado a
 mitad de una consulta sí llega a ser un pánico, que se recoge, y solo cuenta como apagado si esa tarea ya no está;
-cualquier otro sigue su curso. Se devuelve `Unconfirmed`, o `Unavailable` en un commit que no se envió.
+cualquier otro sigue su curso. Se devuelve `Unconfirmed`, o `Unavailable` en un commit que no se envió. Si un ejecutor
+tiene temporizadores solo se sabe creando uno: el pánico se recoge, y se prueba una vez por hilo y ejecutor.
+
+**Lo que deja en memoria quien se va no depende de su ejecutor.** Con un registro en vuelo, las filas y las condiciones de
+cada commit quedan al alcance de quien lo pidió, que las libera al irse. Sin registro en vuelo, el último en irse
+destruye lo que la tarea tenía a medias. Si quedan otros esperando y la tarea aún tiene algo de quien se fue, un hilo lo
+mira cada 250 ms, y si nadie conduce la tarea la destruye: lo de los demás vuelve a la cola, y sigue en cuanto alguno se
+ejecute.
 
 No se usa un hilo propio del manejador: con él, los plazos, las esperas y las peticiones de una llamada irían por otro
 reloj y otro ejecutor que los de quien llama.

@@ -4,7 +4,7 @@ use super::Version;
 use super::bin::Bin;
 use super::queue::Size;
 use super::record::{At, Txn, Write};
-use super::rows::{AT_ONCE, ROW_OVERHEAD, drop_apart};
+use super::rows::ROW_OVERHEAD;
 use super::sst::{NO_VERSION, Row, bytes_apart, max_footer_bytes};
 use super::state::{Flushed, Shared, Tables, no_table};
 use super::upload::Apart;
@@ -95,13 +95,6 @@ type Required = (Vec<u8>, Option<Version>);
 pub(super) struct Resolved {
     pub(super) writes: Writes,
     pub(super) conditions: Vec<Condition>,
-}
-
-/// Frees what is over, in a thread apart if it takes longer than starting one does.
-pub(super) fn free_apart(done: Vec<Resolved>) {
-    if done.iter().map(Resolved::count).sum::<usize>() > AT_ONCE {
-        drop_apart(done);
-    }
 }
 
 impl Resolved {

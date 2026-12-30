@@ -311,7 +311,7 @@ impl Database {
     /// [`ErrorKind`](crate::ErrorKind):
     ///
     /// - `InvalidInput`: `root`, `new` or `options` is not valid, or the call was polled outside of a runtime of
-    ///   tokio.
+    ///   tokio with timers.
     /// - `Config`: a newer version of this crate made the database, or `backend` is the
     ///   `files` engine.
     /// - `Refused`: there is an object at `root` or at a prefix of it (`a` for `a/b`), the
@@ -459,7 +459,7 @@ impl Database {
     /// After any but the first three, part of the new database may be there. [`ErrorKind`](crate::ErrorKind):
     ///
     /// - `InvalidInput`: one of the roots is not valid, `root` is one of the others, or the call was polled outside of a
-    ///   runtime of tokio.
+    ///   runtime of tokio with timers.
     /// - `NotFound`: there is no database at `copy`.
     /// - `Corrupt`: the copy isn't one of `copied_from`, isn't whole, is damaged, or can't be read with this `cipher`. Also if
     ///   there is something of another database at `root` that lost its `FORMAT`, or what an earlier call left there
@@ -520,7 +520,7 @@ impl Database {
     /// [`ErrorKind`](crate::ErrorKind):
     ///
     /// - `InvalidInput`: `root` is not valid, the database there has another id, or the call was polled outside of a
-    ///   runtime of tokio. Nothing was changed.
+    ///   runtime of tokio with timers. Nothing was changed.
     /// - `NotFound`: there is no database at `root`, or nothing of it is left.
     /// - `Refused`: the store turned a request down, or leaves some of the objects out of its listings
     ///   because there is another one above them. The text says which one to delete.
@@ -601,7 +601,7 @@ impl Database {
     /// will be.** None of them stays with the handle. [`ErrorKind`](crate::ErrorKind):
     ///
     /// - `InvalidInput`: `batch` is empty or breaks one of the limits of [`Batch`], or the call was polled
-    ///   outside of a runtime of tokio.
+    ///   outside of a runtime of tokio with timers.
     /// - `NotFound`: there is no table of that name.
     /// - `Conflict`: one of the conditions of `batch` doesn't hold, also after looking for the
     ///   commits of others. [`Self::snapshot`] has what broke it.
@@ -674,7 +674,7 @@ impl Database {
     ///   something else, or that is sealed under a key that this handle doesn't have. It stays as it is, and
     ///   is no obstacle once there is another commit. One that is damaged is replaced.
     /// - `Config`: a newer version of this crate writes to the database.
-    /// - `InvalidInput`: the call was polled outside of a runtime of tokio.
+    /// - `InvalidInput`: the call was polled outside of a runtime of tokio with timers.
     pub async fn checkpoint(&self) -> Result<u64> {
         in_runtime(self.0.checkpoint()).await
     }
@@ -716,7 +716,7 @@ impl Database {
     ///   damaged: then nothing is, as the log may be the last thing that has them. The text names it.
     /// - `Unconfirmed`: the store kept failing, or didn't delete an old checkpoint, or the runtime of the call was
     ///   shut down halfway.
-    /// - `InvalidInput`: the call was polled outside of a runtime of tokio.
+    /// - `InvalidInput`: the call was polled outside of a runtime of tokio with timers.
     /// - `Refused`: it turned a request down.
     /// - `Config`: a newer version of this crate wrote the checkpoint that took the place of the one
     ///   known.
@@ -765,7 +765,7 @@ impl Database {
     /// # Errors
     ///
     /// [`ErrorKind`](crate::ErrorKind) `Refused`, `Config` and `Corrupt` as in
-    /// [`Self::commit`], `InvalidInput` if it is polled outside of a runtime of tokio, and `Unconfirmed` if the
+    /// [`Self::commit`], `InvalidInput` if it is polled outside of a runtime of tokio with timers, and `Unconfirmed` if the
     /// store kept failing or that runtime was shut down halfway. [`Self::snapshot`] goes on working.
     pub async fn latest(&self) -> Result<Snapshot> {
         in_runtime(self.0.log.follow()).await?;

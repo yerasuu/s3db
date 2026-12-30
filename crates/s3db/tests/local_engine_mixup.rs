@@ -4,6 +4,7 @@
 
 use s3db::backend::is_permanent;
 use s3db::{Backend, Cas, ErrorKind, FilesBackend, LocalEngine, LocalParams, RedbBackend};
+use std::os::unix::fs::symlink;
 use std::path::Path;
 
 fn params(root: &Path, engine: LocalEngine) -> LocalParams {
@@ -142,6 +143,55 @@ async fn redb_opens_a_directory_with_nothing_of_the_files_engine() {
 
     let database = redb(dir.path());
     assert!(database.list_prefix("").await.unwrap().is_empty());
+}
+
+/// Whether there is an object behind the link can't be told while the disk it leads to isn't mounted, and following one to a
+/// directory may go on for ever.
+#[tokio::test]
+async fn redb_refuses_a_directory_whose_objects_may_be_behind_a_link() {
+    for is_mounted in [true, false] {
+        for is_file_there in [false, true] {
+            let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let data = elsewhere.path().join("data");
+            let store = files(elsewhere.path());
+            assert_eq!(store.put_cas("data/a", b"one".to_vec(), None).await.unwrap(), Cas::Ok);
+            std::fs::create_dir(dir.path().join("nested")).unwrap();
+            symlink(&data, dir.path().join("nested/data")).unwrap();
+            if !is_mounted {
+                std::fs::rename(&data, elsewhere.path().join("away")).unwrap();
+            }
+            if is_file_there {
+                // Created by a version that didn't look, or by a migration that died.
+                drop(redb::Database::create(dir.path().join("s3db.redb")).unwrap());
+            }
+
+            let error = redb(dir.path()).list_prefix("").await.unwrap_err();
+            assert_eq!(ErrorKind::of(&error), ErrorKind::Config, "{error:#}");
+            assert!(is_permanent(&error), "{error:#}");
+            assert!(format!("{error:#}").contains("nested/data"), "{error:#}");
+            redb(dir.path()).put_cas("b", b"two".to_vec(), None).await.unwrap_err();
+            assert_eq!(dir.path().join("s3db.redb").exists(), is_file_there);
+        }
+    }
+}
+
+/// None of them can hide an object: the directory itself, the database, a stray file, and any at all once there is data.
+#[tokio::test]
+async fn redb_opens_a_directory_whose_links_hide_nothing() {
+    let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(elsewhere.path().join("README"), b"the data of the server").unwrap();
+    std::fs::write(elsewhere.path().join("database"), b"").unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir(dir.path().join("real")).unwrap();
+    symlink(dir.path().join("real"), &root).unwrap();
+    symlink(elsewhere.path().join("README"), root.join("README")).unwrap();
+    symlink(elsewhere.path().join("database"), root.join("s3db.redb")).unwrap();
+
+    let database = redb(&root);
+    assert_eq!(database.put_cas("a", b"one".to_vec(), None).await.unwrap(), Cas::Ok);
+    drop(database);
+    symlink(elsewhere.path(), root.join("elsewhere")).unwrap();
+    assert_eq!(redb(&root).get("a").await.unwrap().0, b"one");
 }
 
 /// The directory and the configured engine don't match: the caller's setting is
