@@ -8,7 +8,7 @@ use crate::checkpoint::{
 use crate::commit::{WAIT, one, read, with_table};
 use crate::flush::{insert, replace};
 use crate::large::padded;
-use crate::log::{HEADER, key, next, records, sealed};
+use crate::log::{Edit, HEADER, key, next, records, sealed};
 use crate::open::open;
 use crate::outcomes::{assert_not_stored, hold, unknown};
 use crate::sst::{key as sst_key, named};
@@ -797,4 +797,61 @@ async fn a_record_is_trimmed_by_its_header() {
         .unwrap();
     let left: Remnant = rmp_serde::from_slice(&plain).unwrap();
     assert_eq!((left.lsn, left.id), (2, record.id));
+}
+
+/// Otherwise such a log would never get any shorter, and opening the database would read all of it.
+#[tokio::test]
+async fn a_log_that_only_creates_tables_is_trimmed() {
+    let (_dir, backend, database) = with_table().await;
+    for number in 0..4 {
+        database.create_table(&format!("u{number}"), WAIT).await.unwrap();
+    }
+    assert!(database.flush(WAIT).await.unwrap());
+    let written = records(backend.as_ref()).await;
+    let expected = Edit::Tables {
+        from: 0,
+        to: 5,
+        remove: Vec::new(),
+        add: Vec::new(),
+    };
+    assert_eq!(written.last().unwrap().edits, [expected]);
+    // Nor does one find work to do in another, of whatever handle, or in one that it starts from.
+    for database in [&database, &open(Arc::clone(&backend)).await.unwrap()] {
+        assert!(!database.flush(WAIT).await.unwrap());
+    }
+    assert_eq!(database.checkpoint().await.unwrap(), 6);
+    assert!(!open(Arc::clone(&backend)).await.unwrap().flush(WAIT).await.unwrap());
+    another_checkpoint(&database).await;
+    assert_eq!(database.trim().await.unwrap(), 5);
+    assert_eq!(trimmed(backend.as_ref()).await, 5);
+    assert!(backend.list_prefix("app/main/sst/").await.unwrap().is_empty());
+
+    let opened = open(Arc::clone(&backend)).await.unwrap();
+    for table in ["t", "u0", "u3", "at-7"] {
+        opened.commit(one(table, "k", table), WAIT).await.unwrap();
+    }
+    assert_eq!(maintain(&opened).await, 6);
+    let snapshot = open(backend).await.unwrap().snapshot();
+    for table in ["t", "u0", "u3", "at-7"] {
+        assert_eq!(read(&snapshot, table, "k").await.unwrap(), table);
+    }
+}
+
+/// The rows of somebody else that arrive meanwhile aren't taken for flushed.
+#[tokio::test(start_paused = true)]
+async fn a_flush_without_rows_that_loses_its_position_to_some_leaves_them_in_the_log() {
+    let (_dir, backend, other) = with_table().await;
+    let (store, database) = behind(&backend).await;
+    let write = async move { put_row(&other, "k", "v").await };
+    store.next(Op::Put, &key(2), Fault::After(Box::pin(write)));
+    assert!(database.flush(WAIT).await.unwrap());
+    assert!(!store.has_faults());
+    let last = records(backend.as_ref()).await.pop().unwrap();
+    assert!(matches!(last.edits[..], [Edit::Tables { from: 0, to: 1, .. }]));
+    // They are the next one's.
+    assert!(database.flush(WAIT).await.unwrap());
+    assert_eq!(named(backend.as_ref()).await.len(), 1);
+    assert_eq!(maintain(&database).await, 3);
+    let snapshot = open(backend).await.unwrap().snapshot();
+    assert_eq!(read(&snapshot, "t", "k").await.unwrap(), "v");
 }

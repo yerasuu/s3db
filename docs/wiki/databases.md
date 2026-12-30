@@ -111,6 +111,8 @@ database.trim().await?;                         // drops the commits that nobody
 ```
 
 - In that order: a checkpoint is worth more right after a flush, and `trim` goes by the checkpoints.
+- `flush` returns `false` if there was nothing to do. It also takes care of commits without rows, such as those that
+  create a table, which `trim` can only drop after it.
 - **The last two checkpoints are kept, and `trim` only drops what the older one of them covers.** If one is damaged or
   lost, the database still opens from the other one and the log, with every row, and a warning is logged. So the commits
   of a flush are dropped the next time around: the first `trim` of a database drops nothing.

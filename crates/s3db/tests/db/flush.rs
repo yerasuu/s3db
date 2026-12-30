@@ -48,7 +48,6 @@ pub async fn has(database: &Database, backend: &Arc<dyn Backend>, rows: &[(&str,
 #[tokio::test]
 async fn rows_read_the_same_before_and_after_they_are_flushed() {
     let (_dir, backend, database) = with_table().await;
-    assert!(!database.flush(WAIT).await.unwrap(), "there are no rows");
     let mut batch = one("t", "a", "1");
     batch.put("t", "b", "2").put("t", "empty", "").put("t", "gone", "x");
     let first = database.commit(batch, WAIT).await.unwrap();

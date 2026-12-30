@@ -306,8 +306,9 @@ guarda, sin las filas que aún están solo en el registro:
 
 **`F` y `n` son distintos, y los dos importan.** Un punto de control en `n` no permite recortar hasta `n`, sino hasta
 `F`; y quien lo carga tiene que leer además los registros `F+1` a `n`. El propio registro del `Tables` que fija `F` va
-después de `F`, así que siempre hay alguno: `F < n`. Mientras no se vacíe ninguna fila `F` es 0, aunque haya muchos
-registros que solo crean tablas, y abrir los lee todos: el punto de control no ahorra nada ahí.
+después de `F`, así que siempre hay alguno: `F < n`. Vaciar mueve `F`
+también cuando no hay filas (sección 8.1): si no, un registro que solo crea tablas no se podría recortar nunca, y abrir
+lo leería entero.
 
 No hay punto de control en 0: una base sin registros no tiene nada que guardar.
 
@@ -972,9 +973,14 @@ en `n`: subir como SST las filas de los registros `flushed+1` a `to ≤ n`, cada
 confirmar `Tables { from: flushed, to, … }` por el ciclo de la sección 5. Si al perder una posición `flushed` cambió, o
 el objeto subido es candidato (sección 9), se abandona.
 
-Se sube fuera del confirmador, que solo recibe el cambio ya preparado y comprueba si vale antes de cada intento. Sin
-filas que vaciar no escribe, aunque haya registros de otra clase: `flushed` no pasa de ellos hasta el siguiente vaciado
-con filas. De cada fila sube la última versión hasta `to`, borrados incluidos: pueden tapar una fila de otra SST.
+Se sube fuera del confirmador, que solo recibe el cambio ya preparado y comprueba si vale antes de cada intento.
+
+**Sin filas que vaciar también se confirma**, con `add` vacío y sin subir nada, si algún registro posterior a `flushed`
+es de otra clase que `Tables`: así `flushed` pasa de él y se puede recortar. Si solo hay `Tables`, no se escribe: cada
+vaciado deja el suyo por detrás de `to`, y contarlo haría que un mantenimiento periódico escribiera un registro cada vez
+en una base parada.
+
+De cada fila sube la última versión hasta `to`, borrados incluidos: pueden tapar una fila de otra SST.
 
 Las filas en memoria y las de los `data` se recorren a la vez, en orden, y de cada clave vale la versión mayor. De cada
 `data` se tiene en memoria un bloque como poco, y más mientras entre todos no pasen de 64 MiB. Si falta uno que el estado
@@ -1267,7 +1273,7 @@ anterior.
 | Lectura al día | 1 `GET` que contesta «no está» |
 | Leer una fila vaciada, o de un commit de más de 64 KiB | 1 `GET` del bloque por cada objeto cuyo filtro no la descarta, hasta dar con la última versión; ninguno si el bloque sigue en memoria (sección 7.4). La primera vez, además, 1 `GET` del pie de cada uno que abarca la clave |
 | Commit con condiciones sobre filas vaciadas | Lo mismo que leerlas, y cada bloque una vez para todo el lote |
-| Vaciar | 1 `GET` que contesta «no está», 1 `PUT` por SST y 1 `PUT`. Por cada `data`, además, 1 `GET` del pie y los de sus bloques, varios por petición |
+| Vaciar | 1 `GET` que contesta «no está», 1 `PUT` por SST y 1 `PUT`; solo el `GET` si no hay nada que hacer. Por cada `data`, además, 1 `GET` del pie y los de sus bloques, varios por petición |
 | Punto de control | 1 `GET` que contesta «no está» y 1 `PUT`; si ya estaba, 1 `GET` más |
 | Abrir | 4 `GET`, 2 listados y un `GET` por registro desde `flushed`. Por cada punto de control dañado, 1 `GET` y 1 listado más. Sin ningún registro, 1 listado más |
 | Recorte | 1 `GET` y 1 `PUT` por registro. Además, 1 `GET` de cada uno de los dos puntos de control, 1 del registro del más viejo, 1 listado, 1 borrado si hay anteriores, y como mucho unos 20 `GET` para encontrar dónde seguir y 32 de restos. Si hay algo que recortar, 1 listado de `sst/` por cada 1 000 objetos y 1 `GET` del pie de cada SST con filas de esos registros |
@@ -1438,7 +1444,7 @@ S1 y S2 del [plan](s3db-f2-plan.md).
 | P11 | Al crear una base hay que dar `key_window` y `retention`; no hay valor por defecto | Ver la pregunta siguiente |
 | P12 | `reencrypt` se niega en un bucket con una base del motor nuevo, hasta F7 | Saltarse sus objetos dejaría creer que la rotación terminó |
 | P13 | El recorte del registro se adelanta de F4 a F2 | Dejarlo en F4 deja sin probar la parte más delicada |
-| P14 | `flush` devuelve `bool`: `false` si no había filas o se adelantó otro | Un informe con filas y bytes sería otro tipo público |
+| P14 | `flush` devuelve `bool`: `false` si no había nada que hacer o se adelantó otro. Sin filas, pero con otros registros que dejar listos para el recorte, es `true` | Un informe con filas y bytes sería otro tipo público |
 | P15 | `checkpoint` no lleva plazo y devuelve el LSN, 0 si no hay registros | Un `Option` distinguiría el 0; un plazo lo pone quien llama con `tokio::time::timeout`, sin dejar nada en duda |
 | P16 | `trim` no lleva plazo y devuelve cuántos registros recortó esta llamada | Devolver hasta dónde está recortado diría más, y no si hizo algo |
 | P17 | Los bloques leídos se guardan en memoria, hasta 32 MiB por manejador, sin opción para cambiarlo (sección 7.4) | La mitad de lo que admite la cola por defecto, y unos 500 bloques. Una opción en `Options` se puede añadir después; quien abra muchas bases en un proceso la querría menor |

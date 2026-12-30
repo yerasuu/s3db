@@ -506,12 +506,10 @@ async fn opening_from_a_checkpoint_reads_only_what_it_does_not_have() {
     }
 }
 
-/// Nothing advances `flushed` in a log with only tables, so all of it is read again.
 #[tokio::test]
 async fn a_checkpoint_of_a_log_without_rows_is_as_good_as_any() {
     let (_dir, backend, database) = with_table().await;
     database.create_table("u", WAIT).await.unwrap();
-    assert!(!database.flush(WAIT).await.unwrap());
     assert_eq!(database.checkpoint().await.unwrap(), 2);
     assert_eq!(stored(backend.as_ref(), 2).await.flushed, 0);
     let opened = open(Arc::clone(&backend)).await.unwrap();

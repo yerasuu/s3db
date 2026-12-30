@@ -322,6 +322,11 @@ impl Record {
         seal(self, key, cipher)
     }
 
+    /// Whether it only moves rows out of the log, or merges those that are out of it.
+    pub(super) fn is_maintenance(&self) -> bool {
+        self.txns.is_empty() && self.edits.iter().all(|edit| matches!(edit, Edit::Tables { .. }))
+    }
+
     fn is_well_formed(&self) -> bool {
         self.txns.iter().all(Txn::is_well_formed) && self.edits.iter().all(Edit::is_well_formed)
     }

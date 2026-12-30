@@ -500,7 +500,10 @@ impl Database {
 
     /// Moves the rows that are only in the log to objects of their own, where they are read from
     /// when they are needed. That frees their memory, in every handle once it learns of this one.
-    /// `false` if there were none, or if another process moved them first.
+    /// `false` if there was nothing to do, or if another process did it first.
+    ///
+    /// Commits without rows, as those that create a table, are done with too: it writes that down for
+    /// [`Self::trim`], and returns `true`.
     ///
     /// Nothing does it by itself, so call it now and then where a database is written to: once
     /// [`Options::with_max_unflushed_bytes`] is reached, commits wait for it and fail. It doesn't

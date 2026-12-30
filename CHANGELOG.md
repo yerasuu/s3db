@@ -126,6 +126,9 @@
   `Corrupt`, `Config` or `Conflict` (the snapshot is too old), and never says that there is no row because one of those
   objects is damaged or missing. A handle keeps what it read last of them, up to 32 MiB, and doesn't ask for it again.
   Nothing calls `flush` by itself.
+- **`Database::flush` also takes care of commits without rows**, such as those that create a table, so that `trim` can drop
+  them: the log of a database that only had tables could never get any shorter. It returns `true` then, and `false` only if
+  there was nothing to do.
 - **A batch over 64 KiB has its rows in an object of its own**, also under `sst/`, which is stored before the record that
   names it. Those who follow the log don't download them: they are read when they are needed, and the next `flush` moves
   them along with the others. Such a commit takes two requests, and the commits asked for after it wait for both.

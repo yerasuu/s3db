@@ -75,6 +75,9 @@ pub(super) struct State {
     applied: u64,
     /// Of the bytes of the record `applied`.
     digest: Digest,
+    /// The position of the last record that isn't [maintenance](Record::is_maintenance), or 0 if it is known to be
+    /// flushed.
+    last_work: u64,
     tables: Arc<Tables>,
     key_window: u64,
     retention: u64,
@@ -107,6 +110,9 @@ pub(super) struct Tail {
 pub(super) struct View {
     pub(super) lsn: u64,
     pub(super) flushed: u64,
+    /// Whether a flush would let anything else be trimmed than the records of others like it. One that counted
+    /// those would always have the last one to do, and add another.
+    pub(super) has_work: bool,
     pub(super) tables: Arc<Tables>,
     pub(super) objects: Objects,
 }
@@ -209,6 +215,7 @@ impl Shared {
         let state = State {
             applied: 0,
             digest: Digest::NONE,
+            last_work: 0,
             tables: Arc::default(),
             key_window,
             retention,
@@ -504,6 +511,7 @@ impl Shared {
         View {
             lsn,
             flushed: state.rows.flushed(),
+            has_work: state.last_work > state.rows.flushed(),
             tables: Arc::clone(&state.tables),
             objects: state.objects(),
         }
@@ -614,6 +622,8 @@ impl State {
         State {
             applied: checkpoint.applied,
             digest: checkpoint.digest,
+            // Those after `flushed` are read next, by [`Self::restore_rows`].
+            last_work: 0,
             tables: Arc::new(Tables(tables.collect())),
             key_window: checkpoint.options.key_window,
             retention: checkpoint.options.retention,
@@ -670,6 +680,9 @@ impl State {
     /// object of its own aren't read. It lets others at the thread every so often, so the state isn't to be
     /// seen by anybody until all of it is done.
     pub(super) async fn restore_rows(&mut self, key: &str, record: Record) -> Result<()> {
+        if !record.is_maintenance() {
+            self.last_work = record.lsn;
+        }
         let mut written = 0_usize;
         for (index, txn) in (0..).zip(record.txns) {
             let version = Version { lsn: record.lsn, index };
@@ -776,6 +789,7 @@ impl State {
         // The next one is always asked for. Only a checkpoint that was forged gets anywhere near.
         check!(Corrupt, lsn < u64::MAX, "{key} is past the end of any log");
 
+        let last_work = if record.is_maintenance() { self.last_work } else { lsn };
         let mut tables = Arc::clone(&self.tables);
         let (mut key_window, mut retention) = (self.key_window, self.retention);
         let mut flushed = self.rows.flushed();
@@ -883,6 +897,7 @@ impl State {
         self.keys.forget_before((lsn + 1).saturating_sub(key_window));
         self.applied = lsn;
         self.digest = digest;
+        self.last_work = last_work;
         self.tables = tables;
         self.key_window = key_window;
         self.retention = retention;

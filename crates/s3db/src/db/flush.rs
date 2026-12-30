@@ -47,7 +47,9 @@ impl Committer {
 }
 
 impl Log {
-    /// Stores the rows that no SST has as SSTs, those of large transactions included. `None` if there are none.
+    /// Stores the rows that no SST has as SSTs, those of large transactions included. `None` if there is nothing
+    /// to do. Without any rows there still is after other records, which can only be trimmed once they count as
+    /// flushed: a log of nothing but new tables would never get any shorter.
     async fn store_rows(self: &Arc<Self>, uploads: &mut Uploads) -> Result<Option<Flush>> {
         // A handle that only does this would never see anything to flush.
         self.follow().await?;
@@ -60,7 +62,7 @@ impl Log {
             // Another process has moved them, so long ago that their objects are gone.
             Err(Failure::TooOld) => return Ok(None),
         };
-        Ok((!add.is_empty()).then_some(Flush {
+        Ok(snapshot.view.has_work.then_some(Flush {
             from: snapshot.view.flushed,
             to: snapshot.view.lsn,
             add,
