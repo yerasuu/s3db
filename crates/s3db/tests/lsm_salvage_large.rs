@@ -2,8 +2,8 @@
 //! what is measured is of the whole process.
 
 use s3db::{
-    Acknowledge, Backend, Cipher, CompressionStrategy, LocalBackend, LocalEngine, LocalParams, Table, TableConfig,
-    WriterAccess,
+    Acknowledge, Backend, Cipher, CompressionStrategy, ErrorKind, LocalBackend, LocalEngine, LocalParams, Table,
+    TableConfig, WriterAccess,
 };
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -54,14 +54,20 @@ fn peak() -> usize {
     line.trim().trim_end_matches(" kB").parse::<usize>().unwrap() * 1024
 }
 
-/// How many rows are found, how long it takes and how much memory.
-async fn salvage(dir: &Path) -> (usize, Duration, usize) {
+/// What `work` gives, how long it takes and how much memory.
+async fn measured<T>(work: impl Future<Output = T>) -> (T, Duration, usize) {
     std::fs::write("/proc/self/clear_refs", "5").unwrap();
     let before = peak();
     let started = Instant::now();
-    let salvaged = Table::salvage_log(&config(dir)).await.unwrap();
+    let done = work.await;
     let taken = started.elapsed();
-    (salvaged.rows.len(), taken, peak().saturating_sub(before))
+    (done, taken, peak().saturating_sub(before))
+}
+
+/// How many rows are found, how long it takes and how much memory.
+async fn salvage(dir: &Path) -> (usize, Duration, usize) {
+    let (salvaged, taken, memory) = measured(Table::salvage_log(&config(dir))).await;
+    (salvaged.unwrap().rows.len(), taken, memory)
 }
 
 /// Each of the thousands of places in a large row that look like a large frame used to be read and decrypted.
@@ -87,6 +93,15 @@ async fn searching_past_a_damaged_large_row_costs_little() {
     let (rows, _, memory) = salvage(dir.path()).await;
     assert_eq!(rows, 1);
     assert!(memory < 16 * MIB, "{memory} bytes to find a row of one byte");
+    // A damaged length may also be one that fits in the log. What it covers was read whole, by all that read logs.
+    file.write_all_at(&u32::try_from(ROW).unwrap().to_le_bytes(), at as u64)
+        .unwrap();
+    let (rows, _, memory) = salvage(dir.path()).await;
+    assert_eq!(rows, 1);
+    assert!(memory < 16 * MIB, "{memory} bytes for a length that isn't a row's");
+    let (read, _, memory) = measured(Table::read_log(&config(dir.path()))).await;
+    assert_eq!(ErrorKind::of(&read.unwrap_err()), ErrorKind::Corrupt);
+    assert!(memory < 16 * MIB, "{memory} bytes to refuse a damaged log");
 
     let dir = tempfile::tempdir().unwrap();
     log_of(dir.path(), &[("a", ROW), ("b", ROW), ("c", ROW)]).await;

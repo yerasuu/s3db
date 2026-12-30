@@ -111,7 +111,7 @@ use crate::blocking;
 use crate::cipher::{Cipher, CompressionStrategy, EncryptionMode};
 use crate::durable_dir;
 use anyhow::{Context, Result};
-use reading::LogReader;
+use reading::{LogReader, READ_LEN};
 use std::collections::BTreeMap;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Seek, SeekFrom, Write};
@@ -482,8 +482,8 @@ fn ensure_not_in_the_clear(log: &mut LogReader, cipher: &Cipher, aad: &str) -> R
 /// end, which a clear log only is if its rows were made for it.
 fn is_surely_sealed(log: &mut LogReader, cipher: &Cipher, aad: &str) -> Result<bool> {
     let mut pos = 0;
-    while let Some(frame) = next_frame(log, pos)? {
-        let Ok(record) = cipher.open(aad, frame.sealed) else {
+    while let Some(frame) = next_frame(log, pos, cipher, aad)? {
+        let Ok(record) = frame.opened else {
             return Ok(false);
         };
         if cipher.mode() != EncryptionMode::Disabled {
@@ -662,11 +662,10 @@ impl Header {
 
 /// The header `log` starts with, and where the frames after it do.
 fn read_header(log: &mut LogReader, cipher: &Cipher, aad: &str) -> Result<Option<(Header, u64)>> {
-    let Some(frame) = next_frame(log, 0)? else {
+    let Some(frame) = next_frame(log, 0, cipher, aad)? else {
         return Ok(None);
     };
-    let opened = cipher.open(aad, frame.sealed).ok();
-    Ok(match opened.and_then(|record| parse_whole_record(&record)) {
+    Ok(match frame.opened.ok().and_then(|record| parse_whole_record(&record)) {
         Some(Record::Header(header)) => Some((header, frame.consumed)),
         _ => None,
     })
@@ -1030,7 +1029,7 @@ fn decode_log(
     let mut records = 0u64;
     let mut pos = frames_at;
     while pos < log.len() {
-        let Some(frame) = next_frame(log, pos)? else {
+        let Some(frame) = next_frame(log, pos, cipher, aad)? else {
             if !is_torn_tail(log, pos, cipher, aad)? {
                 crate::error::fail!(
                     Corrupt,
@@ -1043,16 +1042,15 @@ fn decode_log(
             break;
         };
         let consumed = frame.consumed;
-        let is_encrypted = has_encrypted_header(frame.sealed);
-        let record = match cipher.open(aad, frame.sealed) {
+        let record = match frame.opened {
             Ok(record) => record,
             Err(error) => {
                 // Each append is synced before the next one starts, so only the
                 // last frame can be missing part of its data.
                 if pos + consumed == log.len()
                     && cipher.mode() != EncryptionMode::Disabled
-                    && is_encrypted
-                    && has_unwritten_part(log.get(pos, consumed as usize)?, pos)
+                    && has_encrypted_header(&log.peek(pos + 4, SEALED_HEADER_AT + 1)?)
+                    && has_unwritten_part(log, pos)?
                     && next_intact_frame(log, pos, cipher, aad)?.is_none()
                 {
                     break;
@@ -1132,20 +1130,29 @@ fn is_torn_tail(log: &mut LogReader, pos: u64, cipher: &Cipher, aad: &str) -> Re
 /// The least a disk writes at once; file systems use this or a multiple.
 const SECTOR_LEN: usize = 512;
 
-/// Whether some of `frame`, which starts at byte `offset` of the file, was
+/// Whether some of the last frame of `log`, which starts at `at`, was
 /// never written: a whole sector of zeros, or zeros at its very end. Sealed
 /// data is indistinguishable from random, so it holds neither -- which is not
 /// true of a log with encryption disabled.
-fn has_unwritten_part(frame: &[u8], offset: u64) -> bool {
+///
+/// Read in parts, as nothing has vouched for the frame's length.
+fn has_unwritten_part(log: &mut LogReader, at: u64) -> Result<bool> {
     // As long as an authentication tag, which is what a frame ends with.
     const ZEROS: [u8; 16] = [0; 16];
-    let into_sector = (offset % SECTOR_LEN as u64) as usize;
-    let to_first_sector = (SECTOR_LEN - into_sector) % SECTOR_LEN;
-    let (sectors, _) = frame
-        .get(to_first_sector..)
-        .unwrap_or_default()
-        .as_chunks::<SECTOR_LEN>();
-    frame.ends_with(&ZEROS) || sectors.contains(&[0; SECTOR_LEN])
+    let end_at = log.len().saturating_sub(ZEROS.len() as u64).max(at);
+    if log.peek(end_at, ZEROS.len())? == ZEROS {
+        return Ok(true);
+    }
+    let mut at = at.next_multiple_of(SECTOR_LEN as u64);
+    while at < log.len() {
+        let part = log.get(at, READ_LEN as usize)?;
+        let (sectors, _) = part.as_chunks::<SECTOR_LEN>();
+        if sectors.contains(&[0; SECTOR_LEN]) {
+            return Ok(true);
+        }
+        at += part.len() as u64;
+    }
+    Ok(false)
 }
 
 /// Where a sealed record has its header byte, right after the nonce. Both are
@@ -1241,6 +1248,9 @@ fn may_be_frame(log: &LogReader, at: u64, len: usize, cipher: &Cipher) -> Result
     let Some((sealed_start, record)) = start.split_at_checked(RECORD_AT) else {
         return Ok(false);
     };
+    if !has_record_header(sealed_start) {
+        return Ok(false);
+    }
     for (key, record) in cipher.unauthenticated_part(sealed_start, 0, record).iter().enumerate() {
         let far = |place: usize| {
             let sealed = log.peek(at + (RECORD_AT + place) as u64, 4)?;
@@ -1285,8 +1295,9 @@ fn u32_in(bytes: &[u8], at: usize) -> Option<usize> {
 }
 
 /// One complete frame.
-struct Frame<'a> {
-    sealed: &'a [u8],
+struct Frame {
+    /// What was sealed in it, or why it doesn't open.
+    opened: Result<Vec<u8>>,
     consumed: u64,
 }
 
@@ -1296,11 +1307,15 @@ fn frame_len(buf: &[u8]) -> Option<usize> {
     (1..=MAX_FRAME_LEN).contains(&len).then_some(len)
 }
 
-/// Reads the frame at `at` — `None` when there isn't
+/// Reads and opens the frame at `at` — `None` when there isn't
 /// a complete one (a torn tail, or damage: see [`is_torn_tail`]). The
 /// declared length is bounded before anything is read: it is the one
 /// number here that is read before anything is authenticated.
-fn next_frame(log: &mut LogReader, at: u64) -> Result<Option<Frame<'_>>> {
+///
+/// Damage can still make it any length up to that bound, so a frame longer than what is read of a log at once anyway
+/// is only read whole if it can be a record, see [`may_be_frame`]. Looking into the others first would save nothing,
+/// and cost each small row of a log one more read of the file.
+fn next_frame(log: &mut LogReader, at: u64, cipher: &Cipher, aad: &str) -> Result<Option<Frame>> {
     let Some(len) = frame_len(log.get(at, 4)?) else {
         return Ok(None);
     };
@@ -1308,8 +1323,18 @@ fn next_frame(log: &mut LogReader, at: u64) -> Result<Option<Frame<'_>>> {
     if at + consumed > log.len() {
         return Ok(None);
     }
-    let sealed = &log.get(at, 4 + len)?[4..];
-    Ok(Some(Frame { sealed, consumed }))
+    let opened = if len as u64 <= READ_LEN || may_be_frame(log, at + 4, len, cipher)? {
+        cipher.open(aad, &log.get(at, 4 + len)?[4..])
+    } else {
+        // Its start doesn't open either, and says why if it is the header that this cipher refuses. Without encryption
+        // any start opens.
+        cipher.open(aad, &log.peek(at + 4, PEEKED_LEN)?).and_then(|_| {
+            Err(anyhow::anyhow!(
+                "its lengths aren't those of a record of {len} bytes sealed"
+            ))
+        })
+    };
+    Ok(Some(Frame { opened, consumed }))
 }
 
 enum Record {

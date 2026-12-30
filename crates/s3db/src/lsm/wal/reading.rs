@@ -10,7 +10,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 /// The least that is read of the file at once.
-const READ_LEN: u64 = 1024 * 1024;
+pub(super) const READ_LEN: u64 = 1024 * 1024;
 
 /// A log with the length it had when it was opened. Everything here blocks.
 pub(super) struct LogReader {

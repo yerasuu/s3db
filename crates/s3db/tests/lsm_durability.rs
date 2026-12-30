@@ -218,27 +218,33 @@ async fn a_damaged_length_before_acknowledged_rows_is_refused_and_the_log_left_a
     }
 }
 
-/// `a`, then an unacknowledged `b` with a value long enough to span several disk
-/// sectors, plus the offset `b`'s frame starts at.
-async fn log_with_a_long_last_row(dir: &Path) -> (Vec<u8>, usize) {
+/// `a`, then an unacknowledged `b` with a value of `len`, long enough to span several
+/// disk sectors, plus the offset `b`'s frame starts at.
+async fn log_with_a_long_last_row(dir: &Path, len: usize) -> (Vec<u8>, usize) {
     let table = open(dir).await;
     table.put(b"a".to_vec(), vec![1; 64]).await.unwrap();
-    put_unacknowledged(&table, dir, b"b", vec![2; 16 * 1024]).await
+    put_unacknowledged(&table, dir, b"b", vec![2; len]).await
 }
 
 /// A power loss can persist the file's new size and only some of the pages of
 /// the write that grew it, and the others read back as zeros.
 #[tokio::test]
 async fn a_last_write_only_partly_on_disk_does_not_keep_the_table_from_opening() {
-    let whole = 4 + 24 + 1 + (9 + 1 + 4 + 1 + 4 + 16 * 1024) + 16;
-    for (name, missing) in [
-        ("all but the length", 4..whole),
-        ("its end", whole - 4096..whole),
-        ("a page in the middle", 8192..12288),
+    const SMALL: usize = 16 * 1024;
+    // Looked into before it is read whole.
+    const LARGE: usize = 3 * 1024 * 1024;
+    let whole = |len: usize| 4 + 24 + 1 + (9 + 1 + 4 + 1 + 4 + len) + 16;
+    for (name, len, missing) in [
+        ("all but the length", SMALL, 4..whole(SMALL)),
+        ("its end", SMALL, whole(SMALL) - 4096..whole(SMALL)),
+        ("a page in the middle", SMALL, 8192..12288),
+        ("all but the length", LARGE, 4..whole(LARGE)),
+        // With some of it right, so that the zeros are all there is to go by.
+        ("its lengths", LARGE, 4..4096),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let (mut raw, last_frame) = log_with_a_long_last_row(dir.path()).await;
-        assert_eq!(raw.len(), last_frame + whole);
+        let (mut raw, last_frame) = log_with_a_long_last_row(dir.path(), len).await;
+        assert_eq!(raw.len(), last_frame + whole(len));
         let missing = match name {
             // Pages are counted from the start of the file.
             "a page in the middle" => missing,
@@ -269,7 +275,7 @@ async fn a_last_write_only_partly_on_disk_does_not_keep_the_table_from_opening()
 async fn damage_no_interrupted_write_explains_is_refused_and_the_log_left_alone() {
     for name in ["a changed byte", "a few zeros", "zeros before another row"] {
         let dir = tempfile::tempdir().unwrap();
-        let (mut raw, last_frame) = log_with_a_long_last_row(dir.path()).await;
+        let (mut raw, last_frame) = log_with_a_long_last_row(dir.path(), 16 * 1024).await;
         match name {
             "a changed byte" => raw[last_frame + 5000] ^= 1,
             "a few zeros" => raw[last_frame + 5000..last_frame + 5100].fill(0),

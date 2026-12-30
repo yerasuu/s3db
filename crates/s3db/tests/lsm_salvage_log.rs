@@ -511,3 +511,41 @@ async fn a_row_with_a_key_of_an_older_version_is_found_after_damage() {
         assert_eq!(salvaged.rows.keys().collect::<Vec<_>>(), [&long], "{:?}", reader.mode());
     }
 }
+
+/// A large row is looked into before it is read whole, also where nothing is damaged.
+#[tokio::test]
+async fn large_rows_of_every_version_and_cipher_are_read() {
+    let long = vec![b'k'; 3 << 19];
+    let written = [
+        (long.clone(), vec![5; 700]),
+        (b"large".to_vec(), vec![5; 3 << 19]),
+        (long.clone(), Vec::new()),
+        (b"small".to_vec(), vec![5; 1]),
+    ];
+    let aes = Cipher::from_key(&[7; 32], CipherAlgorithm::Aes256Gcm);
+    let rotated = Cipher::from_key(&[9; 32], Default::default())
+        .with_retired_keys([&aes])
+        .unwrap();
+    let clear = Cipher::disabled();
+    for (writer, reader) in [(&cipher(), &cipher()), (&aes, &aes), (&aes, &rotated), (&clear, &clear)] {
+        let log = forged_log::log_of(writer, "t", &written);
+        let expected: BTreeMap<_, _> = written.iter().cloned().map(|(k, v)| (k, MemValue::Put(v))).collect();
+        for name in ["t.wal", "t.wal.rotating"] {
+            let what = format!("{name}, {:?}", reader.mode());
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(name), &log).unwrap();
+            let mut config = config(dir.path());
+            config.cipher = reader.clone();
+            let read = Table::read_log(&config).await.unwrap();
+            assert!(read.rows == expected && read.unreadable_bytes == 0, "{what}");
+            let salvaged = Table::salvage_log(&config).await.unwrap();
+            assert!(salvaged.rows == expected && salvaged.gaps.is_empty(), "{what}");
+            // Which puts a log set aside back.
+            let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+                .await
+                .unwrap();
+            assert_eq!(table.get(b"small").await.unwrap(), Some(vec![5]), "{what}");
+            assert!(table.get(b"large").await.unwrap() == Some(vec![5; 3 << 19]), "{what}");
+        }
+    }
+}

@@ -248,7 +248,8 @@
   itself, as it holds accepted writes.
 - **Searching a damaged log of an LSM table for the rows after the damage no longer reads and decrypts what only looks
   like a large record** (CWE-770). With large rows there were thousands of such places, each up to 64 MiB: it took many
-  times as long as reading the log, and memory for records that aren't there. The lengths in each are now looked at first.
+  times as long as reading the log, and memory for records that aren't there. The lengths in each are now looked at first,
+  as they are in the record right at the damage, whose own length may be wrong.
   So `Table::salvage_log` and `Table::open` also find a row over 1 MiB with damage both right before it and in the
   length and header after it, which they passed over.
 

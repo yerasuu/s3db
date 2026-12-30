@@ -105,7 +105,7 @@ impl Salvage<'_> {
         let mut pos = 0;
         while pos < log.len() {
             let opened =
-                next_frame(log, pos)?.and_then(|frame| Some((frame.consumed, cipher.open(aad, frame.sealed).ok()?)));
+                next_frame(log, pos, cipher, aad)?.and_then(|frame| Some((frame.consumed, frame.opened.ok()?)));
             let whole =
                 opened.and_then(|(len, opened)| Some((len, split_number(&opened).0, parse_whole_record(&opened)?)));
             let len = match whole {
