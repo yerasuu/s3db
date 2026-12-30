@@ -73,6 +73,8 @@ use crate::backend::{
     Backend, Cas, DeleteOutcome, ListPage, at_second_key, clash, clash_for_good, displaced, get_limit, is_refused,
     over_the_limit, permanent, refused, second_key_of,
 };
+#[cfg(feature = "streaming")]
+use crate::backend::{open_upload, upload_changed};
 use crate::blocking;
 use crate::bootstrap::ENCRYPTION_META_KEY;
 use crate::config::{LocalParams, MIN_MAX_GET_BYTES, MIN_MAX_LIST_BYTES};
@@ -93,6 +95,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+#[cfg(feature = "streaming")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -1315,14 +1319,32 @@ impl Backend for FilesBackend {
     #[cfg(feature = "streaming")]
     async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
         validate_key(key)?;
+        let (file, len) = open_upload(key, source).await?;
+        let checked = Arc::clone(&file);
+        if !blocking::run_io(move || blocking::ends_at(&checked, len)).await? {
+            return Err(upload_changed(key, source));
+        }
         self.check_writable(key).await?;
         ensure_creatable(key)?;
         self.create_parents(key, &[]).await?;
         let lock_file = self.lock_key(&self.lock_path(key), Mode::Exclusive).await?;
         let next = self.version_after(key, read_rev(&self.rev_path(key)).await?).await?;
-        let mut source = File::open(source).with_context(|| format!("opening {}", source.display()))?;
-        let copy = move |file: &mut File| std::io::copy(&mut source, file).map(|_| ());
-        self.store(key, copy, next, lock_file).await
+        let changed = Arc::new(AtomicBool::new(false));
+        let found_changed = Arc::clone(&changed);
+        let copy = move |staged: &mut File| {
+            // One byte more than it had, to notice that it grew.
+            let copied = std::io::copy(&mut Read::take(file.as_ref(), len.saturating_add(1)), staged)?;
+            if copied == len && blocking::ends_at(&file, len)? {
+                return Ok(());
+            }
+            found_changed.store(true, Ordering::Relaxed);
+            Err(std::io::Error::other("the source changed while it was copied"))
+        };
+        let stored = self.store(key, copy, next, lock_file).await;
+        match changed.load(Ordering::Relaxed) {
+            true => Err(upload_changed(key, source)),
+            false => stored,
+        }
     }
 
     #[cfg(feature = "streaming")]

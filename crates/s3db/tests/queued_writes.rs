@@ -8,9 +8,7 @@ use s3db::{
     Acknowledge, Backend, CacheBacking, CacheConfig, CachedBackend, Cas, Cipher, CipherAlgorithm, DeleteOutcome,
     ErrorKind, LocalBackend, LocalEngine, LocalParams, SpooledBackend, Table, TableConfig, WriterAccess,
 };
-use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{Notify, Semaphore};
@@ -41,17 +39,14 @@ fn local(root: &Path) -> Arc<LocalBackend> {
 /// A runtime whose jobs for the disk stay queued: its thread for them is taken, and so are those that would step in.
 struct Stuck {
     _gate: mpsc::Sender<()>,
-    /// Nobody writes to them, so each has a job that can't go on reading it.
-    _pipes: Vec<File>,
+    /// Each has a job that can't go on until it is dropped.
+    _held: Vec<mpsc::Sender<()>>,
     // Declared last: dropping it waits for the jobs that the others hold up.
     runtime: Runtime,
 }
 
 impl Stuck {
-    fn new(runtime: Runtime, dir: &Path) -> Self {
-        let db = local(&dir.join("pipes.bucket"));
-        // So that what follows has nothing left to do first.
-        runtime.block_on(db.get("k")).unwrap();
+    fn new(runtime: Runtime) -> Self {
         let (_gate, opened) = mpsc::channel::<()>();
         let (sender, taken) = mpsc::channel();
         runtime.spawn_blocking(move || {
@@ -59,22 +54,23 @@ impl Stuck {
             let _ = opened.recv();
         });
         taken.recv().unwrap();
-        let paths: Vec<PathBuf> = (0..RESCUERS).map(|n| dir.join(format!("pipe-{n}"))).collect();
-        assert!(Command::new("mkfifo").args(&paths).status().unwrap().success());
-        for path in paths.clone() {
-            let db = db.clone();
-            // Has all there is to read once nobody has the pipe open to write to it.
-            runtime.spawn(async move { db.put_stream("k", &path).await });
+        let (started, running) = mpsc::channel();
+        let _held = (0..RESCUERS)
+            .map(|_| {
+                let (hold, held) = mpsc::channel::<()>();
+                let started = started.clone();
+                runtime.spawn(s3db_crypto::blocking::run(move || {
+                    started.send(()).unwrap();
+                    let _ = held.recv();
+                }));
+                hold
+            })
+            .collect();
+        // Waits for each job to begin, so by then they are all there, and none is still to come.
+        for _ in 0..RESCUERS {
+            running.recv().unwrap();
         }
-        let pipes = paths.iter().map(|path| {
-            // Waits for a job to open the other end, so by then it is there, and not still to come.
-            File::options().write(true).open(path).unwrap()
-        });
-        Stuck {
-            _gate,
-            _pipes: pipes.collect(),
-            runtime,
-        }
+        Stuck { _gate, _held, runtime }
     }
 
     /// Returns once all that was queued is done.
@@ -146,7 +142,7 @@ fn a_log_stays_locked_until_a_dropped_write_to_it_has_landed() {
     let (full, other) = (runtime(), runtime());
     let table = full.block_on(open()).unwrap();
     full.block_on(table.put(b"a".to_vec(), b"1".to_vec())).unwrap();
-    let stuck = Stuck::new(full, dir.path());
+    let stuck = Stuck::new(full);
     stuck.runtime.block_on(async {
         let mut put = Box::pin(table.put(b"b".to_vec(), b"2".to_vec()));
         assert!(futures::poll!(&mut put).is_pending());
@@ -188,7 +184,7 @@ fn a_dropped_sweep_has_a_write_until_it_is_set_aside() {
             () = store.reading.notified() => {}
         }
     });
-    let stuck = Stuck::new(full, dir.path());
+    let stuck = Stuck::new(full);
     store.permits.add_permits(1);
     // The next job after the read is the one that sets the write aside.
     stuck
@@ -220,7 +216,7 @@ fn a_dropped_cache_leaves_no_directory_behind() {
     };
     let config = CacheConfig::default().with_backing(CacheBacking::disk(&parent));
     let db = CachedBackend::new(Fixed::new(1), config);
-    let stuck = Stuck::new(runtime(), dir.path());
+    let stuck = Stuck::new(runtime());
     stuck.runtime.block_on(async {
         let mut get = db.get("k");
         assert!(futures::poll!(&mut get).is_pending());

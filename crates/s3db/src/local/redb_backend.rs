@@ -45,6 +45,8 @@ use super::{DB_FILENAME, MAX_VERSION, clock_version, files, next_version};
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome};
 use crate::backend::{Backend, Cas, DeleteOutcome, at_second_key, get_limit, over_the_limit, permanent, second_key_of};
 #[cfg(feature = "streaming")]
+use crate::backend::{open_upload, upload_changed};
+#[cfg(feature = "streaming")]
 use crate::blocking;
 use crate::config::{LocalParams, MIN_MAX_GET_BYTES, MIN_MAX_LIST_BYTES};
 #[cfg(feature = "streaming")]
@@ -56,6 +58,8 @@ use crate::range::{RangeBackend, taken_by};
 use crate::redb_file::{Handle, Lease, SameFile, begin_write, commit};
 use anyhow::{Context, Result};
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Table, TableDefinition};
+#[cfg(feature = "streaming")]
+use std::io::Read;
 use std::ops::Deref;
 #[cfg(feature = "streaming")]
 use std::path::Path;
@@ -713,16 +717,25 @@ impl Backend for RedbBackend {
         // `Files` engine. Hence the limit, and `get_stream` couldn't give back
         // what is over it either.
         let limit = self.max_get_bytes;
-        let body = blocking::read_up_to(source, limit)
-            .await
-            .with_context(|| format!("reading {}", source.display()))?
-            .ok_or_else(|| {
-                permanent(anyhow::anyhow!(
-                    "{key}: {} has more than {limit} bytes, the most that engine = \"redb\" takes into memory: raise \
-                     max_get_bytes",
-                    source.display()
-                ))
-            })?;
+        let (file, len) = open_upload(key, source).await?;
+        if len > limit {
+            return Err(permanent(anyhow::anyhow!(
+                "{key}: {} has more than {limit} bytes, the most that engine = \"redb\" takes into memory: raise \
+                 max_get_bytes",
+                source.display()
+            )));
+        }
+        let body = blocking::run_io(move || {
+            let mut body = Vec::new();
+            body.try_reserve_exact(len.try_into().unwrap_or(usize::MAX))?;
+            // One byte more than it had, to notice that it grew.
+            Read::take(file.as_ref(), len.saturating_add(1)).read_to_end(&mut body)?;
+            let is_whole = body.len() as u64 == len && blocking::ends_at(&file, len)?;
+            Ok(is_whole.then_some(body))
+        })
+        .await
+        .with_context(|| format!("reading {}", source.display()))?
+        .ok_or_else(|| upload_changed(key, source))?;
         let db = self.writable_database().await?;
         let key = key.to_string();
         db.run(move |db| -> Result<()> {

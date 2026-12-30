@@ -14,6 +14,7 @@ use std::fmt::Display;
 use std::fs::File;
 use std::io::SeekFrom;
 use std::path::Path;
+use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 
 /// Header for [`seal_stream`]'s output: an 8-byte magic, so [`open_stream`]
@@ -161,19 +162,17 @@ pub(crate) fn format_of(prefix: &[u8]) -> Option<crate::SealedFormat> {
 /// compression here -- what goes through this path is always an
 /// already-compressed git pack, a second pass would buy nothing but CPU.
 pub(crate) async fn seal_stream(cipher: &Cipher, aad: &str, plaintext_path: &Path, sealed_path: &Path) -> Result<()> {
-    let total_len = blocking::on_path(plaintext_path, std::fs::metadata)
-        .await
-        .with_context(|| format!("checking size of {}", plaintext_path.display()))?
-        .len();
-    let num_chunks = stream_chunk_count(total_len);
-
-    let input = blocking::on_path(plaintext_path, File::open)
+    let (input, total_len) = blocking::open_source(plaintext_path)
         .await
         .with_context(|| format!("opening {}", plaintext_path.display()))?;
+    let num_chunks = stream_chunk_count(total_len);
+    let input = Arc::new(input);
+    // Before anything is written, and again before the last chunk is.
+    ensure_ends_at(&input, total_len, plaintext_path).await?;
     let output = blocking::create(sealed_path)
         .await
         .with_context(|| format!("creating {}", sealed_path.display()))?;
-    let (mut input, mut output) = (FileReader::new(input), FileWriter::new(output));
+    let (mut reader, mut output) = (FileReader::new(Arc::clone(&input)), FileWriter::new(output));
 
     let (header, id) = write_header(cipher, total_len, &mut output).await?;
     let sealer = header.sealer;
@@ -182,11 +181,15 @@ pub(crate) async fn seal_stream(cipher: &Cipher, aad: &str, plaintext_path: &Pat
     for idx in 0..num_chunks {
         let chunk_len = remaining.min(STREAM_CHUNK_LEN as u64) as usize;
         let mut plain = vec![0u8; chunk_len];
-        input
+        reader
             .read_exact(&mut plain)
             .await
             .with_context(|| format!("reading chunk {idx} of {}", plaintext_path.display()))?;
         remaining -= chunk_len as u64;
+        // A stream that stopped at the length the file had would open as whole.
+        if idx + 1 == num_chunks {
+            ensure_ends_at(&input, total_len, plaintext_path).await?;
+        }
 
         write_chunk(cipher, aad, &header, id, idx, &plain, &mut output).await?;
     }
@@ -221,6 +224,20 @@ pub(crate) async fn seal_stream(cipher: &Cipher, aad: &str, plaintext_path: &Pat
             "incomplete sealing: {} ended up at {actual_len} bytes, expected {expected_len} \
              (not uploaded)",
             sealed_path.display()
+        );
+    }
+    Ok(())
+}
+
+async fn ensure_ends_at(source: &Arc<File>, len: u64, path: &Path) -> Result<()> {
+    let source = Arc::clone(source);
+    let ends = blocking::run_io(move || blocking::ends_at(&source, len))
+        .await
+        .with_context(|| format!("checking size of {}", path.display()))?;
+    if !ends {
+        bail!(
+            "{} isn't {len} bytes long: it changed while it was read, or doesn't say its length",
+            path.display()
         );
     }
     Ok(())
@@ -544,7 +561,8 @@ pub(crate) async fn open_stream_verified(
 /// with some plaintext already there. It is deleted then, and also when the
 /// returned future is dropped before finishing.
 pub(crate) async fn open_stream(cipher: &Cipher, aad: &str, sealed_path: &Path, plaintext_path: &Path) -> Result<()> {
-    let input = blocking::on_path(sealed_path, File::open)
+    // Its length isn't needed, the header says it: opened this way so that a pipe is refused and not waited for.
+    let (input, _) = blocking::open_source(sealed_path)
         .await
         .with_context(|| format!("opening {}", sealed_path.display()))?;
     let output = blocking::create(plaintext_path)
@@ -556,7 +574,7 @@ pub(crate) async fn open_stream(cipher: &Cipher, aad: &str, sealed_path: &Path, 
     };
     // Rebound so that it is dropped, and the file closed, before the guard
     // runs: NFS keeps a file deleted while open, under another name.
-    let (mut input, mut output) = (FileReader::new(input), FileWriter::new(output));
+    let (mut input, mut output) = (FileReader::new(Arc::new(input)), FileWriter::new(output));
 
     let total_len = copy_opened(cipher, aad, &mut input, &mut output, plaintext_path.display()).await?;
     // Same reasoning as `seal_stream`'s matching `flush()`: the last

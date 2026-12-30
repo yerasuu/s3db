@@ -164,6 +164,8 @@ pub(crate) use conditional_put::is_probe_body as is_put_probe_body;
 
 use crate::backend::{Backend, Cas, DeleteOutcome, is_permanent};
 #[cfg(feature = "streaming")]
+use crate::backend::{open_upload, upload_changed};
+#[cfg(feature = "streaming")]
 use crate::blocking;
 use crate::config::{
     MIN_MAX_GET_BYTES, MIN_MAX_LIST_BYTES, R2Params, S3Params, ensure_max_get_bytes, ensure_max_list_bytes,
@@ -194,7 +196,12 @@ use md5::Md5;
 use sha2::{Digest, Sha256};
 #[cfg(feature = "streaming")]
 use std::path::Path;
+#[cfg(not(feature = "streaming"))]
 use std::sync::OnceLock;
+#[cfg(feature = "streaming")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "streaming")]
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 #[cfg(feature = "streaming")]
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -1018,27 +1025,37 @@ impl Backend for S3Backend {
 
     #[cfg(feature = "streaming")]
     async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
-        let expected_len = blocking::on_path(source, std::fs::metadata)
-            .await
-            .with_context(|| format!("checking size of {}", source.display()))?
-            .len();
         ensure_fits(key)?;
         ensure_listable(key)?;
+        // Opened once, so that every attempt reads the same file, whatever the path names by then.
+        let (file, expected_len) = open_upload(key, source).await?;
         if expected_len > MAX_SINGLE_PUT_BYTES {
             return Err(crate::backend::refused(anyhow::anyhow!(
                 "{key}: {} is {expected_len} bytes, and one upload to S3 takes at most 5 GiB",
                 source.display()
             )));
         }
+        let checked = Arc::clone(&file);
+        if !blocking::run_io(move || blocking::ends_at(&checked, expected_len)).await? {
+            return Err(upload_changed(key, source));
+        }
+        // Set by the body, which then fails before its last part: the store never has the whole of it.
+        let changed = Arc::new(AtomicBool::new(false));
+        // Whether an attempt that ended without telling may have stored the file.
+        let mut may_have_landed = false;
         let mut attempts_left = MAX_RETRY_ATTEMPTS;
         loop {
             let md5 = match self.uses_md5 {
-                true => Some(content_md5::of_file(source, expected_len).await?),
+                true => Some(
+                    content_md5::of_file(Arc::clone(&file), expected_len)
+                        .await
+                        .with_context(|| format!("computing the MD5 of {}", source.display()))?,
+                ),
                 false => None,
             };
             // Streams the file straight off disk instead of reading it into a
             // `Vec` first — bounded memory regardless of `source`'s size.
-            let body = blocking::upload_body(source.to_path_buf(), expected_len);
+            let body = blocking::upload_body(Arc::clone(&file), expected_len, Arc::clone(&changed));
             let watch = upload::Watch::new(expected_len);
             let request = self
                 .client()
@@ -1059,6 +1076,13 @@ impl Backend for S3Backend {
                 biased;
                 sent = request.send() => match sent {
                     Ok(_) => break,
+                    Err(_) if changed.load(Ordering::Relaxed) => {
+                        let error = upload_changed(key, source);
+                        if may_have_landed || watch.was_sent() {
+                            crate::error::fail!(Unconfirmed, "an earlier attempt may have stored it: {error:#}");
+                        }
+                        return Err(error);
+                    }
                     // Damaged on its way, and nothing was stored. The SDK takes it for a fault of the request.
                     Err(err) if err.code() == Some(BAD_DIGEST) && attempts_left > watch.attempts() => None,
                     Err(err) => {
@@ -1073,6 +1097,7 @@ impl Backend for S3Backend {
             // cancels its retry loop, so what it had left is carried over. The
             // same goes for an error that ended it.
             attempts_left = attempts_left.saturating_sub(watch.attempts());
+            may_have_landed |= limit.is_some();
             if let Some(limit) = limit
                 && attempts_left == 0
             {

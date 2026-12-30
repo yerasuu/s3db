@@ -92,6 +92,15 @@ cipher.open_stream(key, Path::new("fetched.bin"), Path::new("back.bin")).await?;
 backend.delete(key).await?.ensure_complete()?;
 ```
 
+`seal_stream` and `open_stream` read a regular file only: a pipe, a device or a directory is refused before anything is
+written, as neither has a length to tell. `seal_stream` also fails if the file isn't as long as it says, as those of
+`/proc`, or changes its length while it is read. What it wrote by then doesn't open. A stream that comes through a pipe
+is opened with `open_stream_to`.
+
+`put_stream` takes a regular file too, and anything else is `ErrorKind::InvalidInput`. A file that isn't as long as it
+says, or changes its length while it is uploaded, is `ErrorKind::Conflict` and isn't stored: what was at the key stays.
+Only the length is watched, so don't write over the file while it is uploaded.
+
 The key is authenticated: open with the same one used to seal. `Backend::get_stream_to` writes into any `AsyncWrite`,
 and `Cipher::open_stream_to` / `open_stream_verified` decrypt from a reader into a writer in 4 MiB chunks.
 `open_stream_to` can emit data before it discovers damage; only `Ok` means the whole object was good.

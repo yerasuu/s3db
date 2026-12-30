@@ -20,7 +20,7 @@
 mod files;
 mod nap;
 
-pub use files::{FileReader, FileWriter, PART, create, read_part};
+pub use files::{FileReader, FileWriter, PART, create, ends_at, open_source, read_part};
 pub use nap::nap;
 
 use std::cell::Cell;
