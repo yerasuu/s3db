@@ -45,6 +45,9 @@ them: `list_deleted_names`, `forget_deleted_history` (all deleted entries), `for
 [leave some out of listings](configuration-and-backends.md#looking-for-hidden-entries), it makes two more requests for
 each name it gives, and fails if one gets no answer.
 
+An entry that is [queued](cache-and-spool.md#write-spool) to be created isn't a deleted one for `forget_deleted_history`:
+its versions stay, with a warning in the log. Delete it, or call `recover_pending`, and call that again.
+
 `forget_history_version` can leave the small record of when the version was archived, which holds nothing of the value,
 if the store fails or somebody writes it again meanwhile. It logs a warning for each one left (target
 `s3db::collection`), and calling it again removes it. On R2 and MinIO each version forgotten leaves

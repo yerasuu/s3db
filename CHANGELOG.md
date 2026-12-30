@@ -223,6 +223,11 @@
   run the migration again. If it was queued halfway, for an entry that the migration had gone past, store that entry again
   in the new shape before going on: the error says so. **If you migrated with writes queued, look for entries in the old
   shape** (`compat::check` reports `MixedEntryFields`).
+- **`Collection::forget_deleted_history` keeps the versions of an entry that is queued to be created.** It took the name for
+  a deleted one and removed the history of its earlier life, and with it the copy by which `recover_pending` tells that a
+  creation had already landed: one that had got no answer was then stored again after its entry had been deleted. Now they
+  stay, with a warning in the log, whichever process that shares the spool directory queued it. **To leave no copy of a
+  secret, delete the entry first**, which drops what is queued, as before.
 - **`clear_expiry` never waits for a `set_expiry` that was given up, nor is it refused over one.** That could take 31
   minutes, and the entry expired meanwhile. If the store may still apply what an earlier `set_expiry` or `clear_expiry` of
   the name sent, it now leaves a small object under `.expiry-at/` that says that there is no deadline, on any endpoint, as

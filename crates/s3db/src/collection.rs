@@ -17,9 +17,10 @@ use crate::payload::{
     decode, delete_confirmed, encode, get_cached_record, get_json, get_json_uncached, get_named_record_or_default,
     list_all_keys, object_exists, open_json, open_record, put_json,
 };
-use crate::queued_at::{Look, before_removing_key};
+use crate::queued_at::{Look, before_removing_key, queued_under};
 use crate::record_format::{RecordFormat, decode_readable, ensure_known};
 use crate::record_keys::{self, Found};
+use crate::spool::Wanted;
 use crate::tombstones::{self, Filed, Filings};
 use anyhow::{Context, Result};
 use futures::{StreamExt, TryStreamExt};
@@ -2519,6 +2520,11 @@ impl Collection {
     /// [`Self::forget_history_version`] removes them one by one. Safe beside other writers:
     /// if a name is created again meanwhile, nothing archived since is removed.
     ///
+    /// Nor is an entry deleted if a creation of it is [queued](crate::SpooledBackend::enqueue), by any process that shares
+    /// the spool directory: **its versions stay**, with a warning in the log. It may be one that had landed and got no
+    /// answer, and only its archived value keeps it from being created again. [`Self::delete`] drops what is queued, and
+    /// [`crate::SpooledBackend::recover_pending`] delivers it; call this again after either.
+    ///
     /// On an endpoint without conditional deletes (R2, MinIO), each version removed leaves
     /// the small marker that [`Self::forget_history_version`] tells of.
     ///
@@ -2545,7 +2551,17 @@ impl Collection {
         // A time without its version too: no entry of that name is left to need it.
         // A copy that lands after this would outlive it, and nothing else shows that it is on its way.
         let archived = before_removing(list_all_keys(backend, &self.all_history_prefix())).await?;
-        for name in self.unlisted_names(backend, &archived, |_| true).await? {
+        let names = self.unlisted_names(backend, &archived, |_| true).await?;
+        if names.is_empty() {
+            return Ok(0);
+        }
+        // Before looking for each entry: one that is delivered in between is there by then.
+        let queued = queued_under(backend, &format!("{}/", self.prefix), Wanted::Creations).await?;
+        for name in names {
+            if queued.contains(&self.key(&name)?) {
+                tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(&name), "a queued write is to create an entry again, so its archived versions stay");
+                continue;
+            }
             let history = self.list_history(backend, &name).await?;
             // In this order. Without an entry now, all the versions just listed are of a
             // deleted one, whereas one created since the names were listed may have had
