@@ -90,10 +90,25 @@ pub enum Remains {
     Nothing,
 }
 
-/// What took a position that a fence was meant for.
+/// How far behind the log, or behind another one, an object that can't be opened still counts as one of its
+/// records: damaged, and with those before it lost. Each position up to it gets a fence.
+const MAX_LOST: u64 = 1000;
+
+/// What is at a position of the log.
 enum Taken {
     Fence,
+    /// Or what trimming one leaves.
     Record,
+    /// It can't be opened as anything of the database at that position. It may have been a record.
+    Unknown,
+}
+
+/// Where the log ends, before anybody closes it.
+struct End {
+    /// The position of the last record, or 0. Somebody may be writing the next one.
+    last: u64,
+    /// The positions far behind it with an object that nobody knows how it got there.
+    strays: Vec<u64>,
 }
 
 /// Another call has destroyed the database whole by now, which ends this one as well: there may be a new one in
@@ -241,17 +256,31 @@ impl Demolition {
     /// always get there first. It goes some positions ahead instead, and then back over those that are
     /// still free. Until then the log has a gap, so a call that dies here leaves a database that
     /// can't be opened, or one that goes on as if nothing had happened.
+    ///
+    /// What can't be opened doesn't show that the records before it are there, so the way back goes over it.
     async fn fence(&self) -> Result<u64> {
-        let mut end = self.first_free().await?;
-        let mut step = 1;
-        while let Taken::Record = self.take(end).await? {
-            end = self.after(end, step)?;
-            step *= 2;
+        let End { last, strays } = self.end().await?;
+        for stray in strays {
+            // It is no reason to fill all that is before it, but if it was a record after all, whoever has read
+            // it goes on from there.
+            self.close(stray).await?;
         }
+        let end = self.close(last).await?;
         for lsn in (FIRST_LSN..end).rev() {
             if let Taken::Record = self.take(lsn).await? {
                 break;
             }
+        }
+        Ok(end)
+    }
+
+    /// Puts a fence at the first position after `lsn` that it gets. Returns which one.
+    async fn close(&self, lsn: u64) -> Result<u64> {
+        let mut end = self.after(lsn, 1)?;
+        let mut step = 1;
+        while !matches!(self.take(end).await?, Taken::Fence) {
+            end = self.after(end, step)?;
+            step *= 2;
         }
         Ok(end)
     }
@@ -262,40 +291,80 @@ impl Demolition {
             .map_err(|error| ErrorKind::Corrupt.tag(error))
     }
 
-    /// The position after the last record. Somebody may be writing there.
-    async fn first_free(&self) -> Result<u64> {
+    /// It goes by what can be opened: an object with the name of a record can be anywhere, and trusting it
+    /// would mean to put a fence at each position up to there.
+    async fn end(&self) -> Result<End> {
         // By name and not from a listing, which may leave some out.
-        let (mut taken, mut free) = (0, FIRST_LSN);
-        while self.is_taken(free).await? {
-            (taken, free) = (free, self.after(free, free)?);
+        let (mut last, mut free) = (0, FIRST_LSN);
+        while self.has_record(free).await? {
+            (last, free) = (free, self.after(free, free)?);
         }
-        while free - taken > 1 {
-            let middle = taken + (free - taken) / 2;
-            match self.is_taken(middle).await? {
-                true => taken = middle,
+        while free - last > 1 {
+            let middle = last + (free - last) / 2;
+            match self.has_record(middle).await? {
+                true => last = middle,
                 false => free = middle,
             }
         }
-        // There are some behind it if one was lost. The handles go on from the last one.
+        // There are some behind it if one was lost or damaged. The handles go on from the last one.
         let records = self.log.root.records();
-        let mut last = None;
-        let mut from = Some(self.log.root.log(free));
+        let mut listed = Vec::new();
+        let mut from = Some(self.log.root.log(last));
         while let Some(after) = from {
             let page = insist(&records, || {
                 self.log.backend.list_page(&records, Some(&after), PAGE_KEYS)
             })
             .await?;
-            let listed = page.entries.iter().filter_map(|(key, _)| self.log.root.record_of(key));
-            last = listed.chain(last).max();
+            listed.extend(page.entries.iter().filter_map(|(key, _)| self.log.root.record_of(key)));
             from = page.next_after;
         }
-        last.map_or(Ok(free), |last| self.after(last.max(free), 1))
+        let mut unknown = Vec::new();
+        while let Some(lsn) = listed.pop() {
+            match self.at(lsn).await? {
+                Some(Taken::Record) => {
+                    last = lsn;
+                    break;
+                }
+                Some(Taken::Unknown) => unknown.push(lsn),
+                // One that died has put it there: see `Self::fence`.
+                Some(Taken::Fence) | None => {}
+            }
+        }
+        let mut strays = Vec::new();
+        for lsn in unknown.into_iter().rev() {
+            match lsn - last <= MAX_LOST {
+                true => last = lsn,
+                // Nobody can go on from the last position that there is.
+                false if lsn < u64::MAX - 1 => strays.push(lsn),
+                false => {}
+            }
+        }
+        Ok(End { last, strays })
     }
 
-    async fn is_taken(&self, lsn: u64) -> Result<bool> {
+    async fn has_record(&self, lsn: u64) -> Result<bool> {
+        Ok(matches!(self.at(lsn).await?, Some(Taken::Record)))
+    }
+
+    /// What is at the position `lsn`, if there is anything.
+    async fn at(&self, lsn: u64) -> Result<Option<Taken>> {
         let key = self.log.root.log(lsn);
-        let (_, etag) = insist(&key, || self.log.backend.get_uncached(&key)).await?;
-        Ok(etag.is_some())
+        let (stored, etag) = insist(&key, || self.log.backend.get_uncached(&key)).await?;
+        Ok(etag.map(|_| self.what_is(&key, &stored, lsn)))
+    }
+
+    fn what_is(&self, key: &str, stored: &[u8], lsn: u64) -> Taken {
+        let Log { cipher, database, .. } = &self.log;
+        let is_record = if is_remnant(stored) {
+            self.log.id_in_remnant(key, stored, lsn).is_ok()
+        } else {
+            match Opened::new(key, stored, cipher) {
+                Ok(opened) if opened.is_fence_of(*database, lsn) => return Taken::Fence,
+                Ok(opened) => opened.id_at(*database, lsn).is_ok(),
+                Err(_) => false,
+            }
+        };
+        if is_record { Taken::Record } else { Taken::Unknown }
     }
 
     /// Puts a fence at the position `lsn`, unless there is something, or the database is [`Gone`].
@@ -323,10 +392,7 @@ impl Demolition {
             };
             let (stored, etag) = insist(&key, || backend.get_uncached(&key)).await?;
             if etag.is_some() {
-                // One that can't be opened takes the position just the same.
-                let is_fence = !is_remnant(&stored)
-                    && Opened::new(&key, &stored, cipher).is_ok_and(|opened| opened.is_fence_of(*database, lsn));
-                return Ok(if is_fence { Taken::Fence } else { Taken::Record });
+                return Ok(self.what_is(&key, &stored, lsn));
             }
             turn += 1;
             if turn == MAX_TURNS {
@@ -369,20 +435,11 @@ impl Demolition {
 
     /// Deletes the fences of this call, once another one has deleted the whole database.
     async fn take_back(&self) -> Result<()> {
-        let Log {
-            backend,
-            cipher,
-            database,
-            root,
-            ..
-        } = &self.log;
+        let Log { backend, root, .. } = &self.log;
         let positions = std::mem::take(&mut *self.fences());
         for lsn in positions {
             let key = root.log(lsn);
-            let (stored, etag) = insist(&key, || backend.get_uncached(&key)).await?;
-            let is_fence = etag.is_some()
-                && Opened::new(&key, &stored, cipher).is_ok_and(|opened| opened.is_fence_of(*database, lsn));
-            if is_fence {
+            if let Some(Taken::Fence) = self.at(lsn).await? {
                 insist(&key, || async { backend.delete(&key).await?.ensure_complete() }).await?;
             }
         }
@@ -458,7 +515,7 @@ impl Demolition {
         // them, as trimming does, doesn't tell.
         check!(
             Corrupt,
-            self.is_taken(FIRST_LSN).await?,
+            self.at(FIRST_LSN).await?.is_some(),
             "{} is missing: {WAY_OUT}",
             self.log.root.log(FIRST_LSN)
         );

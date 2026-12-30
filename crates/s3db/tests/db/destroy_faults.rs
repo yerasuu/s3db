@@ -428,3 +428,106 @@ async fn a_call_that_is_late_leaves_a_new_database_alone() {
         assert_eq!(read(&database.snapshot(), "t", "new").await.unwrap(), "1");
     }
 }
+
+/// As far as it says, nobody could ever get there, nor put a fence at each position before it.
+#[tokio::test(start_paused = true)]
+async fn a_stray_object_is_not_the_end_of_the_log() {
+    let far = 9_000_000_000_000_000;
+    for remains in BOTH {
+        // 16 is the first position that is looked at behind the end of a log of 8.
+        for strays in [
+            vec![far],
+            vec![16],
+            vec![3000, 3001, far],
+            vec![u64::MAX - 1],
+            vec![u64::MAX],
+        ] {
+            let (backend, database) = with_checkpoint_in_memory().await;
+            put_row(&database, "k", "8").await;
+            for stray in &strays {
+                put(backend.as_ref(), &key(*stray), b"a stray object").await;
+            }
+            let store = Store::over(&backend);
+            store.die_at(500, Dying::Refused);
+            let through: Arc<dyn Backend> = store.clone();
+            let ended = destroy(&through, database.id(), remains).await;
+            if remains == Remains::Nothing {
+                ended.unwrap();
+                assert_eq!(backend.list_prefix("").await.unwrap(), [], "{strays:?}");
+                continue;
+            }
+            assert_destroyed(open(Arc::clone(&backend)).await);
+            // So close to the end it may as well be a record that is damaged.
+            if strays == [16] {
+                assert_eq!(ErrorKind::of(&ended.unwrap_err()), ErrorKind::Corrupt);
+            } else {
+                ended.unwrap();
+            }
+            assert_destroyed(database.commit(one("t", "k", "late"), WAIT).await);
+            for (stray, next) in [(3000, 3002), (far, far + 1)] {
+                // Nor could anybody who does go on from there.
+                let has_fence = backend.get(&key(next)).await.unwrap().1.is_some();
+                assert_eq!(has_fence, strays.contains(&stray), "{strays:?} {next}");
+            }
+        }
+    }
+}
+
+/// With the one before it lost, only the handles that had read it know how far the log goes.
+#[tokio::test(start_paused = true)]
+async fn a_damaged_record_behind_a_lost_one_is_still_the_last() {
+    for lost in [vec![6], vec![1, 2, 3, 4, 5, 6]] {
+        let (backend, database) = with_checkpoint_in_memory().await;
+        for lsn in lost.iter().chain([&7]) {
+            backend.delete(&key(*lsn)).await.unwrap().ensure_complete().unwrap();
+        }
+        put(backend.as_ref(), &key(7), b"it was a record").await;
+        let store = Store::over(&backend);
+        // It ends the log, and dies before it says so in `FORMAT`.
+        store.next(Op::Put, FORMAT, Fault::Refuse);
+        let through: Arc<dyn Backend> = store.clone();
+        destroy(&through, database.id(), Remains::Nothing).await.unwrap_err();
+        assert!(!store.has_faults());
+        assert_destroyed(database.commit(one("t", "k", "late"), WAIT).await);
+        for lsn in &lost {
+            assert!(
+                backend.get(&key(*lsn)).await.unwrap().1.is_some(),
+                "{lost:?}: {lsn} is free"
+            );
+        }
+        destroy(&backend, database.id(), Remains::Nothing).await.unwrap();
+        assert_eq!(backend.list_prefix("").await.unwrap(), []);
+    }
+}
+
+/// The fence behind a stray object isn't taken for the end by the next call.
+#[tokio::test(start_paused = true)]
+async fn whoever_dies_with_a_stray_object_there_is_followed_too() {
+    for remains in BOTH {
+        let mut first = 1;
+        loop {
+            let (backend, database) = with_checkpoint_in_memory().await;
+            put(backend.as_ref(), &key(9_000_000_000_000_000), b"a stray object").await;
+            let store = Store::over(&backend);
+            store.die_at(first, Dying::Refused);
+            let through: Arc<dyn Backend> = store.clone();
+            if destroy(&through, database.id(), remains).await.is_ok() {
+                break;
+            }
+            let again = Store::over(&backend);
+            again.die_at(500, Dying::Refused);
+            let through: Arc<dyn Backend> = again.clone();
+            destroy(&through, database.id(), remains).await.unwrap();
+            assert_destroyed_or_none(&backend).await;
+            first += 1;
+        }
+        assert!(first > 30, "{first}");
+    }
+}
+
+async fn assert_destroyed_or_none(backend: &Arc<dyn Backend>) {
+    match backend.get(FORMAT).await.unwrap().1 {
+        Some(_) => assert_destroyed(open(Arc::clone(backend)).await),
+        None => assert_eq!(backend.list_prefix("").await.unwrap(), []),
+    }
+}

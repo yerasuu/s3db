@@ -1011,6 +1011,13 @@ hacia atrás en las que sigan libres, hasta dar con un registro. Quien escribe l
 muere entre medias queda un hueco delante de un cierre: abrir da `Corrupt` (paso 6 de la sección 7.1), y otra llamada lo
 cierra. No importa que haya varios cierres, ni que dos llamadas pongan el suyo.
 
+**Dónde acaba el registro** lo dicen los registros y restos que abren como suyos en su posición: primero por su nombre, y
+luego el listado de lo que haya detrás. Un cierre no cuenta, porque nadie sigue desde él. Un objeto con nombre de registro
+que no abre puede ser uno dañado con otros perdidos delante, o algo ajeno en cualquier posición, y no se distinguen. A 1 000
+posiciones o menos del último cuenta como registro, y se cierran también los huecos que tenga delante. Más lejos no, para
+no poner un cierre en cada posición hasta él, pero se pone uno justo detrás: si era un registro, quien lo leyó tampoco sigue.
+`Nothing` lo borra con lo demás; `Fence` lo deja.
+
 **Qué ve quien mira a medias.** Hasta el paso 3, la base entera, o un error. Desde el 3, siempre `Refused`. Nunca una base
 vacía ni con menos filas: `FORMAT` es lo último en irse. Repetir la llamada con el mismo `id` sigue donde se quedó,
 también si la anterior fue de otro proceso. Varias a la vez no se estorban: la que ha puesto cierres y encuentra que
