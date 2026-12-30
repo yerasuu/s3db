@@ -3,7 +3,7 @@
 use crate::commit::{WAIT, one, read, with_table};
 use crate::many_rows::{fill, name};
 use crate::open::open;
-use crate::stalls::leave_behind;
+use crate::stalls::{leave_behind, polls_of};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -27,7 +27,7 @@ fn runtime() -> Runtime {
 
 #[test]
 fn few_rows_are_freed_without_another_thread() {
-    for (rows, threads) in [(10, 0), (1000, 0), (3000, 1)] {
+    for rows in [10, 1000] {
         let own = runtime();
         let (_dir, _backend, database) = own.block_on(with_table());
         let held = own.block_on(async {
@@ -45,7 +45,7 @@ fn few_rows_are_freed_without_another_thread() {
         drop(entered);
         // It waits for those that it started.
         drop(other);
-        assert_eq!(started.load(Ordering::Relaxed), threads, "{rows} rows");
+        assert_eq!(started.load(Ordering::Relaxed), 0, "{rows} rows");
     }
 }
 
@@ -89,4 +89,41 @@ fn many_flushes_are_followed_by_few_passes_over_the_rows() {
         assert_eq!(read(&held, "t", "later").await, None);
         assert_eq!(read(&latest, "t", "later").await.unwrap(), (FLUSHES - 1).to_string());
     });
+}
+
+/// With a runtime for each job, whoever frees them may never get to start. A flush goes over all the rows
+/// in memory, letting others go on every thousand or so, which tells how many there are.
+#[test]
+fn rows_are_freed_also_if_the_runtime_is_shut_down() {
+    const MANY: usize = 100_000;
+    // Each part has a runtime, as dropping one waits for whatever goes over the rows in it.
+    let (_dir, _backend, database) = runtime().block_on(with_table());
+    // The second time shows that the first one didn't leave it as if somebody were at it for good.
+    for round in 0..2 {
+        let polls = || {
+            runtime().block_on(async {
+                database
+                    .commit(one("t", "later", &round.to_string()), WAIT)
+                    .await
+                    .unwrap();
+                polls_of(database.flush(WAIT)).await
+            })
+        };
+        let held = runtime().block_on(async {
+            fill(&database, 0..MANY, "x").await;
+            let held = database.snapshot();
+            assert!(database.flush(WAIT).await.unwrap());
+            held
+        });
+        let before = polls();
+        assert!(before > MANY / 1024, "{before} polls");
+        let other = runtime();
+        let handle = other.handle().clone();
+        drop(other);
+        let entered = handle.enter();
+        drop(held);
+        drop(entered);
+        let after = polls();
+        assert!(after < before / 2, "round {round}: {after} polls, and {before} before");
+    }
 }

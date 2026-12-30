@@ -43,7 +43,7 @@ struct Sweeping {
     is_asked_for: bool,
 }
 
-/// The only one that sweeps, until it is dropped.
+/// The only one that sweeps. It is over once it is dropped.
 struct Pass {
     state: Arc<Shared>,
     /// Where to go on. `None` between one time over all the rows and the next.
@@ -84,18 +84,13 @@ impl Pass {
         self.next = self.state.sweep_some(start);
         true
     }
-
-    fn finish(mut self) {
-        while self.step() {}
-    }
 }
 
 impl Drop for Pass {
-    /// Its runtime was shut down, if it isn't over. The next one starts from the beginning.
+    /// Does what is left. Here, as a runtime that is shut down drops what it hasn't started, and with one
+    /// for each job nobody else might ever do it.
     fn drop(&mut self) {
-        if !self.is_over {
-            self.state.sweeping().is_running = false;
-        }
+        while !self.is_over && self.step() {}
     }
 }
 
@@ -408,7 +403,7 @@ impl Shared {
     /// released meanwhile had: that is up to whoever releases it.
     ///
     /// Nobody waits for the end of it. Whoever dropped a snapshot can't, and one who left halfway would
-    /// leave the rows there. If the runtime is shut down before it starts, the next flush frees them.
+    /// leave the rows there.
     fn sweep(self: &Arc<Self>) {
         let Some(mut pass) = Pass::start(self) else { return };
         // Most of the time there are few, which isn't worth another thread.
@@ -417,9 +412,9 @@ impl Shared {
                 continue;
             }
             match Handle::try_current() {
-                Ok(runtime) => drop(runtime.spawn_blocking(move || pass.finish())),
+                Ok(runtime) => drop(runtime.spawn_blocking(move || drop(pass))),
                 // A snapshot may be dropped anywhere.
-                Err(_) => pass.finish(),
+                Err(_) => drop(pass),
             }
             return;
         }
