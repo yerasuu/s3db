@@ -28,7 +28,7 @@ fn status(err: &anyhow::Error) -> u16 {
 | `Refused` | this will be turned down again: key too long, unsupported operation, bad credential, a database of `s3db::db` that the call would break, or one that was [destroyed](databases.md#delete-a-database) |
 | `Unconfirmed` | no answer or no confirmation: the write or delete may or may not have happened. Retry later |
 | `Unavailable` | the store couldn't be reached in time and nothing was sent: nothing is written, nor will be. Retry later. Only `s3db::db` gives it |
-| `Overloaded` | a local limit is reached, such as the queue of `SpooledBackend::enqueue` that of the commits of a `Database`, or its [memory for rows that aren't flushed](databases.md#when-nobody-flushes): nothing was accepted. Retry later |
+| `Overloaded` | a local limit is reached, such as the queue of `SpooledBackend::enqueue`, that of the commits of a `Database`, or its [memory for rows that aren't flushed](databases.md#when-nobody-flushes): nothing was accepted. Retry later |
 | `Corrupt` | stored data can't be authenticated or decoded (damaged, replaced, other key, wrong schema) |
 | `Other` | not classified, e.g. a plain I/O or network error |
 
