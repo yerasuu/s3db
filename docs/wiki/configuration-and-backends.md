@@ -468,6 +468,14 @@ flush_even_if_small = true
 `s3db::compat::config::upgrade_tree` renames keys of older releases; see
 [migration](backup-restore-migration.md#buckets-and-configs-from-older-releases).
 
+## Calling from tokio's blocking threads
+
+The local drivers, the cache, the spool, the [LSM tables](lsm-tables.md) and file transfers do part of their work in
+tokio's pool of blocking threads. Don't keep that whole pool waiting on them: if every one of its threads is inside
+`Handle::block_on` on a call to s3db, the work those calls wait for has nowhere to run and they never return. The pool
+holds 512 threads by default, so this takes that many callers at once, or a smaller `max_blocking_threads`. Call s3db
+from async code, or from threads of your own that use `block_on`.
+
 ## Writing your own backend
 
 `s3db::Backend` is an async trait (use `async_trait`): `get`, `put_cas`, `delete`, `delete_many`, `list_prefix`,
