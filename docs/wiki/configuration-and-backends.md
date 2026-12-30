@@ -68,7 +68,8 @@ Every upload carries a checksum of its body, so the store turns down one that wa
 nothing is stored, and it can be sent again: `RetryBackend` does so, and `put_stream` by itself. With `s3` it is the
 CRC32 of the AWS SDK. With `r2` it is a `Content-MD5`, the one that
 [Cloudflare documents](https://developers.cloudflare.com/r2/api/s3/api/) for `PutObject`, and `put_stream` reads the
-file twice for it, once to compute it and once to send it.
+file twice for it, once to compute it and once to send it. Batch deletes carry the same checksum as uploads, and nothing
+is deleted if they arrive damaged.
 
 ### `local` parameters and engines
 

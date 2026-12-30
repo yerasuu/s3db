@@ -33,6 +33,7 @@
 
 - **Uploads to R2 carry a `Content-MD5`**, so that one damaged on its way is turned down instead of stored. They had no
   checksum, as the CRC32 that the AWS SDK adds isn't one that R2 documents. `put_stream` reads the file twice for it.
+- **So do batch deletes**, which still had that CRC32: one damaged on its way is turned down and sent again.
 
 ### Damaged uploads
 

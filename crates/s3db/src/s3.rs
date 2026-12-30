@@ -97,7 +97,7 @@
 //! Uploads carry a checksum, so that one damaged on its way is turned down instead of stored,
 //! and is sent again. It is the CRC32 of the SDK, or on R2 a `Content-MD5`, which is what its
 //! documentation has. As that goes before the body, [`Backend::put_stream`] reads the file twice
-//! there.
+//! there. Batch deletes carry the same as uploads.
 //!
 //! No more than 8 MiB of a page of a listing or of the answer to a batch delete is read into memory, and 1 MiB of any
 //! other answer that isn't an object, errors included, which is more than S3 has to say. A longer page of a listing is
@@ -237,7 +237,7 @@ pub struct S3Backend {
     /// [`Backend::hides_nested_keys`], once a probe has told.
     hides_nested_keys: OnceLock<bool>,
     max_get_bytes: u64,
-    /// Whether uploads carry a [`content_md5`], because the SDK adds no checksum to them.
+    /// Whether uploads and batch deletes carry a [`content_md5`], as the checksums of the SDK aren't for this store.
     sends_md5: bool,
 }
 
@@ -297,8 +297,8 @@ impl S3Backend {
         // The SDK's default is a CRC32 on every call that can carry one,
         // `aws-chunked` trailers on streamed uploads included. R2 lists no
         // per-request CRC32 as supported and has been reported to reject
-        // uploads with one, so only what demands it (`DeleteObjects`) gets it.
-        // Uploads have a `Content-MD5` instead, which R2 does list.
+        // uploads with one. Uploads have a `Content-MD5` instead, which R2 does
+        // list, and so has `DeleteObjects`, where the SDK takes no notice of this.
         let base = aws_sdk_s3::Config::builder()
             .region(Region::new("auto"))
             .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
@@ -557,13 +557,16 @@ impl S3Backend {
             .build()
             .context("building the delete request")?;
         let attempts = attempts::Attempts::default();
-        let req = self
+        let mut req = self
             .client()
             .delete_objects()
             .bucket(&self.bucket)
             .delete(delete)
             .customize()
             .interceptor(attempts.clone());
+        if self.sends_md5 {
+            req = req.interceptor(content_md5::InsteadOfCrc32);
+        }
         Self::leave_retries_above(req).send().await.map_err(|err| {
             let permanent = status_is_permanent(&err);
             let err = anyhow::Error::new(err).context("deleting objects from S3");

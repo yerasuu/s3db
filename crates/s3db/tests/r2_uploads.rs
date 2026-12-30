@@ -1,4 +1,4 @@
-//! What the `r2` driver sends along with an upload so that R2 can tell whether it arrived as it left.
+//! What the `r2` driver sends along with an upload or a batch delete so that R2 can tell whether it arrived as it left.
 //!
 //! The driver only talks to Cloudflare's hosts. So each test runs itself again as another process, whose environment
 //! names a proxy, which is a stub on this machine, and the one certificate to trust, which is the stub's
@@ -33,11 +33,14 @@ struct Put {
     was_refused: bool,
 }
 
-/// R2 as far as an upload goes. It damages the first body for a path that has `damaged` in it.
+/// R2 as far as these requests go. It damages the first body for a path that has `damaged` in it, and the first batch
+/// delete of such a key.
 #[derive(Default)]
 struct R2 {
     objects: Mutex<HashMap<String, Vec<u8>>>,
     puts: Mutex<Vec<Put>>,
+    /// The heads of the batch deletes, and whether each was answered with a `400 BadDigest`.
+    batches: Mutex<Vec<(String, bool)>>,
 }
 
 fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
@@ -58,6 +61,14 @@ async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> Option<String> {
         head.push(stream.read_u8().await.ok()?);
     }
     Some(String::from_utf8(head).unwrap())
+}
+
+#[track_caller]
+fn assert_only_md5(head: &str) {
+    assert!(header(head, "content-md5").is_some(), "{head}");
+    let head = head.to_ascii_lowercase();
+    let others = ["x-amz-checksum-", "x-amz-sdk-checksum-algorithm", "x-amz-trailer"];
+    assert!(others.iter().all(|other| !head.contains(other)), "{head}");
 }
 
 impl R2 {
@@ -115,6 +126,29 @@ impl R2 {
                     ("200 OK", etag, Vec::new())
                 }
             }
+            ("POST", _) => {
+                let mut batches = self.batches.lock().unwrap();
+                let mut asked = String::from_utf8(body).unwrap();
+                if asked.contains("damaged") && batches.is_empty() {
+                    // Another key, which nobody wanted to delete.
+                    asked = asked.replace("damaged", "changed");
+                }
+                let digest = BASE64_STANDARD.encode(Md5::digest(&asked));
+                let was_refused = header(&head, "content-md5").is_some_and(|sent| sent != digest);
+                batches.push((head, was_refused));
+                if was_refused {
+                    let error = b"<Error><Code>BadDigest</Code></Error>".to_vec();
+                    ("400 Bad Request", String::new(), error)
+                } else {
+                    let keys = asked.split("<Key>").skip(1).map(|rest| rest.split('<').next().unwrap());
+                    let deleted: String = keys
+                        .inspect(|key| drop(objects.remove(&format!("/b/{key}"))))
+                        .map(|key| format!("<Deleted><Key>{key}</Key></Deleted>"))
+                        .collect();
+                    let result = format!("<DeleteResult>{deleted}</DeleteResult>");
+                    ("200 OK", String::new(), result.into_bytes())
+                }
+            }
             ("DELETE", _) => {
                 objects.remove(&path);
                 return b"HTTP/1.1 204 No Content\r\n\r\n".to_vec();
@@ -133,12 +167,7 @@ impl R2 {
         let puts = self.puts.lock().unwrap();
         let ours = puts.iter().filter(|put| !put.path.starts_with(PROBES));
         ours.map(|put| {
-            assert!(header(&put.head, "content-md5").is_some(), "{}", put.head);
-            let head = put.head.to_ascii_lowercase();
-            assert!(
-                !head.contains("x-amz-checksum-") && !head.contains("x-amz-trailer"),
-                "{head}"
-            );
+            assert_only_md5(&put.head);
             (put.path.clone(), put.was_refused)
         })
         .collect()
@@ -227,6 +256,32 @@ fn an_upload_damaged_on_its_way_is_not_stored_and_is_sent_again() {
     let Some(r2) = r2 else { return };
     let path = "/b/damaged".to_string();
     assert_eq!(r2.uploads(), [(path.clone(), true), (path, false)]);
+}
+
+/// The SDK insists on a checksum for it, a CRC32 of its own that R2 doesn't document.
+#[test]
+fn a_batch_delete_has_the_md5_of_its_body_and_is_sent_again_if_damaged() {
+    let r2 = against_a_stub(
+        "a_batch_delete_has_the_md5_of_its_body_and_is_sent_again_if_damaged",
+        async |r2| {
+            let r2 = RetryBackend::new(r2, 2, Duration::from_millis(1));
+            // Not in the names that make the stub damage an upload.
+            for key in ["one", "two", "changed-3"] {
+                assert_eq!(r2.put_cas(key, b"value".to_vec(), None).await.unwrap(), Cas::Ok);
+            }
+            let keys = ["one", "two", "damaged-3"].map(str::to_string);
+            let deleted = r2.delete_many(&keys).await.unwrap();
+            assert_eq!((deleted.attempted, deleted.confirmed), (3, 3));
+            assert_eq!(r2.get("one").await.unwrap().1, None);
+            // What the damaged request named.
+            assert_eq!(r2.get("changed-3").await.unwrap().0, b"value");
+        },
+    );
+    let Some(r2) = r2 else { return };
+    let batches = r2.batches.lock().unwrap();
+    batches.iter().for_each(|(head, _)| assert_only_md5(head));
+    let refused: Vec<bool> = batches.iter().map(|(_, refused)| *refused).collect();
+    assert_eq!(refused, [true, false]);
 }
 
 #[cfg(feature = "streaming")]
