@@ -186,6 +186,13 @@
   - **`enqueue` refuses the copies of history (`/.history/`) and the keys of the rows and the log of a database**, with
     `ErrorKind::InvalidInput`: `forget_deleted_history` and the destruction of a database couldn't tell that they were
     queued. Nothing in this crate queues them.
+- **Nor does what a process that is gone left queued, while a `recover_pending` delivers it** (CWE-367). A delete waited
+  for the delivery of what its own `SpooledBackend` had queued, but not of what it had adopted from the file of another
+  process: that creation could land just after `delete`, `delete_prefix` or any other removal had returned `Ok`, and the
+  key was back. Now every removal waits for the delivery to its keys that a sweep of the same backend has begun, also if
+  the sweep was given up, and fails with `ErrorKind::Conflict` if nobody goes on with it. Nobody waits over other keys.
+  - A sweep leaves the queued writes of a key that is being removed for the next one, and counts them in
+    `RecoveryReport::still_pending`.
 - **`clear_unhashed` and `ShardedIndex::complete_rebalance` see to the creations on their way to the old layout** (CWE-367).
   One that landed after them was left where nobody looks, though the report was complete or the rebalance over. They wait
   for those that were given up through a `SpooledBackend`, and fail with `ErrorKind::Conflict`, for up to 31 minutes, over

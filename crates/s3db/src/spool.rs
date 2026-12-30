@@ -18,6 +18,8 @@
 //!   after it would bring the key back. So does what finds nothing to remove, as [`crate::Collection::delete`] may, and
 //!   what removes all there is under a prefix, as [`crate::delete_prefix`], for the creations of keys under it. The
 //!   `clear_unhashed` of an index and [`crate::ShardedIndex::complete_rebalance`] do for those of the layout they empty.
+//! - They all wait as well for a sweep of the same backend that is delivering a queued write there, whoever queued it.
+//!   Sweeps don't wait: they leave the queued writes of a key that is being removed for later.
 //! - Whoever has to wait for another call, [`crate::key_rotation::forget_key`] included, fails with
 //!   [`crate::ErrorKind::Conflict`] after some 5 seconds if nobody goes on with that one: its future
 //!   isn't polled any more, or its runtime isn't driven.
@@ -260,6 +262,7 @@ mod pulse;
 mod queued;
 mod rejected;
 mod sending;
+mod turns;
 
 use file::SpoolFile;
 use order::{Left, Order};
@@ -267,6 +270,7 @@ use pulse::{Pulse, Waiting, watched};
 pub(crate) use queued::{Counts, Queued};
 pub(crate) use rejected::Rejected;
 use sending::{Change, CutOffs, Kind, LateByKey};
+use turns::{DeliveryTurn, Doomed, Turns};
 
 const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_writes");
 const DB_EXTENSION: &str = "redb";
@@ -367,13 +371,14 @@ struct Claims {
     /// across an `.await`.
     held: Mutex<HashMap<String, Arc<Pulse>>>,
     /// Woken whenever a [`Claim`] is released, for [`WriteSpool::claim_waiting`], and when a change of
-    /// `late` ends.
+    /// `late` or a delivery of `turns` ends.
     released: Notify,
     /// What the changes that nobody waits for any more take, see [`sending`].
     given_up_bytes: AtomicUsize,
     /// Those changes.
     late: Mutex<LateByKey>,
     cut_off: Mutex<CutOffs>,
+    turns: Mutex<Turns>,
 }
 
 /// What the claim of a write that is on its way to the store starts with.
@@ -858,7 +863,8 @@ pub struct RecoveryReport {
     /// [module documentation](self).
     pub resolved: usize,
     /// Pending writes still unresolved after this sweep — a real error on
-    /// retry, not a conflict. Left in place for the next sweep. Includes
+    /// retry, not a conflict, or a key that was being removed through this
+    /// backend just then. Left in place for the next sweep. Includes
     /// entries that can't be decoded, and a spool file that can't be read
     /// counts as one: it may hold more, or none. Those don't resolve by
     /// themselves, the log names them.
@@ -1180,7 +1186,15 @@ impl SpooledBackend {
                 continue;
             };
             let key = crate::redact::key(&pending.key);
-            match self.redo(&claim, &pending, has_unseen).await {
+            // It isn't waited for, as it may be waiting for what this sweep holds.
+            let Some(turn) = self.spool.delivery_turn(&pending) else {
+                tracing::debug!(target: "s3db::spool", op_id, "the key of a pending write is being removed");
+                still_pending += 1;
+                continue;
+            };
+            let redone = self.redo((&claim, &turn), &pending, has_unseen).await;
+            drop(turn);
+            match redone {
                 Ok(Redone::Settled) => {
                     self.spool.clear_intent(file, &claim).await?;
                     report.resolved += 1;
@@ -1223,7 +1237,12 @@ impl SpooledBackend {
 
     /// Delivers one queued write, unless the key is past it. `has_unseen` says that there
     /// are files that this sweep can't look into yet, whose writes may explain a conflict.
-    async fn redo(&self, claim: &Arc<Claim>, pending: &PendingWrite, has_unseen: bool) -> Result<Redone> {
+    async fn redo(
+        &self,
+        (claim, turn): (&Arc<Claim>, &Arc<DeliveryTurn>),
+        pending: &PendingWrite,
+        has_unseen: bool,
+    ) -> Result<Redone> {
         let op_id = claim.op_id.as_str();
         let key = pending.key.as_str();
         // Queued by an earlier release. If it did land there is nothing to do either, so
@@ -1320,7 +1339,7 @@ impl SpooledBackend {
                 }
                 None => pending.expected_etag.as_deref(),
             };
-            match self.deliver(claim, pending, expected_etag).await {
+            match self.deliver((claim, turn), pending, expected_etag).await {
                 Ok(Cas::Ok) => {
                     self.spool.land(claim, pending).await;
                     return Ok(Redone::Settled);
@@ -1332,10 +1351,15 @@ impl SpooledBackend {
         anyhow::bail!("{key}: others kept writing it")
     }
 
-    /// Sends a queued write. Its claim is held until that ends, also if the sweep is given up: a delete
+    /// Sends a queued write. Its claim and its turn are held until that ends, also if the sweep is given up: a delete
     /// of the key has to wait for it, and a sweep not to take the write for one that nobody sent.
-    async fn deliver(&self, claim: &Arc<Claim>, pending: &PendingWrite, expected_etag: Option<&str>) -> Result<Cas> {
-        let held = (self.spool.mark_writing()?, Arc::clone(claim));
+    async fn deliver(
+        &self,
+        (claim, turn): (&Arc<Claim>, &Arc<DeliveryTurn>),
+        pending: &PendingWrite,
+        expected_etag: Option<&str>,
+    ) -> Result<Cas> {
+        let held = (self.spool.mark_writing()?, Arc::clone(claim), Arc::clone(turn));
         let (inner, key, body) = (Arc::clone(&self.inner), pending.key.clone(), pending.body.clone());
         let expected_etag = expected_etag.map(str::to_string);
         let write = async move { inner.put_cas(&key, body, expected_etag.as_deref()).await };
@@ -1375,9 +1399,9 @@ impl SpooledBackend {
     /// keys are past what was queued for them before.
     ///
     /// Every write that this instance has queued for one of `doomed`, the keys it deletes, is held until it
-    /// ends, so that no sweep delivers one in between. Only once the keys are gone are those writes: one that was
-    /// accepted isn't lost to a delete that failed. Claims are taken in the order of the queue, so two of these
-    /// can't deadlock.
+    /// ends, and none that a sweep adopts is delivered to them meanwhile. Only once the keys are gone are those writes:
+    /// one that was accepted isn't lost to a delete that failed. Claims are taken in the order of the queue, so two of
+    /// these can't deadlock.
     async fn change<T: Send + 'static>(
         &self,
         change: Change,
@@ -1398,6 +1422,12 @@ impl SpooledBackend {
         // From the first moment: what it brings may be sealed already, under a key about to be forgotten.
         let mark = self.spool.mark_writing()?;
         self.spool.late_ended(&change).await?;
+        let doomed = Arc::new(doomed);
+        // Not to take back: nobody asked for the key to be without a value, so what is delivered to it may stay.
+        let turn = match doomed.is_empty() || change.kind == Kind::TakeBack {
+            true => None,
+            false => Some(self.spool.removal_turn(Doomed::Keys(Arc::clone(&doomed))).await?),
+        };
         let mut held = Vec::new();
         if let Some(own) = self.spool.own.get()
             && !doomed.is_empty()
@@ -1427,7 +1457,7 @@ impl SpooledBackend {
             }
             Ok(outcome)
         };
-        self.spool.send(change, mark, work)?.await
+        self.spool.send(change, (mark, turn), work)?.await
     }
 
     /// Runs `read`, a read of `key`. See [`crate::backend::before_removing`] and [`crate::backend::noticing_late`] for
@@ -1460,7 +1490,7 @@ impl SpooledBackend {
         }
         loop {
             // Before reading: one that ends in between may have stored its value after that.
-            let has_late = self.spool.late_before(&removal).is_some();
+            let has_late = self.spool.late_before(&removal).is_some() || self.spool.is_being_created(key);
             let found = read().await?;
             if found.1.is_some() {
                 return Ok(found);
@@ -1469,6 +1499,8 @@ impl SpooledBackend {
                 self.spool.ensure_lands_last(&removal)?;
                 return Ok(found);
             }
+            // In this order: a delivery may be given up meanwhile, or cut off, which the next round looks at.
+            self.spool.creation_delivered(key).await?;
             self.spool.late_ended(&removal).await?;
         }
     }
@@ -1479,6 +1511,7 @@ impl SpooledBackend {
         if !crate::backend::is_before_removing() {
             return Ok(());
         }
+        self.spool.creations_delivered(prefix).await?;
         self.spool.late_creations_ended(prefix).await?;
         self.spool.ensure_no_creation_cut_off(prefix)
     }
@@ -1501,9 +1534,9 @@ impl SpooledBackend {
         list.await
     }
 
-    /// As [`Self::change`] for a delete: every write queued here for a key under `prefix` is held meanwhile, so that no
-    /// sweep delivers one that the listing doesn't show. They are dropped, and those of other processes with them, only
-    /// if nothing is left there.
+    /// As [`Self::change`] for a delete: every write queued here for a key under `prefix` is held meanwhile, and none
+    /// that a sweep adopts is delivered, as the listing wouldn't show it. They are dropped, and those of other processes
+    /// with them, only if nothing is left there.
     ///
     /// Unlike there, it fails if it can't record that: whoever removes a prefix can do it again, and nothing else would
     /// tell that a key under it comes back.
@@ -1518,6 +1551,7 @@ impl SpooledBackend {
                 format!("{prefix}: what is queued for keys under it couldn't be dropped, and may be delivered yet");
             ErrorKind::Unconfirmed.context(e, what)
         };
+        let _turn = self.spool.removal_turn(Doomed::Under(prefix.to_string())).await?;
         let mut held = Vec::new();
         if let Some(own) = self.spool.own.get() {
             let under = prefix.to_string();

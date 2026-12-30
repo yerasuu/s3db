@@ -194,6 +194,10 @@ More on the queue:
   replaced by others, may then be set aside instead of going over them, as it would be once the queues had been empty.
 - What is queued for a key is dropped when the key is deleted through any backend that shares the directory. If the
   delete fails, it stays queued.
+- Whatever removes a key, or all under a prefix, waits for a `recover_pending` of the same backend that is delivering a
+  write to it at that moment, also one that a process that is gone had queued. The other way round, `recover_pending`
+  doesn't wait: it leaves the writes of a key that is being removed for the next sweep, and counts them in `still_pending`.
+  Other keys aren't held up. A delivery by another process isn't waited for: nobody here can tell that it is going on.
 - So is what is queued for the keys under a prefix, once `delete_prefix` or `MultiIndex::clear` has removed all there is
   under it: also in the queue of another process, or of one that is gone. If the spool can't record that (its disk fails, or
   its counter is damaged) the removal fails with `ErrorKind::Unconfirmed`: call it again. What is queued later is delivered.

@@ -71,7 +71,7 @@ impl Kind {
     }
 
     /// Whether it may leave a value where there was none.
-    fn may_create(self) -> bool {
+    pub(super) fn may_create(self) -> bool {
         matches!(self, Kind::Create | Kind::Unconditional)
     }
 }
@@ -354,14 +354,17 @@ impl WriteSpool {
         Ok(())
     }
 
-    /// The keys under `prefix` that a change that was given up or cut off may still create.
+    /// The keys under `prefix` that a change that was given up or cut off may still create, or that a sweep
+    /// is creating.
     pub(super) fn creations_on_their_way(&self, prefix: &str) -> Vec<String> {
-        let mut keys: Vec<String> = {
+        // In this order: one that is given up or cut off in between is noted as such before its turn ends.
+        let mut keys = self.being_created_under(prefix);
+        {
             let by_key = self.claims.late.lock().unwrap_or_else(PoisonError::into_inner);
             let under = by_key.iter().filter(|(key, _)| key.starts_with(prefix));
             let created = under.filter(|(_, of_key)| of_key.iter().any(|late| late.kind.may_create()));
-            created.map(|(key, _)| key.clone()).collect()
-        };
+            keys.extend(created.map(|(key, _)| key.clone()));
+        }
         // In this order: one whose runtime ends in between is noted as cut off before it is no longer given up.
         let cut_off = self.claims.cut_off.lock().unwrap_or_else(PoisonError::into_inner);
         keys.extend(cut_off.creations_under(prefix).map(|(key, _)| key.to_string()));
@@ -393,7 +396,8 @@ impl WriteSpool {
 
     /// Waits until there is none of [`Self::late_before`]. Fails if nobody goes on with one.
     pub(super) async fn late_ended(&self, change: &Change) -> Result<()> {
-        self.ended(|| self.late_before(change)).await
+        self.ended(|| self.late_before(change).map(|late| Arc::clone(&late.pulse)))
+            .await
     }
 
     /// Waits until no creation of a key under `prefix` is left that was given up. Fails if nobody goes on with one.
@@ -402,22 +406,23 @@ impl WriteSpool {
             let by_key = self.claims.late.lock().unwrap_or_else(PoisonError::into_inner);
             let under = by_key.iter().filter(|(key, _)| key.starts_with(prefix));
             let mut late = under.flat_map(|(_, of_key)| of_key);
-            late.find(|late| late.kind.may_create()).cloned()
+            let creation = late.find(|late| late.kind.may_create())?;
+            Some(Arc::clone(&creation.pulse))
         })
         .await
     }
 
-    /// Waits until `next` finds no change that has to end first.
-    async fn ended(&self, next: impl Fn() -> Option<Arc<Late>>) -> Result<()> {
+    /// Waits until `next` finds no call that has to end first. Fails if nobody goes on with one.
+    pub(super) async fn ended(&self, next: impl Fn() -> Option<Arc<Pulse>>) -> Result<()> {
         let mut waiting = Waiting::new(&self.claims);
         loop {
             let released = waiting.released();
             tokio::pin!(released);
             released.as_mut().enable();
-            let Some(late) = next() else {
+            let Some(call) = next() else {
                 return Ok(());
             };
-            waiting.for_a_while(&late.pulse, released).await?;
+            waiting.for_a_while(&call, released).await?;
         }
     }
 
