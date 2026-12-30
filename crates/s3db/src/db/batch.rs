@@ -4,7 +4,7 @@ use super::Version;
 use super::bin::Bin;
 use super::queue::Size;
 use super::record::{At, Txn, Write};
-use super::rows::ROW_OVERHEAD;
+use super::rows::{AT_ONCE, ROW_OVERHEAD, drop_apart};
 use super::sst::{NO_VERSION, Row, bytes_apart, max_footer_bytes};
 use super::state::{Flushed, Shared, Tables, no_table};
 use super::upload::Apart;
@@ -97,6 +97,20 @@ pub(super) struct Resolved {
     pub(super) conditions: Vec<Condition>,
 }
 
+/// Frees what is over, in a thread apart if it takes longer than starting one does.
+pub(super) fn free_apart(done: Vec<Resolved>) {
+    if done.iter().map(Resolved::count).sum::<usize>() > AT_ONCE {
+        drop_apart(done);
+    }
+}
+
+impl Resolved {
+    /// How many writes and conditions it has to free, at most.
+    pub(super) fn count(&self) -> usize {
+        self.writes.len() + self.conditions.len()
+    }
+}
+
 pub(super) enum Writes {
     /// They go in the record.
     Inline(Vec<Write>),
@@ -114,6 +128,14 @@ impl Writes {
         inline
             .map(|write| ((write.table, write.key.0.as_slice()), write.value.is_some()))
             .chain(apart.into_iter().flat_map(Apart::written))
+    }
+
+    /// How many rows it writes. None while the rows of one that is [`Self::Apart`] are lent.
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Writes::Inline(writes) => writes.len(),
+            Writes::Apart(apart) => apart.len(),
+        }
     }
 
     /// Whether everything that goes before the record is stored.

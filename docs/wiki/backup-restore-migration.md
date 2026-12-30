@@ -49,12 +49,40 @@ of what it had. To copy it:
 
 A copy opens at the root it was made of, in the same bucket or in another one. **At another root it doesn't**, also
 without encryption: it fails with `ErrorKind::Corrupt`, and without encryption the error says which root it is of. Two of
-them would be taken for one database. To delete such a copy, use the tools of the store.
+them would be taken for one database. [Make a database of its own out of it](#a-database-of-its-own-out-of-a-copy) to use
+it there. To delete such a copy, use the tools of the store.
 
 **The copy has the same database id as the original**
-([section 11 of the specification](../s3db-commit-log.md#11-lo-que-detecta-y-lo-que-no)), and nothing gives it a new one
-yet. Before putting a copy back, stop every process that has the database open: one left running would write after a
-state that no longer exists. Nor is it detected that a copy is older than what there was, or lacks its last commits.
+([section 11 of the specification](../s3db-commit-log.md#11-lo-que-detecta-y-lo-que-no)), and putting it back
+goes on with that same database. Before that, stop every process that has it open: one left running would write after a
+state that no longer exists. If you can't be sure, make a new database out of the copy instead. Nor is it detected that a
+copy is older than what there was, or lacks its last commits.
+
+### A database of its own out of a copy
+
+`Database::adopt` makes a new database, with an id of its own, out of a copy: to have both, or when some process may still
+have the original open.
+
+```rust
+use s3db::db::{Database, Options};
+
+// `app/main/` was copied to `restored/main/`, in this bucket.
+let id = Database::adopt(backend.clone(), cipher.clone(), "app/second", "restored/main", "app/main").await?;
+let database = Database::open(backend, cipher, "app/second", Options::default()).await?;
+```
+
+- The roots are, in this order, where the new one goes, where the copy is, and which one the copy was made of. The last
+  two are the same for a copy in another bucket at its own root. The new root can be neither, so that nobody who still
+  has the original open can write to the new database.
+- **The copy is only read.** Pointing at the original by mistake does it no harm.
+- It has everything that the copy has, with the same versions. If the copy lacks a commit in the middle or an object, or
+  one is damaged, the call fails with `ErrorKind::Corrupt`.
+- **If it fails or the process dies, call it again** with the same copy: it goes on from where it was. Until it ends the new
+  database doesn't open (`ErrorKind::Refused`). To give up, get the id of the half with `Database::id_at` and call
+  `Database::destroy`.
+- Call `flush` and `checkpoint` before copying a large database: the commits that weren't flushed are written one by one.
+- The copy stays, and is still the database that it was made of. Delete it once you don't need it.
+- From a terminal, `s3db-inspect adopt-database`: see [command line tools](command-line-tools.md).
 
 ## Restore
 

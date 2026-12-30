@@ -2514,6 +2514,79 @@ async fn destroy_database_needs_the_id() {
 }
 
 #[tokio::test]
+async fn adopt_database_makes_another_one_out_of_a_copy() {
+    use s3db::db::{Database, Options};
+    let dir = tempfile::tempdir().unwrap();
+    let cipher = s3db::bootstrap::get_or_create_cipher(redb(dir.path()).as_ref(), PASSPHRASE)
+        .await
+        .unwrap();
+    let sst = flushed_database(dir.path(), cipher.clone()).await;
+    for key in keys(dir.path(), "app/main/").await {
+        let copy = key.replacen("app/main/", "app/copy/", 1);
+        store(dir.path(), &copy, stored(dir.path(), &key).await).await;
+    }
+    let before = keys(dir.path(), "").await;
+
+    let from = "--copied-from";
+    let wrong: [(Option<&str>, &[&str], &str); 7] = [
+        (
+            None,
+            &["app/copy", from, "app/main", "--into", "app/new"],
+            "S3DB_PASSPHRASE",
+        ),
+        (Some(PASSPHRASE), &[], "missing <copy>"),
+        (
+            Some(PASSPHRASE),
+            &["app/copy", "--into", "app/new"],
+            "needs --copied-from",
+        ),
+        (Some(PASSPHRASE), &["app/copy", from, "app/main"], "needs --into"),
+        (Some(PASSPHRASE), &["app/copy", from], "--copied-from needs a value"),
+        (Some(PASSPHRASE), &["app/copy", "--yes"], "doesn't take \"--yes\""),
+        (
+            Some(PASSPHRASE),
+            &["app/copy", from, "app/main", "--into", "app/main"],
+            "a root of its own",
+        ),
+    ];
+    for (passphrase, args, said) in wrong {
+        let out = run(dir.path(), passphrase, &[&["adopt-database"], args].concat());
+        assert!(!out.success, "{args:?}");
+        assert!(out.stderr.contains(said), "{args:?}: {}", out.stderr);
+    }
+    assert_eq!(keys(dir.path(), "").await, before);
+
+    // Damage in a block shows once the new one was begun, and `verify` says what that is.
+    let args = ["adopt-database", "app/copy", from, "app/main", "--into", "app/new"];
+    let copied_sst = sst.replacen("app/main/", "app/copy/", 1);
+    let sound = stored(dir.path(), &copied_sst).await;
+    let mut damaged = sound.clone();
+    damaged[1000] ^= 1;
+    store(dir.path(), &copied_sst, damaged).await;
+    let out = run(dir.path(), Some(PASSPHRASE), &args);
+    assert!(!out.success);
+    assert!(out.stderr.contains("the copy isn't whole"), "{}", out.stderr);
+    store(dir.path(), &copied_sst, sound).await;
+    let half = run(dir.path(), Some(PASSPHRASE), &["verify", "app/new/"]);
+    assert!(!half.success, "{}", half.stdout);
+    assert!(
+        half.stdout.starts_with("FAIL app/new/FORMAT") && half.stdout.contains("`adopt-database` again"),
+        "{}",
+        half.stdout
+    );
+
+    let out = run(dir.path(), Some(PASSPHRASE), &args);
+    assert!(out.success, "{}", out.stderr);
+    let new = Database::open(redb(dir.path()), cipher.into(), "app/new", Options::default());
+    let new = new.await.unwrap();
+    assert!(out.stdout.contains(&new.id().to_string()), "{}", out.stdout);
+    let row = new.snapshot().get("users", "user007").await.unwrap().unwrap();
+    assert_eq!(row.value, vec![7; 1024]);
+    let verify = run(dir.path(), Some(PASSPHRASE), &["verify", "app/new/"]);
+    assert!(verify.success, "{}", verify.stdout);
+}
+
+#[tokio::test]
 async fn destroy_database_goes_by_the_log_without_format() {
     use s3db::db::Database;
     let dir = tempfile::tempdir().unwrap();

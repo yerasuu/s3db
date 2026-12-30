@@ -45,6 +45,7 @@
 //! # }
 //! ```
 
+mod adopt;
 mod ahead;
 mod batch;
 mod bin;
@@ -67,6 +68,7 @@ mod presence;
 mod queue;
 mod record;
 mod relay;
+mod relocated;
 mod rows;
 mod snapshot;
 mod spare;
@@ -88,9 +90,9 @@ pub use snapshot::{Row, Snapshot, Version};
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::error::check;
+use adopt::Adoption;
 use anyhow::Result;
 use batch::MAX_BATCH_BYTES;
-use blocks::Blocks;
 use committer::Committer;
 use destroy::{Demolition, Remains};
 use drive::in_runtime;
@@ -106,7 +108,6 @@ pub(crate) use presence::{
 use state::Shared;
 use std::sync::Arc;
 use std::time::Duration;
-use trim::Past;
 
 /// The sealed part of `object`, and what it is sealed as, if it is one of a database that is sealed whole, and
 /// undamaged. The rest of it is in the clear.
@@ -314,10 +315,11 @@ impl Database {
     /// - `Config`: a newer version of this crate made the database, or `backend` is the
     ///   `files` engine.
     /// - `Refused`: there is an object at `root` or at a prefix of it (`a` for `a/b`), the
-    ///   database there was [destroyed](Self::destroy), or the store turned the request down.
+    ///   database there was [destroyed](Self::destroy) or [isn't whole yet](Self::adopt), or the store turned the
+    ///   request down.
     /// - `Corrupt`: the database can't be read, by damage or with this `cipher`, or has data
     ///   and lost its `FORMAT` object, or a record of its log. Also if it is a copy of the database at another
-    ///   root: it only opens at that one, in whatever bucket. A damaged checkpoint isn't enough
+    ///   root: it only opens at that one, in whatever bucket, and [`Self::adopt`] makes another database out of it. A damaged checkpoint isn't enough
     ///   for that: it is passed over, with a warning, for the one before it.
     /// - `Unconfirmed`: the store kept failing, or the runtime of the call was shut down halfway. The database may
     ///   have been created: call this again.
@@ -362,16 +364,9 @@ impl Database {
             root: &root,
         };
         let (format, creator) = place.load(new).await?;
-        let log = Arc::new(Log {
-            backend,
-            cipher,
-            root,
-            database: format.database,
-            state: Arc::new(Shared::new(format.key_window, format.retention)),
-            past: Past::default(),
-            spare: ahead::spare(),
-            blocks: Blocks::new(options.max_block_cache_bytes),
-        });
+        let state = Shared::new(format.key_window, format.retention);
+        let kept = options.max_block_cache_bytes;
+        let log = Arc::new(Log::new((backend, cipher), root, format.database, state, kept));
         if creator != Creator::ThisCall {
             log.read_whole().await.map_err(|error| match creator {
                 // A refusal says that nothing was written.
@@ -413,6 +408,76 @@ impl Database {
             }
         };
         in_runtime(look).await
+    }
+
+    /// Makes a database of its own at `root` out of `copy`, a copy of the one that was at `copied_from`, and returns its
+    /// id, which is a new one. [`Self::open`] opens it then, with all that the copy has: tables, rows, versions and
+    /// idempotency keys.
+    ///
+    /// For a backup that has to live next to the database that it was made of, or for a second one to go on from the
+    /// same data. A copy that takes the place of its original, which is gone or never to be used again, needs none of
+    /// this: it opens at `copied_from`, in whatever bucket.
+    ///
+    /// `copy` is the root where every object of the database was copied to, in the bucket of `backend`. It can be
+    /// `copied_from` itself, if that was in another bucket. `root` can be neither of them: a process that still has the
+    /// original open could write to the new one if they shared a root.
+    ///
+    /// **The copy is only read.** So nothing is lost if `copy` is the original by mistake, and what the
+    /// new database gets is what was there. The copy stays as it was. It is still the database that it was copied
+    /// from: where it opens, which is at `copied_from`, whoever has it open goes on writing to it, and never to the new
+    /// one. Delete it when it isn't needed any more, with [`Self::destroy`] there, or with the tools of the store where
+    /// it is at another root.
+    ///
+    /// Before anything is written it reads the log of the copy, and sees that no commit nor any object with rows is
+    /// missing. Those are checked to the last byte as they are written again, sealed for the new database. Until
+    /// all of it is there the new database can't be opened (`Refused`). Dropping this or dying halfway is fine, and so are several calls at once:
+    /// call it again with the same `copy`, and it goes on from where it was. Once it is whole, that gives the same id
+    /// again. To give up instead, [`Self::destroy`] the half that there is: [`Self::id_at`] tells its id.
+    ///
+    /// It takes as long as the copy is large: a request or two for each commit that there ever was, 32 of them at a time,
+    /// and three for each object with rows. The commits that weren't [flushed](Self::flush) go one after another, so
+    /// flush before copying. It needs the memory that opening the copy takes, and some 300 MiB more.
+    ///
+    /// An [`Unknown`] of the original can be [settled](Self::settle) on the new one if its commit was flushed by then.
+    /// For a later one it says that it can't tell.
+    ///
+    /// ```
+    /// # async fn adopt(backend: std::sync::Arc<dyn s3db::Backend>, cipher: std::sync::Arc<s3db::Cipher>) -> anyhow::Result<()> {
+    /// use s3db::db::{Database, Options};
+    /// use std::sync::Arc;
+    ///
+    /// // `app/main/` was copied to `restored/main/` with the tools of the store.
+    /// let id = Database::adopt(Arc::clone(&backend), Arc::clone(&cipher), "app/second", "restored/main", "app/main").await?;
+    /// let database = Database::open(backend, cipher, "app/second", Options::default()).await?;
+    /// assert_eq!(database.id(), id);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// After any but the first three, part of the new database may be there. [`ErrorKind`](crate::ErrorKind):
+    ///
+    /// - `InvalidInput`: one of the roots is not valid, `root` is one of the others, or the call was polled outside of a
+    ///   runtime of tokio.
+    /// - `NotFound`: there is no database at `copy`.
+    /// - `Corrupt`: the copy isn't one of `copied_from`, isn't whole, is damaged, or can't be read with this `cipher`. Also if
+    ///   there is something of another database at `root` that lost its `FORMAT`, or what an earlier call left there
+    ///   is damaged.
+    /// - `Refused`: there is another database at `root`, or it was destroyed, or there is an object at `root` or at a prefix
+    ///   of it. Or the copy isn't as it was when an earlier call began, as somebody has written to it: destroy the half and
+    ///   start again. Or the store turned a request down.
+    /// - `Config`: a newer version of this crate made the database, or `backend` is the `files` engine.
+    /// - `Unconfirmed`: the store kept failing, or the runtime of the call was shut down halfway. Call this again.
+    pub async fn adopt(
+        backend: Arc<dyn Backend>,
+        cipher: Arc<Cipher>,
+        root: &str,
+        copy: &str,
+        copied_from: &str,
+    ) -> Result<DatabaseId> {
+        let adoption = Adoption::new(root, copy, copied_from)?;
+        in_runtime(adoption.run(backend, cipher)).await.map(DatabaseId)
     }
 
     /// **Deletes the database at `root` with all that it has, for good.** `id` has to be its

@@ -2,7 +2,7 @@
 //! `docs/s3db-commit-log.md`.
 
 use super::NewDatabase;
-use super::bin::{Id, digested};
+use super::bin::{Digest, Id, digested};
 use super::checkpoint::PAGE_KEYS;
 use super::forms::{before_digest, format_number, root_in_format, root_of_data};
 use super::keys::Root;
@@ -21,6 +21,8 @@ use serde::{Deserialize, Serialize};
 const VERSION: u32 = 1;
 /// The format of [`Destroyed`]. A database that can be opened never has it.
 const DESTROYED: u32 = 2;
+/// That of a [`Format`] while the database is being made out of a copy, and lacks some of it. Nor this one.
+const ADOPTING: u32 = 3;
 pub(super) const FIRST_LSN: u64 = 1;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -31,6 +33,40 @@ pub(super) struct Format {
     root: String,
     pub(super) key_window: u64,
     pub(super) retention: u64,
+    /// Of one that was made out of a copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) origin: Option<Origin>,
+}
+
+impl Format {
+    /// Of the database that is being made at `root` out of a copy of `origin`, whose `FORMAT` is `copied`.
+    pub(super) fn adopting(root: &Root, copied: &Format, origin: Origin) -> Result<Self> {
+        Ok(Format {
+            format: ADOPTING,
+            database: Id::random()?,
+            root: root.as_str().to_string(),
+            origin: Some(origin),
+            ..*copied
+        })
+    }
+
+    /// The same, once nothing is missing.
+    pub(super) fn adopted(self) -> Self {
+        Format {
+            format: VERSION,
+            ..self
+        }
+    }
+}
+
+/// What a database was made out of: the one that was copied, as of its last record then, and the digest of that
+/// record. The same three are the same database, to the last byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Origin {
+    pub(super) database: Id,
+    pub(super) lsn: u64,
+    pub(super) digest: Digest,
 }
 
 /// What takes the place of [`Format`] once the database is being destroyed, and stays unless nothing is to be
@@ -79,13 +115,15 @@ pub(super) fn unseal(cipher: &Cipher, key: &str, stored: &[u8]) -> Result<Vec<u8
 /// What there is at `FORMAT`.
 pub(super) enum Stored {
     Live(Format),
+    /// See [`Format::adopting`].
+    Adopting(Format),
     Destroyed(Destroyed),
 }
 
 impl Stored {
     pub(super) fn database(&self) -> Id {
         match self {
-            Stored::Live(format) => format.database,
+            Stored::Live(format) | Stored::Adopting(format) => format.database,
             Stored::Destroyed(gone) => gone.database,
         }
     }
@@ -97,8 +135,8 @@ impl Stored {
         let format = format_number(&plain).map_err(|e| damaged(key, e))?;
         check!(
             Config,
-            format <= DESTROYED,
-            "{key}: this database has format {format}, and this version of s3db knows up to {VERSION}: open it \
+            format <= ADOPTING,
+            "{key}: this database has format {format}, and this version of s3db knows up to {ADOPTING}: open it \
              with a newer one"
         );
         // With encryption a copy doesn't open at all, as it is sealed under its key. Without it, this is all that
@@ -108,7 +146,7 @@ impl Stored {
             fail!(
                 Corrupt,
                 "{key} is of the database at {of:?}: it was copied from there, and a copy only opens at the root that \
-                 it was made of"
+                 it was made of. `Database::adopt` makes a database of its own out of it"
             );
         }
         if format == DESTROYED {
@@ -123,10 +161,14 @@ impl Stored {
         let stored: Format = decode(key, &plain)?;
         check!(
             Corrupt,
-            stored.format == VERSION && stored.key_window > 0 && stored.retention > 0,
+            stored.key_window > 0 && stored.retention > 0,
             "{key} has a value out of range: it is damaged"
         );
-        Ok(Stored::Live(stored))
+        match (format, stored.origin) {
+            (VERSION, _) => Ok(Stored::Live(stored)),
+            (ADOPTING, Some(_)) => Ok(Stored::Adopting(stored)),
+            _ => fail!(Corrupt, "{key} has a value out of range: it is damaged"),
+        }
     }
 }
 
@@ -184,6 +226,14 @@ impl Place<'_> {
         }
     }
 
+    /// An error if a new database can't be created here.
+    pub(super) async fn refuse_what_is_there(&self) -> Result<()> {
+        if self.has_data().await? {
+            return Err(self.lost());
+        }
+        self.refuse_objects_above().await
+    }
+
     /// `None` if somebody else created it meanwhile.
     async fn turn(&self, new: Option<&NewDatabase>, unanswered: &mut bool) -> Result<Option<(Format, Creator)>> {
         if let Some(format) = self.read().await? {
@@ -208,6 +258,7 @@ impl Place<'_> {
             root: self.root.as_str().to_string(),
             key_window: new.key_window,
             retention: new.retention,
+            origin: None,
         };
         let key = self.root.format();
         let sealed = seal(&format, &key, self.cipher)?;
@@ -224,6 +275,12 @@ impl Place<'_> {
     async fn read(&self) -> Result<Option<Format>> {
         match self.look().await? {
             Some((Stored::Live(format), _)) => Ok(Some(format)),
+            Some((Stored::Adopting(_), _)) => fail!(
+                Refused,
+                "the database at {:?} is being made out of a copy, and it isn't whole yet: call `Database::adopt` \
+                 again with that copy, or `Database::destroy` to give it up",
+                self.root.as_str()
+            ),
             Some((Stored::Destroyed(_), _)) => Err(destroyed(&self.root.format())),
             None => Ok(None),
         }

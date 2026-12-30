@@ -7,7 +7,7 @@ use super::committer::{Group, InDoubt};
 use super::drive::{PATIENCE, Reachable};
 use super::error::same_failure;
 use super::state::Shared;
-use super::ticket::{Ticket, Waiter, Work};
+use super::ticket::{Ticket, Waiter, Work, free_all};
 use crate::error::ErrorKind;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{AddAssign, SubAssign};
@@ -314,6 +314,11 @@ impl Inner {
     }
 }
 
+/// Those of callers who left, all of whom may have done so at once.
+fn free_tickets(gone: Vec<Ticket>) {
+    free_all(gone.into_iter().map(|ticket| ticket.work).collect());
+}
+
 impl Queue {
     pub(super) fn new(options: Options, state: Arc<Shared>) -> Self {
         Queue {
@@ -553,8 +558,9 @@ impl Queue {
     /// Puts tickets that were taken back where they were, except for the callers who left: they
     /// may have been told that it can be in the position it was sent to and nowhere else.
     pub(super) fn give_back(&self, tickets: impl IntoIterator<Item = Ticket>) {
-        // Dropped once it is unlocked.
-        let _gone = self.lock().give_back(tickets);
+        let gone = self.lock().give_back(tickets);
+        // Once it is unlocked.
+        free_tickets(gone);
     }
 
     /// Gives `error` to everybody who is here, none of which was sent.
@@ -564,10 +570,13 @@ impl Queue {
             kind @ (ErrorKind::Config | ErrorKind::Corrupt) => kind,
             _ => ErrorKind::Refused,
         };
+        let mut works = Vec::with_capacity(waiting.len());
         for ticket in waiting.into_values() {
             let failure = kind.context(same_failure(error), "nothing was written");
             ticket.caller.answer(Err(failure));
+            works.push(ticket.work);
         }
+        free_all(works);
     }
 
     /// The task with the place `number` is gone halfway, with `in_doubt` and `tickets`.
@@ -596,7 +605,8 @@ impl Queue {
             // All of them, as nobody may be driving the first one either.
             self.vacated.notify_waiters();
         }
-        drop((gone, uploads, group));
+        drop((uploads, group));
+        free_tickets(gone);
     }
 
     /// Everybody here finds out that there will be no answer. The next one to come starts another task.

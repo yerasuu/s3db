@@ -401,7 +401,8 @@ impl Log {
         }
     }
 
-    fn remnant_of(&self, key: &str, id: Id, digest: Digest, lsn: u64) -> Result<Vec<u8>> {
+    /// What a trimmed record leaves at `key`, the position `lsn`.
+    pub(super) fn remnant_of(&self, key: &str, id: Id, digest: Digest, lsn: u64) -> Result<Vec<u8>> {
         let remnant = Remnant {
             database: self.database,
             lsn,

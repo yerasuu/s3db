@@ -211,6 +211,12 @@ database at that root. It can be called after `destroy` too, and deletes the res
 - Old versions stay in a bucket that keeps them.
 - From a terminal, `s3db-inspect destroy-database`: see [command line tools](command-line-tools.md).
 
+## Make another one out of a copy
+
+A copy made with the tools of the store is the same database as its original, and only opens at the same root.
+`Database::adopt` makes a new one out of it, at another root and with another id: see
+[the backup guide](backup-restore-migration.md#a-database-of-its-own-out-of-a-copy).
+
 ## What it can't do yet
 
 - Read more than a row by its key: there are no scans, no indexes and no transactions that check what they read.

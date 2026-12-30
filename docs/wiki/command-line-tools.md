@@ -27,6 +27,7 @@ Passphrases come only from the environment: `S3DB_PASSPHRASE` (for a keyring buc
 | `verify <prefix>` | try to decrypt everything, report failures (large streams are only listed, as is what `s3db` wrote to check how the store behaves and couldn't delete). Of a [database](databases.md) also what is missing, and that a trimmed one has two checkpoints to open from | no |
 | `rm <key> --yes` | delete one object | yes |
 | `destroy-database <root> [--id <id>] [--leave-nothing]` | delete a whole database of `s3db::db` | with `--id` |
+| `adopt-database <copy> --copied-from <root> --into <new-root>` | make a database of `s3db::db` with an id of its own out of a copy of another one | at `<new-root>` |
 | `rebind <key> --from <old-key> [--apply]` | re-seal an object that was moved without re-sealing | with `--apply` |
 | `migrate-bootstrap [--apply]` | rewrap the key of a very old bucket | with `--apply` |
 | `repair-counters [--apply]` | `files` engine: fix damaged or missing version counters | with `--apply` |
@@ -41,6 +42,11 @@ the id of the database, which has to be given to delete it. If `<root>/FORMAT` i
 log. It leaves what keeps a process that still has the database open from writing to it; `--leave-nothing`
 (`Database::destroy_leaving_nothing`) deletes that too, and is only for when no process has it open. If it is cut short,
 run it again.
+
+`adopt-database` is [`Database::adopt`](backup-restore-migration.md#a-database-of-its-own-out-of-a-copy). `<copy>` is where
+the objects are, and `--copied-from` the root of the database that they were copied from, which is the same one if the copy
+is in another bucket. The copy is only read. If it is cut short, run it again. `verify` reports a database that isn't whole
+yet as a failure of its `FORMAT`.
 
 `rebind` refuses the objects of such a database too, by the key they are at or the one given with `--from`: sealing a
 record again breaks the log for good. If its objects were moved, move all of them back to the keys they had.
