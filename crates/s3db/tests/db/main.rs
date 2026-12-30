@@ -21,3 +21,6 @@ mod read;
 mod rotation;
 mod sst;
 mod store;
+mod trim;
+mod trim_faults;
+mod trim_large;

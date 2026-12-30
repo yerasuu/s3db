@@ -267,7 +267,8 @@ async fn what_is_found_in_the_position_decides_who_is_in_doubt() {
             "a remnant",
             |_| b"s3db remnant 1\n\0and more".to_vec(),
             None,
-            ErrorKind::Config,
+            // Nothing covers it.
+            ErrorKind::Corrupt,
         ),
         (
             "of a newer version",

@@ -238,7 +238,9 @@ sustituye.
   puede abrir un resto sabe al menos que la posición está ocupada y recortada. Lo que no puede saber es de quién era:
   si tenía una transacción pendiente ahí, la respuesta es `Unknown`, nunca un fallo.
 - La cabecera se puede falsificar. Quien ve un resto tiene que encontrar un punto de control que cubra esa posición
-  (sección 7.2); si no lo hay, `Corrupt`.
+  (sección 7.2); si no lo hay, `Corrupt`. La excepción es quien encuentra ahí su propio `id`: solo necesita saber que se
+  escribió, y sigue con su registro.
+- Uno que abre y dice otra `database` u otro `lsn` vale lo mismo que uno que no abre: no se sabe de quién era.
 
 ### 4.4 Cambios de mantenimiento
 
@@ -455,7 +457,7 @@ con las transacciones de la cola, hasta llenar un lote o agotar la espera (5 ms,
   el lote, como la que espera una lectura: las que van delante se envían antes, y las de detrás esperan con ella. Las
   subidas de las que esperan van a la vez, hasta 16, y siguen mientras se envían otros registros. Si una falla, solo falla
   su transacción. Quien se va cancela la suya. Al perder una posición no se repite: vale mientras no salga en un
-  `Candidates` (sección 9), y se comprueba antes de cada intento.
+  `Candidates` (sección 9) ni haya que saltar a un punto de control (sección 5.3), y se comprueba antes de cada intento.
 - **El lote se valida contra sí mismo.** Dos transacciones del mismo registro que leyeron la misma fila y la
   escriben chocan igual que si fueran de procesos distintos.
 - **A la que choca solo con otra del lote no se le contesta hasta que R está escrito.** La otra puede acabar rechazada, o
@@ -484,12 +486,19 @@ Todo error que no lleve una de las dos marcas es «no se sabe».
 
 ### 5.3 Quedarse atrás del recorte
 
-El confirmador encuentra en `n+1` el resto de otro. Los registros que se saltó ya no existen.
+El confirmador encuentra en `n+1` el resto de otro, o uno que no abre. Los registros que se saltó ya no existen.
+
+Las transacciones de `R` vuelven a la cola antes de leer nada: ya no hay nada suyo en camino, y si su plazo se acaba
+mientras tanto es `Unavailable`, no `Unknown`. Las de un resto que no abre reciben `Unknown` y no vuelven (sección 5.6).
+Después se sigue la cola del registro, como para buscar una tabla (sección 4.4), y hasta entonces no se envía nada. Si
+el almacén no contesta en 8 intentos, la primera de la cola recibe `Unavailable` y se prueba con la siguiente. Un error
+definitivo (`Corrupt` si ningún punto de control cubre el resto) es para todas las que esperan.
 
 1. `R` no se escribió ni se escribirá: la posición está ocupada.
 2. Carga el punto de control más nuevo (sección 7.1), que está en `n+1` o después.
 3. **Olvida todo objeto que hubiera subido y no nombrado.** Pudo ser candidato en un registro que ya no puede leer. Los
    vuelve a subir con otro nombre.
+   Un vaciado no se repite: el punto de control cubre `n+1`, así que su `from` ya no vale (sección 8.1).
 4. Las transacciones con clave de idempotencia se buscan en `keys`.
 5. Las que solo escriben a ciegas siguen. Las que leyeron o tienen condición: si leyeron claves sueltas, vale comparar
    la versión que vieron con la de ahora; si leyeron un rango, `Conflict`.
@@ -551,7 +560,7 @@ posición está **en duda**.
 | Un objeto que no abre, y no son los bytes enviados | `Unknown`, ya | `Corrupt` | En duda |
 | Un registro de otro `id` con `requires` más nuevo | `Config`, definitivo: la posición es de otro | `Config` | Resuelto, pero no puede seguir |
 | Un registro de otro `id`, dañado o que rompe la cadena | `Corrupt`, definitivo, por lo mismo | `Corrupt` | Igual |
-| Un resto que no abre | `Unknown` | Siguen por la sección 5.3 | Resuelto |
+| Un resto que no abre | `Unknown`, ya | Siguen por la sección 5.3 | Resuelto |
 
 «Un error definitivo» es también el que dice que no hay permiso, venga con la clase que venga: a las de la cola les
 llega como `Refused`, o `Config` o `Corrupt` si es eso. El `previous` del siguiente es siempre el resumen de los bytes
@@ -846,17 +855,31 @@ Uno que llega tarde, cuando ya se borró, no hace daño: quien lo cargue encuent
 ### 8.3 Recortar
 
 Solo con un punto de control **almacenado** `C`, y en este orden. En la práctica, el último que este manejador creó,
-comparó con el suyo o cargó al abrir; sin ninguno, no se recorta.
+comparó con el suyo o cargó, al abrir o al quedarse atrás; sin ninguno, o si su `flushed` es 0, no se hace nada.
+
+**`C` se vuelve a leer antes de empezar**, y tiene que decir lo mismo que entonces: va a ser lo único que tenga lo que
+dicen los registros, y el manejador pudo verlo hace semanas. Si es otro, `Corrupt`. Si ya no está, alguien guardó uno
+posterior: se busca y se carga ese, como en la sección 7.1, y se recorta con él. Si no lo hay, `Corrupt`, y no se toca
+ningún registro.
 
 1. Para cada LSN `m ≤ flushed(C)` que aún sea un registro: sustituirlo por su resto con `If-Match` del etag leído. Si
    no coincide, se vuelve a leer: tiene que ser ya un resto. Si es un registro o no hay nada, `Corrupt`, y se para.
+   Antes de sustituirlo hay que abrirlo, para sacar su `id`: uno que no abre, o que es de otro sitio, también para.
+   Sin respuesta, se lee: si sigue la misma versión se repite con los mismos bytes (sección 5.7), y si es otra,
+   `Corrupt`.
 2. Borrar los puntos de control anteriores a `C`. **El más nuevo no se borra nunca.**
 
 El orden entre los `m` da igual para la corrección. Se recorta de menor a mayor, en tandas de 16 a la vez, sin empezar
-una hasta que la anterior son todo restos. El siguiente proceso encuentra dónde seguir con una búsqueda por bisección y
-retrocede 16, porque la última tanda pudo quedar a medias. Una petición muy atrasada puede dejar un resto suelto más
-allá; en el peor caso queda algún registro sin recortar, que solo ocupa sitio. Dejar los últimos registros sin recortar
-evita que los procesos lentos tengan que volver a un punto de control (rendimiento).
+una hasta que la anterior son todo restos. Un manejador recuerda hasta dónde sabe que todo son restos. El siguiente
+proceso encuentra dónde seguir con una búsqueda por bisección y retrocede 16, porque la última tanda pudo quedar a
+medias. Una petición muy atrasada puede dejar un resto suelto más allá; en el peor caso queda algún registro sin
+recortar, que solo ocupa sitio. Recortar no lleva plazo y se puede soltar a medias: no confirma nada, y ningún error suyo
+dice cuántos quedaron recortados. Dejar los últimos registros sin recortar evita que los procesos lentos tengan que
+volver a un punto de control (rendimiento); F2 no los deja.
+
+**Los objetos `data` no los toca el recorte.** Los de los registros recortados están en `retired` desde el vaciado. Los
+de los registros `flushed+1` a `C` los nombran solo esos registros, que por eso no se recortan: el punto de control no
+los lleva.
 
 Los restos se dejan en todos los drivers, también en `redb`, donde una transacción permitiría borrar sin dejar nada.
 Ese segundo mecanismo de recorte solo se plantea después de medir lo que cuestan los restos.
@@ -935,7 +958,9 @@ Hasta que F7 rote de otra forma, `reencrypt`, y la reescritura a un formato actu
 `sst/` o `blob/` bajo una raíz válida, o un `<raíz>/FORMAT` que no sea con certeza otra cosa: una colección sin sufijo
 puede tener una entrada con ese nombre, y solo se descarta si abre y no lleva el campo `format`. Donde el almacén puede
 esconder claves, `FORMAT` y `log/<1>` se piden además por su nombre bajo cada objeto que podría ser una raíz.
-`forget_key` se niega si algo sigue sellado con la clave o no se puede leer, y un resto cuenta como lo segundo. El error
+`forget_key` se niega si algo sigue sellado con la clave o no se puede leer. Lo que hay detrás de la cabecera de un resto
+se abre con su propio dato autenticado (sección 4.6), así que cuenta como cualquier otro objeto; si contara siempre como
+ilegible, un bucket con una base recortada no podría olvidar ninguna clave, tampoco una que la base no usó nunca. El error
 nombra la base y dice que se conserve la contraseña retirada, porque `reencrypt` no es una salida. Donde el almacén
 esconde claves se niega siempre, y remite a `scan_key_usage`: este busca por su nombre las bases cuya raíz es la clave de
 un objeto listado, y mira todos sus objetos con listados que empiezan en `log/`, `ckpt/`, `sst/` y `blob/`, que MinIO sí
@@ -962,7 +987,7 @@ base. Vuelven a mirar cada página antes de borrarla, porque al borrar un objeto
 | Operación | Peticiones |
 |---|---|
 | Commit sin disputa | 1 `PUT` |
-| Commit de más de 64 KiB | 1 `PUT` más, antes, que no se repite al perder |
+| Commit de más de 64 KiB | 1 `PUT` más, antes, que no se repite al perder, salvo al quedarse atrás del recorte |
 | Commit que pierde `k` veces | `k+1` `PUT` y `k` `GET` |
 | Commit con una condición rota | 1 `GET` que contesta «no está», salvo que choque con otra de su registro |
 | Lectura al día | 1 `GET` que contesta «no está» |
@@ -971,7 +996,7 @@ base. Vuelven a mirar cada página antes de borrarla, porque al borrar un objeto
 | Vaciar | 1 `GET` que contesta «no está», 1 `PUT` por SST y 1 `PUT`. Por cada `data`, además, 1 `GET` del pie y los de sus bloques, varios por petición |
 | Punto de control | 1 `GET` que contesta «no está» y 1 `PUT`; si ya estaba, 1 `GET` más |
 | Abrir | 3 `GET`, 2 listados y un `GET` por registro desde `flushed` |
-| Recorte | 1 `GET` y 1 `PUT` por registro, en segundo plano |
+| Recorte | 1 `GET` y 1 `PUT` por registro. Además, 1 `GET` del punto de control, 1 listado, 1 borrado si hay anteriores, y como mucho unos 20 `GET` para encontrar dónde seguir y 32 de restos |
 
 Un resto pesa del orden de 100 a 200 bytes con su sello, más lo que cueste su clave (cálculo, no medida).
 
@@ -1135,6 +1160,7 @@ S1 y S2 del [plan](s3db-f2-plan.md).
 | P13 | El recorte del registro se adelanta de F4 a F2 | Dejarlo en F4 deja sin probar la parte más delicada |
 | P14 | `flush` devuelve `bool`: `false` si no había filas o se adelantó otro | Un informe con filas y bytes sería otro tipo público |
 | P15 | `checkpoint` no lleva plazo y devuelve el LSN, 0 si no hay registros | Un `Option` distinguiría el 0; un plazo lo pone quien llama con `tokio::time::timeout`, sin dejar nada en duda |
+| P16 | `trim` no lleva plazo y devuelve cuántos registros recortó esta llamada | Devolver hasta dónde está recortado diría más, y no si hizo algo |
 
 ### Pregunta abierta
 

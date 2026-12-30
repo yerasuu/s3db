@@ -2,6 +2,7 @@
 //! sweeps that go over a whole bucket knowing nothing but its keys.
 
 use crate::cipher::{Cipher, SealedFormat};
+use crate::db::sealed_in_remnant;
 use anyhow::Result;
 use std::ops::Range;
 
@@ -61,13 +62,17 @@ pub(super) fn in_current_format(key: &str, object: &[u8]) -> bool {
 }
 
 /// Whether `cipher` opens all of the object stored at `key`: a small one, a
-/// stream (judged by its first chunk, the rest shares its key) or an SSTable.
+/// stream (judged by its first chunk, the rest shares its key), an SSTable or what
+/// a trimmed record of a [`crate::db`] leaves.
 ///
 /// What an object expands to doesn't matter here: one that is over the
 /// decompression limit can't be read, but it is sealed under a key all the same.
 pub(super) async fn opens(cipher: &Cipher, key: &str, object: &[u8]) -> bool {
     if Cipher::is_stream_sealed(object) {
         return cipher.opens_stream_start(key, object).await;
+    }
+    if let Some((aad, sealed)) = sealed_in_remnant(key, object) {
+        return cipher.authenticates(&aad, sealed);
     }
     cipher.authenticates(key, object)
         || sstable_units(key, object).is_some_and(|units| {

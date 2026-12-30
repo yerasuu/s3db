@@ -162,5 +162,6 @@ async fn looking_for_a_database_takes_no_request_more() {
         assert!(delete_prefix(store.as_ref(), prefix).await.unwrap().is_complete());
         requests.push(store.requests());
     }
-    assert_eq!(requests, [2, 2]);
+    // Two listings and the delete.
+    assert_eq!(requests, [3, 3]);
 }

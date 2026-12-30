@@ -89,6 +89,9 @@ pub fn create_table(name: &str) -> Edit {
     Edit::CreateTable { name: name.to_string() }
 }
 
+/// What the remnant of a record starts with, in the clear.
+pub const HEADER: &[u8] = b"s3db remnant 1\n\0";
+
 pub fn txn(writes: &[(u32, &str, Option<&str>)]) -> Txn {
     let bytes = |text: &str| ByteBuf::from(text.as_bytes());
     Txn {
@@ -100,20 +103,25 @@ pub fn txn(writes: &[(u32, &str, Option<&str>)]) -> Txn {
     }
 }
 
-/// The records of the log, checking that each one follows the one before.
+/// The records of the log, checking that each one follows the one before. Without those that were
+/// trimmed, which can only be the first ones.
 pub async fn records(backend: &dyn Backend) -> Vec<Record> {
     let mut found = Vec::new();
-    let mut previous = ByteBuf::from([0; 32]);
+    let mut previous = Some(ByteBuf::from([0; 32]));
     let listed = backend.list_prefix("app/main/log/").await.unwrap();
     for lsn in 1..=u64::try_from(listed.len()).unwrap() {
         let key = key(lsn);
         let (stored, etag) = backend.get(&key).await.unwrap();
         assert!(etag.is_some(), "a gap at {lsn}");
+        if found.is_empty() && stored.starts_with(HEADER) {
+            previous = None;
+            continue;
+        }
         let plain = cipher().open(&key, &stored).unwrap();
         let record: Record = rmp_serde::from_slice(&plain).unwrap();
         assert_eq!((record.requires, record.lsn), (1, lsn));
-        assert_eq!(record.previous, previous, "{lsn}");
-        previous = ByteBuf::from(Sha256::digest(&stored).to_vec());
+        assert!(previous.is_none_or(|previous| previous == record.previous), "{lsn}");
+        previous = Some(ByteBuf::from(Sha256::digest(&stored).to_vec()));
         found.push(record);
     }
     found

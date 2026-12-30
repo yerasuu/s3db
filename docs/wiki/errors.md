@@ -72,7 +72,8 @@ async fn is_committed(database: &Database, batch: Batch) -> anyhow::Result<bool>
 - `Conflict` is a condition of the batch (`require_absent`, `require_version`) that doesn't hold. Read the row again with
   `Database::latest`, and build another batch from it.
 - `flush` only moves rows that are stored already, so none is lost however it ends, and calling it again is always fine.
-- `checkpoint` commits nothing, so it takes no timeout, and none of its errors has an `Unknown`. Call it again.
+- `checkpoint` and `trim` commit nothing, so they take no timeout, and none of their errors has an `Unknown`. Call them
+  again. After an error `trim` may have dropped part of the log, and no row is lost.
 - `Snapshot::get` reads flushed rows from the store, and those of a batch over 64 KiB. If it can't, it is an error and
   never `None`: `Corrupt` if an object is damaged or missing, `Unconfirmed` if the store kept failing, and `Conflict` if
   the snapshot is so old that what it needs was deleted. Take another snapshot then.

@@ -5,6 +5,7 @@ use super::keys::Root;
 use super::patience::insist;
 use super::record::{Opened, is_remnant};
 use super::state::Shared;
+use super::trim::Past;
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::error::check;
@@ -18,6 +19,7 @@ pub(super) struct Log {
     pub(super) root: Root,
     pub(super) database: Id,
     pub(super) state: Shared,
+    pub(super) past: Past,
 }
 
 /// What was at the next position.
@@ -32,7 +34,7 @@ enum Next {
 impl Log {
     /// Reads what there is of it, for a handle that is about to be given out.
     pub(super) async fn read_whole(&self) -> Result<()> {
-        self.load_checkpoint(0).await?;
+        self.load_checkpoint(self.state.applied(), 0).await?;
         self.follow_from(true).await
     }
 
@@ -78,18 +80,17 @@ impl Log {
         Ok(())
     }
 
-    /// The identifier of the record at the position `lsn`, if there is one.
+    /// The identifier of the record at the position `lsn`, also if it was trimmed. `None` if there never
+    /// was one.
     pub(super) async fn id_at(&self, lsn: u64) -> Result<Option<Id>> {
         let key = self.root.log(lsn);
         let (stored, etag) = insist(&key, || self.backend.get_uncached(&key)).await?;
         if etag.is_none() {
             return Ok(None);
         }
-        check!(
-            Config,
-            !is_remnant(&stored),
-            "{key} was trimmed, and this version of s3db can't tell whose record it was: use a newer one"
-        );
+        if is_remnant(&stored) {
+            return self.id_in_remnant(&key, &stored, lsn).map(Some);
+        }
         Opened::new(&key, &stored, &self.cipher)?
             .id_at(self.database, lsn)
             .map(Some)
@@ -105,7 +106,7 @@ impl Log {
             return Ok(Next::Nothing);
         }
         if is_remnant(&stored) {
-            self.load_checkpoint(lsn).await?;
+            self.load_checkpoint(self.state.applied(), lsn).await?;
             return Ok(Next::Remnant);
         }
         let opened = Opened::new(&key, &stored, &self.cipher)?;

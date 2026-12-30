@@ -363,6 +363,28 @@ async fn verify_opens_what_a_trimmed_record_leaves() {
     assert!(damaged.stdout.contains("1 failed to decrypt"), "{}", damaged.stdout);
 }
 
+/// The same with one that was trimmed by the library.
+#[tokio::test]
+async fn verify_passes_a_database_that_was_trimmed() {
+    use s3db::db::{Database, Options};
+    let dir = tempfile::tempdir().unwrap();
+    let cipher = s3db::bootstrap::get_or_create_cipher(redb(dir.path()).as_ref(), PASSPHRASE)
+        .await
+        .unwrap();
+    flushed_database(dir.path(), cipher.clone()).await;
+    let database = Database::open(redb(dir.path()), cipher.into(), "app/main", Options::default());
+    let database = database.await.unwrap();
+    assert_eq!(database.checkpoint().await.unwrap(), 3);
+    assert_eq!(database.trim().await.unwrap(), 2);
+    drop(database);
+
+    let out = run(dir.path(), Some(PASSPHRASE), &["verify", "app/"]);
+    assert!(out.success, "{}{}", out.stdout, out.stderr);
+    // `FORMAT`, two remnants, a record, the checkpoint and the SST.
+    assert!(out.stdout.contains("0 failed"), "{}", out.stdout);
+    assert!(!out.stdout.contains("SKIP"), "{}", out.stdout);
+}
+
 #[tokio::test]
 async fn an_unknown_command_explains_itself() {
     let dir = tempfile::tempdir().unwrap();

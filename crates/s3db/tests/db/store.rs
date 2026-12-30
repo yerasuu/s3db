@@ -15,6 +15,8 @@ pub enum Op {
     Put,
     /// Of a prefix, given as the key.
     List,
+    /// Of one or several objects, given by the first one.
+    Delete,
 }
 
 pub enum Fault {
@@ -51,7 +53,7 @@ struct State {
     faults: Vec<(Op, String, Fault)>,
     requests: usize,
     dies: Option<(usize, Dying)>,
-    stranded: Option<(String, Vec<u8>)>,
+    stranded: Option<(String, Vec<u8>, Option<String>)>,
 }
 
 pub struct Store {
@@ -133,8 +135,8 @@ impl Store {
 
     /// Applies the write that [`Fault::Strand`] held back.
     pub async fn land_late(&self) -> Cas {
-        let (key, body) = self.state.lock().unwrap().stranded.take().unwrap();
-        self.inner.put_cas(&key, body, None).await.unwrap()
+        let (key, body, etag) = self.state.lock().unwrap().stranded.take().unwrap();
+        self.inner.put_cas(&key, body, etag.as_deref()).await.unwrap()
     }
 
     fn hit(&self, op: Op, key: &str) -> Option<Fault> {
@@ -199,7 +201,7 @@ impl Backend for Store {
                 bail!("injected altered write to {key}")
             }
             Some(Fault::Strand) => {
-                self.state.lock().unwrap().stranded = Some((key.to_string(), body));
+                self.state.lock().unwrap().stranded = Some((key.to_string(), body, expected_etag.map(str::to_string)));
                 bail!("injected write on its way to {key}")
             }
             Some(Fault::Twice) => {
@@ -220,11 +222,12 @@ impl Backend for Store {
     }
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
-        self.inner.delete(key).await
+        self.run(Op::Delete, key, self.inner.delete(key)).await
     }
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
-        self.inner.delete_many(keys).await
+        let first = keys.first().map_or("", String::as_str);
+        self.run(Op::Delete, first, self.inner.delete_many(keys)).await
     }
 
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {

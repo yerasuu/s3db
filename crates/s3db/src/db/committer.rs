@@ -21,6 +21,7 @@ use crate::error::{ErrorKind, check, fail};
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
@@ -32,6 +33,9 @@ pub(super) struct Committer {
     pub(super) log: Arc<Log>,
     queue: Arc<Queue>,
     uploads: Arc<Semaphore>,
+    /// The last position where what was found is the remnant of a record, or 0 if that was looked into
+    /// since.
+    trimmed: AtomicU64,
 }
 
 /// A record on its way to its position.
@@ -49,7 +53,10 @@ enum Fate {
     /// It has a record with this one's identifier and other bytes, which is applied by now. What
     /// it says may not be what was asked for.
     Altered,
-    /// It has the record of somebody else, which is applied by now.
+    /// It has a remnant that can't be opened, so nobody can tell whose record it was.
+    Nameless(anyhow::Error),
+    /// It has the record of somebody else, which is applied by now, or what is left of it. Then the
+    /// handle [`Committer::is_behind`].
     Lost,
     /// It has the record of somebody else, which can't be applied: nobody can write any more.
     Blocked(anyhow::Error),
@@ -99,6 +106,7 @@ impl Committer {
             log,
             queue: Arc::new(Queue::new(options)),
             uploads: Arc::new(Semaphore::new(MAX_UPLOADS_AT_ONCE)),
+            trimmed: AtomicU64::new(0),
         }
     }
 
@@ -166,6 +174,12 @@ impl Committer {
             tokio::spawn(turn.run());
         }
         waiter
+    }
+
+    /// Whether the next position was trimmed. The records from there on may not exist any more, so
+    /// nothing can be sent until the log is followed, which goes by a checkpoint.
+    fn is_behind(&self) -> bool {
+        self.trimmed.load(Ordering::Relaxed) > self.log.state.applied()
     }
 
     fn is_awaited(&self, group: &Group) -> bool {
@@ -301,9 +315,13 @@ impl Committer {
             return Fate::Won;
         }
         if is_remnant(stored) {
-            // It may be the remnant of this very record.
-            let error = anyhow::anyhow!("the log was trimmed at {key}: read it to its end, and commit again");
-            return Fate::InDoubt(ErrorKind::Config.tag(error));
+            self.trimmed.store(name.lsn(), Ordering::Relaxed);
+            return match self.log.id_in_remnant(key, stored, name.lsn()) {
+                // It was stored, others went on from it, and it was trimmed since.
+                Ok(id) if id == name.id() => Fate::Won,
+                Ok(_) => Fate::Lost,
+                Err(error) => Fate::Nameless(error),
+            };
         }
         let opened = match Opened::new(key, stored, &self.log.cipher) {
             Ok(opened) => opened,
@@ -415,6 +433,9 @@ impl Turn {
     }
 
     async fn change(&mut self, ticket: Ticket) {
+        if self.committer.is_behind() {
+            return self.look(std::iter::once(ticket)).await;
+        }
         let tail = self.committer.log.state.tail();
         let edit = match self.committer.change(&ticket.work, &tail) {
             Ok(Some(edit)) => edit,
@@ -442,8 +463,13 @@ impl Turn {
 
     async fn commit(&mut self) {
         let committer = Arc::clone(&self.committer);
-        let Committer { log, queue, uploads } = committer.as_ref();
+        let Committer {
+            log, queue, uploads, ..
+        } = committer.as_ref();
         queue.fill().await;
+        if committer.is_behind() {
+            return self.look(queue.take().into_iter()).await;
+        }
 
         // Before looking at any row: a condition that holds in a later state than this one sends
         // the record to a position that is taken, and is looked at again. The other way round it
@@ -528,7 +554,9 @@ impl Turn {
     async fn look(&mut self, tickets: impl Iterator<Item = Ticket>) {
         let mut tickets = tickets;
         let Some(mut first) = tickets.next() else { return };
-        let Committer { log, queue, .. } = self.committer.as_ref();
+        let Committer {
+            log, queue, trimmed, ..
+        } = self.committer.as_ref();
         let end = queue.end();
         let followed = tokio::select! {
             biased;
@@ -539,11 +567,18 @@ impl Turn {
         match followed {
             Ok(()) => {
                 self.looked = end;
+                // Also if it found nothing there: then the position is free.
+                trimmed.store(0, Ordering::Relaxed);
                 queue.give_back(std::iter::once(first).chain(tickets));
             }
             Err(error) => {
-                first.caller.answer(Err(not_stored(error)));
+                let error = not_stored(error);
                 queue.give_back(tickets);
+                if self.committer.is_behind() && is_definitive(&error) {
+                    // None of them can be sent without what couldn't be read.
+                    queue.fail_all(&error);
+                }
+                first.caller.answer(Err(error));
             }
         }
     }
@@ -711,6 +746,10 @@ impl Turn {
             Fate::Altered => {
                 self.in_doubt = None;
                 leave_unknown(sent, name, "its record was altered, and may say something else");
+            }
+            Fate::Nameless(error) => {
+                self.in_doubt = None;
+                leave_unknown(sent, name, error);
             }
             Fate::NotSent(error) => {
                 self.in_doubt = None;

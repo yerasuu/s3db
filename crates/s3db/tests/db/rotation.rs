@@ -3,7 +3,7 @@
 use crate::store::{Fault, Op, Store, objects, put, redb};
 use s3db::compat::{ApplyOptions, CheckOptions, Issue, Severity, Step, StepOutcome, apply, check};
 use s3db::db::{Batch, Database, NewDatabase, Options};
-use s3db::key_rotation::{KeyRing, forget_key, get_or_create_keyring, reencrypt, rotate};
+use s3db::key_rotation::{KeyRing, forget_key, get_or_create_keyring, reencrypt, rotate, scan_key_usage};
 use s3db::{Backend, Cas, Cipher, Collection, CompressionStrategy, ErrorKind};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -276,6 +276,45 @@ async fn a_check_counts_databases_and_writes_nothing() {
         assert!(!checked.is_clean());
     }
     assert_eq!(objects(bucket.db.as_ref()).await, before);
+}
+
+/// What is left of its records is under a key like anything else.
+#[tokio::test]
+async fn a_key_that_a_trimmed_database_never_used_can_be_forgotten() {
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+    for is_used in [false, true] {
+        let mut bucket = Bucket::new().await;
+        if !is_used {
+            bucket.rotate().await;
+        }
+        let (db, cipher) = (Arc::clone(&bucket.db), Arc::new(bucket.cipher()));
+        let database = Database::open_or_create(db, cipher, "app/main", NewDatabase::new(10, 10), Options::default());
+        let database = database.await.unwrap();
+        database.create_table("t", WAIT).await.unwrap();
+        let mut batch = s3db::db::Batch::new();
+        batch.put("t", "k", "v");
+        database.commit(batch, WAIT).await.unwrap();
+        assert!(database.flush(WAIT).await.unwrap());
+        database.checkpoint().await.unwrap();
+        assert_eq!(database.trim().await.unwrap(), 2);
+        delete_under(bucket.db.as_ref(), "a-notes/").await;
+        if is_used {
+            bucket.assert_left_alone("app/main").await;
+        }
+
+        let usage = scan_key_usage(bucket.db.as_ref(), &bucket.ring, &bucket.first_key, "app/main/log/");
+        let usage = usage.await.unwrap();
+        assert_eq!(usage.unreadable, Vec::<String>::new());
+        assert_eq!(
+            (usage.checked, usage.still_encrypted_under_this_key),
+            (3, if is_used { 3 } else { 0 })
+        );
+        let forgotten = forget_key(bucket.db.as_ref(), &bucket.ring, &bucket.first_key).await;
+        match is_used {
+            true => assert_eq!(ErrorKind::of(&forgotten.unwrap_err()), ErrorKind::Conflict),
+            false => forgotten.unwrap(),
+        }
+    }
 }
 
 async fn delete_under(db: &dyn Backend, prefix: &str) {

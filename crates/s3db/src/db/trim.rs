@@ -1,0 +1,242 @@
+//! Trimming the log, sections 4.3 and 8.3 of `docs/s3db-commit-log.md`: the records that a stored
+//! checkpoint stands for are replaced by remnants, which keep their positions taken for good.
+//!
+//! This is the only thing that destroys what was committed. Whatever isn't as expected stops it.
+
+use super::bin::{Digest, Id};
+use super::checkpoint::PAGE_KEYS;
+use super::format::decode;
+use super::forms::{REMNANT, root_of_data};
+use super::log::Log;
+use super::patience::{MAX_TURNS, answered, gave_up, insist, is_definitive, pause};
+use super::record::{Opened, is_remnant};
+use super::sst::open;
+use crate::backend::Cas;
+use crate::cipher::CompressionStrategy;
+use crate::error::check;
+use anyhow::{Context, Result};
+use futures::future::try_join_all;
+use serde::{Deserialize, Serialize};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// How many records are trimmed at once. No later one is until all of these are, so whoever goes on
+/// from where another one died finds what is left within as many positions.
+const MAX_TRIMS: u64 = 16;
+
+/// What is sealed of a remnant, behind [`REMNANT`].
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Remnant {
+    database: Id,
+    lsn: u64,
+    /// Of the record that was there. Whoever sent it and got no answer goes by this.
+    id: Id,
+}
+
+/// The sealed part of `object`, and what it is sealed as, if it is what a trimmed record leaves at
+/// `key`.
+pub(crate) fn sealed_in_remnant<'a>(key: &str, object: &'a [u8]) -> Option<(String, &'a [u8])> {
+    let sealed = object.strip_prefix(REMNANT)?;
+    root_of_data(key).map(|_| (format!("{key}#remnant"), sealed))
+}
+
+/// A checkpoint that this handle stored, or that it read.
+#[derive(Clone, Copy)]
+struct Stored {
+    lsn: u64,
+    flushed: u64,
+    /// Of what is inside its seal.
+    content: Digest,
+}
+
+/// What this handle knows of the log before the records that it still needs.
+#[derive(Default)]
+pub(super) struct Past(Mutex<Known>);
+
+#[derive(Default)]
+struct Known {
+    /// The newest one.
+    checkpoint: Option<Stored>,
+    /// Up to here all are remnants.
+    trimmed: u64,
+}
+
+impl Past {
+    fn lock(&self) -> MutexGuard<'_, Known> {
+        // Each change of it is a single assignment.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The checkpoint `lsn` is stored, with `plain` inside its seal.
+    pub(super) fn has_checkpoint(&self, lsn: u64, flushed: u64, plain: &[u8]) {
+        let content = Digest::of(plain);
+        let mut known = self.lock();
+        if known.checkpoint.is_none_or(|newest| newest.lsn < lsn) {
+            known.checkpoint = Some(Stored { lsn, flushed, content });
+        }
+    }
+}
+
+fn missing(key: &str) -> anyhow::Error {
+    crate::error::ErrorKind::Corrupt.tag(anyhow::anyhow!(
+        "{key} is missing, and nothing of a log is ever deleted: restore it from a backup"
+    ))
+}
+
+impl Log {
+    /// The identifier of the record that left the remnant `stored` at the position `lsn`.
+    pub(super) fn id_in_remnant(&self, key: &str, stored: &[u8], lsn: u64) -> Result<Id> {
+        let (aad, sealed) = sealed_in_remnant(key, stored).context("no remnant")?;
+        let remnant: Remnant = decode(key, &open(self, key, &aad, sealed)?)?;
+        check!(
+            Corrupt,
+            remnant.database == self.database && remnant.lsn == lsn,
+            "{key} has what is left of the record of another place: it was copied there"
+        );
+        Ok(remnant.id)
+    }
+
+    /// Trims the records that the newest checkpoint known to be stored makes needless, and deletes
+    /// the checkpoints before it. How many it trimmed.
+    pub(super) async fn trim(&self) -> Result<u64> {
+        let Some(checkpoint) = self.checkpoint_to_go_by().await? else {
+            return Ok(0);
+        };
+        let mut next = self.first_untrimmed(checkpoint.flushed).await?;
+        let mut trimmed = 0;
+        while next <= checkpoint.flushed {
+            let last = checkpoint.flushed.min(next.saturating_add(MAX_TRIMS - 1));
+            let batch = try_join_all((next..=last).map(|lsn| self.trim_record(lsn))).await?;
+            trimmed += batch.into_iter().map(u64::from).sum::<u64>();
+            let mut known = self.past.lock();
+            known.trimmed = known.trimmed.max(last);
+            next = last + 1;
+        }
+        self.delete_checkpoints_before(checkpoint.lsn).await?;
+        Ok(trimmed)
+    }
+
+    /// The newest checkpoint that this handle knows of. `None` if there is none, or none that makes
+    /// any record needless. It is read again, as what it says is about to be nowhere else.
+    async fn checkpoint_to_go_by(&self) -> Result<Option<Stored>> {
+        loop {
+            let known = self.past.lock().checkpoint;
+            let Some(known) = known.filter(|known| known.flushed > 0) else {
+                return Ok(None);
+            };
+            let key = self.root.checkpoint(known.lsn);
+            let (stored, etag) = insist(&key, || self.backend.get_uncached(&key)).await?;
+            if etag.is_some() {
+                check!(
+                    Corrupt,
+                    Digest::of(&open(self, &key, &key, &stored)?) == known.content,
+                    "{key} doesn't say what it did when it was stored: it was replaced, and nothing was trimmed"
+                );
+                return Ok(Some(known));
+            }
+            // Others only delete it once there is a later one, which has as much. Finding it makes it
+            // the newest known, so this ends.
+            self.load_checkpoint(known.lsn, known.flushed)
+                .await
+                .with_context(|| format!("{key} is gone"))?;
+        }
+    }
+
+    /// The first position up to `flushed` that may not be a remnant, or the one after it.
+    async fn first_untrimmed(&self, flushed: u64) -> Result<u64> {
+        let known = self.past.lock().trimmed;
+        let (mut trimmed, mut end) = (known, flushed.saturating_add(1));
+        while end.saturating_sub(trimmed) > MAX_TRIMS {
+            let middle = trimmed + (end - trimmed) / 2;
+            let key = self.root.log(middle);
+            let (stored, etag) = insist(&key, || self.backend.get_uncached(&key)).await?;
+            if etag.is_none() {
+                return Err(missing(&key));
+            }
+            match is_remnant(&stored) {
+                true => trimmed = middle,
+                false => end = middle,
+            }
+        }
+        // Somebody may have died among the last ones.
+        Ok(known.max(trimmed.saturating_sub(MAX_TRIMS)) + 1)
+    }
+
+    /// Leaves a remnant at the position `lsn`. `false` if there was one already.
+    async fn trim_record(&self, lsn: u64) -> Result<bool> {
+        let key = self.root.log(lsn);
+        // The remnant, and the version of the record that it takes the place of.
+        let mut sent: Option<(Vec<u8>, String)> = None;
+        let mut is_replaced = false;
+        let mut turn = 0;
+        loop {
+            let (stored, etag) = insist(&key, || self.backend.get_uncached(&key)).await?;
+            let Some(etag) = etag else {
+                return Err(missing(&key));
+            };
+            if is_remnant(&stored) {
+                return Ok(sent.is_some_and(|(remnant, _)| remnant == stored));
+            }
+            let (remnant, version) = match sent.take() {
+                Some(sent) => sent,
+                None => (self.remnant_of(&key, &stored, lsn)?, etag.clone()),
+            };
+            check!(
+                Corrupt,
+                !is_replaced && version == etag,
+                "{key} changed, and not to what a trimmed record leaves: it was replaced"
+            );
+            let replace = self.backend.put_cas(&key, remnant.clone(), Some(&version));
+            let error = match answered(replace, remnant.len()).await {
+                Ok(Cas::Ok) => return Ok(true),
+                Ok(Cas::Conflict) => None,
+                Err(error) if is_definitive(&error) => return Err(error),
+                Err(error) => Some(error),
+            };
+            sent = Some((remnant, version));
+            let Some(error) = error else {
+                is_replaced = true;
+                continue;
+            };
+            turn += 1;
+            if turn == MAX_TURNS {
+                return Err(gave_up(error, &key));
+            }
+            pause(turn - 1).await;
+        }
+    }
+
+    fn remnant_of(&self, key: &str, stored: &[u8], lsn: u64) -> Result<Vec<u8>> {
+        let remnant = Remnant {
+            database: self.database,
+            lsn,
+            id: Opened::new(key, stored, &self.cipher)?.id_at(self.database, lsn)?,
+        };
+        let plain = rmp_serde::to_vec_named(&remnant).with_context(|| format!("encoding what is left of {key}"))?;
+        let sealed = self
+            .cipher
+            .seal(&format!("{key}#remnant"), &plain, CompressionStrategy::None)
+            .with_context(|| format!("sealing what is left of {key}"))?;
+        Ok([REMNANT.as_slice(), &sealed].concat())
+    }
+
+    async fn delete_checkpoints_before(&self, lsn: u64) -> Result<()> {
+        let (prefix, end) = (self.root.checkpoints(), self.root.checkpoint(lsn));
+        let mut from = Some(prefix.clone());
+        while let Some(after) = from.filter(|after| *after < end) {
+            let page = insist(&prefix, || self.backend.list_page(&prefix, Some(&after), PAGE_KEYS)).await?;
+            let listed = page.entries.into_iter().map(|(key, _)| key);
+            let older: Vec<String> = listed
+                .filter(|key| self.root.checkpoint_of(key).is_some_and(|found| found < lsn))
+                .collect();
+            if !older.is_empty() {
+                insist(&prefix, || async {
+                    self.backend.delete_many(&older).await?.ensure_complete()
+                })
+                .await?;
+            }
+            from = page.next_after;
+        }
+        Ok(())
+    }
+}

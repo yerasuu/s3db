@@ -21,7 +21,7 @@ S0 → S1 → S2 → S3 → S4 → S5 → S6 → S7 ┐
 | S4 ✅ | Commit en grupo y condiciones | M | S3 |
 | S5 ✅ | Vaciar a SST y leer mezclando | G | S4 |
 | S6 ✅ | Puntos de control | M | S5 |
-| S7 | Recorte y el escritor que se queda atrás | M | S6 |
+| S7 ✅ | Recorte y el escritor que se queda atrás | M | S6 |
 | S8 ✅ | Transacciones grandes en un objeto aparte | M | S5 |
 | G ✅ | `reencrypt` se niega ante el motor nuevo | P | S1 |
 | S9 | Batería de aceptación | M | S7 y S8 |
@@ -71,7 +71,7 @@ nombres salen del reloj. Se copia su encuadre de bloques y pie (sección 4.7), n
 - *Varios procesos en `redb`*: como `tests/redb_processes.rs`.
 
 **Superficie pública.** Lo marcado con `[PUB]` está pendiente del dueño
-([sección 15](s3db-commit-log.md#15-preguntas-para-el-dueño), P1 a P15). Se puede empezar sin la respuesta; conviene
+([sección 15](s3db-commit-log.md#15-preguntas-para-el-dueño), P1 a P16). Se puede empezar sin la respuesta; conviene
 tenerla antes de integrar S1 y S2.
 
 ## 3. Los pasos
@@ -129,7 +129,7 @@ Hecho: secciones 4.6 a 4.8, 5.6 y 5.7 nuevas, y precisiones en las demás. D10, 
   perdida, conflicto con uno mismo y errores pasajeros en `log/<n>`: aplicado una vez; lo mismo con `RetryBackend` y
   `CachedBackend` encima; muerte antes y después de cada petición; varios procesos en `redb`, matando al que escribe, y
   lo confirmado sigue ahí (R5); perder una creación en S3 no envía un `HEAD`.
-- **Hasta S6** encontrar un resto es `Config`, y `Unconfirmed` para un commit que quería esa posición.
+- Hasta S6 encontrar un resto era `Config`; hasta S7, `Unconfirmed` para un commit que quería esa posición.
 
 ### S3. Los tres resultados ✅
 
@@ -149,7 +149,7 @@ Hecho: secciones 4.6 a 4.8, 5.6 y 5.7 nuevas, y precisiones en las demás. D10, 
     misma llamada falló sin saberse.**
   - Las paradas de la sección 5.6: ni bucle sin fin ni error pegado al manejador.
   - La cola no tiene límite hasta S4: la acotan los plazos de quienes esperan.
-  - Un resto en la posición de un `Unknown` lo deja en `Unknown` hasta S7, también si se podría abrir.
+  - Un resto en la posición de un `Unknown` lo dejaba en `Unknown` hasta S7, también si se podía abrir.
 - **Pruebas**: cada fila de las tablas de 5.2 y 5.6; una petición que llega tarde, tras `Unknown`, ganando y perdiendo
   la posición; `settle` en los tres casos, desde otro manejador y con el error reconstruido; soltar el futuro en la cola
   y en vuelo; almacén que cae y vuelve; credencial revocada con un `PUT` sin respuesta: `Unknown`, el siguiente
@@ -197,8 +197,8 @@ Hecho: secciones 4.6 a 4.8, 5.6 y 5.7 nuevas, y precisiones en las demás. D10, 
 - **Público**: `[PUB] Database::checkpoint() -> u64`, el LSN guardado.
 - **Reglas**: contenido canónico (sección 4.6); almacenado es un `Ok` o un `get` con el mismo contenido; al abrir, el
   más nuevo, los registros desde `flushed` y la cola; ante un resto, volver a un punto de control mayor, y nunca atrás.
-  Salta quien abre, quien lee al día y quien sigue la cola antes de enviar. **Un commit ya enviado a una posición con un
-  resto sigue en `Unknown` hasta S7**, y la siguiente lectura al día pone al manejador en marcha otra vez.
+  Salta quien abre, quien lee al día y quien sigue la cola antes de enviar; un commit ya enviado a una posición con un
+  resto, desde S7.
 - **Con S8**: `State::restore_rows` aplica las filas de los registros entre `flushed` y el punto de control, y pone en
   el estado los `data` que nombran, sin leerlos y con las mismas comprobaciones que al aplicar.
 - **Pruebas**: abrir desde un punto de control da lo mismo que leer todo; un listado que esconde el más nuevo da error o
@@ -206,15 +206,18 @@ Hecho: secciones 4.6 a 4.8, 5.6 y 5.7 nuevas, y precisiones en las demás. D10, 
   el mismo `n`; contenido distinto en el mismo `n`: `Corrupt`; `requires` mayor: `Config`; muerte en cada paso. Los
   restos se fabrican en la prueba según la sección 4.3, porque aún no hay recorte.
 
-### S7. Recorte y el escritor que se queda atrás
+### S7. Recorte y el escritor que se queda atrás ✅
 
 - **Qué**: secciones 4.3, 5.3 y 8.3. En el roadmap era de F4: sin él, la prueba de G6 y la sección 5.3 no se pueden
   hacer de verdad. Si el dueño prefiere dejarlo allí (P13), S9 pierde esa prueba y nada más depende de él.
-- **Ficheros**: `src/db/{trim,committer}.rs`, `tests/db/trim.rs`.
+- **Ficheros**: `src/db/{trim,committer,checkpoint,log,mod}.rs`, `src/key_rotation/stored.rs` (abrir un resto),
+  `tests/db/{trim,trim_faults,trim_large,rotation}.rs`, `tests/inspect_cli.rs`.
 - **Público**: `[PUB] Database::trim() -> u64`, cuántos registros recortó.
 - **Reglas**: solo con un punto de control almacenado que este manejador creó, comparó o cargó, y hasta su `flushed`;
   por tandas de 16; después borra los puntos de control anteriores, nunca el más nuevo. Quien encuentra un resto ajeno
   recarga, olvida lo subido sin nombrar y revalida. Un resto que no abre deja en `Unknown` lo que estaba en vuelo.
+- **Con S8**: `State::jump` olvida lo subido y no nombrado, y las transacciones que vuelven a la cola suben otra vez su
+  objeto `data`, con otro nombre. Las pruebas de las dos cosas juntas, en `tests/db/trim_large.rs`.
 - **Pruebas**: G6, retener un `PUT` mientras otro escribe, vacía, guarda y recorta, y soltarlo: rechazado, o en su
   posición legítima; un `PUT` propio que llegó y ya se recortó se reconoce por el `id`; recortar dos veces y a la vez;
   una petición de recorte que llega tarde; muerte entre dos peticiones; lector atrasado que se recupera; `settle` sobre
@@ -231,8 +234,6 @@ Hecho: secciones 4.6 a 4.8, 5.6 y 5.7 nuevas, y precisiones en las demás. D10, 
   - Una fila en memoria no es la última si un `data` posterior la abarca: vale al leer, al validar, al vaciar y al
     comprobar que un `Tables` no pierde nada.
   - Los objetos `data` van en `sst/`. `blob/` sigue reservado para las partes de un valor grande, que F2 no escribe.
-- **Falta con S7**: olvidar lo subido al quedarse atrás cuando el commit ya se envió a una posición recortada. Saltar a
-  un punto de control ya olvida todo lo subido, y se sube otra vez con otro nombre.
 - **Pruebas**: justo por debajo y por encima del umbral, leer antes y después de vaciar; perder la posición no vuelve a
   subir; respuesta perdida en la subida: ese nombre no aparece nunca en un registro; un nombre que sale en un
   `Candidates` fabricado se sube con otro; pie que no cuadra con `digest`, y LSN distinto de 0 dentro: `Corrupt`; otra

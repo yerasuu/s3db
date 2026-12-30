@@ -5,7 +5,8 @@
 //! keeps those that are only in the log in memory, until [`Database::flush`] moves them out of it. A
 //! [`Batch`] over 64 KiB has its rows in an object of its own from the start.
 //! Opening a database reads every commit since the last [`Database::checkpoint`], and those whose rows
-//! weren't flushed by then. The protocol is `docs/s3db-commit-log.md` in the repository.
+//! weren't flushed by then. [`Database::trim`] drops the commits that nobody has to read any more. The
+//! protocol is `docs/s3db-commit-log.md` in the repository.
 //!
 //! A database is a root in a bucket: a prefix with everything of it below, next to
 //! whatever else the bucket holds. Nothing else may write or delete there, bucket
@@ -62,6 +63,7 @@ mod snapshot;
 mod sst;
 mod state;
 mod ticket;
+mod trim;
 mod upload;
 
 pub use batch::Batch;
@@ -86,6 +88,8 @@ pub(crate) use presence::{
 use state::Shared;
 use std::sync::Arc;
 use std::time::Duration;
+use trim::Past;
+pub(crate) use trim::sealed_in_remnant;
 
 /// What is decided when a database is created, and stored in it: every process that opens
 /// it has to go by the same values, so they are not [`Options`].
@@ -266,6 +270,7 @@ impl Database {
             root,
             database: format.database,
             state: Shared::new(format.key_window, format.retention),
+            past: Past::default(),
         });
         if creator != Creator::ThisCall {
             log.read_whole().await.map_err(|error| match creator {
@@ -371,6 +376,43 @@ impl Database {
     /// - `Config`: a newer version of this crate writes to the database.
     pub async fn checkpoint(&self) -> Result<u64> {
         self.0.log.checkpoint().await
+    }
+
+    /// Drops from the log the commits that nobody has to read any more, and returns how many. What they
+    /// wrote stays: it is in the objects that [`Self::flush`] stored, and in the newest checkpoint that
+    /// this handle stored, or that it started from when the database was opened. So it goes up to the
+    /// last flush before that [`Self::checkpoint`], and without one it does nothing. The checkpoints
+    /// before it are deleted.
+    ///
+    /// Each commit leaves an object of some 200 bytes in its place for good, so that no write that
+    /// arrives late takes it.
+    ///
+    /// Nothing does it by itself. It doesn't stop the commits, several at once are fine, and dropping it
+    /// halfway too. A handle that hadn't read those commits yet goes on from the checkpoint, and
+    /// snapshots don't change.
+    ///
+    /// ```
+    /// # async fn maintain(database: s3db::db::Database) -> anyhow::Result<()> {
+    /// database.flush(std::time::Duration::from_secs(60)).await?;
+    /// database.checkpoint().await?;
+    /// database.trim().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Some may be trimmed by then, and nothing is lost: call this again.
+    /// [`ErrorKind`](crate::ErrorKind):
+    ///
+    /// - `Corrupt`: a commit that was to be trimmed, or the checkpoint, is damaged, missing or isn't the
+    ///   one that was there. Nothing after it is trimmed.
+    /// - `Unconfirmed`: the store kept failing, or didn't delete an old checkpoint.
+    /// - `Refused`: it turned a request down.
+    /// - `Config`: a newer version of this crate wrote the checkpoint that took the place of the one
+    ///   known.
+    pub async fn trim(&self) -> Result<u64> {
+        self.0.log.trim().await
     }
 
     /// Whether the commit that ended in `unknown` is stored: `true` if it is, for good, and

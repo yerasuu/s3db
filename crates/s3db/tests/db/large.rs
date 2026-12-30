@@ -25,17 +25,17 @@ const LIMIT: usize = 64 * 1024;
 const NAME: &str = "00000000000000000001-0123456789abcdef0123456789abcdef.sst";
 
 /// `batch` with a row that makes it too large for a record. It is behind any other of the table.
-fn padded(mut batch: Batch) -> Batch {
+pub fn padded(mut batch: Batch) -> Batch {
     batch.put("t", "~padding", vec![b'x'; LIMIT]);
     batch
 }
 
-fn large(key: &str, value: &str) -> Batch {
+pub fn large(key: &str, value: &str) -> Batch {
     padded(one("t", key, value))
 }
 
 /// What names the objects of the transactions, in the order of the log.
-async fn data(backend: &dyn Backend) -> Vec<Data> {
+pub async fn data(backend: &dyn Backend) -> Vec<Data> {
     let txns = records(backend).await.into_iter().flat_map(|record| record.txns);
     txns.filter_map(|txn| {
         assert!(txn.data.is_none() || txn.writes.is_empty());
@@ -61,7 +61,7 @@ fn as_sst(data: &Data) -> Sst {
     }
 }
 
-async fn stored(backend: &dyn Backend) -> Vec<String> {
+pub async fn stored(backend: &dyn Backend) -> Vec<String> {
     let listed = backend.list_prefix("app/main/sst/").await.unwrap();
     listed.into_iter().map(|(key, _)| key).collect()
 }
@@ -799,7 +799,7 @@ async fn a_counter_in_large_transactions_loses_nothing() {
 
 /// `k` is in an object of position 2 that is flushed, in one of 5 and in the record 6. The object of
 /// position 7 deletes `a`, and the checkpoint is of position 8.
-async fn with_checkpoint() -> (tempfile::TempDir, Arc<dyn Backend>, Database) {
+pub async fn with_checkpoint() -> (tempfile::TempDir, Arc<dyn Backend>, Database) {
     let (dir, backend, database) = with_table().await;
     database.commit(large("k", "1"), WAIT).await.unwrap();
     database.commit(large("a", "1"), WAIT).await.unwrap();

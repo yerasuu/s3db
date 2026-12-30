@@ -68,8 +68,13 @@
   it is of. From then on opening reads the newest checkpoint, the commits whose rows weren't flushed by then and the later
   ones, not the whole log. Call it after `flush`: nothing calls it by itself. A checkpoint that is damaged, or that a
   listing leaves out, never makes a database look as if it had less: opening takes longer, or fails.
-- **It is not for real data yet.** What isn't flushed stays in memory, and nothing merges or deletes what `flush` and
-  `checkpoint` store.
+- **`Database::trim` drops from the log the commits that a stored checkpoint makes needless**, and the older checkpoints,
+  and returns how many commits it dropped. Call it after `flush` and `checkpoint`: nothing calls it by itself. No row is
+  lost. Each commit leaves an object of some 200 bytes for good, so that no write that arrives late takes its place. A
+  handle that is behind, or that was stopped with a commit on its way, goes on from the checkpoint, and `settle` still
+  tells whether a trimmed commit is stored.
+- **It is not for real data yet.** What isn't flushed stays in memory, and nothing merges or deletes the objects that
+  `flush` stores.
 - **It doesn't work on the `files` engine**, bare or under any decorator of this crate: it fails with
   `ErrorKind::Config`. Move those buckets to `redb` with `s3db-local-migrate`.
 - **The older tools don't take such a database for leftovers.** Backups don't include it: the
@@ -77,7 +82,10 @@
   `GET /collections` of the `rest` server no longer lists a first segment that holds nothing but databases as an empty
   collection, and `s3db-inspect names` says that a prefix holds one instead of only counting no entries.
 - **`s3db-inspect verify` opens what a trimmed record of such a database leaves**, a remnant with a clear header, instead
-  of reporting it as damaged. Nothing trims yet.
+  of reporting it as damaged.
+- **`scan_key_usage` and `forget_key` open what a trimmed record leaves** to tell which key it is under. They would have
+  counted each as unreadable, and no key of a bucket with a trimmed database could have been forgotten, not even one that
+  the database never used.
 - **`s3db-inspect verify` checks the objects that `flush` stores**, block by block, instead of reporting each of them as
   damaged. It doesn't tell that an object is missing, and without encryption it can miss a change to the footer of one that
   leaves it consistent with its blocks.

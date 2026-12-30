@@ -120,7 +120,7 @@ pub async fn trim(backend: &dyn Backend, positions: std::ops::RangeInclusive<u64
 }
 
 /// Changes the object at `key`, which is there.
-async fn overwrite(backend: &dyn Backend, key: &str, body: Vec<u8>) {
+pub async fn overwrite(backend: &dyn Backend, key: &str, body: Vec<u8>) {
     let (_, etag) = backend.get(key).await.unwrap();
     assert_eq!(backend.put_cas(key, body, etag.as_deref()).await.unwrap(), Cas::Ok);
 }
@@ -202,13 +202,13 @@ fn keyed(key: IdempotencyKey, row: &str, value: &str) -> Txn {
     }
 }
 
-async fn put_row(database: &Database, key: &str, value: &str) {
+pub async fn put_row(database: &Database, key: &str, value: &str) {
     database.commit(one("t", key, value), WAIT).await.unwrap();
 }
 
 /// Position 1 creates `t`, 2 to 4 write to it, 5 flushes them, 6 writes `late` and 7 is what
 /// the checkpoint is of.
-async fn with_checkpoint() -> (tempfile::TempDir, Arc<dyn Backend>, Database) {
+pub async fn with_checkpoint() -> (tempfile::TempDir, Arc<dyn Backend>, Database) {
     let (dir, backend, database) = with_table().await;
     for (key, value) in [("a", "1"), ("b", "2"), ("a", "3")] {
         put_row(&database, key, value).await;
@@ -220,7 +220,7 @@ async fn with_checkpoint() -> (tempfile::TempDir, Arc<dyn Backend>, Database) {
     (dir, backend, database)
 }
 
-async fn has_all(database: &Database) {
+pub async fn has_all(database: &Database) {
     let snapshot = database.latest().await.unwrap();
     for (key, value) in [("a", "3"), ("b", "2"), ("late", "4")] {
         assert_eq!(read(&snapshot, "t", key).await.unwrap(), value, "{key}");
@@ -652,19 +652,15 @@ async fn a_commit_that_looks_at_a_trimmed_log_goes_by_the_checkpoint() {
     }
 }
 
-/// Until the committer goes on by itself, the error doesn't stay with the handle either.
 #[tokio::test(start_paused = true)]
-async fn a_commit_sent_to_a_trimmed_position_is_unknown_and_the_handle_recovers() {
+async fn a_commit_sent_to_a_trimmed_position_goes_to_the_end_of_the_log() {
     let (_dir, backend, database) = with_table().await;
     let behind = open(Arc::clone(&backend)).await.unwrap();
     put_row(&database, "k", "v").await;
     assert!(database.flush(WAIT).await.unwrap());
     database.checkpoint().await.unwrap();
     trim(backend.as_ref(), 1..=2).await;
-    let error = behind.commit(one("t", "k", "w"), WAIT).await.unwrap_err();
-    assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");
-    assert_eq!(read(&behind.latest().await.unwrap(), "t", "k").await.unwrap(), "v");
-    behind.commit(one("t", "k", "w"), WAIT).await.unwrap();
+    assert_eq!(behind.commit(one("t", "k", "w"), WAIT).await.unwrap().lsn(), 4);
     assert_eq!(read(&database.latest().await.unwrap(), "t", "k").await.unwrap(), "w");
 }
 

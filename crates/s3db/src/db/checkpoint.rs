@@ -25,7 +25,7 @@ use std::sync::Arc;
 const COMPRESSION: CompressionStrategy = CompressionStrategy::auto(4096);
 /// How many records are read at once.
 const MAX_READS: usize = 16;
-const PAGE_KEYS: usize = 1000;
+pub(super) const PAGE_KEYS: usize = 1000;
 
 /// Its bytes depend on the records up to `applied` and on nothing else, so all the lists have an
 /// order: two processes that store the same one compare them.
@@ -191,7 +191,7 @@ impl Log {
         let Some(checkpoint) = self.state.checkpoint(self.database) else {
             return Ok(0);
         };
-        let lsn = checkpoint.applied;
+        let (lsn, flushed) = (checkpoint.applied, checkpoint.flushed);
         let key = self.root.checkpoint(lsn);
         // With many idempotency keys it takes too long for the thread of the caller.
         let sealing = {
@@ -203,12 +203,16 @@ impl Log {
         loop {
             let create = self.backend.put_cas(&key, sealed.clone(), None);
             let error = match answered(create, sealed.len()).await {
-                Ok(Cas::Ok) => return Ok(lsn),
+                Ok(Cas::Ok) => {
+                    self.past.has_checkpoint(lsn, flushed, &plain);
+                    return Ok(lsn);
+                }
                 Ok(Cas::Conflict) => anyhow::anyhow!("the store says that {key} exists, and then doesn't have it"),
                 Err(error) if is_definitive(&error) => return Err(error),
                 Err(error) => error,
             };
             if self.has_same(&key, &plain).await? {
+                self.past.has_checkpoint(lsn, flushed, &plain);
                 return Ok(lsn);
             }
             turn += 1;
@@ -237,10 +241,11 @@ impl Log {
         Ok(true)
     }
 
-    /// Goes on to the newest checkpoint, if there is any after what this handle knows. If `trimmed`
-    /// isn't 0, the record there was: then there has to be one that covers it.
-    pub(super) async fn load_checkpoint(&self, mut trimmed: u64) -> Result<()> {
-        let mut tried = self.state.applied();
+    /// Goes on to the newest checkpoint, if there is any after the position `after`. If `trimmed`
+    /// isn't 0, there has to be one that covers that position, as its record was trimmed, or nothing
+    /// else would have it.
+    pub(super) async fn load_checkpoint(&self, after: u64, mut trimmed: u64) -> Result<()> {
+        let mut tried = after;
         let mut turn = 0;
         loop {
             if let Some(lsn) = self.newest_checkpoint(tried).await? {
@@ -261,7 +266,7 @@ impl Log {
             check!(
                 Corrupt,
                 turn < MAX_TURNS,
-                "{} was trimmed, and there is no checkpoint with what it said: it was lost, or the store doesn't list it",
+                "there is no checkpoint with what {} said: it was lost, or the store doesn't list it",
                 self.root.log(trimmed)
             );
             pause(turn - 1).await;
@@ -290,8 +295,9 @@ impl Log {
         if etag.is_none() {
             return Ok(Load::Gone);
         }
-        let checkpoint = Checkpoint::decode(&at, &open(self, &at, &at, &stored)?, self.database, lsn)?;
+        let plain = open(self, &at, &at, &stored)?;
         drop(stored);
+        let checkpoint = Checkpoint::decode(&at, &plain, self.database, lsn)?;
         let Checkpoint { flushed, digest, .. } = checkpoint;
         if flushed < trimmed {
             return Ok(Load::Trimmed(trimmed));
@@ -329,6 +335,7 @@ impl Log {
             "{} isn't the record that {at} was made from: one of the two was replaced",
             self.root.log(lsn)
         );
+        self.past.has_checkpoint(lsn, flushed, &plain);
         self.state.jump(state);
         Ok(Load::Done)
     }
