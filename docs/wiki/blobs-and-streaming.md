@@ -109,8 +109,10 @@ name. `seal_stream` and `open_stream` refuse a destination that is their source,
 anything inside its bucket (see below), with `ErrorKind::InvalidInput`. The calls that take a reader and a writer, such
 as `open_stream_to` and `reseal_stream`, can't tell: don't give them both ends of one file.
 
-What the library keeps data in is its own, and `get_stream` of any backend, through any wrapper, refuses a destination
-there with `ErrorKind::InvalidInput`:
+What the library keeps data in is its own. `get_stream` of any backend, through any wrapper, refuses a destination
+there with `ErrorKind::InvalidInput`, and so do `Cipher::seal_stream` and `open_stream` (their error holds an
+`std::io::Error` of kind `InvalidInput`), of the same `s3db-crypto` as `s3db` uses. `open_stream_to` and
+`reseal_stream` write to a writer that you opened, and can't tell:
 
 | Directory | Refused | From |
 |---|---|---|

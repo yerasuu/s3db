@@ -1,5 +1,5 @@
-//! No download of any backend writes into what the library keeps data in: a spool, a disk cache, the files of an LSM
-//! log or a local bucket, whether or not the download goes through whoever keeps it.
+//! Neither a download of any backend nor `Cipher` writes into what the library keeps data in: a spool, a
+//! disk cache, the files of an LSM log or a local bucket, whoever writes.
 #![cfg(feature = "streaming")]
 #![allow(deprecated)]
 
@@ -155,5 +155,41 @@ async fn the_files_of_a_log_are_not_written_by_any_backend() {
     // The directory is the caller's: only the log's own names are kept.
     for dest in [logs.join("new"), logs.join("t.walnut"), logs.join("downloads/t.wal")] {
         written(&*source, &dest).await;
+    }
+}
+
+/// `Cipher` knows of no store, and still writes into none of their directories.
+#[tokio::test]
+async fn a_cipher_writes_into_none_of_those_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = source(dir.path()).await;
+    let (bucket, root) = (dir.path().join("bucket"), dir.path().join("spool"));
+    let kept = FilesBackend::new(&params(&bucket, LocalEngine::Files));
+    let _ = kept.put_cas("k", b"kept".to_vec(), None).await.unwrap();
+    let spooled = SpooledBackend::new(Arc::clone(&source), &root);
+    spooled.enqueue("queued", b"unsent".to_vec(), None).await.unwrap();
+
+    let cipher = Cipher::derive("own directories passphrase", &[7u8; 16]).unwrap();
+    let (plain, sealed) = (dir.path().join("plain"), dir.path().join("sealed"));
+    std::fs::write(&plain, b"plaintext").unwrap();
+    cipher.seal_stream("aad", &plain, &sealed).await.unwrap();
+    let alias = dir.path().join("alias");
+    symlink(&bucket, &alias).unwrap();
+
+    for (kept, dest) in [
+        (&bucket, bucket.join("k")),
+        (&bucket, alias.join("new")),
+        (&root, root.join("new")),
+    ] {
+        let before = snapshot(kept);
+        for result in [
+            cipher.seal_stream("aad", &plain, &dest).await,
+            cipher.open_stream("aad", &sealed, &dest).await,
+        ] {
+            let error = result.expect_err(&format!("{} was written", dest.display()));
+            let io = error.downcast_ref::<std::io::Error>().map(std::io::Error::kind);
+            assert_eq!(io, Some(std::io::ErrorKind::InvalidInput), "{error:#}");
+        }
+        assert_eq!(before, snapshot(kept), "{}", dest.display());
     }
 }

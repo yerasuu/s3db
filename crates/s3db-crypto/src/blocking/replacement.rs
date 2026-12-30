@@ -100,14 +100,17 @@ impl Replacement {
     /// [`Self::begin`] for what must not be found in part at `dest`: where only writing to
     /// `dest` itself would do, it is an [`ErrorKind::InvalidInput`] and nothing is written.
     pub async fn begin_whole(dest: &Path, source: FileId) -> io::Result<Self> {
-        on_path(dest, move |dest| Self::staged(&dest, None, Some(source), None))
-            .await?
-            .ok_or_else(|| {
-                io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "can't be replaced as a whole: not a regular file, an open descriptor by name or a mount point",
-                )
-            })
+        let trees = run_io(Trees::current).await?;
+        on_path(dest, move |dest| {
+            Self::staged(&dest, None, Some(source), trees.as_ref())
+        })
+        .await?
+        .ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::InvalidInput,
+                "can't be replaced as a whole: not a regular file, an open descriptor by name or a mount point",
+            )
+        })
     }
 
     /// `None` if `dest` can only be written to itself. Blocks.

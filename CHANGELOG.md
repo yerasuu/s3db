@@ -40,6 +40,9 @@
   shortened, so **a cache or spool `dir` that holds other things further down now refuses downloads there.** Give each its
   own directory, and download outside; to write an object, use `put_cas` or `put_stream`. What other processes keep isn't
   known.
+- **`Cipher::seal_stream` and `open_stream` refuse the same destinations**, with nothing written: they could write over
+  an object, a queued write or a log of this process. `open_stream_to` and `reseal_stream` write to the writer they are
+  given and can't tell.
 - **`get_stream`, `Cipher::seal_stream` and `open_stream` sync what they write**: the new file before it takes the
   destination's name, and the directory after, so that a power cut leaves no empty destination. A sync that fails is an
   error. **A destination on a file system that can't sync a directory, such as an SMB share, is refused** with nothing
