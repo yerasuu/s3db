@@ -205,8 +205,22 @@ impl Rows {
     }
 
     /// Takes out what everybody who can read it has in an SST, of some of the rows from `start` on.
-    /// Also returns where to go on, or `None` if there are no rows there.
-    pub(super) fn sweep(&mut self, start: Sweep) -> Option<(Swept, Sweep)> {
+    /// Also returns where to go on, or `None` if those were the last ones.
+    pub(super) fn sweep(&mut self, start: Sweep) -> (Swept, Option<Sweep>) {
+        let mut swept = Vec::new();
+        let mut next = Some(start);
+        let mut left = AT_ONCE;
+        // There may be thousands of tables with a few rows each.
+        while left > 0
+            && let Some(start) = next
+        {
+            next = self.sweep_table(start, &mut left, &mut swept);
+        }
+        (swept, next)
+    }
+
+    /// [`Self::sweep`], of the first table there is from `start` on, going over `left` rows at most.
+    fn sweep_table(&mut self, start: Sweep, left: &mut usize, swept: &mut Swept) -> Option<Sweep> {
         let Rows {
             tables,
             past,
@@ -221,20 +235,23 @@ impl Rows {
             from: (first, start), ..
         } = if until == start.until { start } else { Sweep::of(until) };
         let Some((&table, rows)) = tables.range_mut(first..).next() else {
-            // No position is the last number, so this ends with the rows that aren't of the past.
-            let next = until.checked_add(1)?;
             if tables.is_empty() {
                 past.remove(&until);
             }
-            return Some((Vec::new(), Sweep::of(next)));
+            // No position is the last number, so this ends with the rows that aren't of the past.
+            return until.checked_add(1).map(Sweep::of);
         };
         let start = if table == first { start.0 } else { Vec::new() };
-        let end = rows.range(start.clone()..).nth(AT_ONCE).map(|(key, _)| key.clone());
+        let mut behind = rows.range(start.clone()..);
+        let seen = behind.by_ref().take(*left).count();
+        let end = behind.next().map(|(key, _)| key.clone());
+        // One at least, as a table takes some time too.
+        *left = left.saturating_sub(seen.max(1));
         let some = (
             Bound::Included(start),
             end.clone().map_or(Bound::Unbounded, Bound::Excluded),
         );
-        let swept = rows.extract_if(some, |_, versions| {
+        swept.extend(rows.extract_if(some, |_, versions| {
             // Most of those that were written while the others were flushed.
             if versions.first().is_some_and(|oldest| oldest.version.lsn > *flushed) {
                 return false;
@@ -243,17 +260,16 @@ impl Rows {
                 version > *flushed || snapshots.range(version..next).any(|(_, held)| held.flushed < version)
             });
             versions.is_empty()
-        });
-        let swept = swept.collect();
+        }));
         if rows.is_empty() {
             tables.remove(&table);
         }
-        let next = match end {
+        let from = match end {
             Some(key) => (table, Bin(key)),
             // There can't be so many tables that the last one has the last number.
             None => (table.checked_add(1)?, Bin(Vec::new())),
         };
-        Some((swept, Sweep { until, from: next }))
+        Some(Sweep { until, from })
     }
 
     /// Some of the rows behind `after`, in order, as the snapshot `lsn` has them, but only those that

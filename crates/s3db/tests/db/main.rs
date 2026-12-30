@@ -29,6 +29,7 @@ mod rotation;
 mod sst;
 mod stalls;
 mod store;
+mod sweeps;
 mod trim;
 mod trim_faults;
 mod trim_large;

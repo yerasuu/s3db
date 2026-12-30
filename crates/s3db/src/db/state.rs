@@ -360,9 +360,9 @@ impl Shared {
     fn sweep_some(&self, start: Sweep) -> Option<Sweep> {
         let swept = self.write().rows.sweep(start);
         // The rows aren't dropped until the state is unlocked.
-        let (_rows, next) = swept?;
+        let (_rows, next) = swept;
         self.give_way();
-        Some(next)
+        next
     }
 
     /// The version of the row after the last position known. `flushed` is what the objects said of

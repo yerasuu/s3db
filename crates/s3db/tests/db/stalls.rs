@@ -45,7 +45,7 @@ async fn stall_of<T>(work: impl Future<Output = T>) -> (T, Stall) {
 }
 
 /// Makes `behind` go on from a checkpoint: the next record that it would read is trimmed.
-async fn leave_behind(backend: &Arc<dyn Backend>, database: &Database, behind: &Database) {
+pub async fn leave_behind(backend: &Arc<dyn Backend>, database: &Database, behind: &Database) {
     database.checkpoint().await.unwrap();
     database.trim().await.unwrap();
     assert!(trimmed(backend.as_ref()).await > behind.snapshot().lsn());
@@ -223,7 +223,7 @@ async fn following_can_be_dropped_at_any_step() {
 }
 
 /// How many times `work` is polled until it ends.
-async fn polls_of(work: impl Future) -> usize {
+pub async fn polls_of(work: impl Future) -> usize {
     let mut work = pin!(work);
     let mut polls = 0;
     std::future::poll_fn(|context| {
