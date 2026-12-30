@@ -4,7 +4,7 @@
 //! fixed depth, and none of the directories under the root is the name of an object.
 
 use super::format::FIRST_LSN;
-use super::forms::{LOG_DIRECTORY, MAX_ROOT_PARTS, is_root_part, log_key, root_fault};
+use super::forms::{LOG_DIRECTORY, MAX_ROOT_PARTS, is_root_part, log_key, root_fault, root_of_data};
 use super::record::SstName;
 use crate::error::fail;
 use anyhow::Result;
@@ -73,6 +73,18 @@ impl Root {
     /// The prefix of every SST, those of large transactions included.
     pub(super) fn ssts(&self) -> String {
         format!("{}/sst/", self.0)
+    }
+
+    /// The prefix of the SSTs that were stored by whoever knew the log up to `lsn`.
+    pub(super) fn ssts_of(&self, lsn: u64) -> String {
+        format!("{}/sst/{lsn:020}-", self.0)
+    }
+
+    /// The last position that whoever stored the SST at `key` knew. `None` if it is something else.
+    pub(super) fn sst_position_of(&self, key: &str) -> Option<u64> {
+        let name = key.strip_prefix(&self.ssts())?;
+        let is_sst = root_of_data(key) == Some(self.as_str()) && name.ends_with(".sst");
+        name.split_once('-').filter(|_| is_sst)?.0.parse().ok()
     }
 
     /// The prefix of every checkpoint.

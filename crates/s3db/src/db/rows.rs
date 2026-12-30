@@ -13,7 +13,7 @@ pub(super) const AT_ONCE: usize = 1024;
 
 /// What a version of a row takes up besides its key and its value: its place in the maps and what the allocator
 /// adds. As measured with many small rows, which would take up many times the limit if only their bytes counted.
-pub(super) const ROW_OVERHEAD: usize = 336;
+pub(super) const ROW_OVERHEAD: usize = 232;
 
 /// By table and key, the versions of each row that somebody can still read here, oldest first. Also those
 /// that nobody can, until [`Rows::sweep`] gets to them: nothing that reads the rows may count on their
@@ -166,6 +166,8 @@ impl Rows {
         self.bytes -= keep(key_len, versions, new.version.lsn, |old, next| {
             self.snapshots.range(old..next).next().is_some()
         });
+        // By itself it would make room for four, and almost all rows have one.
+        versions.reserve_exact(1);
         versions.push(new);
     }
 
@@ -390,6 +392,8 @@ fn keep(key_len: usize, versions: &mut Vec<Stored>, end: u64, is_needed: impl Fn
         })
         .collect();
     kept.reverse();
+    // With room for the one that may come next: what was collected may have it for many more.
+    kept.shrink_to(kept.len() + 1);
     *versions = kept;
     dropped
 }

@@ -7,11 +7,13 @@
 use crate::error::ErrorKind;
 use anyhow::Result;
 use std::future::poll_fn;
-use std::pin::Pin;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 use tokio::runtime::{self, Handle};
+use tokio::task::JoinHandle;
 
 /// How long a runtime may take to run a task that was woken before it counts as one that nobody drives. If it
 /// was only busy no harm is done, but what was halfway is done again.
@@ -27,30 +29,112 @@ pub(super) fn here() -> Result<Handle> {
         .map_err(|error| ErrorKind::InvalidInput.context(error, "the call isn't polled in a runtime of tokio"))
 }
 
+/// Tells whether a runtime was shut down, which nothing of tokio does: whoever polls a timer of one that was finds out by
+/// a panic. It is a task that never ends by itself, and a runtime that is shut down drops its tasks before its timers stop
+/// working.
+struct Canary {
+    runtime: runtime::Id,
+    task: JoinHandle<()>,
+}
+
+impl Canary {
+    fn new(runtime: &Handle) -> Self {
+        Canary {
+            runtime: runtime.id(),
+            task: runtime.spawn(std::future::pending()),
+        }
+    }
+
+    /// Wakes whoever polls this once it is so.
+    fn is_shut_down(&mut self, context: &mut Context<'_>) -> bool {
+        self.task.is_finished() || Pin::new(&mut self.task).poll(context).is_ready()
+    }
+}
+
+impl Drop for Canary {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Polls `work`, which may have timers of the runtimes of `canaries`. `None` if one of those was shut down.
+fn poll_in<F: Future>(
+    canaries: &mut [Canary],
+    work: Pin<&mut F>,
+    context: &mut Context<'_>,
+) -> Option<Poll<F::Output>> {
+    if canaries.iter_mut().any(|canary| canary.is_shut_down(context)) {
+        return None;
+    }
+    // It may be shut down right now, by another thread. What panicked isn't polled again.
+    match catch_unwind(AssertUnwindSafe(|| work.poll(context))) {
+        Ok(polled) => Some(polled),
+        Err(_) if canaries.iter().any(|canary| canary.task.is_finished()) => None,
+        Err(panic) => resume_unwind(panic),
+    }
+}
+
+/// What `work` returns, for a call that is polled by whoever made it and that nothing goes on with elsewhere.
+///
+/// # Errors
+///
+/// `InvalidInput` if it is polled outside of a runtime from the start, before any of it is done. `Unconfirmed` if it is
+/// later on, or if a runtime that it was polled in was shut down: what it was doing there is lost.
+pub(super) async fn in_runtime<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    let mut work = pin!(work);
+    let mut canaries: Vec<Canary> = Vec::new();
+    poll_fn(|context| {
+        let here = match here() {
+            Ok(here) => here,
+            Err(error) if canaries.is_empty() => return Poll::Ready(Err(error)),
+            Err(error) => {
+                let text = format!("the call was left halfway: {error:#}");
+                return Poll::Ready(Err(ErrorKind::Unconfirmed.tag(anyhow::anyhow!(text))));
+            }
+        };
+        if canaries.iter().all(|canary| canary.runtime != here.id()) {
+            canaries.push(Canary::new(&here));
+        }
+        poll_in(&mut canaries, work.as_mut(), context).unwrap_or_else(|| {
+            let error = anyhow::anyhow!("the runtime of the call was shut down, and what it was doing is lost");
+            Poll::Ready(Err(ErrorKind::Unconfirmed.tag(error)))
+        })
+    })
+    .await
+}
+
 /// Waits for `time`, also if it is polled in another runtime halfway. A timer of tokio is of the one it was first
 /// polled in: it doesn't end if nobody drives that one, and panics if it was shut down.
 ///
 /// # Errors
 ///
-/// As [`here`], whenever it is polled.
+/// As [`here`], whenever it is polled. `Unavailable` if that runtime was shut down.
 pub(super) async fn sleep(time: Duration) -> Result<()> {
     let start = tokio::time::Instant::now();
-    let mut timer: Option<(runtime::Id, Pin<Box<tokio::time::Sleep>>)> = None;
+    let mut timer: Option<(Canary, Pin<Box<tokio::time::Sleep>>)> = None;
     poll_fn(|context| {
         let here = match here() {
-            Ok(here) => here.id(),
+            Ok(here) => here,
             Err(error) => return Poll::Ready(Err(error)),
         };
-        let (_, timer) = match &mut timer {
-            Some(timer) if timer.0 == here => timer,
+        let (canary, timer) = match &mut timer {
+            Some(timer) if timer.0.runtime == here.id() => timer,
             other => {
                 let left = time.saturating_sub(start.elapsed());
-                other.insert((here, Box::pin(tokio::time::sleep(left))))
+                other.insert((Canary::new(&here), Box::pin(tokio::time::sleep(left))))
             }
         };
-        timer.as_mut().poll(context).map(Ok)
+        match poll_in(std::slice::from_mut(canary), timer.as_mut(), context) {
+            Some(polled) => polled.map(Ok),
+            None => Poll::Ready(Err(shut_down())),
+        }
     })
     .await
+}
+
+/// For a call that nothing is known to have been written for.
+pub(super) fn shut_down() -> anyhow::Error {
+    ErrorKind::Unavailable.tag(anyhow::anyhow!("the runtime of the call was shut down"))
 }
 
 type Work<T> = Pin<Box<dyn Future<Output = T> + Send>>;

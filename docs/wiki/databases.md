@@ -112,6 +112,9 @@ process opens many databases, and raise it if it reads much of one:
 let options = Options::default().with_max_block_cache_bytes(256 * 1024 * 1024); // 0 keeps nothing
 ```
 
+The limit includes what tells which rows each object has, some 2 bytes for each row and a few hundred for each 64 KiB.
+Without room for that of all the objects that you read, each read asks for it again.
+
 ## Maintenance
 
 Nothing runs by itself. What isn't flushed stays in the memory of every process, opening the database reads all of it
@@ -161,7 +164,7 @@ database open. Reads, `flush`, `create_table` and `settle` go on.
 let options = Options::default().with_max_unflushed_bytes(1024 * 1024 * 1024); // 16 MiB at least
 ```
 
-- Each row counts as its key, its value and some 300 bytes, so 256 MiB are some 800 000 small rows. A batch over 64 KiB
+- Each row counts as its key, its value and some 230 bytes, so 256 MiB are some million small rows. A batch over 64 KiB
   counts as little more than 1 MiB whatever its size, so they are some 250 of those.
 - Flush well before that, by time or by how much is written: a commit that waits for a flush of another process may take
   some 3 seconds more to find out.
@@ -202,8 +205,9 @@ database at that root. It can be called after `destroy` too, and deletes the res
   database closed for good, and only `destroy_leaving_nothing` goes on. Records that are missing don't matter.
 - If `<root>/FORMAT` is missing, the log tells which database it was. All that is left of it has to be readable and of the
   same id, or both `Database::id_at` and `destroy` end as `Corrupt` and change nothing. With nothing left of the log
-  either, no call can tell: look at what is under `<root>/ckpt/`, `sst/` and `blob/`, and delete it with the tools of the
-  store.
+  either, the objects under `<root>/ckpt/` and `sst/` tell, as those that a process stores just after its database was
+  deleted: then each of them has to be readable and of the same id. The error names the one that isn't. Look at it, and
+  delete it with the tools of the store if it can go.
 - Old versions stay in a bucket that keeps them.
 - From a terminal, `s3db-inspect destroy-database`: see [command line tools](command-line-tools.md).
 

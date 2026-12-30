@@ -1,5 +1,7 @@
 //! Reads as of one position of the log, section 7.3 of `docs/s3db-commit-log.md`.
 
+use super::bin::Bin;
+use super::drive::in_runtime;
 use super::log::Log;
 use super::lookup::{Failure, Wanted};
 use super::state::{View, no_table};
@@ -96,7 +98,8 @@ impl Snapshot {
     /// - `Corrupt`: an object with rows is damaged, was replaced or is missing.
     /// - `Conflict`: this snapshot is too old, and an object that it needs was deleted since. Take
     ///   another one.
-    /// - `Unconfirmed`: the store kept failing.
+    /// - `Unconfirmed`: the store kept failing, or the runtime of the call was shut down halfway.
+    /// - `InvalidInput`: the store has to be asked, and the call was polled outside of a runtime of tokio.
     /// - `Refused`: it turned the request down.
     /// - `Config`: a newer version of this crate wrote what has to be read.
     pub async fn get(&self, table: &str, key: impl AsRef<[u8]>) -> Result<Option<Row>> {
@@ -105,12 +108,25 @@ impl Snapshot {
         };
         let at = (id, key.as_ref());
         let held = self.log.state.row(&self.view, at);
-        // A large transaction may have written it since. Without one this asks for nothing.
+        // A large transaction may have written it since.
         let rows = [Wanted {
             at,
             after: held.as_ref().map(|(version, _)| *version),
         }];
-        let found = self.log.look_up(&self.view.objects, &rows, |row| row.value.clone());
+        let found = match self.view.objects.may_have(&rows[0]) {
+            // Only what is asked of the store needs a runtime.
+            true => in_runtime(self.look_up(&rows)).await?,
+            false => None,
+        };
+        let row = found
+            .map(|(version, value)| (version, value.map(|value| value.0)))
+            .or(held);
+        Ok(row.and_then(|(version, value)| value.map(|value| Row { value, version })))
+    }
+
+    /// What the objects have of the only one of `rows`.
+    async fn look_up(&self, rows: &[Wanted<'_>; 1]) -> Result<Option<(Version, Option<Bin>)>> {
+        let found = self.log.look_up(&self.view.objects, rows, |row| row.value.clone());
         let found = found.await.map_err(|failure| match failure {
             Failure::Other(error) => error,
             Failure::TooOld => ErrorKind::Conflict.tag(anyhow::anyhow!(
@@ -118,11 +134,7 @@ impl Snapshot {
                 self.view.lsn
             )),
         })?;
-        let found = found.into_iter().next().flatten();
-        let row = found
-            .map(|(version, value)| (version, value.map(|value| value.0)))
-            .or(held);
-        Ok(row.and_then(|(version, value)| value.map(|value| Row { value, version })))
+        Ok(found.into_iter().next().flatten())
     }
 }
 

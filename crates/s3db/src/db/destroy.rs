@@ -185,7 +185,7 @@ impl Demolition {
         let found = place.stored().await?.map(|(stored, _)| stored);
         let database = match &found {
             Some(stored) => stored.database(),
-            None => place.database_by_log().await?,
+            None => place.database_by_leftovers().await?,
         };
         check!(
             InvalidInput,
@@ -331,7 +331,12 @@ impl Demolition {
         let (prefix, after) = (root.checkpoints(), root.checkpoint(last));
         let checkpoints = self.positions(&prefix, after, |key| root.checkpoint_of(key)).await?;
         unknown.extend(checkpoints);
+        // And whoever stored an SST had read the log up to the position in its name. They are listed by it.
+        let (prefix, after) = (root.ssts(), root.ssts_of(last.saturating_add(1)));
+        let ssts = self.positions(&prefix, after, |key| root.sst_position_of(key)).await?;
+        unknown.extend(ssts);
         unknown.sort_unstable();
+        unknown.dedup();
         let mut strays = Vec::new();
         for lsn in unknown {
             match lsn.saturating_sub(last) <= MAX_LOST {

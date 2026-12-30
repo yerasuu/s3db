@@ -93,6 +93,7 @@ use batch::MAX_BATCH_BYTES;
 use blocks::Blocks;
 use committer::Committer;
 use destroy::{Demolition, Remains};
+use drive::in_runtime;
 use format::{Creator, Place, creation_in_doubt, is_refusal};
 use keys::Root;
 use log::Log;
@@ -230,7 +231,7 @@ impl Options {
     /// flushes by itself. All else goes on meanwhile: reads, [`Database::flush`], [`Database::create_table`] and
     /// [`Database::settle`].
     ///
-    /// What counts is what this handle has in memory: keys, values and some 300 bytes for each row, also of the
+    /// What counts is what this handle has in memory: keys, values and some 230 bytes for each row, also of the
     /// rows that were flushed or replaced and that a [`Snapshot`] still needs. A batch over 64 KiB, whose rows
     /// aren't in memory, counts as little more than 1 MiB whatever its size: a flush needs a part of each at once.
     ///
@@ -248,6 +249,10 @@ impl Options {
     ///
     /// It goes by blocks of some 64 KiB, or as large as a row that has more. One that takes more than all of this
     /// isn't kept. A read has the block that it needs in memory anyway, whatever the limit.
+    ///
+    /// What tells which rows an object has counts too, and is needed to look for a row in it: some 2 bytes for each
+    /// row, and two keys and 150 bytes for each block. If the limit has no room for that of all the objects that are
+    /// read, a read asks the store for it again: raise it for a database of many gigabytes.
     #[must_use]
     pub fn with_max_block_cache_bytes(mut self, bytes: usize) -> Self {
         self.max_block_cache_bytes = bytes;
@@ -304,7 +309,8 @@ impl Database {
     ///
     /// [`ErrorKind`](crate::ErrorKind):
     ///
-    /// - `InvalidInput`: `root`, `new` or `options` is not valid.
+    /// - `InvalidInput`: `root`, `new` or `options` is not valid, or the call was polled outside of a runtime of
+    ///   tokio.
     /// - `Config`: a newer version of this crate made the database, or `backend` is the
     ///   `files` engine.
     /// - `Refused`: there is an object at `root` or at a prefix of it (`a` for `a/b`), the
@@ -313,8 +319,8 @@ impl Database {
     ///   and lost its `FORMAT` object, or a record of its log. Also if it is a copy of the database at another
     ///   root: it only opens at that one, in whatever bucket. A damaged checkpoint isn't enough
     ///   for that: it is passed over, with a warning, for the one before it.
-    /// - `Unconfirmed`: the store kept failing. The database may have been created: call this
-    ///   again.
+    /// - `Unconfirmed`: the store kept failing, or the runtime of the call was shut down halfway. The database may
+    ///   have been created: call this again.
     pub async fn open_or_create(
         backend: Arc<dyn Backend>,
         cipher: Arc<Cipher>,
@@ -327,7 +333,7 @@ impl Database {
             new.key_window > 0 && new.retention > 0,
             "the key window and the retention of a database are 1 at least"
         );
-        Self::load(backend, cipher, root, Some(&new), options).await
+        in_runtime(Self::load(backend, cipher, root, Some(&new), options)).await
     }
 
     /// Opens the database at `root`, which has to exist. What it shows has every commit that was confirmed
@@ -338,7 +344,7 @@ impl Database {
     /// [`ErrorKind::NotFound`](crate::ErrorKind::NotFound) if there is none. The rest, as in
     /// [`Self::open_or_create`].
     pub async fn open(backend: Arc<dyn Backend>, cipher: Arc<Cipher>, root: &str, options: Options) -> Result<Self> {
-        Self::load(backend, cipher, root, None, options).await
+        in_runtime(Self::load(backend, cipher, root, None, options)).await
     }
 
     async fn load(
@@ -386,7 +392,8 @@ impl Database {
     /// for that, or that is being [destroyed](Self::destroy).
     ///
     /// Where `FORMAT` is missing, its log tells, if all that is left of it can be read and is of the same
-    /// database. That reads the whole log.
+    /// database. That reads the whole log. Without any of it, the checkpoints and the objects with rows tell, if
+    /// each of them can be read and all are of the same one.
     ///
     /// # Errors
     ///
@@ -399,10 +406,13 @@ impl Database {
             cipher,
             root: &root,
         };
-        match place.stored().await? {
-            Some((stored, _)) => Ok(DatabaseId(stored.database())),
-            None => place.database_by_log().await.map(DatabaseId),
-        }
+        let look = async {
+            match place.stored().await? {
+                Some((stored, _)) => Ok(DatabaseId(stored.database())),
+                None => place.database_by_leftovers().await.map(DatabaseId),
+            }
+        };
+        in_runtime(look).await
     }
 
     /// **Deletes the database at `root` with all that it has, for good.** `id` has to be its
@@ -444,19 +454,19 @@ impl Database {
     /// After any but the first two the database may be destroyed in part. Call this again.
     /// [`ErrorKind`](crate::ErrorKind):
     ///
-    /// - `InvalidInput`: `root` is not valid, or the database there has another id. Nothing was changed.
+    /// - `InvalidInput`: `root` is not valid, the database there has another id, or the call was polled outside of a
+    ///   runtime of tokio. Nothing was changed.
     /// - `NotFound`: there is no database at `root`, or nothing of it is left.
     /// - `Refused`: the store turned a request down, or leaves some of the objects out of its listings
     ///   because there is another one above them. The text says which one to delete.
     /// - `Corrupt`: `FORMAT` is damaged, sealed under another key or copied from another root, or it is missing
-    ///   and the log doesn't tell which database it was, as for [`Self::id_at`]. Nothing was changed. Or a commit is damaged:
+    ///   and what is left doesn't tell which database it was, as for [`Self::id_at`]. Nothing was changed. Or a commit is damaged:
     ///   what keeps its position can't be made, and only [`Self::destroy_leaving_nothing`] can go on.
     /// - `Config`: a newer version of this crate made the database, or `backend` is the `files` engine.
-    /// - `Unconfirmed`: the store kept failing.
+    /// - `Unconfirmed`: the store kept failing, or the runtime of the call was shut down halfway.
     pub async fn destroy(backend: Arc<dyn Backend>, cipher: Arc<Cipher>, root: &str, id: DatabaseId) -> Result<()> {
-        Demolition::new(backend, cipher, Root::new(root)?, id)
-            .run(Remains::Fence)
-            .await
+        let demolition = Demolition::new(backend, cipher, Root::new(root)?, id);
+        in_runtime(demolition.run(Remains::Fence)).await
     }
 
     /// [`Self::destroy`], but leaves nothing at `root`, where another database can be created then. Also of
@@ -479,9 +489,8 @@ impl Database {
         root: &str,
         id: DatabaseId,
     ) -> Result<()> {
-        Demolition::new(backend, cipher, Root::new(root)?, id)
-            .run(Remains::Nothing)
-            .await
+        let demolition = Demolition::new(backend, cipher, Root::new(root)?, id);
+        in_runtime(demolition.run(Remains::Nothing)).await
     }
 
     /// Creates the table `name`, unless there is one already, which is fine too: also one that
@@ -594,15 +603,15 @@ impl Database {
     /// None of them has any effect on what is committed. After one it may be stored all the same,
     /// which does no harm; call this again. [`ErrorKind`](crate::ErrorKind):
     ///
-    /// - `Unconfirmed`: the store kept failing.
+    /// - `Unconfirmed`: the store kept failing, or the runtime of the call was shut down halfway.
     /// - `Refused`: it turned a request down.
     /// - `Corrupt`: the log can't be read, by damage, or there is a checkpoint of that position that says
     ///   something else, or that is sealed under a key that this handle doesn't have. It stays as it is, and
     ///   is no obstacle once there is another commit. One that is damaged is replaced.
     /// - `Config`: a newer version of this crate writes to the database.
-    /// - `InvalidInput`: a commit had to be added, and the call was polled outside of a runtime of tokio.
+    /// - `InvalidInput`: the call was polled outside of a runtime of tokio.
     pub async fn checkpoint(&self) -> Result<u64> {
-        self.0.checkpoint().await
+        in_runtime(self.0.checkpoint()).await
     }
 
     /// Drops from the log the commits that nobody has to read any more, and returns how many. What they
@@ -640,12 +649,14 @@ impl Database {
     ///   the one that was there. Nothing after it is trimmed. An older checkpoint that is damaged only doesn't
     ///   count as one of the two. Or an object with flushed rows is missing or
     ///   damaged: then nothing is, as the log may be the last thing that has them. The text names it.
-    /// - `Unconfirmed`: the store kept failing, or didn't delete an old checkpoint.
+    /// - `Unconfirmed`: the store kept failing, or didn't delete an old checkpoint, or the runtime of the call was
+    ///   shut down halfway.
+    /// - `InvalidInput`: the call was polled outside of a runtime of tokio.
     /// - `Refused`: it turned a request down.
     /// - `Config`: a newer version of this crate wrote the checkpoint that took the place of the one
     ///   known.
     pub async fn trim(&self) -> Result<u64> {
-        self.0.log.trim().await
+        in_runtime(self.0.log.trim()).await
     }
 
     /// Whether the commit that ended in `unknown` is stored: `true` if it is, for good, and
@@ -689,10 +700,10 @@ impl Database {
     /// # Errors
     ///
     /// [`ErrorKind`](crate::ErrorKind) `Refused`, `Config` and `Corrupt` as in
-    /// [`Self::commit`], and `Unconfirmed` if the store kept failing. [`Self::snapshot`] goes
-    /// on working.
+    /// [`Self::commit`], `InvalidInput` if it is polled outside of a runtime of tokio, and `Unconfirmed` if the
+    /// store kept failing or that runtime was shut down halfway. [`Self::snapshot`] goes on working.
     pub async fn latest(&self) -> Result<Snapshot> {
-        self.0.log.follow().await?;
+        in_runtime(self.0.log.follow()).await?;
         Ok(self.snapshot())
     }
 }

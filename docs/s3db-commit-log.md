@@ -430,8 +430,8 @@ final      longitud del pie sellado (u64, little endian), 8 bytes
 - **Lo que un lector admite**: un pie de hasta 256 MiB y un bloque de hasta 64 MiB, ya sellados. Más es `Corrupt`, sin
   pedirlo: se leen enteros en memoria, y sin cifrado esos números los puede poner cualquiera.
 - **Leer una clave**: `get_range` del pie con `bytes` y `footer`, que da el estado; comprobar su `digest`; mirar el
-  filtro; `get_range` del bloque y comprobar el suyo. El pie se guarda en memoria, y los últimos bloques
-  también (sección 7.4). Todo lo que no cuadre, `Corrupt`:
+  filtro; `get_range` del bloque y comprobar el suyo. Los últimos pies y bloques
+  se guardan en memoria (sección 7.4). Todo lo que no cuadre, `Corrupt`:
   - En el pie: `database`; `rows`, `min` y `max` iguales a los del registro; los bloques, uno detrás de otro desde el
     principio hasta el pie, y en orden. Un `format` mayor es `Config`, y se mira antes de descodificar el resto.
   - En el bloque: el orden, que empiece y acabe donde dice el índice, y versiones entre `oldest` y `newest`.
@@ -610,6 +610,11 @@ por el paso 4. Solo fallan las del propio ejecutor apagado, que ya no pueden esp
 escribió» de algo guardado. Si no espera nadie, la siguiente llamada arranca la tarea, y lo que retenían los que se fueron
 se suelta sin esperar a ella.
 
+**Las filas de quien se va se sueltan en el momento**, aunque nadie vuelva a mover el ejecutor de la tarea: son hasta 16 MiB
+por transacción. Al irse la última llamada se destruye el trabajo de la tarea, con sus subidas, si no lo está ejecutando
+nadie. Con un registro en camino no, porque esa petición sigue su curso; pero mientras lo está, las filas de un objeto
+aparte solo harían falta para otro intento, y sin quien espere no lo hay: la llamada que se va se las lleva.
+
 Si la tarea muere por un pánico, nadie la repite, porque volvería a pasar: quien espera recibe `Unknown` si su transacción
 estaba en vuelo, con `lsn`, `record` y `digest`, y `Unavailable` si no. El manejador sigue valiendo: la siguiente llamada arranca otra
 tarea, y la posición que quedó en duda sigue en duda.
@@ -621,7 +626,7 @@ ejecutor: la despierta, y si en 250 ms no se ha ejecutado, la **releva**. Quien 
 1. Le quita el trabajo con la cola bloqueada, y solo si nadie lo está ejecutando en ese momento. Así nunca hay dos
    tareas enviando. El trabajo se destruye, y con él sus esperas y sus peticiones, que son del otro ejecutor.
 2. Devuelve a la cola, en su orden, las transacciones que no iban en ningún registro. Las subidas de objetos sin acabar
-   se vuelven a empezar, con otro nombre.
+   se vuelven a empezar, con otro nombre. Las que acabaron valen, aunque la tarea no llegara a enterarse.
 3. Arranca otra tarea en su propio ejecutor. Si había un registro en vuelo, queda en duda **con quienes esperan por
    él**, y la tarea empieza por el paso 4 con los mismos bytes: a cada uno se le dice lo que pasó de verdad.
 
@@ -640,6 +645,13 @@ entre un registro y otro, y antes de enviar uno si acaba de contestar a alguien:
 puesto libre y avisa, como al apagarse un ejecutor. No se va con una subida en marcha, porque habría que empezarla de
 nuevo; si resulta que el ejecutor se para, queda el relevo. Tampoco si nunca esperó nadie en él: la arrancó una llamada que
 cambió de ejecutor, y la volvería a arrancar sin haber avanzado.
+
+**Ninguna llamada entra en pánico por su ejecutor.** Las que lo necesitan lo comprueban al empezar, y fuera de uno
+devuelven `InvalidInput` sin haber hecho nada. Tokio no dice si un ejecutor se apagó: mirar un temporizador de uno apagado
+es un pánico, y eso puede pasar con un `block_on` de otro hilo. Por eso cada llamada tiene en su ejecutor una tarea que no
+acaba nunca, y mira si se la han destruido: tokio destruye las tareas antes de parar los temporizadores. Lo apagado a
+mitad de una consulta sí llega a ser un pánico, que se recoge, y solo cuenta como apagado si esa tarea ya no está;
+cualquier otro sigue su curso. Se devuelve `Unconfirmed`, o `Unavailable` en un commit que no se envió.
 
 No se usa un hilo propio del manejador: con él, los plazos, las esperas y las peticiones de una llamada irían por otro
 reloj y otro ejecutor que los de quien llama.
@@ -713,7 +725,7 @@ de quienes escriben, por muchos que sean. Una reserva al entrar en la cola no lo
 
 **Lo que se cuenta** es lo que el manejador tiene en memoria, no lo que dice el registro:
 
-- De cada versión de una fila, clave, valor y 336 bytes, que es lo medido con filas pequeñas. También las que solo están
+- De cada versión de una fila, clave, valor y 232 bytes, que es lo medido con filas pequeñas. También las que solo están
   por una instantánea y las que el vaciado aún no ha soltado: ocupan lo mismo. Al soltar una instantánea mientras queda otra
   anterior al último vaciado no se busca qué filas sobran, porque obliga a recorrerlas todas: se hace si alguien espera
   sitio.
@@ -1013,8 +1025,8 @@ lectura atrasada que conviene repetir. En F2 no se borra ningún objeto, así qu
 
 ### 7.4 Bloques en memoria
 
-Un manejador guarda en memoria los últimos bloques que leyó al buscar filas, para `get` y para las condiciones, hasta
-32 MiB entre todos los objetos si `Options::with_max_block_cache_bytes` no dice otra cosa; con 0 no guarda ninguno. Es
+Un manejador guarda en memoria los últimos bloques que leyó al buscar filas, para `get` y para las condiciones, y los pies
+de sus objetos, hasta 32 MiB entre todos si `Options::with_max_block_cache_bytes` no dice otra cosa; con 0 no guarda ninguno. Es
 una opción del proceso, porque no cambia lo que se lee. Al llenarse sale el que lleva más tiempo sin usarse. Se cuenta lo que ocupan ya
 descodificados. Cada manejador tiene los suyos, y sus clones los comparten.
 
@@ -1022,13 +1034,19 @@ descodificados. Cada manejador tiene los suyos, y sus clones los comparten.
   versión que se da a sus filas si es un `data`, su `oldest` y su `newest`, y su número. Esos dos no los dice el objeto:
   si un punto de control le da otros, el bloque se vuelve a comprobar. Un objeto no cambia bajo su nombre, así que un
   bloque guardado no caduca. Lo que falla no se guarda: se vuelve a pedir cada vez.
+- **Los pies cuentan en el mismo límite.** Hay uno por SST, con unos 10 a 20 bits de filtro por fila y una entrada por
+  bloque: sin límite crecen con la base. Se usan antes que cualquier bloque suyo, así que salen los últimos. Si los que
+  hacen falta una y otra vez no caben, cada lectura los vuelve a pedir: es el momento de subir el límite. Uno que no cabe, o con límite 0,
+  lo comparten los que lo esperan a la vez, y un vaciado lo conserva mientras copia su objeto.
+- **Una lectura pide los pies de 16 en 16, y hasta 16 MiB cada vez**, empezando por los objetos más nuevos, y solo pasa a
+  los siguientes si aún le falta alguna fila. Más pies a la vez serían memoria sin límite.
 - **Qué filas valen lo sigue diciendo el estado**, que decide en qué objetos se mira. Un bloque de un objeto que el estado
   ya no nombra solo lo puede leer una instantánea que aún lo nombra.
 - **Una lectura puede acertar aunque el objeto ya no esté, o esté dañado.** Se admite: lo que da es lo que el registro
   nombra, comprobado cuando se leyó, y nunca una fila de menos. Lo mismo vale para una condición: la decisión es la
   correcta, porque depende de la versión de la fila y no de que el objeto siga ahí. A cambio, el daño se descubre más
   tarde, al leer un bloque que no está en memoria o desde otro manejador. Leer filas nunca fue una forma de comprobar el
-  almacén: el pie ya se guardaba, y una fila en memoria no pide nada. Igual con una instantánea atrasada: puede acertar
+  almacén: una fila en memoria no pide nada. Igual con una instantánea atrasada: puede acertar
   donde sin esto sería `SnapshotTooOld`.
 - **Vaciar no los usa ni los llena.** Copia un `data` entero y lo retira, así que lo lee siempre del almacén: si falta o
   está dañado tiene que decirlo antes. Guardar un punto de control, recortar y aclarar un `Unknown` no leen filas.
@@ -1211,9 +1229,10 @@ se quería borrar. Si no coincide, `InvalidInput`, sin tocar nada y sin decir cu
 
 1. **Leer `FORMAT`.** Si ya dice que la base se borra, seguir en el 4. Si no está, lo que confirma el `id` es el
    registro: se leen todos los objetos de `log/` con nombre de registro (registros, restos y cierres) y los puntos de
-   control. Todos tienen que abrir en su sitio y decir ese mismo `database`; con uno que no, o con `log/` vacío,
-   `Corrupt` sin tocar nada (`NotFound` si no hay nada en absoluto). Una SST no dice de qué base es, y un punto de
-   control solo no basta. `id_at` responde igual.
+   control. Todos tienen que abrir en su sitio y decir ese mismo `database`; con uno que no, `Corrupt` sin tocar nada
+   (`NotFound` si no hay nada en absoluto). Con `log/` vacío lo dicen los puntos de control y las SST, que llevan el
+   mismo campo, estas en su pie: entonces tienen que abrir y coincidir **todos**, porque pueden ser restos de dos bases que
+   estuvieron ahí una tras otra. Un objeto de `blob/` no lo dice, así que ahí es `Corrupt`. `id_at` responde igual.
 2. **Cerrar el registro.** Poner un cierre en la primera posición libre, con creación condicional, como cualquier
    commit. A partir de ahí nadie que conozca el registro hasta esa posición puede confirmar nada: pierde la posición,
    lee el cierre y recibe `Refused`. Lo confirmado antes va delante del cierre, y se borra con lo demás.
@@ -1243,7 +1262,9 @@ registro que no abre puede ser uno dañado con otros perdidos delante, o algo aj
 distinguen. A 1 000 posiciones o menos del último cuenta como registro, y se cierran también los huecos que tenga
 delante. Más lejos no, para no poner un cierre en cada posición hasta él, pero se pone uno justo detrás: si era un
 registro, quien lo leyó tampoco sigue. `destroy_leaving_nothing` lo borra con lo demás; `destroy` lo deja. Un punto de
-control posterior cuenta igual: en su posición hubo un registro, y puede ser lo único que quede para saberlo.
+control posterior cuenta igual: en su posición hubo un registro, y puede ser lo único que quede para saberlo. También
+una SST, por la posición de su nombre: quien la subió había leído hasta ahí. Si se perdieron registros posteriores a todo lo
+que queda, nada dice que los hubo, y un manejador que los leyó no encuentra el cierre.
 
 **Qué ve quien mira a medias.** Hasta el paso 3, la base entera, o un error. Desde el 3, siempre `Refused`. Nunca una
 base vacía ni con menos filas: `FORMAT` es lo último en irse. Repetir la llamada con el mismo `id` sigue donde se quedó,
@@ -1311,7 +1332,8 @@ taparía. Ningún error lleva claves de fila ni valores.
 objetos subidos que nadie nombra. La tabla es de lo que confirma. En `settle` ningún error dice que no se escribiera:
 es `Unknown`, `Corrupt` si el registro no llega hasta esa posición, o `InvalidInput` si es la 0. Leer al día, guardar
 un punto de control y abrir dan `Unconfirmed` cuando el almacén no contesta, sin `Unknown` dentro: ahí no hay nada
-escrito que aclarar.
+escrito que aclarar. Lo mismo si su ejecutor se apaga a mitad; fuera de un ejecutor, toda llamada que lo necesita da
+`InvalidInput` (sección 5.5).
 
 ## 11. Lo que detecta y lo que no
 
@@ -1384,7 +1406,7 @@ anterior.
 | Commit que pierde `k` veces | `k+1` `PUT` y `k` `GET` |
 | Commit con una condición rota | 1 `GET` que contesta «no está», salvo que choque con otra de su registro |
 | Lectura al día | 1 `GET` que contesta «no está», y 1 por registro que falte, con hasta 15 más que contestan «no está» por leer varios a la vez. A partir de 16, unos `2·log2` de los que falten, entre 64, para saber dónde parar |
-| Leer una fila vaciada, o de un commit de más de 64 KiB | 1 `GET` del bloque por cada objeto cuyo filtro no la descarta, hasta dar con la última versión; ninguno si el bloque sigue en memoria (sección 7.4). La primera vez, además, 1 `GET` del pie de cada uno que abarca la clave |
+| Leer una fila vaciada, o de un commit de más de 64 KiB | 1 `GET` del bloque por cada objeto cuyo filtro no la descarta, hasta dar con la última versión; ninguno si el bloque sigue en memoria (sección 7.4). Además, 1 `GET` del pie de cada uno que abarca la clave si no está en memoria |
 | Commit con condiciones sobre filas vaciadas | Lo mismo que leerlas, y cada bloque una vez para todo el lote |
 | Vaciar | 1 `GET` que contesta «no está», 1 `PUT` por SST y 1 `PUT`; solo el `GET` si no hay nada que hacer. Por cada `data`, además, 1 `GET` del pie y los de sus bloques, varios por petición |
 | Punto de control | 1 `GET` que contesta «no está» y 1 `PUT`; si ya estaba, 1 `GET` más; y si estaba dañado, en total 3 `GET` y 2 `PUT`. Si no era nuevo, 1 `GET` más, y con el registro recortado, 1 listado y otros 2 `GET`, y 2 más por cada uno anterior que no valga |
@@ -1560,7 +1582,7 @@ S1 y S2 del [plan](s3db-f2-plan.md).
 | P14 | `flush` devuelve `bool`: `false` si no había nada que hacer o se adelantó otro. Sin filas, pero con otros registros que dejar listos para el recorte, es `true` | Un informe con filas y bytes sería otro tipo público |
 | P15 | `checkpoint` no lleva plazo y devuelve el LSN, 0 si no hay registros | Un `Option` distinguiría el 0; un plazo lo pone quien llama con `tokio::time::timeout`, sin dejar nada en duda |
 | P16 | `trim` no lleva plazo y devuelve cuántos registros recortó esta llamada | Devolver hasta dónde está recortado diría más, y no si hizo algo |
-| P17 | Los bloques leídos se guardan en memoria, hasta 32 MiB por manejador (sección 7.4). **Decidido por el dueño: con una opción, `Options::with_max_block_cache_bytes`, y ese valor por defecto** | La mitad de lo que admite la cola por defecto, y unos 500 bloques. Quien abra muchas bases en un proceso lo querrá menor |
+| P17 | Los bloques leídos y los pies se guardan en memoria, hasta 32 MiB por manejador (sección 7.4). **Decidido por el dueño: con una opción, `Options::with_max_block_cache_bytes`, y ese valor por defecto** | La mitad de lo que admite la cola por defecto, y unos 500 bloques. Quien abra muchas bases en un proceso lo querrá menor |
 | P18 | Borrar una base (sección 9.1): `Database::destroy` es una función sin manejador, pide el `id`, y deja siempre ocupado el registro. No dejar nada es otra función, `Database::destroy_leaving_nothing`. **Decidido por el dueño: lo más seguro, sin parámetro** | Elegir en cada llamada, como al principio, pone lo peligroso a la misma altura que lo seguro |
 | P19 | Al llegar al límite de filas sin vaciar, 256 MiB por defecto, `commit` espera y da `Overloaded`; nada se vacía solo (sección 5.8) | Que el manejador vacíe por su cuenta evitaría que una base sin mantener deje de escribir, a cambio de memoria y trabajo repetido en cada proceso. Se puede añadir con F4 |
 

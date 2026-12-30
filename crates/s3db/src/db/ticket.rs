@@ -8,10 +8,10 @@ use super::drive::sleep;
 use super::error::Unknown;
 use super::queue::{Lack, Queue, Size};
 use super::record::Sst;
-use super::upload::Running;
+use super::upload::{Apart, Lent, Running};
 use crate::error::ErrorKind;
 use anyhow::Result;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::runtime;
 use tokio::sync::{Notify, oneshot};
@@ -44,6 +44,17 @@ impl Work {
         }
     }
 
+    /// The rows that go in an object of their own.
+    fn apart(&mut self) -> Option<&mut Apart> {
+        match self {
+            Work::Write(Resolved {
+                writes: Writes::Apart(apart),
+                ..
+            }) => Some(apart),
+            _ => None,
+        }
+    }
+
     pub(super) fn is_uploading(&self) -> bool {
         match self {
             Work::Write(Resolved {
@@ -56,13 +67,7 @@ impl Work {
 
     /// The upload of its rows if there is one on its way, which is to be started again.
     pub(super) fn stop_upload(&mut self) -> Option<Running> {
-        match self {
-            Work::Write(Resolved {
-                writes: Writes::Apart(apart),
-                ..
-            }) => apart.stop(),
-            _ => None,
-        }
+        self.apart()?.stop()
     }
 }
 
@@ -88,16 +93,24 @@ enum Stage {
 type Shared = Arc<Progress>;
 
 struct Progress {
-    stage: Mutex<Stage>,
+    /// With the rows that the ticket [lends](Ticket::lends). Under the same lock, so that none are
+    /// lent to a caller who has left.
+    stage: Mutex<(Stage, Option<Lent>)>,
     /// It isn't [`Stage::Taken`] any more. Only the caller waits for it.
     untaken: Notify,
 }
 
 /// Swaps the stage for what `next` says of it, and returns the one before.
 fn advance(stage: &Shared, next: impl FnOnce(&Stage) -> Stage) -> Stage {
-    let mut stage = stage.stage.lock().unwrap_or_else(PoisonError::into_inner);
-    let next = next(&stage);
-    std::mem::replace(&mut stage, next)
+    let mut stage = stage.lock();
+    let next = next(&stage.0);
+    std::mem::replace(&mut stage.0, next)
+}
+
+impl Progress {
+    fn lock(&self) -> MutexGuard<'_, (Stage, Option<Lent>)> {
+        self.stage.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 pub(super) struct Ticket {
@@ -129,7 +142,7 @@ impl Ticket {
     pub(super) fn new(number: u64, work: Work, size: Size, runtime: runtime::Id, queue: &Arc<Queue>) -> (Self, Waiter) {
         let (sender, receiver) = oneshot::channel();
         let stage = Arc::new(Progress {
-            stage: Mutex::new(Stage::Queued),
+            stage: Mutex::new((Stage::Queued, None)),
             untaken: Notify::new(),
         });
         let ticket = Ticket {
@@ -151,12 +164,37 @@ impl Ticket {
         };
         (ticket, waiter)
     }
+
+    /// Leaves its rows within reach of the caller while a record is on its way: if the caller leaves, nobody needs
+    /// them again, and the runtime with the record may not be driven any more.
+    pub(super) fn lends(&mut self) {
+        let Some(apart) = self.work.apart() else { return };
+        let mut stage = self.caller.stage.lock();
+        if !matches!(stage.0, Stage::Gone) {
+            stage.1 = Some(apart.lend());
+        }
+    }
+
+    /// The end of [`Self::lends`], if the caller is still there.
+    pub(super) fn gets_back(&mut self) {
+        let lent = self.caller.stage.lock().1.take();
+        if let (Some(rows), Some(apart)) = (lent, self.work.apart()) {
+            apart.get_back(rows);
+        }
+    }
+
+    /// Nothing of it is on its way any more. `false` if it can't be sent again, as the caller
+    /// left.
+    pub(super) fn waits_again(&mut self) -> bool {
+        // In this order, or one who leaves in between would take them from a ticket that goes back to the queue.
+        self.gets_back();
+        self.caller.moves_to(Stage::Queued)
+    }
 }
 
 impl Caller {
     pub(super) fn is_gone(&self) -> bool {
-        let stage = self.stage.stage.lock().unwrap_or_else(PoisonError::into_inner);
-        matches!(*stage, Stage::Gone)
+        matches!(self.stage.lock().0, Stage::Gone)
     }
 
     /// Returns once the caller doesn't wait any more.
@@ -166,7 +204,7 @@ impl Caller {
 
     /// It goes in the record that is being put together. `false` if it mustn't, as the caller left.
     ///
-    /// Without waiting for anything, what follows has to be [`Self::sends`], [`Self::waits_again`] or
+    /// Without waiting for anything, what follows has to be [`Self::sends`], [`Ticket::waits_again`] or
     /// [`Self::answer`]: a caller who runs out of time waits for that.
     pub(super) fn goes_in(&self) -> bool {
         self.moves_to(Stage::Taken)
@@ -175,12 +213,6 @@ impl Caller {
     /// Its `record` is about to be sent, also if the caller left since it was taken.
     pub(super) fn sends(&self, record: Unknown) {
         self.moves_to(Stage::Sent(record));
-    }
-
-    /// Nothing of it is on its way any more. `false` if it can't be sent again, as the caller
-    /// left.
-    pub(super) fn waits_again(&self) -> bool {
-        self.moves_to(Stage::Queued)
     }
 
     fn moves_to(&self, stage: Stage) -> bool {
@@ -266,19 +298,21 @@ impl Waiter {
     /// nobody can tell yet what to answer: then it hasn't left, unless it leaves `anyway`.
     fn leave(&self, anyway: bool) -> Option<(Stage, Option<Lack>)> {
         // In this order, or the task could put it back in the queue after it was taken out.
-        let stage = advance(&self.stage, |now| match now {
-            Stage::Taken if !anyway => Stage::Taken,
-            _ => Stage::Gone,
-        });
-        match stage {
-            Stage::Taken if !anyway => None,
-            _ => Some((stage, self.queue.leave(self.number))),
-        }
+        let (stage, lent) = {
+            let mut now = self.stage.lock();
+            if matches!(now.0, Stage::Taken) && !anyway {
+                return None;
+            }
+            (std::mem::replace(&mut now.0, Stage::Gone), now.1.take())
+        };
+        drop(lent);
+        Some((stage, self.queue.leave(self.number)))
     }
 }
 
 impl Drop for Waiter {
     fn drop(&mut self) {
         self.leave(true);
+        self.queue.has_one_less();
     }
 }

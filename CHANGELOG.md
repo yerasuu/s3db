@@ -214,9 +214,14 @@
 - **A handle can be used from several runtimes, also if one of them is shut down or left without anybody driving it**, as
   one of a single thread is once its `block_on` returns. If it was committing, a call that waits in another runtime goes on
   with all that was asked for: at once if it was shut down or all of its own calls had ended, and after half a second or so
-  otherwise.
+  otherwise. Objects that were stored by then aren't stored again. The rows of a large batch are freed as soon as nobody
+  waits for it, also if nobody drives its runtime.
 - **A write asked of `s3db::db` outside of a tokio runtime fails with `ErrorKind::InvalidInput`**, instead of a panic that
-  left the handle locked for everybody. One that is polled there halfway ends as if its time were over.
+  left the handle locked for everybody. One that is polled there halfway ends as if its time were over. So does any other
+  call that needs a runtime, such as `Database::open`, `latest`, `checkpoint`, `trim`, `destroy` or a `Snapshot::get` of
+  rows that aren't in memory.
+- **A call of `s3db::db` in a runtime that is shut down fails instead of panicking**, whether it was so from the start or
+  it happens halfway: `ErrorKind::Unconfirmed`, or `Unavailable` for a write that wasn't sent.
 - **Reads are of a `Snapshot`**, which never changes: `Database::snapshot` is what the handle knows, without any
   request, and `Database::latest` has every commit confirmed before the call. It ends also while others commit faster than
   it reads, as do `Database::open`, `flush` and `checkpoint`. `Snapshot::get` returns a `Row`, with its value and the
@@ -225,7 +230,8 @@
   conditions go on working on them, with a request or two each: `Snapshot::get` can now fail as `Unconfirmed`, `Refused`,
   `Corrupt`, `Config` or `Conflict` (the snapshot is too old), and never says that there is no row because one of those
   objects is damaged or missing. A handle keeps what it read last of them, up to 32 MiB, and doesn't ask for it again:
-  `Options::with_max_block_cache_bytes` changes the limit, and 0 keeps nothing.
+  `Options::with_max_block_cache_bytes` changes the limit, and 0 keeps nothing. What tells which rows each object has is
+  within it too.
   Nothing calls `flush` by itself.
 - **`Database::flush` also takes care of commits without rows**, such as those that create a table, so that `trim` can drop
   them: the log of a database that only had tables could never get any shorter. It returns `true` then, and `false` only if
@@ -281,8 +287,9 @@
   that expire objects must not cover the root of a database, and `s3db` can't see them.
 - **A database that lost its log doesn't open as an empty one** if `flush` or a large batch had stored any object under
   `sst/`: `Database::open` and `open_or_create` fail with `ErrorKind::Corrupt`, also with `FORMAT` gone, and nothing is
-  created over what is left. `Database::destroy` is the way to delete one, but not with both `FORMAT` and the whole log
-  gone: nothing says then which database it was, and what is left has to be deleted with the tools of the store.
+  created over what is left. `Database::destroy` is the way to delete one, also with both `FORMAT` and the whole log gone,
+  as what a process stores right after its database was deleted: the checkpoints and the objects under `sst/` say which
+  database they are of. All of them have to be readable and say the same, or nothing is changed.
 - **How to use it, and what it can't do yet, is in the wiki**: [databases](docs/wiki/databases.md).
 - **`Database::destroy` deletes a whole database**, for good, and nothing else does. It needs the id of the database
   (`Database::id`, `Database::id_at`, the new type `DatabaseId`), so that a mistyped root isn't taken for it, and works on
@@ -297,7 +304,8 @@
 - **Commits wait for a flush once the rows that aren't flushed take up 256 MiB of memory**, and end as
   `ErrorKind::Overloaded`, with nothing written, if there is none within their timeout. Whoever wrote faster than somebody
   called `flush` used up the memory of every process with the database open. `Options::with_max_unflushed_bytes` changes
-  the limit, 16 MiB at least. Any process can flush. Reads, `flush`, `create_table` and `settle` don't wait. Nothing
+  the limit, 16 MiB at least. A row takes up its key, its value and some 230 bytes, so those are some million small rows.
+  Any process can flush. Reads, `flush`, `create_table` and `settle` don't wait. Nothing
   flushes by itself, so a database that nobody maintains stops taking commits.
 - **It is not for real data yet.** Nothing merges or deletes the objects that
   `flush` stores.
@@ -312,6 +320,9 @@
 - **`scan_key_usage` and `forget_key` open what a trimmed record leaves** to tell which key it is under. They would have
   counted each as unreadable, and no key of a bucket with a trimmed database could have been forgotten, not even one that
   the database never used.
+- **`s3db-inspect verify` no longer takes what `s3db` left behind for damage**: the objects that it writes in the clear to
+  check the listings and the conditional requests of a store, when they couldn't be deleted, as after a `destroy` that
+  died. They are counted as skipped, and any other object with such a name is still reported.
 - **`s3db-inspect verify` checks the objects that `flush` stores**, block by block, instead of reporting each of them as
   damaged.
 - **`key_rotation::reencrypt` and `Step::ResealOlderFormats` of `compat::apply` refuse a bucket that holds such a

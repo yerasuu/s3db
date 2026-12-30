@@ -681,6 +681,14 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
                 *count += 1;
             }
             let (sealed, _etag) = backend.get(key).await?;
+            if is_check_leftover(key, &sealed) {
+                println!(
+                    "SKIP {}: what a check of how the store behaves left behind, safe to delete",
+                    printable(key)
+                );
+                skipped += 1;
+                continue;
+            }
             // By its key alone, before anything that goes by the first bytes: without encryption the
             // whole of one could open as a single object, with none of its blocks looked at.
             let is_database_sst = key.ends_with(".sst") && forms::root_of_data(key).is_some();
@@ -762,6 +770,21 @@ fn open_value(cipher: &s3db::Cipher, key: &str, stored: &[u8]) -> Result<Vec<u8>
         bail!("not what was stored: it is damaged");
     }
     Ok(plain)
+}
+
+/// What `s3db` writes in the clear to find out how a store behaves, and couldn't delete afterwards: an object at the
+/// end of a directory, to see whether its listing gets there, or one of those under `.conf/s3-delete-probe/`.
+///
+/// Also by what it holds: an entry can have any name, and one that is damaged has to be reported.
+fn is_check_leftover(key: &str, stored: &[u8]) -> bool {
+    if key.starts_with(".conf/s3-delete-probe/") {
+        let probes = ["listing", "conditional write", "conditional delete"];
+        return probes
+            .iter()
+            .any(|what| stored.starts_with(format!("s3db {what} probe").as_bytes()));
+    }
+    let name = key.rsplit('/').next().unwrap_or(key);
+    name.starts_with("\u{10fffd}s3db-listing-witness-") && stored == b"s3db listing witness"
 }
 
 /// What a `files` directory lists that was never written as a key.

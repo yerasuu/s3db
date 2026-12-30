@@ -9,15 +9,16 @@
 use super::Version;
 use super::batch::MAX_VALUE_LEN;
 use super::bin::{Bin, Digest, Id};
-use super::blocks::BlockId;
+use super::blocks::{ALLOCATION_BYTES, BlockId};
 use super::format::decode;
-use super::forms::SST_TAIL_BYTES;
+use super::forms::{SST_TAIL_BYTES, before_digest};
 use super::log::Log;
 use super::patience::insist;
 use super::record::{At, Data, Place, Sst, SstName, at};
 use super::relay::Relay;
 use super::rows::Gathered;
 use super::thread::computed;
+use crate::backend::Backend;
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::error::{ErrorKind, check, fail};
 use crate::lsm::bloom::Bloom;
@@ -25,7 +26,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, MutexGuard, PoisonError, Weak};
 use tokio::sync::Mutex;
 
 const VERSION: u32 = 1;
@@ -265,7 +267,7 @@ pub(super) fn as_data(sst: Sst, rows: &[Row]) -> Data {
     }
 }
 
-/// An SST, or a [`Data`], that has rows of the state. Its footer is read once and stays in memory.
+/// An SST, or a [`Data`], that has rows of the state.
 pub(super) struct Live {
     pub(super) sst: Sst,
     /// The lowest and the highest key that it has: one pair for an SST, and one for each table of a
@@ -273,14 +275,53 @@ pub(super) struct Live {
     ranges: Vec<(Place, Place)>,
     /// Of all the rows of a [`Data`], which don't say it.
     written: Option<Version>,
-    footer: OnceLock<Footer>,
+    /// What its footer is [kept](super::blocks::Blocks) under. Not its name: a footer is checked against the rest of
+    /// this too, and a checkpoint that breaks the rules could give the same object another one.
+    number: u64,
+    footer: std::sync::Mutex<Shared>,
     /// Whose turn it is to read it.
     reading: Relay,
+}
+
+/// The footer of a [`Live`] for those who need it at once. The handle may not have room to keep it, and each would
+/// read it after the other.
+#[derive(Default)]
+struct Shared {
+    /// While anybody has it.
+    last: Weak<Footer>,
+    /// Until all those have it who were waiting when it was read.
+    read: Option<Arc<Footer>>,
+    waiting: usize,
+}
+
+/// Somebody who needs the footer.
+struct Waiting<'a>(&'a Live);
+
+impl<'a> Waiting<'a> {
+    fn new(live: &'a Live) -> Self {
+        live.shared().waiting += 1;
+        Waiting(live)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut shared = self.0.shared();
+        shared.waiting -= 1;
+        let read = match shared.waiting {
+            0 => shared.read.take(),
+            _ => None,
+        };
+        // It may be large, and nobody else may have it by now.
+        drop(shared);
+        drop(read);
+    }
 }
 
 pub(super) struct Footer {
     bloom: Bloom,
     blocks: Vec<Block>,
+    bytes: usize,
 }
 
 /// An SST or a [`Data`] that isn't in the store. What it means depends on the end of the log.
@@ -324,13 +365,19 @@ pub(super) fn max_footer_bytes(rows: usize, bytes: usize, longest_key: usize) ->
     FOOTER_OVERHEAD + bloom + blocks * (2 * longest_key + BLOCK_OVERHEAD)
 }
 
+fn next_number() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl Live {
     pub(super) fn new(sst: Sst) -> Self {
         Live {
             ranges: vec![(sst.min.clone(), sst.max.clone())],
             sst,
             written: None,
-            footer: OnceLock::new(),
+            number: next_number(),
+            footer: std::sync::Mutex::default(),
             reading: Relay::default(),
         }
     }
@@ -378,7 +425,8 @@ impl Live {
             sst,
             ranges,
             written: Some(written),
-            footer: OnceLock::new(),
+            number: next_number(),
+            footer: std::sync::Mutex::default(),
             reading: Relay::default(),
         })
     }
@@ -398,20 +446,38 @@ impl Live {
         self.ranges.get(place).is_some_and(|(min, _)| at(min) <= row)
     }
 
-    /// Asks once: whoever needs it insists.
-    pub(super) async fn footer(&self, log: &Log) -> Result<&Footer> {
+    fn shared(&self) -> MutexGuard<'_, Shared> {
+        self.footer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn known_footer(&self, log: &Log) -> Option<Arc<Footer>> {
+        log.blocks.footer(self.number).or_else(|| {
+            let shared = self.shared();
+            shared.read.clone().or_else(|| shared.last.upgrade())
+        })
+    }
+
+    /// Asks once, unless the handle keeps it: whoever needs it insists.
+    pub(super) async fn footer(&self, log: &Log) -> Result<Arc<Footer>> {
+        let _waiting = Waiting::new(self);
         loop {
-            if let Some(footer) = self.footer.get() {
+            if let Some(footer) = self.known_footer(log) {
                 return Ok(footer);
             }
             let Some(_turn) = self.reading.turn().await? else {
                 continue;
             };
-            if let Some(footer) = self.footer.get() {
+            if let Some(footer) = self.known_footer(log) {
                 return Ok(footer);
             }
-            let footer = self.read_footer(log).await?;
-            return Ok(self.footer.get_or_init(|| footer));
+            let footer = Arc::new(self.read_footer(log).await?);
+            log.blocks.keep_footer(self.number, Arc::clone(&footer));
+            let mut shared = self.shared();
+            shared.last = Arc::downgrade(&footer);
+            if shared.waiting > 1 {
+                shared.read = Some(Arc::clone(&footer));
+            }
+            return Ok(footer);
         }
     }
 
@@ -430,30 +496,23 @@ impl Live {
         let sealed = self.read(log, &key, blocks_end, u64::from(*footer)).await?;
         check_digest(&key, &sealed, self.sst.digest)?;
         let plain = open(log, &key, &footer_aad(&key), &sealed)?;
-        let Some((bloom, index)) = plain.split_first_chunk::<4>().and_then(|(len, rest)| {
-            let len = usize::try_from(u32::from_le_bytes(*len)).ok()?;
-            rest.split_at_checked(len)
-        }) else {
-            fail!(Corrupt, "the footer of {key} is cut short");
-        };
-        // Before the strict decoding, which would take a field of a newer version for damage.
-        let Header { format } = decode(&key, index)?;
-        check!(
-            Config,
-            format <= VERSION,
-            "{key} has format {format}, and this version of s3db knows up to {VERSION}: use a newer one"
-        );
+        let (bloom, index) = parts_of_footer(&key, &plain)?;
+        let bloom_bytes = bloom.len();
         // Without a mark it could be of another hash, and rule out rows that are there.
         let Some(bloom) = Bloom::from_bytes(bloom).with_context(|| format!("reading {key}"))? else {
             fail!(Corrupt, "{key} has a filter of no known kind");
         };
-        let index: Index = decode(&key, index)?;
         check!(
             Corrupt,
             index.format == VERSION && index.database == log.database && self.is_index(&index, blocks_end),
             "the footer of {key} isn't that of the object that the log names"
         );
+        let keys = index.blocks.iter().map(|block| {
+            let (first, last) = (&block.first.1.0, &block.last.1.0);
+            size_of::<Block>() + first.capacity() + last.capacity() + 2 * ALLOCATION_BYTES
+        });
         Ok(Footer {
+            bytes: bloom_bytes + keys.sum::<usize>(),
             bloom,
             blocks: index.blocks,
         })
@@ -601,6 +660,45 @@ impl Live {
     }
 }
 
+/// The filter in the open footer `plain` of the SST at `key`, and its index.
+fn parts_of_footer<'a>(key: &str, plain: &'a [u8]) -> Result<(&'a [u8], Index)> {
+    let Some((bloom, index)) = plain.split_first_chunk::<4>().and_then(|(len, rest)| {
+        let len = usize::try_from(u32::from_le_bytes(*len)).ok()?;
+        rest.split_at_checked(len)
+    }) else {
+        fail!(Corrupt, "the footer of {key} is cut short");
+    };
+    // Before the strict decoding, which would take a field of a newer version for damage.
+    let Header { format } = decode(key, index)?;
+    check!(
+        Config,
+        format <= VERSION,
+        "{key} has format {format}, and this version of s3db knows up to {VERSION}: use a newer one"
+    );
+    Ok((bloom, decode(key, index)?))
+}
+
+/// The database that the SST of `len` bytes at `key` says that it is of, for when nothing is left that names it. It
+/// goes by the footer alone. Asks once for each part: whoever needs it insists.
+pub(super) async fn database_of_sst(backend: &dyn Backend, cipher: &Cipher, key: &str, len: u64) -> Result<Id> {
+    let cut_short = || ErrorKind::Corrupt.tag(anyhow::anyhow!("{key} is cut short"));
+    let tail = SST_TAIL_BYTES as u64;
+    let footer_end = len.checked_sub(tail).ok_or_else(cut_short)?;
+    let tail = backend.get_range(key, footer_end, tail).await?;
+    let (footer_len, _) = tail.split_first_chunk::<8>().ok_or_else(cut_short)?;
+    let footer_len = u64::from_le_bytes(*footer_len);
+    let footer_start = footer_end
+        .checked_sub(footer_len)
+        .filter(|_| footer_len <= u64::from(MAX_FOOTER_BYTES))
+        .ok_or_else(cut_short)?;
+    let stored = backend.get_range(key, footer_start, len - footer_start).await?;
+    let Some(sealed) = before_digest(&stored).and_then(|footer| footer.split_last_chunk::<8>()) else {
+        fail!(Corrupt, "{key} isn't what was stored there: it is damaged");
+    };
+    let plain = open_as(cipher, key, &footer_aad(key), sealed.0)?;
+    Ok(parts_of_footer(key, &plain)?.1.database)
+}
+
 /// Some blocks one right after another, as they are stored.
 struct Sealed<'a> {
     blocks: &'a [Block],
@@ -641,6 +739,11 @@ pub(super) fn open_as(cipher: &Cipher, key: &str, aad: &str, sealed: &[u8]) -> R
 }
 
 impl Footer {
+    /// What it takes up in memory.
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// The blocks from the number `first` on that are read at once: as many as `blocks`, while they
     /// take `bytes` at most, but one at least. Empty behind the last one.
     pub(super) fn run(&self, first: usize, blocks: usize, bytes: u64) -> Range<usize> {

@@ -2,7 +2,7 @@
 //! caller, and the committer only gets the change that names what is stored by then.
 
 use super::committer::Committer;
-use super::drive::here;
+use super::drive::{here, in_runtime};
 use super::error::not_stored;
 use super::log::Log;
 use super::lookup::Failure;
@@ -30,8 +30,8 @@ impl Committer {
         let start = Instant::now();
         // Until the record is decided, as the committer goes by them.
         let mut uploads = Uploads::new(&self.log);
-        let stored = tokio::time::timeout(timeout, self.log.store_rows(&mut uploads)).await;
-        let change = match stored {
+        let storing = in_runtime(async { Ok(tokio::time::timeout(timeout, self.log.store_rows(&mut uploads)).await) });
+        let change = match storing.await.map_err(not_stored)? {
             Ok(Ok(Some(change))) => change,
             Ok(Ok(None)) => return Ok(false),
             Ok(Err(error)) => return Err(not_stored(error)),

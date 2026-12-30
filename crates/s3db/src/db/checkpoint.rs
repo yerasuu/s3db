@@ -235,6 +235,15 @@ pub(super) fn check_is_of(cipher: &Cipher, key: &str, stored: &[u8], of: Id) -> 
     check_header(key, &unseal(cipher, key, stored)?, of)
 }
 
+/// The database that the checkpoint `stored` at `key`, the position `lsn`, says that it is of. All of it has to be sound:
+/// nothing else says so.
+pub(super) fn database_of_checkpoint(cipher: &Cipher, key: &str, stored: &[u8], lsn: u64) -> Result<Id> {
+    let plain = unseal(cipher, key, stored)?;
+    let Header { database, .. } = decode(key, &plain)?;
+    Checkpoint::decode(key, &plain, database, lsn)?;
+    Ok(database)
+}
+
 /// Nobody gets an error for it, and there is one less to fall back on.
 pub(super) fn warn_of_damage(key: &str, error: &anyhow::Error) {
     let error = format!("{error:#}");
