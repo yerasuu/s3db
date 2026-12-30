@@ -62,7 +62,8 @@ pub struct Scenario {
     /// How many transactions a record may have.
     pub batch: usize,
     /// For how many commits an idempotency key is remembered. `None`: always.
-    pub key_window: Option<Lsn>,
+    /// In transactions.
+    pub key_window: Option<u8>,
     pub budget: Budget,
     pub bug: Option<Bug>,
     /// What has to happen in some run, or the scenario proves less than it says.
@@ -331,7 +332,7 @@ impl Scenario {
                     key,
                 });
             }
-            let (fitting, verdict) = database.validate(&txns, self.key_window, self.bug);
+            let (fitting, verdict) = database.validate(&txns, self.bug);
             if fitting > 0 {
                 // It repeats one of the same record, which hasn't landed yet and may never do.
                 if self.bug == Some(Bug::AnsweredByItsOwnBatch)

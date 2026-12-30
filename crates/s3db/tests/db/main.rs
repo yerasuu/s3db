@@ -24,6 +24,7 @@ mod format_bytes;
 mod group_commit;
 mod history;
 mod idle_runtimes;
+mod key_window;
 mod large;
 mod log;
 mod many_rows;

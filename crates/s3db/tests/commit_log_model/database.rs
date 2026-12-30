@@ -55,6 +55,8 @@ pub struct KnownKey {
     /// Of a client's key only.
     pub fingerprint: Option<Fingerprint>,
     pub at: Lsn,
+    /// How many transactions there were up to this one.
+    pub number: u8,
 }
 
 /// A name nobody uses twice, as the random one of the real object.
@@ -91,7 +93,7 @@ impl Txn {
         }
     }
 
-    fn known_key(&self, at: Lsn, bug: Option<Bug>) -> Option<KnownKey> {
+    fn known_key(&self, at: Lsn, number: u8, bug: Option<Bug>) -> Option<KnownKey> {
         let (id, fingerprint) = match self.key? {
             Key::Own { .. } => (KeyId::Own(self.id), None),
             Key::Client(ClientRequest { key, content }) => {
@@ -99,7 +101,12 @@ impl Txn {
                 (KeyId::Client(key), Some(Fingerprint { content, reads }))
             }
         };
-        Some(KnownKey { id, fingerprint, at })
+        Some(KnownKey {
+            id,
+            fingerprint,
+            at,
+            number,
+        })
     }
 }
 
@@ -167,12 +174,16 @@ pub struct Database {
     pub last_write: Option<Place>,
     /// The idempotency keys still known.
     pub keys: Vec<KnownKey>,
+    /// How many transactions the records have.
+    pub committed: u8,
+    /// The position of the last key that was forgotten.
+    pub forgotten: Lsn,
     pub recent: Vec<(Lsn, Arc<Record>)>,
 }
 
 impl Database {
     /// Goes on to the next record, and gives the objects that nothing names any more.
-    pub fn apply(&mut self, record: &Arc<Record>, key_window: Option<Lsn>, bug: Option<Bug>) -> Vec<ObjectId> {
+    pub fn apply(&mut self, record: &Arc<Record>, key_window: Option<u8>, bug: Option<Bug>) -> Vec<ObjectId> {
         self.applied += 1;
         let lsn = self.applied;
         let garbage = match &**record {
@@ -205,7 +216,14 @@ impl Database {
         };
         if let Some(window) = key_window {
             let early = u8::from(bug == Some(Bug::KeyForgottenTooSoon));
-            self.keys.retain(|key| lsn - key.at + early < window);
+            let (committed, forgotten) = (self.committed, &mut self.forgotten);
+            self.keys.retain(|key| {
+                let is_kept = committed - key.number + early < window;
+                if !is_kept {
+                    *forgotten = key.at;
+                }
+                is_kept
+            });
         }
         garbage
     }
@@ -215,12 +233,13 @@ impl Database {
             lsn: self.applied,
             index: index as u8,
         });
-        self.keys.extend(txn.known_key(self.applied, bug));
+        self.committed += 1;
+        self.keys.extend(txn.known_key(self.applied, self.committed, bug));
     }
 
     /// Whether these transactions can go in the next record, each after the ones before it. The first
     /// that can't ends it: the later ones of a session don't go without it.
-    pub fn validate(&self, txns: &[Txn], key_window: Option<Lsn>, bug: Option<Bug>) -> (usize, Verdict) {
+    pub fn validate(&self, txns: &[Txn], bug: Option<Bug>) -> (usize, Verdict) {
         let mut after = self.clone();
         after.applied += 1;
         for (index, txn) in txns.iter().enumerate() {
@@ -229,7 +248,7 @@ impl Database {
             } else {
                 &after
             };
-            let verdict = seen.verdict(self.applied, txn, key_window, bug);
+            let verdict = seen.verdict(self.applied, txn, bug);
             if verdict != Verdict::Fits {
                 return (index, verdict);
             }
@@ -238,8 +257,8 @@ impl Database {
         (txns.len(), Verdict::Fits)
     }
 
-    fn verdict(&self, end: Lsn, txn: &Txn, key_window: Option<Lsn>, bug: Option<Bug>) -> Verdict {
-        if let Some(asked) = txn.known_key(end + 1, bug)
+    fn verdict(&self, end: Lsn, txn: &Txn, bug: Option<Bug>) -> Verdict {
+        if let Some(asked) = txn.known_key(end + 1, self.committed + 1, bug)
             && let Some(known) = self.keys.iter().find(|known| known.id == asked.id)
         {
             let is_same = known.fingerprint == asked.fingerprint || bug == Some(Bug::OtherContentTakenForSame);
@@ -250,8 +269,8 @@ impl Database {
             };
         }
         if let Some(Key::Own { made_at }) = txn.key {
-            let is_forgotten = key_window.is_some_and(|window| end.saturating_sub(made_at) > window);
-            if is_forgotten && bug != Some(Bug::OldKeyTakenForNew) {
+            // An earlier attempt can only be after the position that it was made at.
+            if made_at < self.forgotten && bug != Some(Bug::OldKeyTakenForNew) {
                 return Verdict::KeyTooOld;
             }
         }

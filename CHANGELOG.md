@@ -168,6 +168,9 @@
 - **`Database::checkpoint` replaces a damaged checkpoint of the same position.** It failed with `ErrorKind::Corrupt` until
   there was another commit. Only one whose digest is wrong is replaced: one that is whole and says something else, is under
   another key or is of a newer version stays as it is, and is an error.
+- **`key_window` of `NewDatabase` counts commits, as it says.** It counted records, which have up to 1000 commits each, so
+  the idempotency keys in memory and in each checkpoint could be a thousand times as many. Nor does maintenance use up the
+  window any more. A retry with fewer than `key_window` commits after the first attempt is still recognised.
 - **`Database::checkpoint` is enough to have two good checkpoints again.** With the older one damaged or lost and nobody
   committing, there was no way to store a second one, and losing the other was losing the database. It now adds a commit
   without changes then, and stores a checkpoint of it. The damaged one stays until the next `trim`.

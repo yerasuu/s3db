@@ -34,7 +34,8 @@ assert_eq!(row.version, version);
   rules included: see [bucket layout](bucket-layout.md#databases-root).
 - `open_or_create` creates one if there is none, so a mistyped root gives an empty database. Where one has to be there,
   use `Database::open`, which fails with `NotFound`.
-- `NewDatabase` only counts when the database is created. Both numbers are commits, not time.
+- `NewDatabase` only counts when the database is created. Both numbers are commits, not time. The first is
+  how many commits an idempotency key is remembered for, at most some 100 bytes of memory and of each checkpoint for each.
 - `Database` is cheap to clone, and the clones are the same handle. Make commits from several tasks at once rather than
   one after another: they share requests.
 - Any number of processes can have it open and write. There is no lease and nobody to wait for if one dies.

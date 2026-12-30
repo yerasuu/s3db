@@ -13,7 +13,7 @@ use super::forms::before_digest;
 use super::log::Log;
 use super::patience::{MAX_TURNS, answered, gave_up, insist, is_definitive, pause};
 use super::record::{IdempotencyKey, Opened, Sst, SstName, VERSION, is_remnant};
-use super::state::State;
+use super::state::{Keyed, State};
 use super::thread::computed;
 use crate::backend::Cas;
 use crate::cipher::{Cipher, CompressionStrategy};
@@ -48,6 +48,8 @@ pub(super) struct Checkpoint {
     pub(super) sst: Vec<Sst>,
     pub(super) retired: Vec<Retired>,
     pub(super) options: Kept,
+    /// How many transactions the records up to `applied` have.
+    pub(super) committed: u64,
     pub(super) keys_since: u64,
     pub(super) keys: Vec<Remembered>,
 }
@@ -77,6 +79,8 @@ pub(super) struct Kept {
 #[serde(deny_unknown_fields)]
 pub(super) struct Remembered {
     pub(super) at: (u64, u32),
+    /// How many transactions there were up to this one.
+    pub(super) number: u64,
     pub(super) key: IdempotencyKey,
 }
 
@@ -148,11 +152,25 @@ impl Checkpoint {
 
     fn has_its_keys(&self) -> bool {
         let mut names = HashSet::new();
-        (1..=self.applied).contains(&self.keys_since)
-            && self.keys_since.saturating_add(self.options.key_window) > self.applied
-            && self.keys.is_sorted_by(|a, b| a.at < b.at)
+        let forgotten = self.committed.saturating_sub(self.options.key_window);
+        // The number of the first transaction of its record, if there can be so many before it in the record.
+        let first = |key: &Remembered| key.number.checked_sub(u64::from(key.at.1)).filter(|first| *first > 0);
+        (1..=self.applied + 1).contains(&self.keys_since)
+            && self.keys.is_sorted_by(|a, b| {
+                a.at < b.at
+                    && match a.at.0 == b.at.0 {
+                        true => first(a) == first(b),
+                        false => first(b) > Some(a.number),
+                    }
+            })
             && self.keys.iter().all(|remembered| {
-                (self.keys_since..=self.applied).contains(&remembered.at.0) && names.insert(remembered.key.name())
+                let (lsn, number) = (remembered.at.0, remembered.number);
+                first(remembered).is_some()
+                    && number > forgotten
+                    && number <= self.committed
+                    // Others of the same record as the last one forgotten may be left.
+                    && (self.keys_since.max(2) - 1..=self.applied).contains(&lsn)
+                    && names.insert(remembered.key.name())
             })
     }
 
@@ -448,8 +466,17 @@ impl Log {
     }
 }
 
-impl From<(Version, IdempotencyKey)> for Remembered {
-    fn from((Version { lsn, index }, key): (Version, IdempotencyKey)) -> Self {
-        Remembered { at: (lsn, index), key }
+impl From<Keyed> for Remembered {
+    fn from(Keyed { version, number, key }: Keyed) -> Self {
+        let at = (version.lsn, version.index);
+        Remembered { at, number, key }
+    }
+}
+
+impl From<Remembered> for Keyed {
+    fn from(Remembered { at, number, key }: Remembered) -> Self {
+        let (lsn, index) = at;
+        let version = Version { lsn, index };
+        Keyed { version, number, key }
     }
 }

@@ -396,25 +396,23 @@ async fn idempotency_keys_are_remembered_for_the_window() {
         database.create_table("t", WAIT).await.unwrap();
         (dir, backend, database)
     };
-    // How far the repetition is, with a window of 3: position 2 is forgotten by position 5.
+    // How many others there are before the repetition, with a window of 3.
     for (between, expected) in [(0, false), (2, false), (3, true), (4, true)] {
         let (_dir, backend, database) = window_of(3).await;
         append(backend.as_ref(), vec![keyed(own(1), "a")], Vec::new()).await;
-        // Neither the same key of a client, nor another one.
-        append(
-            backend.as_ref(),
-            vec![keyed(client(1), "b"), keyed(own(2), "c")],
-            Vec::new(),
-        )
-        .await;
-        for _ in 1..between {
+        // Neither the same key of a client, nor another one, nor none. All in one record.
+        let others = [
+            keyed(client(1), "b"),
+            keyed(own(2), "c"),
+            txn(&[(1, "k", Some("d"))]),
+            txn(&[(1, "k", Some("e"))]),
+        ];
+        append(backend.as_ref(), others[..between].to_vec(), Vec::new()).await;
+        // These have no transaction, so the window doesn't move.
+        for _ in 0..5 {
             append(backend.as_ref(), Vec::new(), vec![Edit::Noop]).await;
         }
-        if between == 0 {
-            append(backend.as_ref(), vec![keyed(client(1), "again")], Vec::new()).await;
-        } else {
-            append(backend.as_ref(), vec![keyed(own(1), "again")], Vec::new()).await;
-        }
+        append(backend.as_ref(), vec![keyed(own(1), "again")], Vec::new()).await;
         let read = database.latest().await;
         assert_eq!(read.is_ok(), expected, "{between}");
         if let Err(error) = read {
@@ -430,7 +428,7 @@ async fn idempotency_keys_are_remembered_for_the_window() {
             key_window,
             retention: 1,
         };
-        append(backend.as_ref(), Vec::new(), vec![options]).await;
+        append(backend.as_ref(), vec![txn(&[(1, "k", Some("b"))])], vec![options]).await;
     }
     append(backend.as_ref(), vec![keyed(own(1), "again")], Vec::new()).await;
     assert_eq!(

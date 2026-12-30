@@ -153,7 +153,7 @@ registro no puede aplicarlo. La codificación exacta está en la [sección 4.6](
 |---|---|---|
 | `format` | u32 | 1 |
 | `database` | 16 bytes | aleatorio; lo repite todo lo demás |
-| `key_window` | u64 | valor inicial: durante cuántas posiciones se recuerda una clave de idempotencia (sección 6.3) |
+| `key_window` | u64 | valor inicial: durante cuántas transacciones se recuerda una clave de idempotencia (sección 6.3) |
 | `retention` | u64 | valor inicial de `K`: durante cuántas posiciones se guarda lo sustituido (sección 9) |
 
 Los dos últimos son 1 como mínimo.
@@ -302,7 +302,8 @@ guarda, sin las filas que aún están solo en el registro:
 | `sst` | SST vivas con su nivel, tamaño, pie, filas, rango de claves y rango de versiones |
 | `retired` | SST y objetos `data` que ya no hacen falta, con la posición en que dejaron de hacerla |
 | `options` | `key_window` y `retention` vigentes |
-| `keys`, `keys_since` | claves de idempotencia recordadas, con la posición y el índice de su transacción y, si son ajenas, su huella; y la posición desde la que están todas |
+| `committed` | cuántas transacciones hay en los registros 1 a `n`, con clave o sin ella |
+| `keys`, `keys_since` | claves de idempotencia recordadas, con la posición, el índice y el número (`number`) de su transacción y, si son ajenas, su huella; y la posición desde la que están todas (sección 6.3) |
 
 **`F` y `n` son distintos, y los dos importan.** Un punto de control en `n` no permite recortar hasta `n`, sino hasta
 `F`; y quien lo carga tiene que leer además los registros `F+1` a `n`. El propio registro del `Tables` que fija `F` va
@@ -334,7 +335,7 @@ exacta. Un campo opcional ausente se omite. `[a, b]` es una lista de longitud fi
 | `data` | `name` texto, `bytes` u64, `footer` u32, `digest` bin 32, `tables`: lista de `[tabla, menor, mayor, filas u64]` |
 | SST | `name` texto, `level` u8, `bytes` u64, `footer` u32, `digest` bin 32, `rows` u64, `min` y `max` `[tabla, clave]`, `oldest` y `newest` `[LSN, índice u32]` |
 | Cambio | `{tables: {from, to, remove: [nombre], add: [SST]}}`, `{candidates: {names}}`, `{create_table: {name}}`, `{options: {key_window, retention}}` o el texto `noop` |
-| Punto de control | `requires`, `database`, `applied`, `flushed`, `digest` bin 32, `next_table` u32, `tables`: lista de `{id, name}`, `sst`: lista de SST, `retired`: lista de `{name, at u64}`, `options: {key_window, retention}`, `keys_since` u64, `keys`: lista de `{at: [LSN, índice], key}` |
+| Punto de control | `requires`, `database`, `applied`, `flushed`, `digest` bin 32, `next_table` u32, `tables`: lista de `{id, name}`, `sst`: lista de SST, `retired`: lista de `{name, at u64}`, `options: {key_window, retention}`, `committed` u64, `keys_since` u64, `keys`: lista de `{at: [LSN, índice], number u64, key}` |
 | Resto, parte sellada | `database` bin 16, `lsn` u64, `id` bin 16, `digest` bin 32 |
 
 **Todo objeto que se sella entero acaba con el SHA-256 de lo que va delante, en claro**: `FORMAT`, también el de una base
@@ -363,8 +364,9 @@ escribieron versiones de desarrollo de la 0.9 anteriores a esto no lo llevan, y 
   uno mal puesto haría parecer que la fila no existe. En un punto de control, el `to` es su `flushed`.
 - **Un punto de control** cumple además lo que da siempre aplicar registros, y si no, `Corrupt`: `applied` es el LSN de su
   clave; `flushed < applied`; las tablas van de 1 a `next_table − 1`, sin huecos ni nombres repetidos; las opciones son 1 o
-  más; cada `retired` entró en `applied` o antes, y todavía no le toca salir; `keys_since` está entre 1 y `applied`, y a
-  menos de `key_window` de él; las claves son de `keys_since` a `applied`, sin repetir. Quien lo escribe lo comprueba antes de
+  más; cada `retired` entró en `applied` o antes, y todavía no le toca salir; `keys_since` está entre 1 y `applied + 1`; las
+  claves son de posiciones de `keys_since − 1` a `applied`, sin repetir, y sus números, mayores que `committed −
+  key_window`, no pasan de `committed`, crecen y cuadran con el índice de cada una. Quien lo escribe lo comprueba antes de
   guardarlo: con él se recortan los registros de los que salió.
 - **La última posición que existe es 2⁶⁴ − 2**: siempre hay que poder pedir la siguiente. Un registro o un punto de control
   más allá es `Corrupt`. Solo se llega con uno falsificado.
@@ -784,7 +786,7 @@ Dentro de una sesión, las transacciones se validan y se envían en orden. Si un
 
 Hay dos clases de clave, con garantías distintas: la **propia**, que crea `s3db`, y la **ajena**, que trae un cliente
 de la aplicación (una cabecera HTTP, por ejemplo). Son espacios separados: una ajena nunca coincide con una propia
-aunque tengan los mismos 16 bytes. Las dos se recuerdan en `keys` durante el mismo número de posiciones.
+aunque tengan los mismos 16 bytes. Las dos se recuerdan en `keys` durante el mismo número de transacciones.
 
 La clave propia lleva **el LSN en que se creó**, `c`, además de sus 16 bytes. Quien llama la guarda antes del primer
 intento y la repite entera.
@@ -797,22 +799,35 @@ Al validar, con el estado hasta `n`:
 3. Si no: se escribe, con la clave. Con una propia, es seguro que nunca se había aplicado; con una ajena, solo que no
    se ha aplicado desde `keys_since`.
 
-`keys_since` empieza en 1. Al aplicar cada posición `n`, pasa a ser el mayor entre el que había y `n − key_window + 1`,
-y se olvidan las claves de posiciones anteriores. Un intento previo solo pudo escribirse en una posición mayor que `c`,
-así que el paso 2 rechaza justo cuando pudo haberse olvidado, también si `key_window` creció entre medias. Sin él, un
-reintento que llega tarde se aplicaría por segunda vez en silencio.
+**La ventana se cuenta en transacciones.** `committed` empieza en 0 y suma las de cada registro, tengan clave o no; el
+número de una transacción es el que da `committed` al contarla a ella. Tras aplicar un registro se olvidan las claves con
+número `≤ committed − key_window`, y `keys_since`, que empieza en 1, pasa a ser la posición siguiente a la de la última
+olvidada. Dos consecuencias:
+
+- **Nunca se recuerdan más de `key_window` claves**, ni en memoria ni en un punto de control. Contando posiciones, con
+  hasta 1 000 transacciones por registro, podían ser mil veces más de las que pidió quien creó la base.
+- **Los registros sin transacciones no gastan ventana**: ni vaciar, ni crear tablas, ni un `Noop` hacen olvidar nada.
+
+La cuenta sale solo del registro, así que todos los procesos olvidan lo mismo en la misma posición, también quien parte
+de un punto de control.
+
+Un intento previo solo pudo escribirse en una posición mayor que `c`, así que el paso 2 rechaza siempre que pudo haberse
+olvidado, también si `key_window` creció entre medias. Sin él, un reintento que llega tarde se aplicaría por segunda vez
+en silencio. De la posición `keys_since − 1` puede quedar alguna clave, la de una transacción posterior del mismo
+registro: el paso 1 va antes y la encuentra.
 
 **Clave ajena.** No lleva `c`, porque el cliente la elige sin conocer el registro, así que el paso 2 no se le puede
-aplicar: una clave olvidada y una nueva se ven igual. Sea `m` la posición en que se aplicó el primer intento y `w` el
-menor `key_window` que haya regido desde `m`. Quien llama puede contar con esto:
+aplicar: una clave olvidada y una nueva se ven igual. Sea `m` la posición en que se aplicó el primer intento, `w` el
+menor `key_window` que haya regido desde `m`, y `t` cuántas transacciones hay entre los dos intentos. Quien llama puede
+contar con esto:
 
-- Un intento que vaya a una posición `p ≤ m + w` no se aplica: recibe `Ok` con la posición `m`, o `KeyReused` si pide
+- Un intento con `t < w` no se aplica: recibe `Ok` con la posición `m`, o `KeyReused` si pide
   otra cosa. Vale también para
   intentos simultáneos desde varios procesos: compiten por la posición, y el que pierde revalida (sección 5.1) y
   encuentra la clave.
 - Más allá, el intento **puede aplicarse otra vez, sin error y sin aviso**: recibe `Ok` con una posición nueva, como si
-  fuera la primera vez. Pasa con `p > m + w` si `key_window` no ha cambiado.
-- La distancia son **commits de la base, no tiempo**, y los cuentan todos los que escriben. La biblioteca no promete
+  fuera la primera vez. Pasa con `t ≥ w` si `key_window` no ha cambiado.
+- La distancia son **transacciones de la base, no tiempo ni registros**, y cuentan las de todos los que escriben. La biblioteca no promete
   ningún plazo en segundos.
 - «Muy tardío» es cualquier intento que se valide tarde, no solo una petición que el cliente repite tarde: también uno
   que esperó en la cola de un proceso parado y que, al volver, salta a un punto de control (sección 5.3).
@@ -866,7 +881,7 @@ recorte la encuentra en el punto de control.
 
 **Qué cuesta.** Ninguna petición más al almacén. Un SHA-256 de la petición, una vez por llamada. Unos 30 bytes, con el
 nombre del campo, por transacción con clave ajena en el registro, y otros tantos por clave recordada en cada punto de
-control: con `key_window` de 10 000 y una clave por commit, unos 300 KB (cálculo, no medida). No se comprimen.
+control: con `key_window` de 10 000, unos 300 KB como mucho (cálculo, no medida). No se comprimen.
 
 **Qué deja ver.**
 
@@ -1384,10 +1399,10 @@ mira. Todos los borrados y recortes se envían en cuanto se permite, con retenci
 | Sustitución | 1 escritor, 1 de mantenimiento, 1 lector | 1 muerte, 2 vaciados, 2 puntos de control | 101 830 |
 | Limpieza | 2 escritores, 1 de mantenimiento | 1 muerte, vaciado, recorte, 1 limpieza de abandonados | 45 065 |
 | Dos compactadores | 1 escritor, 2 de mantenimiento | 2 vaciados, 1 punto de control, 1 limpieza | 80 243 |
-| Claves olvidadas | 2 escritores, 1 de mantenimiento | 1 muerte, 1 plazo agotado, `key_window` de 1 | 64 832 |
+| Claves olvidadas | 2 escritores, 1 de mantenimiento | 1 muerte, 1 plazo agotado, `key_window` de 1 | 130 755 |
 | Claves ajenas | 3 escritores: la misma petición en 2, y otra con la misma clave | 1 muerte, 1 plazo agotado, `key_window` de 1 | 4 210 |
 | Claves ajenas en lotes | 3 escritores, uno con la petición repetida en su cola | 1 muerte, 1 plazo agotado | 2 822 |
-| Claves ajenas y recorte | Los de «Claves ajenas», 1 de mantenimiento | 1 muerte, vaciado, punto de control y recorte, `key_window` de 2 | 91 174 |
+| Claves ajenas y recorte | Los de «Claves ajenas», 1 de mantenimiento | 1 muerte, vaciado, punto de control y recorte, `key_window` de 1 | 118 450 |
 | Todo a la vez | 2 escritores, 1 de mantenimiento, 1 lector | 1 de cada cosa | 1 863 481 |
 
 Todo el conjunto, con las variantes rotas, tarda unos 25 s limitado a 4 núcleos, sin optimizar. CI lo ejecuta dos
@@ -1403,7 +1418,7 @@ ventana…): si dejaran de alcanzarse, la prueba falla.
 | Garantía | Invariante |
 |---|---|
 | G1 | Quien abre la base ahora encuentra todo lo confirmado, en la posición que se dijo; con una clave ajena, esa misma petición, la llevara quien la llevara |
-| G2 | Lo que se dio por fallido no está ni llega a estar; lo desconocido, solo en su posición; nada, dos veces, salvo una clave ajena a más de `key_window` posiciones; `KeyReused`, solo si en esa posición hay otra petición con la misma clave |
+| G2 | Lo que se dio por fallido no está ni llega a estar; lo desconocido, solo en su posición; nada, dos veces, salvo una clave ajena con `key_window` transacciones o más entre medias; `KeyReused`, solo si en esa posición hay otra petición con la misma clave |
 | G3 | Lo que se lee al abrir es la lista de registros, en orden de posición |
 | G4 | Cada proceso lee un prefijo entero o un error que se resuelve avanzando; nadie retrocede; quien está al final lo ve todo |
 | G5 | Lo escrito de cada sesión es un principio de ella, en orden; una petición ajena puede haberla escrito otro antes |
@@ -1530,7 +1545,7 @@ S1 y S2 del [plan](s3db-f2-plan.md).
 
 ### Pregunta abierta
 
-**`key_window` y retención (D11).** ¿Qué valores iniciales? Cuanto mayor `key_window`, más tarde se puede repetir una
+**`key_window` y retención (D11).** ¿Qué valores iniciales? El primero cuenta transacciones; el segundo, posiciones. Cuanto mayor `key_window`, más tarde se puede repetir una
 transacción y más grande es el punto de control. Es también toda la protección de una clave de idempotencia ajena. Se
 pueden cambiar después. No bloquea F2 (P11); hace falta antes de publicar.
 

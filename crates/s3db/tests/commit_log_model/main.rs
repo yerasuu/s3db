@@ -255,7 +255,7 @@ fn client_keys_in_checkpoints() -> Scenario {
     Scenario {
         writers: vec![vec![ASKS], vec![BLIND, ASKS], vec![ASKS_OTHER]],
         maintainers: 1,
-        key_window: Some(2),
+        key_window: Some(1),
         budget: Budget {
             // It makes a caller ask again as well as a timeout does, which would add six times the states.
             crashes: 1,
