@@ -1,7 +1,7 @@
 //! Storing rows as an object before a record names it: sections 4.2, 5.7 and 9 of
 //! `docs/s3db-commit-log.md`.
 
-use super::drive::{Drive, Reachable};
+use super::drive::{Drive, PATIENCE, Reachable};
 use super::log::Log;
 use super::patience::{answered, is_definitive, pause};
 use super::record::{At, Data, Sst, SstName};
@@ -142,7 +142,7 @@ impl Apart {
             return;
         }
         let (rows, log, limit) = (Arc::clone(&self.rows), Arc::clone(log), Arc::clone(limit));
-        let work = Arc::new(Reachable::new());
+        let work = Arc::new(Reachable::new(PATIENCE));
         work.put(async move {
             let _permit = limit.acquire().await?;
             let mut uploads = Uploads::new(&log);

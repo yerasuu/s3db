@@ -19,6 +19,10 @@ use tokio::sync::Notify;
 /// What a record is closed at. The first transaction goes in whatever its size.
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 const MAX_RECORD_TXNS: usize = 1000;
+/// Of [`PATIENCE`], each time that the task is taken from a runtime. Otherwise some that are late by turns would
+/// take it from each other for good, each starting again what the other had halfway. It is 2 s at most: the one
+/// that has it last may really have stopped.
+const MAX_DOUBLINGS: u32 = 3;
 
 pub(super) struct Queue {
     options: Options,
@@ -43,6 +47,8 @@ struct Inner {
     /// The task that serves the queue. Whoever sets this starts it.
     post: Option<Post>,
     posts: u64,
+    /// How many times it was taken from a runtime since a position was last decided.
+    taken: u32,
 }
 
 /// The place of the task that serves the queue. There is one at most: the work of the one before is over, or
@@ -166,7 +172,7 @@ impl Inner {
         self.posts += 1;
         let post = Post {
             number: self.posts,
-            work: Arc::new(Reachable::new()),
+            work: Arc::new(Reachable::new(PATIENCE * 2_u32.pow(self.taken.min(MAX_DOUBLINGS)))),
             runtime,
         };
         self.post = Some(post.clone());
@@ -234,7 +240,18 @@ impl Queue {
         // With the queue locked, so that it can't be over, and somebody else at it, by the time that it is
         // taken. The task locks them the other way round, but this doesn't wait for it.
         let left = post.ok_or(PATIENCE)?.work.take_if_stopped()?;
+        inner.taken = inner.taken.saturating_add(1);
         Ok((inner.new_post(here), left))
+    }
+
+    /// A position was decided, so whoever has the task gets somewhere with it.
+    pub(super) fn decided(&self) {
+        let mut inner = self.lock();
+        if std::mem::take(&mut inner.taken) > 0
+            && let Some(post) = &inner.post
+        {
+            post.work.set_patience(PATIENCE);
+        }
     }
 
     /// Forgets the ticket of a caller who left. `true` if it was still waiting for room.

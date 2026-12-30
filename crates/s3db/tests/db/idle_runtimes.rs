@@ -14,7 +14,7 @@ use s3db::db::{Database, Options, Version};
 use s3db::{Backend, Cas, DeleteOutcome, ErrorKind, ListPage};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Semaphore;
@@ -38,6 +38,8 @@ struct Turns {
     writing: AtomicUsize,
     /// The parts of objects that were asked for.
     parts: Mutex<Vec<(String, u64)>>,
+    /// How long each request takes, once it is set.
+    delay: OnceLock<Duration>,
 }
 
 struct Writing<'a>(&'a AtomicUsize);
@@ -64,12 +66,16 @@ impl Turns {
             permits: Semaphore::new(3),
             writing: AtomicUsize::new(0),
             parts: Mutex::default(),
+            delay: OnceLock::new(),
         })
     }
 
     async fn run<T>(&self, request: impl Future<Output = T>) -> T {
         let _permit = self.permits.acquire().await.unwrap();
         tokio::task::yield_now().await;
+        if let Some(delay) = self.delay.get() {
+            tokio::time::sleep(*delay).await;
+        }
         let answer = request.await;
         tokio::task::yield_now().await;
         answer
@@ -522,6 +528,42 @@ fn runtimes_that_stop_all_the_time_lose_nothing() {
             .flat_map(|record| record.txns);
         assert_eq!(txns.count(), 1 + THREADS * ROUNDS * 2, "none is there twice");
     });
+}
+
+/// Each is late for longer than it takes to go on without it, and has no time to do anything with what it takes from
+/// the other before that one is back.
+#[test]
+fn runtimes_that_are_late_by_turns_get_somewhere() {
+    const TURN: Duration = Duration::from_millis(600);
+    let runtimes = [runtime(), runtime()];
+    let backend = runtimes[0].block_on(async { Turns::over(&with_old_row().await.0) });
+    let database = runtimes[0].block_on(at_once(Arc::clone(&backend)));
+    let turns = backend.as_any().downcast_ref::<Turns>().unwrap();
+    turns.delay.set(Duration::from_millis(700)).unwrap();
+    let mut calls = ["a", "b"].map(|key| {
+        let work = |database: Database| async move { database.commit(insert(key, "x"), WAIT).await };
+        Some(call(&database, work))
+    });
+    for turn in 0..24 {
+        let own = &mut calls[turn % 2];
+        runtimes[turn % 2].block_on(async {
+            let ended = match own {
+                Some(call) => tokio::time::timeout(TURN, call).await.ok(),
+                None => {
+                    tokio::time::sleep(TURN).await;
+                    None
+                }
+            };
+            if let Some(ended) = ended {
+                ended.unwrap();
+                *own = None;
+            }
+        });
+        if calls.iter().all(Option::is_none) {
+            return;
+        }
+    }
+    panic!("they take it from each other for good");
 }
 
 /// A call that began in a runtime that isn't there any more, or that nobody drives, goes on in another one: it

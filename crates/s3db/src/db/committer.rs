@@ -832,6 +832,12 @@ impl Turn {
         };
         let name = proposal.name;
         let fate = committer.decide(proposal, is_sent, group).await;
+        match fate {
+            Fate::InDoubt(_) | Fate::Left => {}
+            Fate::Won | Fate::Altered | Fate::Nameless(_) | Fate::Lost | Fate::Blocked(_) | Fate::NotSent(_) => {
+                queue.decided();
+            }
+        }
 
         if let Fate::Won = fate {
             // With the record still in doubt: if the task goes no further, the next one finds it stored.

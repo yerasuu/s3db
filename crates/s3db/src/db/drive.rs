@@ -8,7 +8,7 @@ use crate::error::ErrorKind;
 use anyhow::Result;
 use std::future::poll_fn;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 use tokio::runtime::{self, Handle};
@@ -64,6 +64,8 @@ pub(super) struct Reachable<T> {
 
 /// In time of the system: the clock of each runtime may be paused on its own.
 struct Watch {
+    patience: Duration,
+    /// Or put here, while there is no waker.
     polled: Instant,
     /// When it was woken to see if it is polled, which it wasn't since.
     asked: Option<Instant>,
@@ -71,15 +73,25 @@ struct Watch {
 }
 
 impl<T> Reachable<T> {
-    pub(super) fn new() -> Self {
+    /// With `patience` instead of [`PATIENCE`].
+    pub(super) fn new(patience: Duration) -> Self {
         Reachable {
             work: Mutex::new(None),
             watch: Mutex::new(Watch {
+                patience,
                 polled: Instant::now(),
                 asked: None,
                 waker: None,
             }),
         }
+    }
+
+    fn watch(&self) -> MutexGuard<'_, Watch> {
+        self.watch.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn set_patience(&self, patience: Duration) {
+        self.watch().patience = patience;
     }
 
     pub(super) fn put(&self, work: impl Future<Output = T> + Send + 'static) {
@@ -100,10 +112,15 @@ impl<T> Reachable<T> {
     /// anybody.
     pub(super) fn take_if_stopped(&self) -> Result<Work<T>, Duration> {
         let waker = {
-            let mut watch = self.watch.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut watch = self.watch();
             let since = watch.asked.unwrap_or(watch.polled).elapsed();
-            if since < PATIENCE {
-                return Err(PATIENCE - since);
+            let patience = match watch.waker {
+                Some(_) => watch.patience,
+                // It has done nothing yet, so whoever takes it gains nothing over a runtime that is only late.
+                None => watch.patience * 2,
+            };
+            if since < patience {
+                return Err(patience - since);
             }
             if watch.asked.is_some() {
                 None
@@ -137,7 +154,7 @@ impl<T> Future for Drive<T> {
             return Poll::Ready(None);
         };
         {
-            let mut watch = self.0.watch.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut watch = self.0.watch();
             watch.polled = Instant::now();
             watch.asked = None;
             if !watch.waker.as_ref().is_some_and(|last| last.will_wake(context.waker())) {

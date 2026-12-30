@@ -574,6 +574,11 @@ La petición del otro ejecutor aún puede llegar. Es el mismo caso que una sin r
 posición. Relevar por error a un ejecutor que solo estaba ocupado cuesta repetir peticiones, y nada más. Que
 se haya despertado a la tarea vale para todas las llamadas, así que las de plazo corto también acaban relevándola.
 
+**La paciencia se dobla con cada relevo**, de 250 ms a 2 s, y vuelve a 250 ms en cuanto se decide una posición. Con una
+fija, dos ejecutores que se retrasan por turnos se quitarían la tarea sin fin, y cada uno empezaría de nuevo lo que el otro
+tenía a medias, subidas grandes incluidas. A una tarea que aún no se ha ejecutado ni una vez se le da el doble: no tiene
+nada hecho, y quien la releva empieza igual que ella.
+
 No se usa un hilo propio del manejador: con él, los plazos, las esperas y las peticiones de una llamada irían por otro
 reloj y otro ejecutor que los de quien llama.
 
