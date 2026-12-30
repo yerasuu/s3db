@@ -214,7 +214,8 @@
   names in use keeps nobody waiting.
   - Queued ones aren't dropped, as the new layout may not have what they claim: `clear_unhashed` counts them in
     `unconfirmed`, and `complete_rebalance` fails with `ErrorKind::Conflict`. Call `recover_pending` and then try again.
-    Those of another process that is running can't be seen: `clear_unhashed` and `complete_rebalance` log a warning.
+    Also those of another process that is running, which now notes in the `order` directory of the spool the key of each
+    write it queues. There may be some that 0.8.x queued, which doesn't: that is logged as a warning.
 - **`clear_expiry` never waits for a `set_expiry` that was given up, nor is it refused over one.** That could take 31
   minutes, and the entry expired meanwhile. If the store may still apply what an earlier `set_expiry` or `clear_expiry` of
   the name sent, it now leaves a small object under `.expiry-at/` that says that there is no deadline, on any endpoint, as

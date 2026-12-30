@@ -302,18 +302,21 @@ fn a_rebalance_does_not_wait_for_claims_of_the_new_layout() {
     });
 }
 
-/// Also after a restart: the queue of the process that is gone can be looked into by then.
+/// Also after a restart, as the queue of the process that is gone can be looked into by then, and while the process that
+/// queued it goes on, which has noted it for the others.
 #[tokio::test]
 async fn a_rebalance_is_not_over_while_a_claim_of_the_old_layout_is_queued() {
     let [moved, stays] = moved_and_not().await;
-    for is_restarted in [false, true] {
+    for (is_restarted, is_of_another) in [(false, false), (true, false), (false, true)] {
         let dir = tempfile::tempdir().unwrap();
         let store = Slow::new(dir.path());
         let mut backend = spooled(&store, dir.path());
         begin(&backend).await;
+        let other = is_of_another.then(|| std::mem::replace(&mut backend, spooled(&store, dir.path())));
+        let queueing = other.as_ref().unwrap_or(&backend);
         for value in [moved, stays] {
             let sealed = sealed_claim(value).unwrap();
-            backend.enqueue(&old_key(value), sealed, None).await.unwrap();
+            queueing.enqueue(&old_key(value), sealed, None).await.unwrap();
         }
         if is_restarted {
             drop(backend);
@@ -333,7 +336,8 @@ async fn a_rebalance_is_not_over_while_a_claim_of_the_old_layout_is_queued() {
         assert!(format!("{refused:#}").contains("recover_pending"), "{refused:#}");
         assert!(is_in_flight(&backend).await);
 
-        assert_eq!(backend.recover_pending().await.unwrap().resolved, 2);
+        let delivering = other.as_ref().unwrap_or(&backend);
+        assert_eq!(delivering.recover_pending().await.unwrap().resolved, 2);
         sharded().complete_rebalance(backend.as_ref(), &cipher()).await.unwrap();
         assert!(!is_in_flight(&backend).await);
         assert_eq!(store.value(&old_key(moved)).await, None);

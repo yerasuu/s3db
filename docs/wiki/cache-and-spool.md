@@ -190,7 +190,7 @@ More on the queue:
 - Of several updates queued for one key, the last one accepted stays, also between processes that share the directory
   and after a restart. Of several creations, the first one delivered stays and the rest are set aside. The `order`
   directory in the spool keeps track: don't delete it while anything is queued. It has a log for each key with queued
-  writes, which is compacted as it grows. A write queued with the etag of a version that no queued write expected, long
+  writes, with that key in it, which is compacted as it grows. A write queued with the etag of a version that no queued write expected, long
   replaced by others, may then be set aside instead of going over them, as it would be once the queues had been empty.
 - What is queued for a key is dropped when the key is deleted through any backend that shares the directory, also if it
   was only queued and there was nothing to delete yet: `Collection::delete` (with no copy kept, so `restore` can't bring
@@ -209,7 +209,8 @@ More on the queue:
   its counter is damaged) the removal fails with `ErrorKind::Unconfirmed`: call it again. What is queued later is delivered.
 - `clear_unhashed` and `ShardedIndex::complete_rebalance` don't drop what is queued for the old layout of an index: the
   first counts it in `unconfirmed`, and the second fails with `ErrorKind::Conflict`. Call `recover_pending` and then those
-  again. They can't see what other running processes have queued, and log a warning if there may be any.
+  again, the first in the process that queued it if that is running. They only miss what a running 0.8.x has queued, and
+  log a warning if there may be any.
 - The report has `resolved`, `still_pending`, `set_aside` and `skipped_files` (files another process holds, or younger
   than a minute). Nothing is left only when `still_pending` and `skipped_files` are both zero.
 - A write the store can never hold (key too long) is set aside as well. Each file in `rejected` is JSON, with the key,

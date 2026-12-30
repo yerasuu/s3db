@@ -9,10 +9,10 @@
 //!   is, the next number is above all those in the logs, or a write queued then would be dropped
 //!   as older than what its key has been through.
 //! - `<SHA-256 of a key>.log`, only for keys with queued writes: one line for
-//!   each, with what it takes to recognise its value in the store. It is compacted as it grows, see [`compacted`]: it
+//!   each, with its key and what it takes to recognise its value in the store. It is compacted as it grows, see [`compacted`]: it
 //!   can't wait for [`Order::forget`], which needs a directory that no other process has a queue in.
 //! - `swept.log`, only if all there was under some prefix was removed while something was queued: one line for each
-//!   prefix. The logs above don't tell their keys, so which of them were under it can't be told.
+//!   prefix. A log of 0.8.x doesn't tell its key, so whether that was under it can't be told.
 
 use super::{Claim, PendingWrite, SpooledBackend, TABLE, WriteSpool};
 use crate::blocking;
@@ -21,7 +21,7 @@ use anyhow::{Context, Result, bail};
 use redb::{Database, ReadableTable};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -55,6 +55,9 @@ const MAX_COUNTER_LEN: u64 = 4096;
 #[serde(default)]
 pub(super) struct Left {
     op_id: String,
+    /// The name of the log can't tell it. Empty in a line of 0.8.x.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    key: String,
     /// See [`PendingWrite::order`].
     order: u64,
     expected_etag: Option<String>,
@@ -78,6 +81,7 @@ impl Left {
     pub(super) fn of(op_id: &str, pending: &PendingWrite) -> Self {
         Left {
             op_id: op_id.to_string(),
+            key: pending.key.clone(),
             order: pending.order,
             expected_etag: pending.expected_etag.clone(),
             digest: digest(&pending.body),
@@ -94,6 +98,19 @@ impl Left {
     pub(super) fn met_another(mut self) -> Self {
         self.has_met_another = true;
         self
+    }
+}
+
+/// Which of the queued writes somebody asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wanted {
+    All,
+    Creations,
+}
+
+impl Wanted {
+    pub(super) fn has(self, expected_etag: Option<&str>) -> bool {
+        self == Wanted::All || expected_etag.is_none()
     }
 }
 
@@ -166,6 +183,42 @@ pub(super) struct Past {
 }
 
 impl Past {
+    fn add(&mut self, at: usize, line: Line) {
+        match line {
+            Line::Left(left) => {
+                let first = self.left.get(&left.op_id).map_or(at, |known| known.at);
+                self.left.insert(left.op_id.clone(), Left { at: first, ..left });
+            }
+            Line::Settled(order) => self.settled.push((at, order)),
+            Line::Landed(op_id) => {
+                self.landed.insert(op_id);
+            }
+            Line::Cleared(op_id) => {
+                self.cleared.insert(op_id);
+            }
+            Line::Swept(_) => {}
+        }
+    }
+
+    /// Before all the lines of the key: which of them were there by then isn't known. So one that 0.8.x queued, whose
+    /// number says little, is set aside instead of dropped.
+    fn add_swept(&mut self, key: &str, swept: &[Swept]) {
+        let over_key = swept.iter().filter(|swept| key.starts_with(&swept.prefix));
+        self.settled.extend(over_key.map(|swept| (0, swept.order)));
+    }
+
+    /// Whether `left`, a write of this key, is out of its queue, or no sweep is going to send it.
+    fn is_over(&self, left: &Left) -> bool {
+        self.landed.contains(&left.op_id)
+            || self.cleared.contains(&left.op_id)
+            || self.settled.iter().any(|(_, order)| left.order < *order)
+    }
+
+    /// The writes that may still be in a queue, but for those that the key is past.
+    fn owed(&self) -> impl Iterator<Item = &Left> {
+        self.left.values().filter(|left| !self.is_over(left))
+    }
+
     /// Whether the key has been through a state newer than `pending`, going by the numbers. For one
     /// that wasn't accepted, [`Self::is_overtaken`] tells whether they can be believed.
     pub(super) fn is_behind(&self, pending: &PendingWrite) -> bool {
@@ -403,28 +456,53 @@ impl Order {
         let mut past = Past::default();
         let mut at = 0;
         for_each_line(&self.log(key), |line| {
-            match line {
-                Line::Left(left) => {
-                    let first = past.left.get(&left.op_id).map_or(at, |known| known.at);
-                    past.left.insert(left.op_id.clone(), Left { at: first, ..left });
-                }
-                Line::Settled(order) => past.settled.push((at, order)),
-                Line::Landed(op_id) => {
-                    past.landed.insert(op_id);
-                }
-                Line::Cleared(op_id) => {
-                    past.cleared.insert(op_id);
-                }
-                Line::Swept(_) => {}
-            }
+            past.add(at, line);
             at += 1;
         })?;
-        // Before all the lines of the key: which of them were there by then isn't known. So one that 0.8.x queued, whose
-        // number says little, is set aside instead of dropped.
-        let swept = self.swept()?.into_iter();
-        let over_key = swept.filter(|swept| key.starts_with(&swept.prefix));
-        past.settled.extend(over_key.map(|swept| (0, swept.order)));
+        past.add_swept(key, &self.swept()?);
         Ok(past)
+    }
+
+    /// The keys under `prefix` with a write that may still be in a queue, whoever queued it, and that the key isn't past:
+    /// with `Wanted::Creations` only those of a creation. Also says whether there is one that doesn't tell its key.
+    pub(super) fn owed_under(&self, prefix: &str, wanted: Wanted) -> Result<(BTreeSet<String>, bool)> {
+        let swept = self.swept()?;
+        let (mut keys, mut has_unnamed) = (BTreeSet::new(), false);
+        for (_, log) in self.logs()? {
+            let (mut past, mut at) = (Past::default(), 0);
+            for_each_line(&log, |line| {
+                past.add(at, line);
+                at += 1;
+            })?;
+            let named = past.left.values().find(|left| !left.key.is_empty());
+            let key = named.map(|left| left.key.clone());
+            if let Some(key) = &key {
+                past.add_swept(key, &swept);
+            }
+            if !past.owed().any(|left| wanted.has(left.expected_etag.as_deref())) {
+                continue;
+            }
+            match key {
+                Some(key) if key.starts_with(prefix) => {
+                    keys.insert(key);
+                }
+                Some(_) => {}
+                None => has_unnamed = true,
+            }
+        }
+        Ok((keys, has_unnamed))
+    }
+
+    /// Those keys of `queued`, found in a file of the queue, that aren't past all of their writes there.
+    pub(super) fn still_owed(&self, queued: BTreeMap<String, Vec<Left>>) -> Result<BTreeSet<String>> {
+        let mut keys = BTreeSet::new();
+        for (key, left) in queued {
+            let past = self.past(&key)?;
+            if left.iter().any(|left| !past.is_over(left)) {
+                keys.insert(key);
+            }
+        }
+        Ok(keys)
     }
 
     /// The op ids of the writes to `key` that may still be in a queue, whoever queued them, but for those that the key is
@@ -434,14 +512,7 @@ impl Order {
         if !self.has_left(key)? {
             return Ok(HashSet::new());
         }
-        let past = self.past(key)?;
-        let newest = past.settled.iter().map(|(_, order)| *order).max();
-        let is_over = |left: &Left| past.landed.contains(&left.op_id) || past.cleared.contains(&left.op_id);
-        let owed = past
-            .left
-            .values()
-            .filter(|left| Some(left.order) >= newest && !is_over(left));
-        Ok(owed.map(|left| left.op_id.clone()).collect())
+        Ok(self.past(key)?.owed().map(|left| left.op_id.clone()).collect())
     }
 
     /// Records writes to `key` that stay queued.
@@ -765,7 +836,7 @@ fn compacted(log: &[u8]) -> Vec<u8> {
     out
 }
 
-/// What is here tells the keys apart by a hash that can be guessed.
+/// What is here names the keys that something is queued for, as the files of the queue do.
 fn owner_only() -> OpenOptions {
     let mut options = File::options();
     use std::os::unix::fs::OpenOptionsExt;

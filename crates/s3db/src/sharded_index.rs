@@ -76,6 +76,7 @@ use crate::queued_at::{Look, QueuedAt, before_removing_key};
 use crate::record_format::RecordFormat;
 use crate::reindex::{Entities, ReindexReport};
 use crate::shard::shard_of;
+use crate::spool::Wanted;
 use crate::txn::sealed_hash;
 use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
@@ -1067,8 +1068,8 @@ impl ShardedIndex {
     ///
     /// [`crate::ErrorKind::Conflict`], with the rebalance in flight as well, while a claim made in the old layout may
     /// still land there, where nobody would find it afterwards: one that was cut off, as with [`crate::delete_prefix`],
-    /// or one that is [queued](crate::SpooledBackend::enqueue), by this backend or by a process that is gone, until
-    /// [`crate::SpooledBackend::recover_pending`] has delivered it. One that its caller only gave up on is waited for.
+    /// or one that is [queued](crate::SpooledBackend::enqueue), by any process that shares the spool directory, until
+    /// its [`crate::SpooledBackend::recover_pending`] has delivered it. One that its caller only gave up on is waited for.
     pub async fn complete_rebalance(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
         let (epoch, etag) = self.stored_epoch(backend, cipher, Read::Uncached, Asker::Index).await?;
         let Some(prev_bits) = epoch.prev_prefix_bits else {
@@ -1087,12 +1088,13 @@ impl ShardedIndex {
             })
         };
         if let Some(spool) = backend.as_spool() {
-            let queued = spool.queued_creations(&index).await?;
+            let queued = spool.queued_under(&index, Wanted::Creations).await?;
             if queued.iter().any(|key| has_to_move(key)) {
                 crate::error::fail!(
                     Conflict,
                     "the rebalance of {}/{} stays in flight: there are queued writes that would create claims in its old \
-                     layout. Deliver them with SpooledBackend::recover_pending, and complete it again",
+                     layout. Deliver them with SpooledBackend::recover_pending, each in the process that queued it if that is \
+                     running, and complete it again",
                     self.root,
                     self.kind
                 );

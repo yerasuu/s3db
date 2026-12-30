@@ -111,7 +111,7 @@
 //!
 //! - Every queued write gets a number from a counter in the `order` directory of the spool,
 //!   which all the processes that share it take turns to raise. No clock has a say while it is there.
-//! - It also leaves a line in that directory, in a file for its key: its number, the etag it
+//! - It also leaves a line in that directory, in a file for its key: the key, its number, the etag it
 //!   expects and the SHA-256 of its body, as nobody can look into the queue of a running
 //!   process. A sweep goes by it to tell what an earlier write left from what anybody else
 //!   stored, over which nothing queued ever goes. The files of keys with nothing queued go
@@ -269,6 +269,7 @@ mod sending;
 mod turns;
 
 use file::SpoolFile;
+pub(crate) use order::Wanted;
 use order::{Left, Order};
 use pulse::{Pulse, Waiting, watched};
 pub(crate) use queued::{Counts, Queued};

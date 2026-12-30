@@ -452,7 +452,7 @@ pub(crate) fn is_removing_all() -> bool {
 /// what is on its way to the other keys keeps nobody waiting, and is left to land.
 ///
 /// It takes a listing of one key, and nothing more if there are no such creations. It isn't for what is queued, see
-/// [`crate::SpooledBackend::queued_creations`].
+/// [`crate::SpooledBackend::queued_under`].
 ///
 /// # Errors
 ///
