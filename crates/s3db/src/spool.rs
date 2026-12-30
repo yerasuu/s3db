@@ -613,58 +613,82 @@ fn is_empty(db: &redb::Database) -> Result<bool> {
     }
 }
 
-/// What a scan of one spool file found.
+/// How many writes [`SpooledBackend::leave`] records at a time.
+const LEFT_AT_ONCE: usize = 256;
+
+/// What a scan of one spool file found, without the writes themselves: a file may hold as much as the
+/// limit of the queue, so they are taken out one by one with [`pending_one`].
 #[derive(Default)]
 struct Scan {
-    /// In the order they were queued.
-    pending: Vec<(String, PendingWrite)>,
+    /// The op ids of those that count, in the order they were queued.
+    op_ids: Vec<String>,
     /// Entries that don't decode: writes nobody can replay, but not a reason
     /// to give up on the ones next to them.
     undecodable: usize,
 }
 
-async fn pending_in(file: &SpoolFile) -> Result<Scan> {
-    file.run(|db| -> Result<Scan> {
+/// The writes in `file` that `counts` accepts.
+async fn scan(file: &SpoolFile, counts: impl Fn(&PendingWrite) -> bool + Send + 'static) -> Result<Scan> {
+    file.run(move |db| -> Result<Scan> {
         let read_txn = db.begin_read().context("beginning spool read transaction")?;
         let table = match read_txn.open_table(TABLE) {
             Ok(table) => table,
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Scan::default()),
             Err(e) => return Err(e).context("opening spool table"),
         };
-        let mut scan = Scan::default();
+        let mut undecodable = 0;
+        let mut found = Vec::new();
         for entry in table.iter().context("scanning spool")? {
             let (op_id, value) = entry.context("reading spool entry")?;
             let op_id = op_id.value();
-            match crate::msgpack::from_slice(value.value()) {
-                Ok(pending) => scan.pending.push((op_id.to_string(), pending)),
+            match crate::msgpack::from_slice::<PendingWrite>(value.value()) {
+                Ok(pending) if counts(&pending) => found.push((pending.order, op_id.to_string())),
+                Ok(_) => {}
                 Err(e) => {
                     tracing::warn!(target: "s3db::spool", op_id, cause = %crate::redact::cause(&e), "skipping an undecodable pending write");
-                    scan.undecodable += 1;
+                    undecodable += 1;
                 }
             }
         }
-        scan.pending.sort_by(|a, b| (a.1.order, &a.0).cmp(&(b.1.order, &b.0)));
-        Ok(scan)
+        found.sort_unstable();
+        let op_ids = found.into_iter().map(|(_, op_id)| op_id).collect();
+        Ok(Scan { op_ids, undecodable })
+    })
+    .await
+}
+
+/// What is to be recorded of the writes `op_ids`, by key, for those that are still in `file`.
+async fn left_by_key(file: &SpoolFile, op_ids: Vec<String>) -> Result<BTreeMap<String, Vec<Left>>> {
+    file.run(move |db| {
+        let mut by_key: BTreeMap<String, Vec<Left>> = BTreeMap::new();
+        for op_id in op_ids {
+            if let Some(pending) = read_one(db, &op_id)? {
+                let left = Left::of(&op_id, &pending);
+                by_key.entry(pending.key).or_default().push(left);
+            }
+        }
+        Ok(by_key)
     })
     .await
 }
 
 async fn pending_one(file: &SpoolFile, op_id: String) -> Result<Option<PendingWrite>> {
-    file.run(move |db| -> Result<Option<PendingWrite>> {
-        let read_txn = db.begin_read().context("beginning spool read transaction")?;
-        let table = match read_txn.open_table(TABLE) {
-            Ok(table) => table,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
-            Err(e) => return Err(e).context("opening spool table"),
-        };
-        let Some(value) = table.get(op_id.as_str()).context("reading spool entry")? else {
-            return Ok(None);
-        };
-        crate::msgpack::from_slice(value.value())
-            .map(Some)
-            .context("deserializing pending write")
-    })
-    .await
+    file.run(move |db| read_one(db, &op_id)).await
+}
+
+fn read_one(db: &redb::Database, op_id: &str) -> Result<Option<PendingWrite>> {
+    let read_txn = db.begin_read().context("beginning spool read transaction")?;
+    let table = match read_txn.open_table(TABLE) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(e).context("opening spool table"),
+    };
+    let Some(value) = table.get(op_id).context("reading spool entry")? else {
+        return Ok(None);
+    };
+    crate::msgpack::from_slice(value.value())
+        .map(Some)
+        .context("deserializing pending write")
 }
 
 /// Puts back the time an orphan had before it was opened: `redb` rewrites a file
@@ -913,15 +937,14 @@ impl SpooledBackend {
     /// [`Self::enqueue`] does it, so this is for what it couldn't record.
     async fn leave_own(&self, own: &SpoolFile) {
         let left = async {
-            let mut claims = Vec::new();
-            for (op_id, _) in pending_in(own).await?.pending {
-                claims.extend(self.spool.claim(&op_id));
+            for op_ids in scan(own, |_| true).await?.op_ids.chunks(LEFT_AT_ONCE) {
+                let claims: Vec<_> = op_ids.iter().filter_map(|op_id| self.spool.claim(op_id)).collect();
+                // Read once they can't change: one that was delivered since the scan must not be
+                // there, or an older version could go over it.
+                let held = claims.iter().map(|claim| claim.op_id.clone()).collect();
+                self.leave(own, held, &claims).await?;
             }
-            // Again, now that they can't change: one that was delivered since must not be
-            // there, or an older version could go over it.
-            let mut pending = pending_in(own).await?.pending;
-            pending.retain(|(op_id, _)| claims.iter().any(|claim| claim.op_id == *op_id));
-            self.leave(pending, &claims).await
+            anyhow::Ok(())
         };
         if let Err(e) = left.await {
             tracing::warn!(target: "s3db::spool", cause = %crate::redact::cause(e.as_ref()), "couldn't record the order of the queued writes");
@@ -939,27 +962,30 @@ impl SpooledBackend {
             let Some(file) = SpoolFile::open_if_unlocked(path.to_path_buf()).await? else {
                 return Ok(());
             };
-            let scan = pending_in(&file).await;
+            let left = async {
+                for op_ids in scan(&file, |_| true).await?.op_ids.chunks(LEFT_AT_ONCE) {
+                    self.leave(&file, op_ids.to_vec(), [&claim]).await?;
+                }
+                anyhow::Ok(())
+            };
+            let left = left.await;
             file.close().await?;
             restore_modified(path, modified).await;
-            self.leave(scan?.pending, [&claim]).await
+            left
         };
         if let Err(e) = left.await {
             tracing::debug!(target: "s3db::spool", path = %path.display(), error = %e, "couldn't record the order of an orphan's writes");
         }
     }
 
-    /// `claims` are those that `pending` is held by.
+    /// Records the order of the writes `op_ids` of `file`, which `claims` hold.
     async fn leave(
         &self,
-        pending: Vec<(String, PendingWrite)>,
+        file: &SpoolFile,
+        op_ids: Vec<String>,
         claims: impl IntoIterator<Item = &Arc<Claim>>,
     ) -> Result<()> {
-        let mut by_key: BTreeMap<String, Vec<Left>> = BTreeMap::new();
-        for (op_id, pending) in pending {
-            let left = Left::of(&op_id, &pending);
-            by_key.entry(pending.key).or_default().push(left);
-        }
+        let by_key = left_by_key(file, op_ids).await?;
         self.spool
             .ordering_under(claims, move |order| {
                 by_key
@@ -1034,9 +1060,9 @@ impl SpooledBackend {
     /// Replays one spool file's entries; returns how many are still pending. `has_unseen`
     /// is that of [`Self::redo`].
     async fn replay(&self, file: &SpoolFile, has_unseen: bool, report: &mut RecoveryReport) -> Result<usize> {
-        let scan = pending_in(file).await?;
+        let scan = scan(file, |_| true).await?;
         let mut still_pending = scan.undecodable;
-        for (op_id, _) in scan.pending {
+        for op_id in scan.op_ids {
             // Held by another sweep or a delete, or being queued right now: theirs to
             // finish.
             let Some(claim) = self.spool.claim(&op_id) else {
@@ -1242,14 +1268,12 @@ impl SpooledBackend {
         delete: impl Future<Output = Result<T>>,
         is_gone: impl FnOnce(&T) -> bool,
     ) -> Result<T> {
-        let doomed: HashSet<&str> = keys.iter().map(String::as_str).collect();
         let own = self.spool.own.get();
         let mut held = Vec::new();
         if let Some(own) = own {
-            for (op_id, pending) in pending_in(own).await?.pending {
-                if doomed.contains(pending.key.as_str()) {
-                    held.push((own, self.spool.claim_waiting(&op_id).await));
-                }
+            let doomed: HashSet<String> = keys.iter().cloned().collect();
+            for op_id in scan(own, move |pending| doomed.contains(&pending.key)).await?.op_ids {
+                held.push((own, self.spool.claim_waiting(&op_id).await));
             }
         }
         let number = self.number(keys).await;

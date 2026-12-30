@@ -25,6 +25,7 @@ use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Where [`crate::txn`] and [`crate::txn_update`] keep their records and locks.
 /// Not what the latter sets aside: nothing recognises that by its exact bytes,
@@ -234,7 +235,8 @@ impl ReencryptReport {
 pub async fn reencrypt(backend: &dyn Backend, ring: &KeyRing, max_object_bytes: u64) -> Result<ReencryptReport> {
     let cipher = ring.cipher()?;
     let target = Target::ActiveKey(ring.active_only());
-    go_over_and_queue(backend, target, &cipher, max_object_bytes, &|_key, _body| true).await
+    let all: Counts = Arc::new(|_key, _body| true);
+    go_over_and_queue(backend, target, &cipher, max_object_bytes, &all).await
 }
 
 /// [`reencrypt`] for the objects in a format this release reads but no longer
@@ -256,7 +258,7 @@ pub(crate) async fn reseal_older_formats(
     max_object_bytes: u64,
 ) -> Result<ReencryptReport> {
     let target = Target::CurrentFormat;
-    go_over_and_queue(backend, target, cipher, max_object_bytes, &queue::is_older).await
+    go_over_and_queue(backend, target, cipher, max_object_bytes, &queue::older()).await
 }
 
 /// [`go_over`], and what is left queued that `counts` accepts.
@@ -265,7 +267,7 @@ async fn go_over_and_queue(
     target: Target<'_>,
     cipher: &Cipher,
     max_object_bytes: u64,
-    counts: Counts<'_>,
+    counts: &Counts,
 ) -> Result<ReencryptReport> {
     let may_hide = warn_if_hidden(backend, "this rewrite").await;
     // Before listing: one delivered from then on isn't in the list.

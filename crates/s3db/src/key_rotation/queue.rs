@@ -5,25 +5,28 @@ use super::stored;
 use crate::backend::Backend;
 use crate::spool::{Counts, Queued};
 use anyhow::Result;
+use std::sync::Arc;
 
 /// What the spool under `backend` owes the store at keys that start with `prefix`.
 pub(super) async fn look(backend: &dyn Backend, prefix: &str) -> Result<Queued> {
-    look_for(backend, &|key, _body| key.starts_with(prefix)).await
+    let prefix = prefix.to_string();
+    let counts: Counts = Arc::new(move |key, _body| key.starts_with(&prefix));
+    look_for(backend, &counts).await
 }
 
-/// Whether a write is in a format this release reads but no longer writes, which it
+/// Accepts the writes in a format this release reads but no longer writes, which they
 /// will bring to the bucket.
-pub(super) fn is_older(key: &str, body: &[u8]) -> bool {
-    !stored::in_current_format(key, body)
+pub(super) fn older() -> Counts {
+    Arc::new(|key, body| !stored::in_current_format(key, body))
 }
 
 /// What is queued in an older format.
 pub(crate) async fn in_older_formats(backend: &dyn Backend) -> Result<Queued> {
-    look_for(backend, &is_older).await
+    look_for(backend, &older()).await
 }
 
 /// What the spool under `backend` owes the store that `counts` accepts.
-pub(super) async fn look_for(backend: &dyn Backend, counts: Counts<'_>) -> Result<Queued> {
+pub(super) async fn look_for(backend: &dyn Backend, counts: &Counts) -> Result<Queued> {
     match backend.as_spool() {
         Some(spool) => spool.queued(counts).await,
         None => Ok(Queued::default()),

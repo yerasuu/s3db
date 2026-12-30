@@ -446,8 +446,9 @@
   returned `Ok` for a write that nobody would find once the process ended.
 - **Each `enqueue` and each record cleared takes one more sync.** With a single one, a write that failed could look stored
   and be gone after a power loss.
-- **The queue keeps at most 8 MiB of each of its files in memory**, and not up to 1 GiB. `recover_pending` still reads all
-  that is queued in a file at once.
+- **The queue keeps at most 8 MiB of each of its files in memory**, and not up to 1 GiB. `recover_pending`, a delete, and
+  the checks of a key rotation take what is queued one write at a time, and no longer the whole of each file, which could
+  be as much as the limit of the queue.
 - **A queued write that was delivered is not sent again if its record couldn't be cleared**, as when the process died
   just then. If the key had been deleted meanwhile from a machine that doesn't share the spool directory, the next
   `recover_pending` created it again, unless its history showed the value. If it had been written instead, the delivered
