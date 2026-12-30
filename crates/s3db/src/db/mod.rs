@@ -12,6 +12,8 @@
 //! whatever else the bucket holds. Nothing else may write or delete there, bucket
 //! lifecycle rules included.
 //!
+//! [`Database::destroy`] is the only way to delete one.
+//!
 //! It works on every driver but the deprecated `files` engine of `local`, which fails with
 //! [`crate::ErrorKind::Config`]: move those buckets to `redb` with `s3db-local-migrate`.
 //!
@@ -47,6 +49,7 @@ mod bin;
 mod blocks;
 mod checkpoint;
 mod committer;
+mod destroy;
 mod error;
 mod flush;
 mod format;
@@ -69,6 +72,7 @@ mod trim;
 mod upload;
 
 pub use batch::Batch;
+pub use destroy::{DatabaseId, Remains};
 pub use error::Unknown;
 pub use snapshot::{Row, Snapshot, Version};
 
@@ -79,6 +83,7 @@ use anyhow::Result;
 use batch::MAX_BATCH_BYTES;
 use blocks::Blocks;
 use committer::Committer;
+use destroy::Demolition;
 use format::{Creator, Place, creation_in_doubt, is_refusal};
 use keys::Root;
 use log::Log;
@@ -227,8 +232,8 @@ impl Database {
     /// - `InvalidInput`: `root`, `new` or `options` is not valid.
     /// - `Config`: a newer version of this crate made the database, or `backend` is the
     ///   `files` engine.
-    /// - `Refused`: there is an object at `root` or at a prefix of it (`a` for `a/b`), or
-    ///   the store turned the request down.
+    /// - `Refused`: there is an object at `root` or at a prefix of it (`a` for `a/b`), the
+    ///   database there was [destroyed](Self::destroy), or the store turned the request down.
     /// - `Corrupt`: the database can't be read, by damage or with this `cipher`, or has data
     ///   and lost its `FORMAT` object, or a record of its log.
     /// - `Unconfirmed`: the store kept failing. The database may have been created: call this
@@ -292,6 +297,89 @@ impl Database {
         Ok(Database(Arc::new(Committer::new(log, options))))
     }
 
+    /// Which database it is, for [`Self::destroy`].
+    #[must_use]
+    pub fn id(&self) -> DatabaseId {
+        DatabaseId(self.0.log.database)
+    }
+
+    /// The [`Self::id`] of the database at `root` without opening it, so also of one that is too damaged
+    /// for that, or that is being [destroyed](Self::destroy).
+    ///
+    /// # Errors
+    ///
+    /// As in [`Self::open`]. `Corrupt` only if `FORMAT` can't be read, or is missing where there is
+    /// data.
+    pub async fn id_at(backend: &dyn Backend, cipher: &Cipher, root: &str) -> Result<DatabaseId> {
+        let root = Root::new(root)?;
+        let place = Place {
+            backend,
+            cipher,
+            root: &root,
+        };
+        match place.stored().await? {
+            Some((stored, _)) => Ok(DatabaseId(stored.database())),
+            None => Err(place.absence().await?),
+        }
+    }
+
+    /// **Deletes the database at `root` with all that it has, for good.** `id` has to be its
+    /// [`Self::id`], so that a mistyped root, or one where there is another database by now, isn't taken
+    /// for it. What is below `root` and isn't of the database stays. `remains` is what to leave there:
+    /// [`Remains::Fence`] if any process may still have it open.
+    ///
+    /// It can be damaged, or open anywhere. The first thing it does is to end the log: from then on every
+    /// [`Self::commit`] of a handle that knows the log up to there fails with `Refused`, and what was
+    /// confirmed before is destroyed with the rest. With [`Remains::Fence`] that goes for any
+    /// handle. Then the database can't be opened any more, and only then is anything deleted. A
+    /// [`Snapshot`] still has the rows in memory, and reading any other one fails.
+    ///
+    /// Dropping it or dying halfway is fine, and so are several calls at once: call it again with the
+    /// same `id` until it ends as `Ok`. Meanwhile the database is as before or can't be opened, and it
+    /// never looks empty. It takes as long as the log is: with [`Remains::Fence`], two requests for
+    /// each commit that wasn't trimmed.
+    ///
+    /// A handle that was storing rows or a checkpoint meanwhile may leave an object that nobody goes by.
+    /// With [`Remains::Fence`], calling this again deletes it.
+    ///
+    /// On a store that keeps old versions of its objects, those stay until the store drops them.
+    ///
+    /// ```
+    /// # async fn retire(backend: std::sync::Arc<dyn s3db::Backend>, cipher: std::sync::Arc<s3db::Cipher>) -> anyhow::Result<()> {
+    /// use s3db::db::{Database, Remains};
+    ///
+    /// // As the application keeps it, or as an operator typed it: asking for it here would confirm nothing.
+    /// let id = "00112233445566778899aabbccddeeff".parse()?;
+    /// Database::destroy(backend, cipher, "app/main", id, Remains::Fence).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// After any but the first two the database may be destroyed in part. Call this again.
+    /// [`ErrorKind`](crate::ErrorKind):
+    ///
+    /// - `InvalidInput`: `root` is not valid, or the database there has another id. Nothing was changed.
+    /// - `NotFound`: there is no database at `root`, or nothing of it is left.
+    /// - `Refused`: the store turned a request down, or leaves some of the objects out of its listings
+    ///   because there is another one above them. The text says which one to delete.
+    /// - `Corrupt`: `FORMAT` is missing, damaged or sealed under another key, and nothing was changed. Or
+    ///   a record is missing or damaged, and only [`Remains::Nothing`] can go on.
+    /// - `Config`: a newer version of this crate made the database, or `backend` is the `files` engine.
+    /// - `Unconfirmed`: the store kept failing.
+    pub async fn destroy(
+        backend: Arc<dyn Backend>,
+        cipher: Arc<Cipher>,
+        root: &str,
+        id: DatabaseId,
+        remains: Remains,
+    ) -> Result<()> {
+        Demolition::new(backend, cipher, Root::new(root)?, id)
+            .run(remains)
+            .await
+    }
+
     /// Creates the table `name`, unless there is one already, which is fine too: also one that
     /// another process creates at the same time.
     ///
@@ -339,7 +427,7 @@ impl Database {
     /// - `Overloaded`: the queue of the handle was full for all of `timeout`.
     /// - `Unavailable`: `timeout` was over, or the store kept failing, before anything was sent.
     ///   Also if the circuit breaker of [`crate::ThrottledBackend`] is open.
-    /// - `Refused`: the store turned it down.
+    /// - `Refused`: the store turned it down, or the database was [destroyed](Self::destroy).
     /// - `Config`: a newer version of this crate writes to the database.
     /// - `Corrupt`: the log can't be read, by damage.
     /// - `Unconfirmed`: `timeout` was over with a request on its way, the store turned one down

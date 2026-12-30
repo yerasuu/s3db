@@ -6,16 +6,19 @@ use super::bin::Id;
 use super::checkpoint::PAGE_KEYS;
 use super::forms::{format_number, root_of_data};
 use super::keys::Root;
-use super::patience::{MAX_TURNS, gave_up, is_definitive, pause};
+use super::patience::{MAX_TURNS, gave_up, insist, is_definitive, pause};
+use super::record::destroyed;
 use crate::backend::{Backend, Cas, for_database, is_permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
-use crate::error::{ErrorKind, check, fail};
+use crate::error::{ErrorKind, check};
 use crate::msgpack;
 use crate::resilience::in_doubt;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 const VERSION: u32 = 1;
+/// The format of [`Destroyed`]. A database that can be opened never has it.
+const DESTROYED: u32 = 2;
 pub(super) const FIRST_LSN: u64 = 1;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -27,12 +30,51 @@ pub(super) struct Format {
     pub(super) retention: u64,
 }
 
-impl Format {
-    fn seal(&self, key: &str, cipher: &Cipher) -> Result<Vec<u8>> {
-        let plain = rmp_serde::to_vec_named(self).with_context(|| format!("encoding {key}"))?;
-        cipher
-            .seal(key, &plain, CompressionStrategy::None)
-            .with_context(|| format!("sealing {key}"))
+/// What takes the place of [`Format`] once the database is being destroyed, and stays with
+/// [`Remains::Fence`](super::Remains::Fence).
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Destroyed {
+    format: u32,
+    pub(super) database: Id,
+    /// The position of the fence that ends its log. Whoever goes on destroying it can't tell it from the
+    /// log once that is being deleted.
+    pub(super) end: u64,
+}
+
+impl Destroyed {
+    pub(super) fn new(database: Id, end: u64) -> Self {
+        Destroyed {
+            format: DESTROYED,
+            database,
+            end,
+        }
+    }
+
+    pub(super) fn seal(&self, key: &str, cipher: &Cipher) -> Result<Vec<u8>> {
+        seal(self, key, cipher)
+    }
+}
+
+fn seal(format: &impl Serialize, key: &str, cipher: &Cipher) -> Result<Vec<u8>> {
+    let plain = rmp_serde::to_vec_named(format).with_context(|| format!("encoding {key}"))?;
+    cipher
+        .seal(key, &plain, CompressionStrategy::None)
+        .with_context(|| format!("sealing {key}"))
+}
+
+/// What there is at `FORMAT`.
+pub(super) enum Stored {
+    Live(Format),
+    Destroyed(Destroyed),
+}
+
+impl Stored {
+    pub(super) fn database(&self) -> Id {
+        match self {
+            Stored::Live(format) => format.database,
+            Stored::Destroyed(gone) => gone.database,
+        }
     }
 
     fn open(key: &str, sealed: &[u8], cipher: &Cipher) -> Result<Self> {
@@ -44,17 +86,26 @@ impl Format {
         let format = format_number(&plain).map_err(|e| damaged(key, e))?;
         check!(
             Config,
-            format <= VERSION,
+            format <= DESTROYED,
             "{key}: this database has format {format}, and this version of s3db knows up to {VERSION}: open it \
              with a newer one"
         );
+        if format == DESTROYED {
+            let gone: Destroyed = decode(key, &plain)?;
+            check!(
+                Corrupt,
+                (FIRST_LSN..u64::MAX).contains(&gone.end),
+                "{key} has a value out of range: it is damaged"
+            );
+            return Ok(Stored::Destroyed(gone));
+        }
         let stored: Format = decode(key, &plain)?;
         check!(
             Corrupt,
             stored.format == VERSION && stored.key_window > 0 && stored.retention > 0,
             "{key} has a value out of range: it is damaged"
         );
-        Ok(stored)
+        Ok(Stored::Live(stored))
     }
 }
 
@@ -121,16 +172,12 @@ impl Place<'_> {
             // Somebody may have created the database, and written to it, since that read.
             // `FORMAT` goes first, so it is there by now unless it was lost.
             let Some(format) = self.read().await? else {
-                fail!(
-                    Corrupt,
-                    "{} is missing, and the database has data: restore it from a backup",
-                    self.root.format()
-                );
+                return Err(self.lost());
             };
             return Ok(Some((format, Creator::SomebodyElse)));
         }
         let Some(new) = new else {
-            fail!(NotFound, "there is no database at {:?}", self.root.as_str());
+            return Err(self.nothing());
         };
         self.refuse_objects_above().await?;
 
@@ -141,7 +188,7 @@ impl Place<'_> {
             retention: new.retention,
         };
         let key = self.root.format();
-        let sealed = format.seal(&key, self.cipher)?;
+        let sealed = seal(&format, &key, self.cipher)?;
         match self.backend.put_cas(&key, sealed, None).await {
             Ok(Cas::Ok) => Ok(Some((format, Creator::ThisCall))),
             Ok(Cas::Conflict) => Ok(None),
@@ -153,9 +200,48 @@ impl Place<'_> {
     }
 
     async fn read(&self) -> Result<Option<Format>> {
+        match self.look().await? {
+            Some((Stored::Live(format), _)) => Ok(Some(format)),
+            Some((Stored::Destroyed(_), _)) => Err(destroyed(&self.root.format())),
+            None => Ok(None),
+        }
+    }
+
+    /// What is there, whatever it says, with its etag.
+    async fn look(&self) -> Result<Option<(Stored, String)>> {
         let key = self.root.format();
         let (sealed, etag) = for_database(self.backend.get_uncached(&key)).await?;
-        etag.map(|_| Format::open(&key, &sealed, self.cipher)).transpose()
+        etag.map(|etag| Ok((Stored::open(&key, &sealed, self.cipher)?, etag)))
+            .transpose()
+    }
+
+    /// [`Self::look`], insisting.
+    pub(super) async fn stored(&self) -> Result<Option<(Stored, String)>> {
+        insist(&self.root.format(), || self.look()).await
+    }
+
+    /// Whether the database `of` is still there, for whoever has read its `FORMAT` before. An error if it
+    /// says that it was destroyed.
+    pub(super) async fn still_has(&self, of: Id) -> Result<bool> {
+        let format = insist(&self.root.format(), || self.read()).await?;
+        Ok(format.is_some_and(|format| format.database == of))
+    }
+
+    /// The error for a root without `FORMAT`.
+    pub(super) async fn absence(&self) -> Result<anyhow::Error> {
+        let has_data = insist(self.root.as_str(), || self.has_data()).await?;
+        Ok(if has_data { self.lost() } else { self.nothing() })
+    }
+
+    fn lost(&self) -> anyhow::Error {
+        ErrorKind::Corrupt.tag(anyhow::anyhow!(
+            "{} is missing, and the database has data: restore it from a backup",
+            self.root.format()
+        ))
+    }
+
+    fn nothing(&self) -> anyhow::Error {
+        ErrorKind::NotFound.tag(anyhow::anyhow!("there is no database at {:?}", self.root.as_str()))
     }
 
     /// Whether the log or the checkpoints have anything, or there is an SST. The log is listed too:

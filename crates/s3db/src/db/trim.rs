@@ -102,17 +102,23 @@ impl Log {
         let Some(checkpoint) = self.checkpoint_to_go_by().await? else {
             return Ok(0);
         };
-        let mut next = self.first_untrimmed(checkpoint.flushed).await?;
+        let trimmed = self.trim_to(checkpoint.flushed).await?;
+        self.delete_checkpoints_before(checkpoint.lsn).await?;
+        Ok(trimmed)
+    }
+
+    /// Trims the records up to the position `end`, which nobody may need any more. How many it trimmed.
+    pub(super) async fn trim_to(&self, end: u64) -> Result<u64> {
+        let mut next = self.first_untrimmed(end).await?;
         let mut trimmed = 0;
-        while next <= checkpoint.flushed {
-            let last = checkpoint.flushed.min(next.saturating_add(MAX_TRIMS - 1));
+        while next <= end {
+            let last = end.min(next.saturating_add(MAX_TRIMS - 1));
             let batch = try_join_all((next..=last).map(|lsn| self.trim_record(lsn))).await?;
             trimmed += batch.into_iter().map(u64::from).sum::<u64>();
             let mut known = self.past.lock();
             known.trimmed = known.trimmed.max(last);
             next = last + 1;
         }
-        self.delete_checkpoints_before(checkpoint.lsn).await?;
         Ok(trimmed)
     }
 
@@ -177,7 +183,14 @@ impl Log {
                 return Ok(sent.is_some_and(|(remnant, ..)| remnant == stored));
             }
             let (remnant, version) = match sent.take() {
-                None => (self.remnant_of(&key, &stored, lsn)?, etag),
+                None => {
+                    let opened = Opened::new(&key, &stored, &self.cipher)?;
+                    if opened.is_fence_of(self.database, lsn) {
+                        // It has nothing to free, and whoever gets here is told more than by a remnant.
+                        return Ok(false);
+                    }
+                    (self.remnant_of(&key, opened.id_at(self.database, lsn)?, lsn)?, etag)
+                }
                 Some((remnant, version, error)) => {
                     check!(
                         Corrupt,
@@ -205,11 +218,11 @@ impl Log {
         }
     }
 
-    fn remnant_of(&self, key: &str, stored: &[u8], lsn: u64) -> Result<Vec<u8>> {
+    fn remnant_of(&self, key: &str, id: Id, lsn: u64) -> Result<Vec<u8>> {
         let remnant = Remnant {
             database: self.database,
             lsn,
-            id: Opened::new(key, stored, &self.cipher)?.id_at(self.database, lsn)?,
+            id,
         };
         let plain = rmp_serde::to_vec_named(&remnant).with_context(|| format!("encoding what is left of {key}"))?;
         let sealed = self

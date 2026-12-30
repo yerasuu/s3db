@@ -327,7 +327,9 @@ async fn a_newer_format_is_told_from_a_damaged_one() {
         key_window: u64,
         retention: u64,
     }
-    let newer = Format { format: 2, ..valid() };
+    let newer = Format { format: 3, ..valid() };
+    // The one that only a destroyed database has, which says something else.
+    let not_destroyed = Format { format: 2, ..valid() };
     let known = Extended {
         known: newer.clone(),
         compacted_by: vec![None],
@@ -374,6 +376,7 @@ async fn a_newer_format_is_told_from_a_damaged_one() {
         ("newer", sealed(&newer), ErrorKind::Config),
         ("newer, one field more", sealed(&known), ErrorKind::Config),
         ("newer, other fields", sealed(&fewer), ErrorKind::Config),
+        ("not what destroys one", sealed(&not_destroyed), ErrorKind::Corrupt),
         ("unknown field", sealed(&same_version), ErrorKind::Corrupt),
         (
             "version 0",

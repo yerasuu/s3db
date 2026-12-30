@@ -1,0 +1,274 @@
+//! Destroying a database on a store that fails, by somebody who dies halfway, and while others write.
+//! The clock is paused.
+
+use crate::checkpoint::{has_all, put_row, with_checkpoint_in_memory};
+use crate::commit::{WAIT, one, with_table};
+use crate::destroy::{BOTH, assert_destroyed, destroy, fenced};
+use crate::log::key;
+use crate::open::{create, open};
+use crate::outcomes::unknown;
+use crate::store::{Dying, Fault, Op, Store, objects};
+use s3db::db::{Database, Remains};
+use s3db::{Backend, Cas, ErrorKind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+const FORMAT: &str = "app/main/FORMAT";
+
+/// Whoever opens it finds all that it had, or that it can't be opened. Never less, nor an empty one.
+async fn is_whole_or_closed(backend: &Arc<dyn Backend>, what: &str) {
+    match open(Arc::clone(backend)).await {
+        Ok(database) => has_all(&database).await,
+        Err(error) => {
+            let kind = ErrorKind::of(&error);
+            assert!(
+                matches!(kind, ErrorKind::Refused | ErrorKind::Corrupt),
+                "{what}: {error:#}"
+            );
+            // Nor is a new one created over it.
+            assert!(create(Arc::clone(backend)).await.is_err(), "{what}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn whoever_dies_at_any_request_is_followed_by_another_call() {
+    for remains in BOTH {
+        for dying in [Dying::Before, Dying::After, Dying::Refused] {
+            let mut first = 1;
+            loop {
+                let what = format!("{remains:?}, {dying:?} {first}");
+                let (backend, database) = with_checkpoint_in_memory().await;
+                let id = database.id();
+                let store = Store::over(&backend);
+                store.die_at(first, dying);
+                let through: Arc<dyn Backend> = store.clone();
+                let ended = destroy(&through, id, remains).await;
+                if store.requests() < first {
+                    ended.unwrap();
+                    break;
+                }
+                assert!(
+                    ended.is_err() || matches!(dying, Dying::After | Dying::Before),
+                    "{what}"
+                );
+                if backend.get(FORMAT).await.unwrap().1.is_some() {
+                    is_whole_or_closed(&backend, &what).await;
+                    destroy(&backend, id, remains).await.unwrap();
+                }
+                match remains {
+                    Remains::Fence => {
+                        let (remnants, _) = fenced(backend.as_ref()).await;
+                        assert_eq!(remnants, 7, "{what}");
+                        assert_destroyed(open(Arc::clone(&backend)).await);
+                        assert_destroyed(database.commit(one("t", "k", "late"), WAIT).await);
+                    }
+                    Remains::Nothing => {
+                        assert_eq!(objects(backend.as_ref()).await, [], "{what}");
+                        create(Arc::clone(&backend)).await.unwrap();
+                    }
+                }
+                first += 1;
+            }
+            assert!(first > 30, "{first}");
+        }
+    }
+}
+
+/// Then some positions are free already, and saying that all stay taken would be wrong.
+#[tokio::test(start_paused = true)]
+async fn what_began_to_leave_nothing_can_not_end_with_a_fence() {
+    let (backend, database) = with_checkpoint_in_memory().await;
+    let store = Store::over(&backend);
+    for _ in 0..8 {
+        store.next(Op::Delete, &key(2), Fault::Fail);
+    }
+    let through: Arc<dyn Backend> = store.clone();
+    let error = destroy(&through, database.id(), Remains::Nothing).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");
+    assert!(backend.get(&key(1)).await.unwrap().1.is_none());
+    // The fence is the last one to go.
+    assert_destroyed(database.commit(one("t", "k", "late"), WAIT).await);
+    let error = destroy(&backend, database.id(), Remains::Fence).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+    destroy(&backend, database.id(), Remains::Nothing).await.unwrap();
+    assert_eq!(objects(backend.as_ref()).await, []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_fails_for_a_moment_is_repeated() {
+    for fault in [
+        || Fault::Fail,
+        || Fault::LandThenFail,
+        || Fault::Twice,
+        || Fault::Conflict,
+    ] {
+        for at in [key(8), FORMAT.to_string(), key(3)] {
+            let (backend, database) = with_checkpoint_in_memory().await;
+            let store = Store::over(&backend);
+            store.next(Op::Put, &at, fault());
+            let through: Arc<dyn Backend> = store.clone();
+            destroy(&through, database.id(), Remains::Fence).await.unwrap();
+            assert!(!store.has_faults(), "{at}");
+            assert_eq!(fenced(backend.as_ref()).await, (7, 8), "{at}");
+        }
+    }
+}
+
+/// It gets the position that the fence was for each time, so the fence has to get ahead of it. All that
+/// it was told is stored was so before the end of the log.
+#[tokio::test(start_paused = true)]
+async fn a_writer_that_never_stops_is_stopped() {
+    let (_dir, backend, database) = with_table().await;
+    let store = Store::over(&backend);
+    for lsn in [2, 3, 5] {
+        let writer = database.clone();
+        store.next(
+            Op::Put,
+            &key(lsn),
+            Fault::After(Box::pin(async move {
+                while writer.snapshot().lsn() < lsn {
+                    put_row(&writer, "k", "v").await;
+                }
+            })),
+        );
+    }
+    let through: Arc<dyn Backend> = store.clone();
+    destroy(&through, database.id(), Remains::Fence).await.unwrap();
+    assert!(!store.has_faults());
+    assert_eq!(fenced(backend.as_ref()).await, (5, 9));
+    assert_destroyed(database.commit(one("t", "k", "late"), WAIT).await);
+}
+
+/// Whatever goes on at once, what is confirmed is before every fence.
+#[tokio::test]
+async fn nothing_is_confirmed_past_the_fence() {
+    let (_dir, backend, database) = with_table().await;
+    let is_over = Arc::new(AtomicBool::new(false));
+    let writers: Vec<_> = (0..3)
+        .map(|_| {
+            let (backend, is_over) = (Arc::clone(&backend), Arc::clone(&is_over));
+            tokio::spawn(async move {
+                let database = open(backend).await.unwrap();
+                let mut last = 0;
+                loop {
+                    let was_over = is_over.load(Ordering::SeqCst);
+                    match database.commit(one("t", "k", "v"), WAIT).await {
+                        Ok(version) => {
+                            assert!(!was_over, "confirmed after the end");
+                            last = version.lsn();
+                        }
+                        Err(error) => {
+                            assert_destroyed::<()>(Err(error));
+                            return last;
+                        }
+                    }
+                }
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    destroy(&backend, database.id(), Remains::Fence).await.unwrap();
+    is_over.store(true, Ordering::SeqCst);
+    let (remnants, _) = fenced(backend.as_ref()).await;
+    for writer in writers {
+        assert!(writer.await.unwrap() <= remnants);
+    }
+}
+
+/// Its writer doesn't know whether it is stored, and is told right whatever became of it.
+#[tokio::test(start_paused = true)]
+async fn a_commit_on_its_way_is_settled_after_the_end() {
+    for lands_first in [false, true] {
+        let (_dir, backend, _) = with_table().await;
+        let store = Store::over(&backend);
+        let writer = open(store.clone()).await.unwrap();
+        store.next(Op::Put, &key(2), Fault::Strand);
+        store.next(Op::Get, &key(2), Fault::Refuse);
+        let unknown = unknown(&writer.commit(one("t", "k", "v"), WAIT).await.unwrap_err());
+        if lands_first {
+            assert_eq!(store.land_late().await, Cas::Ok);
+        }
+        destroy(&backend, writer.id(), Remains::Fence).await.unwrap();
+        if !lands_first {
+            assert_eq!(store.land_late().await, Cas::Conflict);
+        }
+        assert_eq!(writer.settle(&unknown, WAIT).await.unwrap(), lands_first);
+        assert_destroyed(writer.commit(one("t", "k", "w"), WAIT).await);
+    }
+}
+
+/// It has read `FORMAT`, and by the time that it looks for the log there is nothing.
+#[tokio::test(start_paused = true)]
+async fn one_that_goes_while_it_is_opened_does_not_open_empty() {
+    for remains in BOTH {
+        for at in ["app/main/ckpt/", "app/main/log/", "app/main/sst/"] {
+            let (backend, database) = with_checkpoint_in_memory().await;
+            let id = database.id();
+            // So that the listing of `sst/`, which is only for an empty log, is asked for too.
+            if at == "app/main/sst/" {
+                destroy(&backend, id, Remains::Nothing).await.unwrap();
+                create(Arc::clone(&backend)).await.unwrap();
+            }
+            let id = Database::id_at(backend.as_ref(), &crate::store::cipher(), "app/main")
+                .await
+                .unwrap();
+            let store = Store::over(&backend);
+            let other = Arc::clone(&backend);
+            let gone = async move { destroy(&other, id, remains).await.unwrap() };
+            store.next(Op::List, at, Fault::After(Box::pin(gone)));
+            let opened = open(store.clone()).await;
+            assert!(!store.has_faults(), "{at}");
+            match opened {
+                // It had read all that there was, before it went.
+                Ok(database) if at == "app/main/log/" => assert_eq!(database.snapshot().lsn(), 7),
+                // Its handle can't commit.
+                Ok(database) if remains == Remains::Fence => {
+                    assert_destroyed(database.create_table("x", WAIT).await);
+                }
+                opened => assert_destroyed(opened),
+            }
+        }
+    }
+}
+
+/// The other one deletes everything between two requests of the first, which must leave nothing either.
+#[tokio::test(start_paused = true)]
+async fn several_calls_at_once_do_as_one() {
+    let mut first = 1;
+    loop {
+        let (backend, database) = with_checkpoint_in_memory().await;
+        let (id, count) = (database.id(), first);
+        let store = Store::over(&backend);
+        let other = Arc::clone(&backend);
+        store.before_request(
+            first,
+            async move { destroy(&other, id, Remains::Nothing).await.unwrap() },
+        );
+        let through: Arc<dyn Backend> = store.clone();
+        let ended = destroy(&through, id, Remains::Nothing).await;
+        if store.requests() < count {
+            ended.unwrap();
+            break;
+        }
+        if let Err(error) = ended {
+            assert_eq!(ErrorKind::of(&error), ErrorKind::NotFound, "{first}: {error:#}");
+        }
+        assert_eq!(objects(backend.as_ref()).await, [], "{first}");
+        first += 1;
+    }
+    assert!(first > 30, "{first}");
+
+    let (backend, database) = with_checkpoint_in_memory().await;
+    let id = database.id();
+    let (a, b, c) = tokio::join!(
+        destroy(&backend, id, Remains::Fence),
+        destroy(&backend, id, Remains::Fence),
+        destroy(&backend, id, Remains::Fence)
+    );
+    for ended in [a, b, c] {
+        ended.unwrap();
+    }
+    assert_eq!(fenced(backend.as_ref()).await.0, 7);
+}

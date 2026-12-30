@@ -2,7 +2,7 @@
 
 use super::bin::{Digest, Id};
 use super::blocks::Blocks;
-use super::format::{FIRST_LSN, has_ssts};
+use super::format::{FIRST_LSN, Place, has_ssts};
 use super::keys::Root;
 use super::patience::insist;
 use super::record::{Opened, is_remnant};
@@ -36,6 +36,15 @@ enum Next {
 }
 
 impl Log {
+    /// Where its `FORMAT` is.
+    pub(super) fn place(&self) -> Place<'_> {
+        Place {
+            backend: self.backend.as_ref(),
+            cipher: &self.cipher,
+            root: &self.root,
+        }
+    }
+
     /// Reads what there is of it, for a handle that is about to be given out.
     pub(super) async fn read_whole(&self) -> Result<()> {
         self.start().await?;
@@ -44,6 +53,14 @@ impl Log {
         }
         let ssts = self.root.ssts();
         if !insist(&ssts, || has_ssts(self.backend.as_ref(), &self.root)).await? {
+            // Nothing of a database that was destroyed since `FORMAT` was read looks the same as one
+            // that nobody has written to.
+            check!(
+                Refused,
+                self.place().still_has(self.database).await?,
+                "the database at {:?} was destroyed while it was being opened",
+                self.root.as_str()
+            );
             return Ok(());
         }
         // Somebody may have written to the database since that look, and then the log has it by now.

@@ -57,6 +57,14 @@ impl Root {
         self.log(nth.saturating_mul(LOG_DIRECTORY).max(FIRST_LSN))
     }
 
+    /// The position of the record that `key` is of. `None` if it is something else.
+    pub(super) fn record_of(&self, key: &str) -> Option<u64> {
+        let (directory, name) = key.strip_prefix(&self.records())?.split_once('/')?;
+        let first = directory.parse::<u64>().ok()?.checked_mul(LOG_DIRECTORY)?;
+        let lsn = first.checked_add(name.parse().ok()?)?;
+        (self.log(lsn) == key).then_some(lsn)
+    }
+
     /// The object with this name, which was checked or made here.
     pub(super) fn sst(&self, name: &SstName) -> String {
         format!("{}/sst/{}", self.0, name.as_str())

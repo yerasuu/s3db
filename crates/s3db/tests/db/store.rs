@@ -59,6 +59,7 @@ struct State {
     requests: usize,
     dies: Option<(usize, Dying)>,
     stranded: Option<(String, Vec<u8>, Option<String>)>,
+    meanwhile: Option<(usize, BoxFuture<'static, ()>)>,
 }
 
 pub struct Store {
@@ -125,6 +126,11 @@ impl Store {
         self.die_at(0, how);
     }
 
+    /// Runs `other` right before the request number `number` goes through, whatever it is.
+    pub fn before_request(&self, number: usize, other: impl Future<Output = ()> + Send + 'static) {
+        self.state.lock().unwrap().meanwhile = Some((number, Box::pin(other)));
+    }
+
     pub fn come_back(&self) {
         self.state.lock().unwrap().dies = None;
     }
@@ -147,6 +153,10 @@ impl Store {
     fn hit(&self, op: Op, key: &str) -> Option<Fault> {
         let mut state = self.state.lock().unwrap();
         state.requests += 1;
+        let number = state.requests;
+        if let Some((_, other)) = state.meanwhile.take_if(|(at, _)| *at == number) {
+            return Some(Fault::After(other));
+        }
         let hit = state.faults.iter().position(|(on, at, _)| *on == op && at == key);
         match state.dies {
             Some((first, Dying::Before)) if state.requests >= first => Some(Fault::Fail),

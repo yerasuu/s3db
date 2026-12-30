@@ -37,7 +37,7 @@ D6, D7, D11 y D12 siguen abiertas. Donde una de ellas haría falta, el texto dej
 ## 2. Claves
 
 ```
-<raíz>/FORMAT                         se crea una vez y no se reescribe
+<raíz>/FORMAT                         se crea una vez; solo se reescribe al borrar la base (sección 9.1)
 <raíz>/log/<16 dígitos>/<4 dígitos>   un registro, o su resto, por posición
 <raíz>/ckpt/<20 dígitos>              punto de control tras esa posición
 <raíz>/sst/<20 dígitos>-<32 hex>.sst  filas ordenadas, inmutables: las SST y los datos de una transacción grande
@@ -111,7 +111,8 @@ driver propio tiene que dar la misma garantía, y nadie la sondea por él.
 
 **No hace falta borrado condicional.** Lo único que se borra son objetos `sst/`, `blob/` y `ckpt/`, y un borrado que
 llega tarde nunca hace daño: los dos primeros no repiten nombre, y un punto de control solo se borra cuando hay otro
-más nuevo (sección 8.3). `log/` y `FORMAT` no se borran nunca.
+más nuevo (sección 8.3). `log/` y `FORMAT` no se borran nunca mientras la base existe. Al borrarla entera, `FORMAT` sí
+se borra con condición (sección 9.1).
 
 Consecuencias para el código que ya existe:
 
@@ -156,6 +157,8 @@ registro no puede aplicarlo. La codificación exacta está en la [sección 4.6](
 | `retention` | u64 | valor inicial de `K`: durante cuántas posiciones se guarda lo sustituido (sección 9) |
 
 Los dos últimos son 1 como mínimo.
+
+Con `format` 2 dice otra cosa: que la base se está borrando o se borró (sección 9.1).
 
 Crear una base:
 
@@ -318,6 +321,8 @@ exacta. Un campo opcional ausente se omite. `[a, b]` es una lista de longitud fi
 | Objeto | Campos |
 |---|---|
 | `FORMAT` | `format` u32, `database` bin 16, `key_window` u64, `retention` u64 |
+| `FORMAT` de una base borrada | `format` u32 (2), `database` bin 16, `end` u64 |
+| Cierre del registro | `requires` u32 (2), `database` bin 16, `lsn` u64, `id` bin 16, `previous` bin 32, todo ceros |
 | Registro | `requires` u32, `database` bin 16, `lsn` u64, `id` bin 16, `previous` bin 32, `txns`, `edits` |
 | Transacción | `key` opcional, `writes`: lista de `[tabla u32, clave bin, valor bin o nil]`, `data` opcional |
 | Clave de idempotencia | `{own: {id bin 16, created u64}}` o `{client: {id bin 16, request bin 16}}` |
@@ -353,7 +358,8 @@ exacta. Un campo opcional ausente se omite. `[a, b]` es una lista de longitud fi
 `previous` de un registro (`requires` y `database` de un punto de control, `format` y `database` de `FORMAT`), pasando
 por alto lo demás; ninguna versión futura puede cambiarlos de nombre ni de tipo. Si `requires` es mayor que la versión
 conocida, `Config`. Solo después se descodifica entero y en estricto. Al revés, un campo nuevo parecería daño. Añadir un
-campo obliga a subir `requires`; F2 escribe 1.
+campo obliga a subir `requires`; F2 escribe 1. **El 2 está gastado**, en `requires` y en `format`: solo significa que la
+base se borró (sección 9.1), así que el siguiente formato será el 3.
 
 ### 4.7 Formato SST
 
@@ -779,7 +785,9 @@ Cómo se valida el texto del cliente y se reduce a 16 bytes se fija en F3.
 
 7. Si se acaba en 0, sin punto de control ni registros, listar `sst/`. Si hay algún objeto con la forma exacta de la
    sección 2, repetir los pasos 2 a 6: alguien pudo escribir entre tanto. Si se vuelve a acabar en 0, `Corrupt`: se
-   subió para una tabla, y crearla fue un registro, así que el registro entero se ha perdido.
+   subió para una tabla, y crearla fue un registro, así que el registro entero se ha perdido. Si no hay ninguno, leer
+   `FORMAT` otra vez: si ya no está o es de otra base, la borraron entera entre tanto (sección 9.1), y es `Refused`, no
+   una base vacía.
 
 Volver a 2 tiene que dar un punto de control mayor que el anterior, y **si se vuelve por un resto en `m`, con
 `flushed ≥ m`**: los que no llegan se descartan sin leer sus registros. Si no lo da en 8 vueltas (sección 5.7),
@@ -950,6 +958,69 @@ Solo se tocan nombres con la forma exacta de la sección 2. Así, una base cuya 
 El margen de `K` posiciones no es lo que hace esto correcto: evita que la limpieza obligue una y otra vez a repetir una
 subida larga. En una base parada no avanza, y lo abandonado espera.
 
+### 9.1 Borrar una base entera
+
+`Database::destroy(backend, cipher, raíz, id, Remains)`. Es la única llamada que borra una base. El `id` es el campo
+`database` de `FORMAT` y tiene que darlo quien llama: así ni una raíz mal escrita ni otra base que esté ahora en ese sitio
+se toman por la que se quería borrar. Si no coincide, `InvalidInput`, sin tocar nada y sin decir cuál es el bueno.
+
+**El orden es lo que da las garantías.** Nada se borra hasta el paso 4.
+
+1. **Leer `FORMAT`.** Si no está, `NotFound`, o `Corrupt` si hay datos. Si ya dice que la base se borra, seguir en el 4.
+2. **Cerrar el registro.** Poner un cierre en la primera posición libre, con creación condicional, como cualquier commit.
+   A partir de ahí nadie que conozca el registro hasta esa posición puede confirmar nada: pierde la posición, lee el
+   cierre y recibe `Refused`. Lo confirmado antes va delante del cierre, y se borra con lo demás.
+3. **Marcar `FORMAT`**, con `If-Match`: `format` 2, `database` y `end`, la posición del cierre. Nadie abre ya la base ni
+   crea otra ahí (`Refused`).
+4. **Borrar** lo que haya en `ckpt/`, `sst/` y `blob/`, solo los nombres con la forma exacta de la sección 2.
+5. Según `Remains`:
+   - `Fence`: sustituir cada registro por su resto, como en la sección 8.3. Los cierres y `FORMAT` se quedan para
+     siempre.
+   - `Nothing`: borrar `log/<1>`, después el resto del registro de menor a mayor, **por su nombre** y no por un listado;
+     volver a listar los cuatro directorios por si algo llegó tarde; y borrar `FORMAT`, lo último, con condición.
+
+**El cierre** es un objeto de `log/` con los campos comunes a todo registro y ninguno más, y `requires` 2. Una versión que
+no lo conozca se para en él con `Config`, así que tampoco escribe detrás. Su `previous` es siempre ceros y no se
+comprueba: leer antes el registro anterior haría que quien escribe sin parar ganara siempre la carrera.
+
+**Al perder la posición no se prueba la siguiente**: se salta 1, 2, 4… posiciones por delante, y luego se ponen cierres
+hacia atrás en las que sigan libres, hasta dar con un registro. Quien escribe llega como mucho hasta el primer cierre. Si se
+muere entre medias queda un hueco delante de un cierre: abrir da `Corrupt` (paso 6 de la sección 7.1), y otra llamada lo
+cierra. No importa que haya varios cierres, ni que dos llamadas pongan el suyo.
+
+**Qué ve quien mira a medias.** Hasta el paso 3, la base entera, o un error. Desde el 3, siempre `Refused`. Nunca una base
+vacía ni con menos filas: `FORMAT` es lo último en irse. Repetir la llamada con el mismo `id` sigue donde se quedó,
+también si la anterior fue de otro proceso. Varias a la vez no se estorban.
+
+**Quien tiene la base abierta.**
+
+| | `Fence` | `Nothing` |
+|---|---|---|
+| Conoce el registro hasta el final | `Refused` siempre | `Refused` hasta que se borra el cierre, el último registro en irse |
+| Se quedó atrás | `Refused`: encuentra un registro, un resto o un cierre en cualquier posición | **Puede recibir `Ok` en una posición ya borrada, y ese commit se pierde** |
+| `Unknown` pendiente | `settle` contesta bien: su posición tiene su resto, o el de otro, o un cierre | Puede no saberse |
+
+Por eso `Nothing` es solo para cuando ningún proceso tiene ya la base abierta, y no se puede crear otra en esa raíz hasta
+que haya terminado: un `Ok` atrasado de la vieja dejaría en el registro de la nueva algo que no es suyo, y la dañaría. No
+hay forma de evitarlo sin dejar ocupadas las posiciones (D8) o sin una petición más en cada commit. Antes de cada tanda de 1 000
+borrados se comprueba que `FORMAT` siga siendo el de la base borrada, para que una llamada que se quedó atrás no toque una
+nueva; entre esa lectura y el borrado queda un margen.
+
+- **Un resto sin punto de control** no siempre es daño: tras no encontrar ninguno la primera vez se lee `FORMAT`, y si está
+  marcado es `Refused` y no `Corrupt`.
+- **Lo que se estaba subiendo** puede llegar después del paso 4: una SST o un punto de control que nadie nombra. Con
+  `Fence`, repetir la llamada lo borra.
+- **Una base dañada** se puede borrar: no se aplica ningún registro. Pero dejar un resto exige abrir el registro para
+  sacar su `id`, así que con uno dañado o perdido `Fence` acaba en `Corrupt`, con la base ya cerrada, y solo `Nothing`
+  termina. También si una llamada con `Nothing` empezó a borrar el registro: por eso `log/<1>` se va primero, y sin él
+  `Fence` no promete nada.
+- **Lo que el almacén no lista** (MinIO, un objeto en `<raíz>/sst`, o la marca de uno borrado). Antes del paso 2, y en cada
+  listado, se pone un objeto al final del directorio y se mira que salga. Si no sale, `Refused`, nombrando lo que lo
+  tapa.
+- **Sin borrado condicional** (R2, MinIO), en el lugar de `FORMAT` queda la marca de 20 bytes de `s3/marker.rs`, que se
+  lee como ausente. Ahí no hace daño: no impide crear otra base. En `log/` nunca se deja una.
+- En un bucket con versiones, las antiguas siguen hasta que el almacén las quite.
+
 ## 10. Errores
 
 | Error | ¿Se escribió? | ¿Puede escribirse después? | `ErrorKind` de hoy |
@@ -958,7 +1029,7 @@ subida larga. En una base parada no avanza, y lo abandonado espera.
 | `InvalidInput` | No | No | `InvalidInput` |
 | `Overloaded` | No | No | `Overloaded` |
 | `Unavailable` | No | No | `Unavailable`. Solo lo da el motor nuevo: fuera de él, el cortacircuitos abierto sigue siendo `Unconfirmed` |
-| `Refused`: el almacén lo rechaza y lo volverá a rechazar | No | No | `Refused` |
+| `Refused`: el almacén lo rechaza y lo volverá a rechazar, o la base se borró (sección 9.1) | No | No | `Refused` |
 | `Config`: base de un formato más nuevo, o sobre `files` | No | No | `Config` |
 | `NotFound`: no hay esa base o esa tabla | No | No | `NotFound` |
 | `KeyTooOld` | Este intento, no. Uno anterior, no se sabe | No | falta |
@@ -1023,7 +1094,9 @@ Lo que el almacén esconde no se busca por su nombre: estas operaciones van por 
 `delete_prefix` y `MultiIndex::clear` se niegan si hay algún objeto de una base bajo el prefijo, y miran el listado
 entero antes de borrar nada. No tienen clave para abrir un `FORMAT` cifrado, así que lo toman siempre por el de una
 base. Vuelven a mirar cada página antes de borrarla, porque al borrar un objeto aparece lo que el almacén escondía debajo.
-`s3db-inspect rm` se niega con un objeto de una base. Ninguna llamada pública borra una base entera.
+`s3db-inspect rm` se niega con un objeto de una base. Una base entera solo la borra `Database::destroy`
+(sección 9.1). Lo que deja `Remains::Fence` cuenta como una base para todo lo
+anterior.
 
 ## 12. Coste
 
@@ -1038,8 +1111,9 @@ base. Vuelven a mirar cada página antes de borrarla, porque al borrar un objeto
 | Commit con condiciones sobre filas vaciadas | Lo mismo que leerlas, y cada bloque una vez para todo el lote |
 | Vaciar | 1 `GET` que contesta «no está», 1 `PUT` por SST y 1 `PUT`. Por cada `data`, además, 1 `GET` del pie y los de sus bloques, varios por petición |
 | Punto de control | 1 `GET` que contesta «no está» y 1 `PUT`; si ya estaba, 1 `GET` más |
-| Abrir | 3 `GET`, 2 listados y un `GET` por registro desde `flushed`. Sin ningún registro, 1 listado más |
+| Abrir | 3 `GET`, 2 listados y un `GET` por registro desde `flushed`. Sin ningún registro, 1 listado y 1 `GET` más |
 | Recorte | 1 `GET` y 1 `PUT` por registro. Además, 1 `GET` del punto de control, 1 listado, 1 borrado si hay anteriores, y como mucho unos 20 `GET` para encontrar dónde seguir y 32 de restos |
+| Borrar la base | Unos `2·log2(n)` `GET` para encontrar el final, 2 `PUT` y, por directorio listado, 1 `PUT` y 1 borrado de más. Con `Fence`, 1 `GET` y 1 `PUT` por registro sin recortar. Con `Nothing`, 1 `GET` y 1 borrado por cada 1 000 posiciones |
 
 Un resto pesa del orden de 100 a 200 bytes con su sello, más lo que cueste su clave (cálculo, no medida).
 
@@ -1138,6 +1212,7 @@ procesos o de commits. Además:
 - Las tablas y sus identificadores, y las paradas de la sección 5.6: que el confirmador espere en duda y siga después.
 - Cambiar `key_window` con la base en marcha, y que coincidan las huellas de dos peticiones distintas (6.4).
 - Que una clave propia la repita un proceso distinto del que la creó. Las ajenas sí llegan a varios.
+- Borrar la base entera (9.1). Lo comprueban las pruebas de `tests/db/destroy_faults.rs`, muriendo en cada petición.
 - Las subidas de objetos son un solo paso. Una que llega tarde solo deja un objeto que nadie nombra.
 
 ## 14. Qué corrige del roadmap
@@ -1205,6 +1280,7 @@ S1 y S2 del [plan](s3db-f2-plan.md).
 | P15 | `checkpoint` no lleva plazo y devuelve el LSN, 0 si no hay registros | Un `Option` distinguiría el 0; un plazo lo pone quien llama con `tokio::time::timeout`, sin dejar nada en duda |
 | P16 | `trim` no lleva plazo y devuelve cuántos registros recortó esta llamada | Devolver hasta dónde está recortado diría más, y no si hizo algo |
 | P17 | Los bloques leídos se guardan en memoria, hasta 32 MiB por manejador, sin opción para cambiarlo (sección 7.4) | La mitad de lo que admite la cola por defecto, y unos 500 bloques. Una opción en `Options` se puede añadir después; quien abra muchas bases en un proceso la querría menor |
+| P18 | Borrar una base (sección 9.1): `Database::destroy` es una función sin manejador, pide el `id`, y obliga a elegir entre `Remains::Fence` y `Remains::Nothing` | Con un valor por defecto, o se quedan para siempre restos que quien llama no espera, o se pierden commits de quien siga abierto |
 
 ### Pregunta abierta
 

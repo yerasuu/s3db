@@ -114,16 +114,48 @@ database.trim().await?;                         // drops the commits that nobody
 - None of them stops the commits. Several processes at once are fine, and so is dying or giving up halfway: call them
   again. No row is lost, and there is nothing to repair.
 - `trim` leaves an object of some 200 bytes for each commit, for good. It keeps the position taken, so that a write that
-  arrives late can't get in. **Don't delete them.**
+  arrives late can't get in. **Don't delete them** other than [with the whole database](#delete-a-database).
 - A process that was stopped for long finds its commits trimmed and goes on from the checkpoint. What it had sent ends at
   its own position or nowhere.
+
+## Delete a database
+
+`Database::destroy` deletes a database with all that it has, for good. Nothing else does: `delete_prefix`,
+`MultiIndex::clear` and `s3db-inspect rm` refuse its objects.
+
+```rust
+use s3db::db::{Database, DatabaseId, Remains};
+
+let id: DatabaseId = "00112233445566778899aabbccddeeff".parse()?; // as `Database::id` said when it was created
+Database::destroy(backend, cipher, "app/main", id, Remains::Fence).await?;
+```
+
+- **The id is the confirmation.** Keep it, or have whoever decides type it. Reading it right before with
+  `Database::id_at` confirms nothing.
+- If it fails or the process dies, call it again with the same id. Meanwhile the database is as it was, or can't be
+  opened. It never opens empty or with fewer rows.
+- What to leave there has to be chosen:
+
+| | `Remains::Fence` | `Remains::Nothing` |
+|---|---|---|
+| Stays in the bucket | some 200 bytes for each commit there was, without any data | nothing (on R2 and MinIO, 20 bytes at `FORMAT`) |
+| A process that still has the database open | every commit fails with `Refused` | **may get an `Ok` for a commit that is lost** |
+| A new database at the same root | never | yes, once the call has ended |
+
+Use `Fence` unless you are sure that every process has closed the database. With `Nothing`, one that was left open and is
+behind can also damage a new database at that root. After a `Fence`, calling it with `Nothing` deletes the rest.
+
+- Commits that others make meanwhile are stored before the end and destroyed with the rest, or fail with `Refused`.
+- A damaged database can be destroyed too. If records of its log are missing or can't be read, `Fence` ends as `Corrupt`,
+  with the database closed for good, and `Nothing` goes on.
+- Old versions stay in a bucket that keeps them.
 
 ## What it can't do yet
 
 - Read more than a row by its key: there are no scans, no indexes and no transactions that check what they read.
 - Merge or delete the objects of `flush`. They pile up, and reading a row takes longer the more there are.
 - Slow down whoever writes faster than somebody flushes.
-- Delete a table or a database, [back one up](backup-restore-migration.md#copying-a-database-of-s3dbdb), or
+- Delete a table, [back a database up](backup-restore-migration.md#copying-a-database-of-s3dbdb), or
   [rotate its key](encryption-and-key-rotation.md#key-rotation).
 - Tell that the last commits were deleted from outside, or that the bucket was put back to an earlier copy.
 

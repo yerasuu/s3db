@@ -28,6 +28,8 @@ mod batch_deletes;
 mod conditional_delete;
 #[path = "s3_semantics/conditional_put.rs"]
 mod conditional_put;
+#[path = "s3_semantics/destroyed_databases.rs"]
+mod destroyed_databases;
 #[path = "s3_semantics/directory_keys.rs"]
 mod directory_keys;
 #[path = "s3_semantics/expected_etag.rs"]

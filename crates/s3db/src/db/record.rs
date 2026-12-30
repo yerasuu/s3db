@@ -10,6 +10,8 @@ use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub(super) const VERSION: u32 = 1;
+/// What only a [`Fence`] requires.
+const FENCE: u32 = 2;
 
 pub(super) fn is_remnant(stored: &[u8]) -> bool {
     stored.starts_with(REMNANT)
@@ -193,6 +195,51 @@ struct Header {
     id: Id,
 }
 
+/// What ends the log of a database that is destroyed, at the first position that no record had. It
+/// has the fields of every record and no other, and a version that is only its own: whoever doesn't
+/// know it can't write past it either.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Fence {
+    requires: u32,
+    database: Id,
+    lsn: u64,
+    id: Id,
+    /// Always [`Digest::NONE`]: it isn't of any use to know what it ends, and reading that first would let
+    /// writers get ahead of it again and again.
+    previous: Digest,
+}
+
+impl Fence {
+    pub(super) fn new(database: Id, lsn: u64) -> Result<Self> {
+        Ok(Fence {
+            requires: FENCE,
+            database,
+            lsn,
+            id: Id::random()?,
+            previous: Digest::NONE,
+        })
+    }
+
+    pub(super) fn seal(&self, key: &str, cipher: &Cipher) -> Result<Vec<u8>> {
+        seal(self, key, cipher)
+    }
+}
+
+fn seal(record: &impl Serialize, key: &str, cipher: &Cipher) -> Result<Vec<u8>> {
+    let plain = rmp_serde::to_vec_named(record).with_context(|| format!("encoding {key}"))?;
+    cipher
+        .seal(key, &plain, CompressionStrategy::None)
+        .with_context(|| format!("sealing {key}"))
+}
+
+/// The answer to whoever still uses a database that is destroyed. `key` is what says so.
+pub(super) fn destroyed(key: &str) -> anyhow::Error {
+    ErrorKind::Refused.tag(anyhow::anyhow!(
+        "{key} says that this database was destroyed: nothing can be read from it or written to it any more"
+    ))
+}
+
 /// A stored record that is authentic, and that nobody has looked into yet.
 pub(super) struct Opened<'a> {
     key: &'a str,
@@ -225,10 +272,21 @@ impl<'a> Opened<'a> {
         Ok(header.id)
     }
 
-    /// The record, which has to be the one of `database` at `lsn`.
+    /// Whether it is a [`Fence`], whole and of that place.
+    pub(super) fn is_fence_of(&self, database: Id, lsn: u64) -> bool {
+        self.header.requires == FENCE
+            && self.id_at(database, lsn).is_ok()
+            && decode::<Fence>(self.key, &self.plain).is_ok()
+    }
+
+    /// The record, which has to be the one of `database` at `lsn`. An error if it is a [`Fence`]: nothing
+    /// can go on from there.
     pub(super) fn record(&self, database: Id, lsn: u64) -> Result<Record> {
         self.id_at(database, lsn)?;
         let Opened { key, plain, header } = self;
+        if self.is_fence_of(database, lsn) {
+            return Err(destroyed(key));
+        }
         // Before the strict decoding, which would take a field of a newer version for damage.
         check!(
             Config,
@@ -248,10 +306,7 @@ impl<'a> Opened<'a> {
 
 impl Record {
     pub(super) fn seal(&self, key: &str, cipher: &Cipher) -> Result<Vec<u8>> {
-        let plain = rmp_serde::to_vec_named(self).with_context(|| format!("encoding {key}"))?;
-        cipher
-            .seal(key, &plain, CompressionStrategy::None)
-            .with_context(|| format!("sealing {key}"))
+        seal(self, key, cipher)
     }
 
     fn is_well_formed(&self) -> bool {

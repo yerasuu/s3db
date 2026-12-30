@@ -1,6 +1,7 @@
 //! Checkpoints: what is stored, that opening from one is like reading the whole log, and what
 //! becomes of a handle, or of a listing, that is behind a log that was trimmed.
 
+use crate::bucket::Memory;
 use crate::commit::{WAIT, one, read, with_table};
 use crate::flush::{insert, replace};
 use crate::log::{
@@ -210,14 +211,27 @@ pub async fn put_row(database: &Database, key: &str, value: &str) {
 /// the checkpoint is of.
 pub async fn with_checkpoint() -> (tempfile::TempDir, Arc<dyn Backend>, Database) {
     let (dir, backend, database) = with_table().await;
+    write_checkpoint(&database).await;
+    (dir, backend, database)
+}
+
+/// [`with_checkpoint`] in memory, for tests that make many.
+pub async fn with_checkpoint_in_memory() -> (Arc<dyn Backend>, Database) {
+    let backend: Arc<dyn Backend> = Arc::new(Memory::default());
+    let database = create(Arc::clone(&backend)).await.unwrap();
+    database.create_table("t", WAIT).await.unwrap();
+    write_checkpoint(&database).await;
+    (backend, database)
+}
+
+async fn write_checkpoint(database: &Database) {
     for (key, value) in [("a", "1"), ("b", "2"), ("a", "3")] {
-        put_row(&database, key, value).await;
+        put_row(database, key, value).await;
     }
     assert!(database.flush(WAIT).await.unwrap());
-    put_row(&database, "late", "4").await;
+    put_row(database, "late", "4").await;
     database.create_table("u", WAIT).await.unwrap();
     assert_eq!(database.checkpoint().await.unwrap(), 7);
-    (dir, backend, database)
 }
 
 pub async fn has_all(database: &Database) {
@@ -590,8 +604,9 @@ async fn a_checkpoint_that_does_not_cover_a_remnant_costs_one_read() {
     let before = behind.requests();
     let error = handle.latest().await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
-    // The remnant, the listing that has it, the checkpoint, and 8 listings with nothing else.
-    assert_eq!(behind.requests() - before, 11);
+    // The remnant, the listing that has it, the checkpoint, and 8 listings with nothing else. After the first
+    // of these, `FORMAT`: whether the database was destroyed.
+    assert_eq!(behind.requests() - before, 12);
     assert_eq!(handle.snapshot().lsn(), 1);
 }
 

@@ -1,0 +1,371 @@
+//! Destroying a database: what it takes to do it, what is left, and what the handles that are open
+//! are told.
+
+use crate::checkpoint::{PREFIX, has_all, key as checkpoint_key, put_row, with_checkpoint};
+use crate::commit::{WAIT, one, read, with_table};
+use crate::large::large;
+use crate::log::{HEADER, key, sealed};
+use crate::open::{create, id, open};
+use crate::outcomes::assert_not_stored;
+use crate::store::{Store, cipher, objects, put, redb};
+use s3db::cipher::SALT_LEN;
+use s3db::db::{Database, DatabaseId, NewDatabase, Options, Remains};
+use s3db::{Backend, Cipher, ErrorKind, delete_prefix};
+use serde::{Deserialize, Serialize};
+use serde_bytes::ByteBuf;
+use std::sync::Arc;
+
+const FORMAT: &str = "app/main/FORMAT";
+pub const BOTH: [Remains; 2] = [Remains::Fence, Remains::Nothing];
+
+/// What section 9.1 of the document says that ends a log.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fence {
+    requires: u32,
+    database: ByteBuf,
+    lsn: u64,
+    id: ByteBuf,
+    previous: ByteBuf,
+}
+
+/// And what takes the place of `FORMAT`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Destroyed {
+    format: u32,
+    database: ByteBuf,
+    end: u64,
+}
+
+pub async fn destroy(backend: &Arc<dyn Backend>, id: DatabaseId, remains: Remains) -> anyhow::Result<()> {
+    Database::destroy(Arc::clone(backend), cipher(), "app/main", id, remains).await
+}
+
+#[track_caller]
+pub fn assert_destroyed<T>(result: anyhow::Result<T>) {
+    let Err(error) = result else {
+        panic!("it is still there");
+    };
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
+    assert!(format!("{error:#}").contains("destroyed"), "{error:#}");
+}
+
+async fn decoded<T: serde::de::DeserializeOwned + Serialize>(backend: &dyn Backend, key: &str) -> T {
+    let (body, _) = backend.get(key).await.unwrap();
+    let plain = cipher().open(key, &body).unwrap();
+    let found = rmp_serde::from_slice(&plain).unwrap();
+    assert_eq!(
+        plain,
+        rmp_serde::to_vec_named(&found).unwrap(),
+        "{key}: the documented encoding"
+    );
+    found
+}
+
+/// Which positions have a remnant, and that all the others up to the last one have a fence.
+pub async fn fenced(backend: &dyn Backend) -> (u64, u64) {
+    let listed = backend.list_prefix("app/main/").await.unwrap();
+    // One that couldn't be deleted by whoever put it to check a listing.
+    let count = listed
+        .iter()
+        .filter(|(key, _)| !key.contains("s3db-listing-witness-"))
+        .count() as u64
+        - 1;
+    let mut remnants = 0;
+    for lsn in 1..=count {
+        let (body, etag) = backend.get(&key(lsn)).await.unwrap();
+        assert!(etag.is_some(), "position {lsn} is free");
+        if body.starts_with(HEADER) {
+            assert_eq!(remnants, lsn - 1, "a fence before a record");
+            remnants = lsn;
+            continue;
+        }
+        let fence: Fence = decoded(backend, &key(lsn)).await;
+        assert_eq!(
+            (fence.requires, fence.lsn, fence.previous.as_slice()),
+            (2, lsn, [0; 32].as_slice())
+        );
+    }
+    let gone: Destroyed = decoded(backend, FORMAT).await;
+    assert_eq!(gone.format, 2);
+    assert!(gone.end > remnants && gone.end <= count, "{gone:?}");
+    (remnants, count)
+}
+
+#[tokio::test]
+async fn nothing_of_the_rows_is_left_and_the_log_stays_taken() {
+    let (_dir, backend, database) = with_checkpoint().await;
+    database.commit(large("k", "big"), WAIT).await.unwrap();
+    for other in [
+        "app/main2",
+        "app/mine/log/x",
+        "app/main/log-of-mine",
+        "app/main/sst/1760000000000-0123456789abcdef.sst",
+    ] {
+        put(backend.as_ref(), other, b"of the application").await;
+    }
+    destroy(&backend, database.id(), Remains::Fence).await.unwrap();
+    for other in [
+        "app/main/log-of-mine",
+        "app/main/sst/1760000000000-0123456789abcdef.sst",
+    ] {
+        assert!(backend.delete(other).await.unwrap().ensure_complete().is_ok());
+    }
+    assert_eq!(fenced(backend.as_ref()).await, (8, 9));
+    assert!(backend.get("app/main2").await.unwrap().1.is_some());
+    assert!(backend.get("app/mine/log/x").await.unwrap().1.is_some());
+
+    assert_destroyed(open(Arc::clone(&backend)).await);
+    assert_destroyed(create(Arc::clone(&backend)).await);
+    // Again it changes nothing, and the id can still be asked for.
+    let before = objects(backend.as_ref()).await;
+    let found = Database::id_at(backend.as_ref(), &cipher(), "app/main").await.unwrap();
+    assert_eq!(found, database.id());
+    destroy(&backend, found, Remains::Fence).await.unwrap();
+    assert_eq!(objects(backend.as_ref()).await, before);
+
+    // Its log is still not to be deleted by whoever doesn't mean to.
+    let refused = delete_prefix(backend.as_ref(), "app/main/").await.unwrap_err();
+    assert_eq!(ErrorKind::of(&refused), ErrorKind::Refused);
+    destroy(&backend, found, Remains::Nothing).await.unwrap();
+    assert_eq!(backend.list_prefix("app/main/").await.unwrap(), []);
+}
+
+#[tokio::test]
+async fn with_nothing_left_the_root_can_be_used_again() {
+    let (_dir, backend, database) = with_checkpoint().await;
+    let inner = NewDatabase::new(10, 10);
+    let inner = Database::open_or_create(Arc::clone(&backend), cipher(), "app/main/in", inner, Options::default());
+    let inner = inner.await.unwrap();
+    inner.create_table("t", WAIT).await.unwrap();
+    let id = database.id();
+    drop(database);
+    destroy(&backend, id, Remains::Nothing).await.unwrap();
+    let left = backend.list_prefix("app/").await.unwrap();
+    assert!(left.iter().all(|(key, _)| key.starts_with("app/main/in/")), "{left:?}");
+    inner.create_table("u", WAIT).await.unwrap();
+
+    let gone = destroy(&backend, id, Remains::Nothing).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&gone), ErrorKind::NotFound, "{gone:#}");
+    let again = create(Arc::clone(&backend)).await.unwrap();
+    assert_ne!(again.id(), id);
+    again.create_table("t", WAIT).await.unwrap();
+    // The confirmation was for the other one.
+    let wrong = destroy(&backend, id, Remains::Nothing).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&wrong), ErrorKind::InvalidInput, "{wrong:#}");
+    put_row(&open(backend).await.unwrap(), "k", "v").await;
+}
+
+#[tokio::test]
+async fn nothing_changes_without_the_right_id_root_and_key() {
+    let (_dir, backend, database) = with_checkpoint().await;
+    put(backend.as_ref(), "app/other/FORMAT", b"an entry").await;
+    put(backend.as_ref(), "app/entries/a.json", b"an entry").await;
+    put(backend.as_ref(), "app/lost/ckpt/00000000000000000007", b"x").await;
+    let before = objects(backend.as_ref()).await;
+    let store = Store::over(&backend);
+    let through: Arc<dyn Backend> = store.clone();
+    let id = database.id();
+    let other = DatabaseId::from_text("00112233445566778899aabbccddeeff");
+    for remains in BOTH {
+        for (root, id, kind) in [
+            ("app/main", other, ErrorKind::InvalidInput),
+            ("app", id, ErrorKind::NotFound),
+            ("app/entries", id, ErrorKind::NotFound),
+            ("app/none", id, ErrorKind::NotFound),
+            ("app/main/", id, ErrorKind::InvalidInput),
+            ("", id, ErrorKind::InvalidInput),
+            ("app/main/log", id, ErrorKind::InvalidInput),
+            ("app/other", id, ErrorKind::Corrupt),
+            ("app/lost", id, ErrorKind::Corrupt),
+        ] {
+            let error = Database::destroy(Arc::clone(&through), cipher(), root, id, remains).await;
+            let error = error.unwrap_err();
+            assert_eq!(ErrorKind::of(&error), kind, "{root}: {error:#}");
+            // Whoever has the wrong one isn't handed the right one.
+            assert!(!format!("{error:#}").contains(&database.id().to_string()), "{error:#}");
+        }
+        let another = Arc::new(Cipher::derive("another passphrase", &[7; SALT_LEN]).unwrap());
+        let error = Database::destroy(Arc::clone(&through), another, "app/main", id, remains).await;
+        assert_eq!(ErrorKind::of(&error.unwrap_err()), ErrorKind::Corrupt);
+    }
+    assert_eq!(objects(backend.as_ref()).await, before);
+    has_all(&open(backend).await.unwrap()).await;
+}
+
+trait FromText {
+    fn from_text(text: &str) -> Self;
+}
+
+impl FromText for DatabaseId {
+    fn from_text(text: &str) -> Self {
+        text.parse().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn an_id_is_read_back_as_it_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = create(redb(dir.path())).await.unwrap();
+    let shown = database.id().to_string();
+    assert_eq!(shown, id(&database));
+    assert_eq!(DatabaseId::from_text(&shown.to_uppercase()), database.id());
+    let signed = format!("+{}", &shown[1..]);
+    for wrong in [
+        "",
+        "app/main",
+        &shown[1..],
+        &format!("{shown}0"),
+        &signed,
+        &format!(" {}", &shown[1..]),
+    ] {
+        let error = wrong.parse::<DatabaseId>().unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{wrong:?}");
+    }
+}
+
+/// One that knows all of the log, one that is far behind, and one that never read any of it.
+#[tokio::test(start_paused = true)]
+async fn no_handle_commits_to_a_fenced_database() {
+    for is_trimmed in [false, true] {
+        let (_dir, backend, _) = with_table().await;
+        let behind = open(Arc::clone(&backend)).await.unwrap();
+        let database = open(Arc::clone(&backend)).await.unwrap();
+        for value in ["1", "2", "3"] {
+            put_row(&database, "k", value).await;
+        }
+        if is_trimmed {
+            database.flush(WAIT).await.unwrap();
+            database.checkpoint().await.unwrap();
+            assert_eq!(database.trim().await.unwrap(), 4);
+        }
+        let kept = database.snapshot();
+        destroy(&backend, database.id(), Remains::Fence).await.unwrap();
+        let before = objects(backend.as_ref()).await;
+
+        for handle in [&database, &behind] {
+            for _ in 0..2 {
+                assert_not_stored(handle.commit(one("t", "k", "late"), WAIT).await, ErrorKind::Refused);
+                assert_destroyed(handle.commit(one("t", "k", "late"), WAIT).await);
+                assert_destroyed(handle.create_table("u", WAIT).await);
+                assert_destroyed(handle.latest().await);
+                assert_destroyed(handle.checkpoint().await);
+            }
+        }
+        assert_eq!(objects(backend.as_ref()).await, before, "nothing was written");
+        if !is_trimmed {
+            assert_eq!(read(&kept, "t", "k").await.unwrap(), "3");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rows_that_are_not_in_memory_are_told_to_be_destroyed() {
+    let (_dir, backend, database) = with_table().await;
+    database.commit(large("k", "big"), WAIT).await.unwrap();
+    let snapshot = database.snapshot();
+    destroy(&backend, database.id(), Remains::Fence).await.unwrap();
+    assert_destroyed(snapshot.get("t", "k").await);
+}
+
+/// The last record of a database that nobody has written to is none.
+#[tokio::test]
+async fn an_empty_database_is_destroyed_too() {
+    for remains in BOTH {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = redb(dir.path());
+        let database = create(Arc::clone(&backend)).await.unwrap();
+        destroy(&backend, database.id(), remains).await.unwrap();
+        match remains {
+            Remains::Fence => {
+                assert_eq!(fenced(backend.as_ref()).await, (0, 1));
+                assert_destroyed(database.create_table("t", WAIT).await);
+            }
+            Remains::Nothing => assert_eq!(objects(backend.as_ref()).await, []),
+        }
+    }
+}
+
+/// It can't be opened, and its remnants would need what can't be read.
+#[tokio::test]
+async fn a_damaged_database_can_only_go_whole() {
+    let damages: [(&str, u64); 3] = [("damaged", 3), ("lost", 1), ("lost", 3)];
+    for (what, lsn) in damages {
+        let (_dir, backend, database) = with_checkpoint().await;
+        let id = database.id();
+        backend.delete(&key(lsn)).await.unwrap().ensure_complete().unwrap();
+        if what == "damaged" {
+            put(backend.as_ref(), &key(lsn), b"not a record").await;
+        }
+        let error = destroy(&backend, id, Remains::Fence).await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{what} {lsn}: {error:#}");
+        assert!(format!("{error:#}").contains("Remains::Nothing"), "{error:#}");
+        assert_destroyed(open(Arc::clone(&backend)).await);
+        // Whoever knows the whole log can't go on, whatever is missing in it.
+        assert_destroyed(database.commit(one("t", "k", "v"), WAIT).await);
+        destroy(&backend, id, Remains::Nothing).await.unwrap();
+        assert_eq!(objects(backend.as_ref()).await, [], "{what} {lsn}");
+    }
+}
+
+/// More than one request can delete, and than one directory of the log has.
+#[tokio::test]
+async fn a_long_log_is_deleted_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = redb(dir.path());
+    let database = create(Arc::clone(&backend)).await.unwrap();
+    let gone = Destroyed {
+        format: 2,
+        database: ByteBuf::from(
+            database
+                .id()
+                .to_string()
+                .as_bytes()
+                .chunks(2)
+                .map(hex)
+                .collect::<Vec<u8>>(),
+        ),
+        end: 10_050,
+    };
+    let (_, etag) = backend.get(FORMAT).await.unwrap();
+    let body = sealed(FORMAT, &gone);
+    assert_eq!(
+        backend.put_cas(FORMAT, body, etag.as_deref()).await.unwrap(),
+        s3db::Cas::Ok
+    );
+    for lsn in [1, 2, 1001, 1002, 9999, 10_000, 10_050, 10_051] {
+        put(backend.as_ref(), &key(lsn), b"a record").await;
+    }
+    destroy(&backend, database.id(), Remains::Nothing).await.unwrap();
+    assert_eq!(objects(backend.as_ref()).await, []);
+}
+
+fn hex(digits: &[u8]) -> u8 {
+    u8::from_str_radix(std::str::from_utf8(digits).unwrap(), 16).unwrap()
+}
+
+/// What a handle was storing when the database was destroyed goes with another call.
+#[tokio::test]
+async fn what_arrives_late_goes_with_another_call() {
+    let (_dir, backend, database) = with_checkpoint().await;
+    destroy(&backend, database.id(), Remains::Fence).await.unwrap();
+    put(backend.as_ref(), &checkpoint_key(7), b"late").await;
+    let upload = "app/main/sst/00000000000000000001-0123456789abcdef0123456789abcdef.sst";
+    put(backend.as_ref(), upload, b"late").await;
+    assert_destroyed(open(Arc::clone(&backend)).await);
+    destroy(&backend, database.id(), Remains::Fence).await.unwrap();
+    assert_eq!(backend.list_prefix(PREFIX).await.unwrap(), []);
+    assert_eq!(fenced(backend.as_ref()).await, (7, 8));
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn the_files_engine_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let params = s3db::LocalParams::new(dir.path().to_string_lossy().into_owned(), s3db::LocalEngine::Files);
+    let backend: Arc<dyn Backend> = Arc::new(s3db::LocalBackend::new(&params));
+    let id = DatabaseId::from_text("00112233445566778899aabbccddeeff");
+    let error = destroy(&backend, id, Remains::Fence).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Config, "{error:#}");
+}

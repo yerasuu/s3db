@@ -376,6 +376,6 @@ pub(crate) async fn refuse_deleting_databases<'a>(
     };
     Err(found.refusal(
         "the prefix",
-        &format!("deleting only some of its objects would break it, and nothing here deletes one whole. {so_far}{own}"),
+        &format!("deleting only some of its objects would break it, and only `Database::destroy` deletes one whole. {so_far}{own}"),
     ))
 }

@@ -14,6 +14,8 @@ mod commit_processes;
 mod copies;
 mod death_matrix;
 mod deletes;
+mod destroy;
+mod destroy_faults;
 mod flush;
 mod flush_faults;
 mod format_bytes;

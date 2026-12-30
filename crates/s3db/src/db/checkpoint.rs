@@ -278,6 +278,10 @@ impl Log {
                 return Ok(());
             }
             turn += 1;
+            if turn == 1 {
+                // Then they are gone for good. Whether `FORMAT` is there at all is of no matter here.
+                self.place().still_has(self.database).await?;
+            }
             check!(
                 Corrupt,
                 turn < MAX_TURNS,

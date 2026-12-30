@@ -39,7 +39,7 @@ Creation times and deadlines of names too long for the usual key are under `.by-
 | `<root>/<kind>/<value>/<member>.json` | multi index entry |
 | `<root>/<kind>/.h1/<hash-of-value>...` (`.h1-<n>/` after a rehash) | hashed index entries |
 | `<root>/<kind>/<shard>/<value>.json`, `.shard-epoch.json` | sharded index and its layout |
-| `<directory of an index>/<U+10FFFD>s3db-listing-witness-<random>` | only for a moment, where the store hides nested keys: shows that a listing is whole |
+| `<directory of an index>/<U+10FFFD>s3db-listing-witness-<random>` | only for a moment, where the store hides nested keys: shows that a listing is whole. Also in the directories of a database that is being destroyed |
 | `<table>/MANIFEST.json` | the table's live SSTables |
 | `<table>/sst/<time>-<random>.sst` | SSTable |
 | `<table>/WRITER-LEASE.json` | writer lease |
@@ -47,12 +47,13 @@ Creation times and deadlines of names too long for the usual key are under `.by-
 ## Databases (`<root>/`)
 
 Of `s3db::db`, the [engine under construction](databases.md). **Nothing here is a leftover**: deleting one of these loses
-data, or lets a late write take a position that was taken.
+data, or lets a late write take a position that was taken. To delete a whole database, see
+[databases](databases.md#delete-a-database).
 
 | Key | Content |
 |---|---|
-| `<root>/FORMAT` | what the database was created with, never rewritten |
-| `<root>/log/<16 digits>/<4 digits>` | a commit by its position in the log, or what `trim` left of it |
+| `<root>/FORMAT` | what the database was created with. Rewritten only once, to say that the database was destroyed |
+| `<root>/log/<16 digits>/<4 digits>` | a commit by its position in the log, or what `trim` left of it. In a database that was destroyed, the last ones only keep their position taken |
 | `<root>/ckpt/<20 digits>` | checkpoint of the database after that position |
 | `<root>/sst/<20 digits>-<32 hex>.sst` | rows that were flushed, or those of a batch over 64 KiB |
 | `<root>/blob/` | reserved |
