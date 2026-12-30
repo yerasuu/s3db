@@ -9,7 +9,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::{File, Metadata};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -326,6 +326,7 @@ impl SpooledBackend {
         RejectedFiles {
             dir: self.spool.root.join(REJECTED_DIR),
             owner: self.spool.owner.clone(),
+            held: VecDeque::new(),
             after: None,
             is_done: false,
         }
@@ -390,14 +391,19 @@ fn not_whole(path: &Path, raw: &[u8]) -> Rejected {
     Rejected::Nothing
 }
 
-/// How many names of [`RejectedFiles`] are held at once.
+/// How many files [`RejectedFiles::next`] gives at once.
 const BATCH: usize = 1000;
+/// How many names one look at the directory keeps. A look goes over all of it, so with one for each [`BATCH`]
+/// the work grew with the square of the number of files. Some megabytes at most.
+const HELD: usize = 64 * BATCH;
 
 /// See [`SpooledBackend::rejected_files`].
 pub(crate) struct RejectedFiles {
     dir: PathBuf,
     owner: Option<String>,
-    /// The last name that was gone over.
+    /// Those of the last look that weren't given yet.
+    held: VecDeque<PathBuf>,
+    /// The last name of that look, if there may be more after it.
     after: Option<PathBuf>,
     is_done: bool,
 }
@@ -405,28 +411,32 @@ pub(crate) struct RejectedFiles {
 impl RejectedFiles {
     /// The next ones, or `None` once all of them were given. A batch may be empty.
     pub(crate) async fn next(&mut self) -> Result<Option<Vec<(PathBuf, u64)>>> {
-        if self.is_done {
-            return Ok(None);
+        if self.held.is_empty() {
+            if self.is_done {
+                return Ok(None);
+            }
+            let (dir, owner, after) = (self.dir.clone(), self.owner.clone(), self.after.take());
+            let names = blocking::run(move || list_rejected(&dir, owner.as_deref(), after.as_deref()))
+                .await
+                .context("listing the writes set aside panicked")??;
+            self.is_done = names.len() < HELD;
+            self.after = (!self.is_done).then(|| names.last().cloned()).flatten();
+            self.held = names.into();
         }
-        let (dir, owner, after) = (self.dir.clone(), self.owner.clone(), self.after.take());
-        let (files, last) = blocking::run(move || list_rejected(&dir, owner.as_deref(), after.as_deref()))
+        let batch: Vec<PathBuf> = self.held.drain(..self.held.len().min(BATCH)).collect();
+        let files = blocking::run(move || look_at(batch))
             .await
-            .context("listing the writes set aside panicked")??;
-        self.is_done = last.is_none();
-        self.after = last;
+            .context("looking at the writes set aside panicked")??;
         Ok(Some(files))
     }
 }
 
-/// Each with its length.
-type Files = Vec<(PathBuf, u64)>;
-
-/// The files among the first [`BATCH`] names after `after`, and the last of those names if there may be more.
-fn list_rejected(dir: &Path, owner: Option<&str>, after: Option<&Path>) -> Result<(Files, Option<PathBuf>)> {
+/// The first [`HELD`] names after `after`, in order.
+fn list_rejected(dir: &Path, owner: Option<&str>, after: Option<&Path>) -> Result<Vec<PathBuf>> {
     let listing = || format!("listing {}", dir.display());
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Vec::new(), None)),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e).with_context(listing),
     };
     let mut first = BTreeSet::new();
@@ -439,13 +449,17 @@ fn list_rejected(dir: &Path, owner: Option<&str>, after: Option<&Path>) -> Resul
             continue;
         }
         first.insert(path);
-        if first.len() > BATCH {
+        if first.len() > HELD {
             first.pop_last();
         }
     }
-    let last = first.last().filter(|_| first.len() == BATCH).cloned();
+    Ok(first.into_iter().collect())
+}
+
+/// Those of `paths` that may hold a write, each with its length.
+fn look_at(paths: Vec<PathBuf>) -> Result<Vec<(PathBuf, u64)>> {
     let mut files = Vec::new();
-    for path in first {
+    for path in paths {
         let looked = || {
             // Not the entry's own, which is the link's if it is one.
             let metadata = std::fs::metadata(&path)?;
@@ -460,7 +474,7 @@ fn list_rejected(dir: &Path, owner: Option<&str>, after: Option<&Path>) -> Resul
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         }
     }
-    Ok((files, last))
+    Ok(files)
 }
 
 fn is_named_for_another(owner: Option<&str>, path: &Path) -> bool {

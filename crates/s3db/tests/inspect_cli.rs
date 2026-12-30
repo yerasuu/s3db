@@ -49,6 +49,7 @@ struct Output {
     stdout: String,
     stderr: String,
     success: bool,
+    code: Option<i32>,
 }
 
 fn run(root: &std::path::Path, passphrase: Option<&str>, args: &[&str]) -> Output {
@@ -72,6 +73,7 @@ fn run_with(root: &std::path::Path, passphrase: Option<&str>, retired: Option<&s
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         success: out.status.success(),
+        code: out.status.code(),
     }
 }
 
@@ -431,9 +433,15 @@ async fn verify_passes_a_bucket_with_tables_large_objects_and_leftovers() {
     std::fs::write(bucket.join("s3db.redb"), b"not a sealed object").unwrap();
 
     let clean = run(&bucket, Some(PASSPHRASE), &["verify", ""]);
-    assert!(clean.success, "{}{}", clean.stdout, clean.stderr);
+    // The large object wasn't looked at, which a script must not take for verified.
+    assert_eq!(clean.code, Some(2), "{}{}", clean.stdout, clean.stderr);
     assert!(clean.stdout.contains("0 failed"), "{}", clean.stdout);
     assert!(clean.stdout.contains("SKIP packs/one"), "{}", clean.stdout);
+    assert!(
+        clean.stdout.contains("INCOMPLETE: 1 of the skipped were not verified"),
+        "{}",
+        clean.stdout
+    );
 
     // Still a check, not a pass for anything named like a table: one flipped
     // byte in any block, or a lost tail, has to be reported.
@@ -1820,9 +1828,12 @@ async fn put_format(bucket: &LocalBackend, cipher: &s3db::Cipher, root: &str) {
 /// A database at `root` with records, sealed as records are, at these positions.
 async fn put_records(bucket: &LocalBackend, cipher: &s3db::Cipher, root: &str, positions: &[u64]) {
     put_format(bucket, cipher, root).await;
+    // Of a commit with nothing in it, so that `verify` can follow the log.
+    let record = serde_json::json!({ "requires": 1, "txns": [], "edits": [] });
+    let record = rmp_serde::to_vec_named(&record).unwrap();
     for lsn in positions {
         let key = format!("{root}/log/{:016}/{:04}", lsn / 10_000, lsn % 10_000);
-        let sealed = sealed_whole(cipher, &key, b"\x80");
+        let sealed = sealed_whole(cipher, &key, &record);
         assert_eq!(bucket.put_cas(&key, sealed, None).await.unwrap(), Cas::Ok);
     }
 }
@@ -2423,6 +2434,47 @@ async fn verify_passes_what_is_left_of_a_destroyed_database() {
     }
     let out = run(dir.path(), None, &["--unencrypted", "verify", ""]);
     assert!(out.success, "{}{}", out.stdout, out.stderr);
+}
+
+/// Nothing of a trim that runs takes a record after the last flush, so what one left there is damage. It was looked
+/// at again and again until `verify` gave up, with the rest of the bucket not verified.
+#[tokio::test]
+async fn verify_reports_what_a_trimmed_record_leaves_after_the_last_flush() {
+    let dir = tempfile::tempdir().unwrap();
+    trimmed_database(dir.path()).await;
+    let records = keys(dir.path(), "app/main/log/").await;
+    let remnant = stored(dir.path(), &records[0]).await;
+    let last = records.last().unwrap();
+    store(dir.path(), last, remnant).await;
+    let out = run(dir.path(), None, &["--unencrypted", "verify", ""]);
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        out.stdout.matches(&format!("FAIL {last}: trimmed")).count(),
+        1,
+        "{}",
+        out.stdout
+    );
+    assert!(out.stdout.contains("checked "), "{}", out.stdout);
+}
+
+/// A record or a checkpoint from before the last flush is only opened as an object, and passed for checked.
+#[tokio::test]
+async fn verify_skips_records_and_checkpoints_of_a_newer_version_from_before_the_last_flush() {
+    use s3db::db::{Database, Options};
+    let dir = tempfile::tempdir().unwrap();
+    flushed_database(dir.path(), s3db::Cipher::disabled()).await;
+    {
+        let cipher = s3db::Cipher::disabled().into();
+        let database = Database::open(redb(dir.path()), cipher, "app/main", Options::default());
+        database.await.unwrap().checkpoint().await.unwrap();
+    }
+    let first = keys(dir.path(), "app/main/log/").await.remove(0);
+    let newer = rmp_serde::to_vec_named(&serde_json::json!({ "requires": 3 })).unwrap();
+    let cipher = s3db::Cipher::disabled();
+    store(dir.path(), &first, sealed_whole(&cipher, &first, &newer)).await;
+    let out = run(dir.path(), None, &["--unencrypted", "verify", ""]);
+    assert!(out.stdout.contains(&format!("SKIP {first}: ")), "{}", out.stdout);
+    assert_eq!(out.code, Some(2), "{}{}", out.stdout, out.stderr);
 }
 
 /// How many objects there were under `prefix`, none of which is left.

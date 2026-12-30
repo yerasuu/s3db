@@ -4,6 +4,11 @@
 
 ### Breaking changes
 
+- **`s3db-inspect verify` exits with 2 if it didn't verify everything** and nothing failed. It exited with 0, so a script
+  took for verified a bucket with large stream-sealed objects, objects of a newer format, or objects with rows that it
+  didn't look for. **A bucket with stream-sealed objects now always gives 2**: accept that status only if you check them
+  some other way. 0 means that all was verified and 1 that something failed, as before. A line that says `INCOMPLETE`
+  counts what wasn't verified. An object deleted while it ran and a file that isn't an object are still `SKIP` with 0.
 - **`Cipher::seal_stream` and `open_stream` only read regular files.** A pipe, a device or anything else fails at once,
   with nothing written. `seal_stream` took the length from the file's metadata, `0` for a pipe, so it sealed an empty
   stream and returned `Ok`: **check what you sealed from a pipe, a device or a file of `/proc`.** It also fails now for a
@@ -228,6 +233,13 @@
   and for what was deleted since it was listed, as a trim or a sweep does meanwhile. A record of a log that is gone
   still fails. Of a database that is still being made out of a copy it says so, and no longer lists what it lacks
   as lost. It looks for 131072 objects with rows of a database at most, and says how many more are named.
+- **`s3db-inspect verify` reports a record that was trimmed although no flush had taken its rows out**, as a `FAIL`,
+  and goes on. It looked at the database again and again and gave up with "checkpoints changed", with the rest of the
+  bucket not verified. A database whose checkpoints do keep changing is now a `SKIP`, not the end of the run.
+- **`s3db-inspect verify` says `SKIP` for a record or a checkpoint of a newer version from before the last flush**,
+  which it counted as checked.
+- **Going over many files that a spool set aside no longer takes a time that grows with the square of their number**:
+  it listed the whole directory for each thousand of them, and now does for each 65536.
 - **The files that a spool set aside are gone over a thousand at a time**, and those still queued or in use are no
   longer all listed in memory before the reports keep the first thousand. What the reports count is unchanged.
 - **`s3db-inspect get` says what an SST or a part of a large value is**, and to check it with `verify`, instead of

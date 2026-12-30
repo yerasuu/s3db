@@ -23,6 +23,8 @@ pub(crate) enum Checked {
     NewerFormat(u32),
     /// The `FORMAT` of a database that only a newer version reads.
     NewerDatabase(u32),
+    /// A record of a log or a checkpoint that only a newer version reads.
+    NewerRecord(u32),
 }
 
 /// An SSTable of `s3db::lsm`.

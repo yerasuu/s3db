@@ -80,7 +80,10 @@ commands:
                           is, FORMAT, and objects with rows. And a trimmed one that
                           can't be opened from two checkpoints, as `trim` leaves it.
                           For that it looks at the whole database, also if the
-                          prefix only takes a part
+                          prefix only takes a part.
+                          Exits with 0 only if all was verified, 1 if anything
+                          failed, and 2 if nothing did but something wasn't
+                          verified (large stream-sealed objects, newer formats)
   rm <key> --yes          delete one object. Refused for one of a database of
                           s3db::db, which it would break. One called FORMAT is
                           opened to tell, and needs S3DB_PASSPHRASE
@@ -205,6 +208,10 @@ enum Encryption {
     Enabled,
     Disabled,
 }
+
+/// The exit status of a `verify` that found nothing wrong but didn't look at everything, so that a script doesn't
+/// take it for verified.
+const INCOMPLETE: i32 = 2;
 
 /// Keys per page while listing or verifying.
 const PAGE: usize = 500;
@@ -639,6 +646,9 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
     let mut checked = 0u64;
     let mut failed = 0u64;
     let mut skipped = 0u64;
+    // Those of the skipped whose content nothing looked at. The rest are no objects of the bucket, or no longer.
+    let mut unverified = 0u64;
+    let mut trimmed = 0u64;
     let mut holes = 0u64;
     let mut unformatted = 0u64;
     let mut lost = 0u64;
@@ -692,7 +702,11 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
                     let (what, text, count) = match finding {
                         Finding::LostRows(text) => ("FAIL", text, &mut lost),
                         Finding::FewCheckpoints(text) => ("FAIL", text, &mut exposed),
-                        Finding::Unchecked(text) => ("SKIP", text, &mut skipped),
+                        Finding::Trimmed(text) => ("FAIL", text, &mut trimmed),
+                        Finding::Unchecked(text) => {
+                            skipped += 1;
+                            ("SKIP", text, &mut unverified)
+                        }
                     };
                     println!("{what} {}", printable(&text));
                     *count += 1;
@@ -726,6 +740,7 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
             if !is_database_sst && s3db::Cipher::is_stream_sealed(&sealed) {
                 println!("SKIP {}: stream-sealed, not verified", printable(key));
                 skipped += 1;
+                unverified += 1;
                 continue;
             }
             let opened = match sealed.strip_prefix(forms::REMNANT) {
@@ -741,7 +756,11 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
                     verify_log::whole(&plain)?;
                     verify_state::is_made(key, &plain)?;
                     let newer = forms::root_of_format(key).and_then(|_| verify_state::newer_format(&plain));
-                    Ok(newer.map_or(Checked::Whole, Checked::NewerDatabase))
+                    let newer_record = verify_state::newer_requirement(key, &plain).map(Checked::NewerRecord);
+                    Ok(newer
+                        .map(Checked::NewerDatabase)
+                        .or(newer_record)
+                        .unwrap_or(Checked::Whole))
                 }),
                 _ => match cipher.open(key, &sealed) {
                     Ok(_) => Ok(Checked::Whole),
@@ -750,20 +769,19 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
                     Err(e) => Err(e),
                 },
             };
-            if let Ok(Checked::NewerFormat(format)) = opened {
+            let newer = match opened {
+                Ok(Checked::NewerFormat(format)) => Some(format!("an SST of format {format}")),
+                Ok(Checked::NewerDatabase(format)) => Some(format!("a database of format {format}")),
+                Ok(Checked::NewerRecord(format)) => Some(format!("a record or checkpoint of format {format}")),
+                _ => None,
+            };
+            if let Some(newer) = newer {
                 println!(
-                    "SKIP {}: an SST of format {format}, not verified: use a newer s3db-inspect",
+                    "SKIP {}: {newer}, not verified: use a newer s3db-inspect",
                     printable(key)
                 );
                 skipped += 1;
-                continue;
-            }
-            if let Ok(Checked::NewerDatabase(format)) = opened {
-                println!(
-                    "SKIP {}: a database of format {format}, not verified: use a newer s3db-inspect",
-                    printable(key)
-                );
-                skipped += 1;
+                unverified += 1;
                 continue;
             }
             checked += 1;
@@ -794,10 +812,18 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
     if unfinished > 0 {
         println!("{unfinished} database(s) being made out of a copy");
     }
-    if failed + holes + unformatted + lost + exposed + unfinished > 0 {
-        // A nonzero exit so this is usable from a cron job or a CI step
-        // without parsing the output.
+    if trimmed > 0 {
+        println!("{trimmed} record(s) of a log trimmed before a flush took their rows out");
+    }
+    if unverified > 0 {
+        println!("INCOMPLETE: {unverified} of the skipped were not verified");
+    }
+    // A nonzero exit so this is usable from a cron job or a CI step without parsing the output.
+    if failed + holes + unformatted + lost + exposed + unfinished + trimmed > 0 {
         std::process::exit(1);
+    }
+    if unverified > 0 {
+        std::process::exit(INCOMPLETE);
     }
     Ok(())
 }
