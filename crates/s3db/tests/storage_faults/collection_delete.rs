@@ -189,12 +189,12 @@ async fn a_soft_expiry_that_cannot_archive_keeps_the_entry() {
     backend.next(Op::Put, &format!("users/.history/a/{etag}.json"), Fault::Fail);
     let now = SystemTime::now();
     let report = expire_due(backend.as_ref(), &cipher, &USERS, now, &soft).await.unwrap();
-    assert_eq!((report.expired, report.failures.len()), (0, 1));
+    assert_eq!((report.expired, report.failures.total()), (0, 1));
     assert_eq!(value(&backend, &cipher).await, Some(1));
 
     // The next sweep finishes it.
     let report = expire_due(backend.as_ref(), &cipher, &USERS, now, &soft).await.unwrap();
-    assert_eq!((report.expired, report.failures.len()), (1, 0));
+    assert_eq!((report.expired, report.failures.total()), (1, 0));
     assert_eq!(value(&backend, &cipher).await, None);
     USERS.restore::<u32>(backend.as_ref(), &cipher, "a").await.unwrap();
 }

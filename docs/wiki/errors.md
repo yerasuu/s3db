@@ -92,6 +92,11 @@ async fn is_committed(database: &Database, batch: Batch) -> anyhow::Result<bool>
   that says what was left. **Check `is_complete()`** (`is_clean()` for migrations; the pending counts of
   `RecoveryReport`; `failures` of `ExpiryReport`). Their `unreadable` fields hold `UnreadableObject { key, kind,
   error }`.
+- Lists of damaged or left objects in those reports are `s3db::Capped`: the first 1000 are in `kept()`, and `omitted()`
+  says how many more there were, so that no number of damaged objects takes up the memory of a pass or keeps it from
+  finishing. `is_empty()`, `total()` and `is_complete()` count them all. Deal with those it kept and run the pass again to
+  see the others. The lists of `reencrypt` and `scan_key_usage` have every object: they hold no more than the listing of
+  the bucket did, which [`max_list_bytes`](configuration-and-backends.md#s3-parameters) limits.
 - `DeleteOutcome` from `Backend::delete`: `confirmed < attempted` means keys may still be there.
   `.ensure_complete()?` turns that into an error.
 

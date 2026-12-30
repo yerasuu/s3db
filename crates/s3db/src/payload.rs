@@ -7,6 +7,7 @@
 use crate::backend::{
     Backend, Cas, DeleteOutcome, ListPage, before_creating, delete_marking, delete_or_mark, is_refused,
 };
+use crate::capped::Capped;
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::db::{may_reach_database, refuse_deleting_databases};
 use crate::error::{ErrorKind, UnreadableObject, is_corrupt, of_record, undecodable};
@@ -522,7 +523,7 @@ pub struct SweepReport {
     /// What the orphan sweeps of [`crate::Blob`] couldn't go by, each once and sorted
     /// by key: they deleted no part that depends on it. Every such sweep has them again until
     /// they are repaired or deleted. Always empty in the reports of other calls.
-    pub unreadable: Vec<UnreadableObject>,
+    pub unreadable: Capped<UnreadableObject>,
 }
 
 impl SweepReport {
@@ -544,7 +545,7 @@ impl SweepReport {
         self.attempted += attempted;
         self.confirmed += confirmed;
         self.remaining += remaining;
-        self.unreadable.extend(unreadable);
+        self.unreadable.append(unreadable);
     }
 }
 

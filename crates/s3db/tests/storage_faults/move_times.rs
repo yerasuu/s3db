@@ -776,7 +776,7 @@ async fn copied_claim(what: &str, backend: &Arc<Faulty>, cipher: &Cipher) -> (St
     let entry = REPOS.key(NAME).unwrap();
     backend.next(Op::DeleteCas, &entry, Fault::Fail);
     let swept = sweep_at_4(backend.as_ref(), cipher).await;
-    assert_eq!(swept.failures.len(), 1, "{what}: {swept:?}");
+    assert_eq!(swept.failures.total(), 1, "{what}: {swept:?}");
     die_after_copying(backend, cipher, async {}).await;
     let hashed = list_all_keys(backend.as_ref(), "repos/.expiry-at/.by-hash/")
         .await

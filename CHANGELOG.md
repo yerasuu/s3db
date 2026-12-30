@@ -42,6 +42,15 @@
   the same pages in turns, or took no notice of `start-after`, kept `list_prefix`, and whatever goes page by page, busy
   for ever. This also turns down a server that doesn't list in ascending order of key, as S3 does, where a listing by
   pages missed keys without a sign.
+- **The lists of reports are `Capped` instead of `Vec`**: `unreadable` of `SweepReport`, `GcReport` and `ReindexReport`,
+  `failures` of `ExpiryReport`, `conflicts`, `skipped`, `missing` and `without_value` of `ReindexReport`,
+  `HashedCopyReport`, `RehashReport` and `UnhashedClearReport`, and `unmigrated` of `compat::ApplyReport`. They had an
+  entry for each damaged or left object, however many there were, so a bucket with enough of them could use up the memory
+  of every sweep. Now a list has the first 1000 (`kept()`, `iter()`) and the exact number of the others (`omitted()`).
+  `is_empty()`, `total()` and the `is_complete()` of the report count them all. It isn't a slice, so that one that was cut
+  isn't taken for all there is: replace `len()` by `total()`, and `&report.missing` by `report.missing.kept()`.
+- `FilesBackend::check_counters` and `repair_counters` fail with `ErrorKind::Refused`, having changed nothing, if the keys
+  to repair take more than `max_list_bytes`.
 - **A listing of the `files` engine fails if it comes to a file whose name isn't UTF-8**, with `ErrorKind::Refused` and the
   path of the file. It gave such a file a name of its own making, which `get` and `delete` didn't find, or which was that
   of another entry: a sweep could then delete or expire the wrong one. Rename the file, or move it out of the bucket.

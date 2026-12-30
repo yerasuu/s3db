@@ -4,6 +4,7 @@
 use super::apply::{Step, Unmigrated};
 use super::check::Kind;
 use crate::backend::{Backend, is_clash, is_refused};
+use crate::capped::Capped;
 use crate::cipher::Cipher;
 use crate::collection::Collection;
 use crate::error::ErrorKind;
@@ -57,7 +58,7 @@ const NO_PLACE: &str = "the record of another name, or a directory it left, is w
 pub(super) async fn move_times(
     backend: &dyn Backend,
     cipher: &Cipher,
-    unmigrated: &mut Vec<Unmigrated>,
+    unmigrated: &mut Capped<Unmigrated>,
 ) -> Result<u64> {
     warn_if_hidden(backend, "this step").await;
     let mut changed = 0;

@@ -194,7 +194,8 @@ If a lookup misses, don't clear: the old index is intact, and what the copy made
 has with the same stored for it. The others are left and listed in the report: `missing` (never copied, or released
 since), `conflicts` (it has the value with something else) and `skipped` (not entries of this index, or they don't open,
 or their name doesn't say which value it is). Don't run the copy again for a value released since, which would bring it
-back. Once you know that none is needed, pass the lists to `Backend::delete_many`.
+back. Once you know that none is needed, pass the `kept()` keys of each list to `Backend::delete_many`. A list keeps 1000
+at most: while its `omitted()` isn't 0, run `clear_unhashed` again for the others.
 
 Under `Segment::Raw`, a name that is also valid base64, as every UUID and most hexadecimal digests are, can be a text
 or a typed key. In a `SecondaryIndex` it is deleted only if the hashed index has both, as after the two copies above,
@@ -251,4 +252,5 @@ let report = BY_EMAIL
     .await?;
 ```
 
-`report.conflicts` lists values two entries claim, `report.unreadable` the damaged objects.
+`report.conflicts` lists values two entries claim, `report.unreadable` the damaged objects. Each keeps the first 1000
+and counts the rest in `omitted()`.

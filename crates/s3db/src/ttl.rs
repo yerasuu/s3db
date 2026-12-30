@@ -62,6 +62,7 @@ pub(crate) use move_deadline::move_deadline;
 use move_deadline::{give_up_original, replace_damaged_copy, what_counts};
 
 use crate::backend::{Backend, Cas, delete_marking, is_permanent};
+use crate::capped::Capped;
 use crate::cipher::Cipher;
 use crate::clock;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, SoftPurge, UPDATE_BASE_BACKOFF};
@@ -271,7 +272,7 @@ pub struct ExpiryReport {
     pub unarchivable: u64,
     /// Due entries that couldn't be expired, in the order they were tried. The
     /// next sweep tries them again.
-    pub failures: Vec<ExpiryFailure>,
+    pub failures: Capped<ExpiryFailure>,
 }
 
 impl ExpiryReport {

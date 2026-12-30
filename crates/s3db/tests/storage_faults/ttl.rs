@@ -52,9 +52,9 @@ async fn sweep(backend: &Faulty, cipher: &Cipher, config: &ExpiryConfig) -> anyh
 /// A sweep that reports `a` as not expired; the reason it gives.
 async fn fails_on_a(backend: &dyn Backend, cipher: &Cipher, config: &ExpiryConfig) -> String {
     let report = expire_due(backend, cipher, &SESSIONS, at(2_000), config).await.unwrap();
-    assert_eq!(report.failures.len(), 1, "{report:?}");
-    assert_eq!(report.failures[0].name, "a");
-    report.failures[0].error.clone()
+    assert_eq!(report.failures.total(), 1, "{report:?}");
+    assert_eq!(report.failures.kept()[0].name, "a");
+    report.failures.kept()[0].error.clone()
 }
 
 /// `a` holds 1 and is due.
@@ -180,9 +180,9 @@ async fn one_entry_failing_does_not_keep_the_others_from_expiring() {
     backend.next(Op::DeleteCas, ENTRY, Fault::Fail);
     let report = sweep(&backend, &cipher, &hard()).await.unwrap();
     assert_eq!(report.expired, 1, "what did expire is reported too");
-    assert_eq!(report.failures.len(), 1);
-    assert_eq!(report.failures[0].name, "a");
-    assert!(report.failures[0].error.contains("injected"), "{report:?}");
+    assert_eq!(report.failures.total(), 1);
+    assert_eq!(report.failures.kept()[0].name, "a");
+    assert!(report.failures.kept()[0].error.contains("injected"), "{report:?}");
     assert_eq!(value(&backend, &cipher, "a").await, Some(1));
     assert_eq!(value(&backend, &cipher, "b").await, None);
 }
@@ -1258,7 +1258,7 @@ async fn an_entry_that_could_not_expire_gets_back_the_deadline_it_had() {
     }
 
     let report = expire_due(&refusing, &cipher, &SESSIONS, at(1_200), &hard()).await;
-    assert_eq!(report.unwrap().failures.len(), 1);
+    assert_eq!(report.unwrap().failures.total(), 1);
     let deadline = expiry_of(&refusing, &cipher, &SESSIONS, "a").await.unwrap();
     assert_eq!(deadline, Some(at(1_500)));
     assert_expires_now(&backend, &cipher, &hard()).await;

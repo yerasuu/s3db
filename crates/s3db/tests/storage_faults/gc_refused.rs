@@ -302,9 +302,9 @@ async fn a_tombstone_damaged_while_it_is_settled_is_reported() {
     let report = sweep_now(&backend, &cipher).await;
 
     assert!(!report.is_complete());
-    assert_eq!(report.unreadable.len(), 1, "{report:?}");
+    assert_eq!(report.unreadable.total(), 1, "{report:?}");
     assert_eq!(
-        (&report.unreadable[0].key, report.unreadable[0].kind),
+        (&report.unreadable.kept()[0].key, report.unreadable.kept()[0].kind),
         (&tombstone, ErrorKind::Corrupt)
     );
 }
@@ -327,9 +327,12 @@ async fn an_entry_that_cannot_be_opened_is_reported_by_the_retry_of_its_delete()
     let report = sweep_now(&backend, &cipher).await;
 
     assert_eq!((report.tombstones_retried, report.tombstones_purged_now), (1, 0));
-    assert_eq!(report.unreadable.len(), 1, "{report:?}");
+    assert_eq!(report.unreadable.total(), 1, "{report:?}");
     assert_eq!(
-        (report.unreadable[0].key.as_str(), report.unreadable[0].kind),
+        (
+            report.unreadable.kept()[0].key.as_str(),
+            report.unreadable.kept()[0].kind
+        ),
         (ENTRY, ErrorKind::Corrupt)
     );
     assert_eq!(backend.get(ENTRY).await.unwrap().0, b"damaged");
@@ -506,7 +509,7 @@ async fn deleting_the_entry_again_finishes_a_delete_that_a_damaged_record_blocks
     let stored = put_json(b, ENTRY, &2u32, etag.as_deref(), &cipher).await;
     assert_eq!(stored.unwrap(), Cas::Ok);
     spoil(b, &cipher, ".conf/reencrypted/pruned.json", Unusable::Damaged).await;
-    assert_eq!(sweep_now(&backend, &cipher).await.unreadable.len(), 1);
+    assert_eq!(sweep_now(&backend, &cipher).await.unreadable.total(), 1);
 
     assert_eq!(WIDGETS.delete(b, &cipher, "a").await.unwrap(), PurgeState::Purged);
 
@@ -618,9 +621,9 @@ async fn a_tombstone_a_newer_version_writes_while_its_delete_is_finished_is_repo
     let report = sweep_now(&backend, &cipher).await;
 
     assert_eq!((report.tombstones_retried, report.tombstones_purged_now), (2, 1));
-    assert_eq!(report.unreadable.len(), 1, "{report:?}");
+    assert_eq!(report.unreadable.total(), 1, "{report:?}");
     assert_eq!(
-        (&report.unreadable[0].key, report.unreadable[0].kind),
+        (&report.unreadable.kept()[0].key, report.unreadable.kept()[0].kind),
         (&tombstone, ErrorKind::Config)
     );
 }

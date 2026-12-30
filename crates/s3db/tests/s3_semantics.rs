@@ -1829,7 +1829,7 @@ async fn blobs_and_expired_entries_are_deleted_without_conditional_deletes() {
         let report = expire_due(stack, &cipher, &USERS, SystemTime::now(), &config)
             .await
             .unwrap();
-        assert_eq!((report.expired, report.failures.len()), (1, 0));
+        assert_eq!((report.expired, report.failures.total()), (1, 0));
         assert_eq!(user(stack, &cipher).await, None);
         assert!(FILES.delete(stack, &cipher, "f").await.unwrap().is_complete());
         assert!(FILES.get(&shared, &cipher, "f").await.unwrap().0.is_none());

@@ -4,7 +4,8 @@
 
 use s3db::backend::is_permanent;
 use s3db::{
-    Backend, BackendConfig, ErrorKind, LocalEngine, LocalParams, MultiIndex, RedbBackend, Segment, build_backend,
+    Backend, BackendConfig, ErrorKind, FilesBackend, LocalEngine, LocalParams, MultiIndex, RedbBackend, Segment,
+    build_backend,
 };
 use std::path::Path;
 use std::process::Command;
@@ -74,6 +75,22 @@ async fn a_listing_over_the_limit_is_an_error() {
         assert_refused(open(dir.path(), engine, taken - 1).list_prefix("").await);
         assert!(open(dir.path(), engine, taken).list_prefix("").await.unwrap() == stored);
     }
+}
+
+/// As in a directory that was copied without them. What needs a number has to be known before the first one is given.
+#[tokio::test]
+async fn a_repair_of_more_counters_than_can_be_listed_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    fill(dir.path(), LocalEngine::Files).await;
+    let engine = |limit: usize| {
+        let mut params = LocalParams::new(dir.path().to_str().unwrap(), LocalEngine::Files);
+        params.max_list_bytes = limit as u64;
+        FilesBackend::new(&params)
+    };
+    assert_refused(engine(LIMIT).check_counters().await);
+    assert_refused(engine(LIMIT).repair_counters().await);
+    let found = engine(2 * LIMIT).check_counters().await.unwrap();
+    assert_eq!(found.missing.len(), KEYS);
 }
 
 /// They have no keys and still take memory, so they are gone over a part at a time.

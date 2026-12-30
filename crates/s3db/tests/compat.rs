@@ -637,7 +637,7 @@ async fn apply_brings_a_v0_7_1_bucket_up_to_date() {
         [
             (Issue::ClaimedExpiries, "sessions", 1),
             (Issue::HistoryBehindSchema, "items", 1),
-            (Issue::OlderSealedFormats, "", report.unmigrated.len() as u64),
+            (Issue::OlderSealedFormats, "", report.unmigrated.total() as u64),
             (Issue::WriteAheadRecords, "", 1)
         ]
     );

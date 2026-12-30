@@ -6,8 +6,8 @@ mod hashed_entries;
 use anyhow::{Result, bail};
 use hashed_entries::drop_values;
 use s3db::{
-    Backend, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, ErrorKind, IndexHasher, IndexKey, LocalBackend,
-    LocalEngine, LocalParams, MultiIndex, SecondaryIndex, Segment, ShardedIndex, list_all_keys,
+    Backend, Capped, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, ErrorKind, IndexHasher, IndexKey,
+    LocalBackend, LocalEngine, LocalParams, MultiIndex, SecondaryIndex, Segment, ShardedIndex, list_all_keys,
 };
 use std::path::Path;
 use std::sync::Mutex;
@@ -437,7 +437,7 @@ async fn an_entry_written_without_the_key_does_not_vouch_for_the_copy() {
     assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
     assert!(format!("{error:#}").contains("Pass Segment::Raw"), "{error:#}");
     let report = new_roles.copy_to_hashed(&b, &c, Segment::Raw, "admin").await.unwrap();
-    assert_eq!((report.copied, report.skipped.len()), (1, 1), "{report:?}");
+    assert_eq!((report.copied, report.skipped.total()), (1, 1), "{report:?}");
 }
 
 #[tokio::test]
@@ -495,7 +495,7 @@ async fn what_the_copy_cannot_vouch_for_is_reported_and_not_copied() {
     assert!(!report.is_complete());
     assert_eq!((report.checked, report.copied), (5, 1));
     assert_eq!(report.conflicts, [old.key("eve@example.org").unwrap()]);
-    let mut skipped = report.skipped.clone();
+    let mut skipped = report.skipped.kept().to_vec();
     skipped.sort();
     let mut expected = vec![forged, stray, nested];
     expected.sort();
@@ -698,7 +698,7 @@ async fn an_index_copied_with_the_wrong_segment_is_not_cleared() {
     assert!(format!("{error:#}").contains("Pass Segment::Base64"), "{error:#}");
 
     let kept = new.clear_unhashed(&b, &c, Segment::Base64, &known).await.unwrap();
-    assert_eq!((kept.deleted, kept.missing.len(), kept.conflicts.len()), (0, 2, 1));
+    assert_eq!((kept.deleted, kept.missing.total(), kept.conflicts.total()), (0, 2, 1));
     for n in 0..3u32 {
         let found = old.resolve::<u32>(&b, &c, &address(n as usize)).await.unwrap().0;
         assert_eq!(found, Some(n));
@@ -738,7 +738,7 @@ async fn only_the_entries_with_a_hashed_twin_are_cleared() {
         assert_eq!((report.checked, report.deleted, report.unconfirmed), (7, 2, 0));
         assert_eq!(report.missing, [old.key("joe").unwrap()]);
         assert_eq!(report.conflicts, [old.key("eve").unwrap()]);
-        let mut skipped = report.skipped.clone();
+        let mut skipped = report.skipped.kept().to_vec();
         skipped.sort();
         let mut expected = vec![forged, stray, hidden];
         expected.sort();
@@ -751,7 +751,9 @@ async fn only_the_entries_with_a_hashed_twin_are_cleared() {
         assert_eq!((again.checked, again.deleted), (5, 0));
         assert_eq!((&again.missing, &again.conflicts), (&report.missing, &report.conflicts));
 
-        let lists = [report.missing, report.conflicts, report.skipped].concat();
+        let lists = [report.missing, report.conflicts, report.skipped]
+            .map(Capped::into_kept)
+            .concat();
         assert_eq!(b.delete_many(&lists).await.unwrap().confirmed, lists.len());
         let last = new.clear_unhashed(&b, &c, plain, "ana").await.unwrap();
         assert!(last.is_complete() && last.checked == 0, "{last:?}");
@@ -817,12 +819,12 @@ async fn a_rehash_that_left_entries_behind_is_not_cleared() {
     // the next run.
     for deleted in [1, 0] {
         let report = new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
-        assert_eq!((report.deleted, report.missing.len()), (deleted, 3), "{report:?}");
+        assert_eq!((report.deleted, report.missing.total()), (deleted, 3), "{report:?}");
         let report = new_nicks.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
-        assert_eq!((report.deleted, report.missing.len()), (deleted, 3), "{report:?}");
+        assert_eq!((report.deleted, report.missing.total()), (deleted, 3), "{report:?}");
         assert_eq!(report.skipped, ["users.index/nick/.h1/.shard-epoch.json"]);
         let report = new_roles.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
-        assert_eq!((report.deleted, report.missing.len()), (0, 4), "{report:?}");
+        assert_eq!((report.deleted, report.missing.total()), (0, 4), "{report:?}");
     }
     for value in ["ana", "ana2", "eve"] {
         assert!(old.resolve::<u32>(&b, &c, value).await.unwrap().0.is_some());
@@ -879,7 +881,7 @@ async fn a_damaged_entry_of_an_earlier_secret_may_hold_the_same_as_the_others() 
     // With one more that holds the same, none can be missing.
     assert!(new.claim_once(&b, &c, "joe", &1u32).await.unwrap());
     let report = new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
-    assert_eq!((report.deleted, report.missing.len()), (1, 0), "{report:?}");
+    assert_eq!((report.deleted, report.missing.total()), (1, 0), "{report:?}");
 }
 
 /// Without its epoch record, the claims a sharded index has left can't be found.
@@ -907,10 +909,10 @@ async fn a_sharded_index_made_again_in_part_keeps_the_rest_and_its_epoch() {
     new.complete_rebalance(&b, &c).await.unwrap();
 
     let wrong = new.clear_unhashed(&b, &c, Segment::Raw, &address(0)).await.unwrap();
-    assert_eq!((wrong.deleted, wrong.missing.len()), (0, 8), "{wrong:?}");
+    assert_eq!((wrong.deleted, wrong.missing.total()), (0, 8), "{wrong:?}");
 
     let report = new.clear_unhashed(&b, &c, Segment::Base64, &address(0)).await.unwrap();
-    assert_eq!((report.deleted, report.missing.len()), (5, 3), "{report:?}");
+    assert_eq!((report.deleted, report.missing.total()), (5, 3), "{report:?}");
     assert_eq!(report.skipped, ["users.index/nick/.shard-epoch.json"]);
     for n in 5..8u32 {
         let found = nicks(Segment::Base64)
@@ -1033,7 +1035,7 @@ async fn a_clear_stopped_by_a_read_error_loses_nothing_and_is_finished_by_the_ne
             break;
         }
         let report = new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
-        assert_eq!(report.missing.len(), 2, "{reads}: {report:?}");
+        assert_eq!(report.missing.total(), 2, "{reads}: {report:?}");
         assert_eq!(list_all_keys(&b, "users.index/").await.unwrap().len(), 5, "{reads}");
     }
     assert!(stopped_after_deleting);
@@ -1158,7 +1160,8 @@ async fn an_entry_of_an_earlier_secret_written_again_while_it_is_cleared_is_kept
         } else {
             (report.missing, report.conflicts)
         };
-        assert_eq!((listed, other), (vec![key], vec![]));
+        assert_eq!(listed, [key]);
+        assert!(other.is_empty());
     }
 }
 
@@ -1210,7 +1213,11 @@ async fn a_claim_made_behind_the_listing_keeps_the_epoch_of_a_sharded_index() {
         });
 
         let report = new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
-        assert_eq!((report.deleted, report.skipped), (2, vec![epoch]), "{rehashed}");
+        assert_eq!(
+            (report.deleted, report.skipped.into_kept()),
+            (2, vec![epoch]),
+            "{rehashed}"
+        );
         assert_eq!(
             old.resolve::<u32>(&b, &c, "eve").await.unwrap().0,
             Some(1),
@@ -1258,7 +1265,7 @@ async fn typed_keys_copied_as_text_are_not_cleared() {
     assert_eq!(old.resolve_typed::<u32>(&b, &c, &ID).await.unwrap().0, Some(1));
     assert_eq!(old.resolve_typed::<u32>(&b, &c, BYTES).await.unwrap().0, Some(1));
     // Nor the text that could be one of them.
-    let mut skipped = report.skipped;
+    let mut skipped = report.skipped.into_kept();
     skipped.sort();
     let mut expected = [role, id, bytes];
     expected.sort();
@@ -1280,7 +1287,7 @@ async fn text_copied_as_typed_keys_is_not_cleared() {
 
     let report = new.clear_unhashed(&b, &c, Segment::Base64, &ID).await.unwrap();
     assert_eq!(old.resolve::<u32>(&b, &c, ROLE).await.unwrap().0, Some(1));
-    let mut skipped = report.skipped;
+    let mut skipped = report.skipped.into_kept();
     skipped.sort();
     expected.sort();
     assert_eq!((report.deleted, skipped), (0, expected.to_vec()));
@@ -1344,7 +1351,11 @@ async fn identifiers_that_decode_are_cleared_when_there_were_no_typed_keys() {
     assert!(new.claim_once(&b, &c, "abcd", &0usize).await.unwrap());
 
     let report = new.clear_unhashed(&b, &c, Segment::Raw, ids[0]).await.unwrap();
-    assert_eq!((report.deleted, report.skipped.len()), (0, ids.len()), "{report:?}");
+    assert_eq!(
+        (report.deleted, report.skipped.total()),
+        (0, ids.len() as u64),
+        "{report:?}"
+    );
 
     let error = new.clear_unhashed_untyped(&b, &c, "never claimed").await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput);
@@ -1380,6 +1391,6 @@ async fn typed_keys_copied_as_such_are_kept_when_they_are_said_not_to_exist() {
     assert!(new.claim_once_typed(&b, &c, &7u64, &2u32).await.unwrap());
 
     let report = new.clear_unhashed_untyped(&b, &c, "ana@example.org").await.unwrap();
-    assert_eq!((report.deleted, report.missing.len()), (1, 1), "{report:?}");
+    assert_eq!((report.deleted, report.missing.total()), (1, 1), "{report:?}");
     assert_eq!(old.resolve_typed::<u32>(&b, &c, &7u64).await.unwrap().0, Some(2));
 }

@@ -24,6 +24,7 @@
 //! independently).
 
 use crate::backend::{Backend, Cas};
+use crate::capped::Capped;
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::{Collection, HistoryTimestamp, Retried, StoredTimes, Unsettled};
@@ -33,8 +34,8 @@ use crate::migrate::rewrites::prune;
 use crate::snapshot;
 use crate::tombstones::{self, Filed, Filings};
 use anyhow::Result;
-use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::time::Duration;
 
 /// In a config file each age is its field's name plus `_ms`, in milliseconds.
@@ -238,7 +239,7 @@ pub struct GcReport {
     ///
     /// Any other time of an archived version that can't be read is not here, nor is a
     /// snapshot lease: they are in the counts above.
-    pub unreadable: Vec<UnreadableObject>,
+    pub unreadable: Capped<UnreadableObject>,
 }
 
 impl GcReport {
@@ -260,7 +261,34 @@ impl GcReport {
 
 /// What goes to [`GcReport::unreadable`], by key: the sweep comes to one tombstone
 /// several times.
-type Unreadable = BTreeMap<String, UnreadableObject>;
+#[derive(Default)]
+struct Unreadable {
+    kept: Capped<UnreadableObject>,
+    /// What tells the keys apart, those omitted included, or one of them would count each time
+    /// that the sweep comes to it. Far less than the names that the sweep goes by, which are
+    /// limited as any listing is.
+    seen: HashSet<Fingerprint>,
+}
+
+/// The start of the SHA-256 of a key: enough that nobody finds two with the same.
+type Fingerprint = [u8; 16];
+
+impl Unreadable {
+    /// Adds what `left` gives for `key`, unless that one is there already.
+    fn add(&mut self, key: &str, left: impl FnOnce() -> UnreadableObject) {
+        let digest: [u8; 32] = Sha256::digest(key.as_bytes()).into();
+        let mut fingerprint = Fingerprint::default();
+        fingerprint.copy_from_slice(&digest[..size_of::<Fingerprint>()]);
+        if self.seen.insert(fingerprint) {
+            self.kept.push(left());
+        }
+    }
+
+    fn into_sorted(mut self) -> Capped<UnreadableObject> {
+        self.kept.sort_by_key(|left| left.key.clone());
+        self.kept
+    }
+}
 
 /// Runs one sweep over `collection`. See this module's doc comment for what
 /// each pass does; safe to call repeatedly and concurrently with normal
@@ -297,7 +325,7 @@ pub async fn sweep(
     let now = now_ms();
 
     let mut first_failure = None;
-    let mut unreadable = Unreadable::new();
+    let mut unreadable = Unreadable::default();
     for mut filings in tombstones::load_all(backend, cipher, collection).await? {
         let swept = sweep_tombstones(
             backend,
@@ -483,7 +511,7 @@ pub async fn sweep(
         tracing::warn!(target: "s3db::gc", collection = %collection.prefix, cause = %crate::redact::cause(error.as_ref()), "couldn't go through the snapshot leases");
     }
 
-    report.unreadable = unreadable.into_values().collect();
+    report.unreadable = unreadable.into_sorted();
     first_failure.map_or(Ok(report), Err)
 }
 
@@ -505,11 +533,10 @@ fn readable(collection: &Collection, filings: Filings, unreadable: &mut Unreadab
 
 /// Adds the tombstone at `key` to `unreadable`, and says so in the log the first time.
 fn leave_tombstone(collection: &Collection, key: String, error: &anyhow::Error, unreadable: &mut Unreadable) {
-    if let Entry::Vacant(place) = unreadable.entry(key) {
+    unreadable.add(&key, || {
         collection.warn_unreadable_tombstone(error);
-        let left = UnreadableObject::new(place.key().clone(), error);
-        place.insert(left);
-    }
+        UnreadableObject::new(key.clone(), error)
+    });
 }
 
 /// Adds `filed` to `unreadable` if it can't be read, for one that stays and isn't the one
@@ -521,22 +548,21 @@ fn leave_earlier(collection: &Collection, filings: &Filings, filed: &Filed, unre
     if filings.unreadable().is_some_and(|deciding| deciding.key == filed.key) {
         return;
     }
-    if let Entry::Vacant(place) = unreadable.entry(filed.key.clone()) {
+    unreadable.add(&filed.key, || {
         collection.warn_unreadable_tombstone(error);
         let mut left = UnreadableObject::new(filed.key.clone(), error);
         // Its key only has the hash of the name.
         if let Some(name) = filings.name() {
             left.error = format!("reading the tombstone of an earlier delete of {name}: {}", left.error);
         }
-        place.insert(left);
-    }
+        left
+    });
 }
 
 /// Adds the entry `name`, stored at `key`, to `unreadable`.
 fn leave_entry(name: &str, key: String, error: anyhow::Error, unreadable: &mut Unreadable) {
     let error = error.context(format!("reading the entry {name}"));
-    let left = UnreadableObject::new(key.clone(), &error);
-    unreadable.insert(key, left);
+    unreadable.add(&key, || UnreadableObject::new(key.clone(), &error));
 }
 
 /// Why the entry at `key` can't be read. `None` if it can, is gone, or the store failed to
@@ -618,7 +644,8 @@ async fn sweep_tombstones(
             Retried::InDoubt => report.tombstones_in_doubt += 1,
             // Several deletes may be waiting for one record.
             Retried::Unreadable(Some(record)) => {
-                unreadable.entry(record.key.clone()).or_insert(record);
+                let key = record.key.clone();
+                unreadable.add(&key, || record);
             }
             Retried::Unreadable(None) => {
                 let entry_key = collection.key(name)?;

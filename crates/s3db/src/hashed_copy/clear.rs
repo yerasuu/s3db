@@ -3,6 +3,7 @@
 
 use super::{HashedCopy, PAGE_KEYS, Shape, indexed_value, other_segment};
 use crate::backend::{Backend, Cas};
+use crate::capped::Capped;
 use crate::cipher::Cipher;
 use crate::collection::MAX_UPDATE_ATTEMPTS;
 use crate::gathered::Gathered;
@@ -19,7 +20,8 @@ use std::collections::{BTreeMap, HashMap};
 ///
 /// Every key in its lists was left where it is. The application may well have
 /// released or changed those values since it uses the hashed index: once it is
-/// sure that none is needed, [`Backend::delete_many`] takes the lists as they are.
+/// sure that none is needed, [`Backend::delete_many`] takes the [`kept`](Capped::kept) keys of each
+/// list. Run it again for those that a list omits.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 #[must_use = "entries that weren't deleted are only reported here"]
@@ -37,10 +39,10 @@ pub struct UnhashedClearReport {
     /// those that hold the same as one that doesn't say its value and may be missing: where
     /// [`Backend::hides_nested_keys`], as on MinIO, that is every one that doesn't say it.
     /// [`crate::index_hash::HashedEntry`] has the value of those that say it.
-    pub missing: Vec<String>,
+    pub missing: Capped<String>,
     /// Keys of entries whose value the hashed index has with something else
     /// stored for it.
-    pub conflicts: Vec<String>,
+    pub conflicts: Capped<String>,
     /// Keys that aren't entries of this index as described, or don't open, and
     /// those whose name is that of two values, one of them typed, unless the
     /// hashed index has both. Also the entries of a hash secret newer than any
@@ -48,7 +50,7 @@ pub struct UnhashedClearReport {
     /// was put back. And the epoch record of a sharded index while claims are left next to
     /// it, or may be: also when the store stopped listing them meanwhile, as MinIO does once
     /// there is an object above them. Run it again without that object.
-    pub skipped: Vec<String>,
+    pub skipped: Capped<String>,
 }
 
 impl UnhashedClearReport {
@@ -63,7 +65,7 @@ impl UnhashedClearReport {
     }
 
     fn left(&self) -> u64 {
-        self.unconfirmed + (self.missing.len() + self.conflicts.len() + self.skipped.len()) as u64
+        self.unconfirmed + self.missing.total() + self.conflicts.total() + self.skipped.total()
     }
 
     /// Deletes `key` as it was when `etag` was read. One whose delete fails is
@@ -467,6 +469,9 @@ impl<'a> Clear<'a> {
                 if let Some((directory, generation, name)) = split_secret(name) {
                     let before = report.left();
                     if generation <= self.newest {
+                        if !earlier.contains_key(directory) {
+                            gathered.take(directory)?;
+                        }
                         let secret = earlier.entry(directory.to_string()).or_default();
                         self.note_earlier(&key, name, secret, report, &mut gathered).await?;
                     } else {
