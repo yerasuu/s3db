@@ -3,7 +3,7 @@
 use super::{nap, on_path, run_io};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -50,6 +50,34 @@ pub async fn read_part(file: Arc<File>, limit: u64) -> io::Result<Vec<u8>> {
         Ok(part)
     })
     .await
+}
+
+/// Opens the file that an upload or a stream reads, and says how long it is. Anything but a regular file is an
+/// [`io::ErrorKind::InvalidInput`]: a pipe or a device has no length to tell, and would pass for empty.
+pub async fn open_source(path: &Path) -> io::Result<(File, u64)> {
+    on_path(path, |path| {
+        let not_a_file = || io::Error::new(io::ErrorKind::InvalidInput, "not a regular file");
+        // Without it, opening a pipe waits for somebody to write to it.
+        let file = match OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(&path) {
+            Ok(file) => file,
+            // Such as a socket, which can't be opened at all.
+            Err(_) if std::fs::metadata(&path).is_ok_and(|found| !found.is_file()) => return Err(not_a_file()),
+            Err(e) => return Err(e),
+        };
+        // Of what was opened: the path may name something else by now.
+        let found = file.metadata()?;
+        if !found.is_file() {
+            return Err(not_a_file());
+        }
+        Ok((file, found.len()))
+    })
+    .await
+}
+
+/// Whether `file` still ends after `len` bytes. Not so if it grew or shrank since [`open_source`], nor for the files of
+/// `/proc`, which say they are empty. Blocks.
+pub fn ends_at(file: &File, len: u64) -> io::Result<bool> {
+    Ok(file.metadata()?.len() == len && file.read_at(&mut [0], len)? == 0)
 }
 
 /// `tokio::fs::File::create`, but for pipes: it waits without a thread until somebody opens the other end, and what it
@@ -139,9 +167,9 @@ pub struct FileReader {
 }
 
 impl FileReader {
-    pub fn new(file: File) -> Self {
+    pub fn new(file: Arc<File>) -> Self {
         FileReader {
-            file: Arc::new(file),
+            file,
             part: Vec::new(),
             passed_on: 0,
             reading: None,

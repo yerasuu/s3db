@@ -590,13 +590,18 @@ impl Cipher {
     /// and what they wrote still opens but without that check, until it is
     /// sealed again. The same goes for v0.7.1 and older with AES-256-GCM, whose
     /// chunks leave part of their nonce field out as in [`Self::seal`].
+    ///
+    /// `plaintext_path` has to be a regular file that stays as long as it is
+    /// while it is read. Anything else, a pipe included, is an error, and what
+    /// is at `sealed_path` by then doesn't open.
     pub async fn seal_stream(&self, aad: &str, plaintext_path: &Path, sealed_path: &Path) -> Result<()> {
         stream::seal_stream(self, aad, plaintext_path, sealed_path).await
     }
 
     /// Reverses [`Self::seal_stream`] -- see `crate::stream::open_stream`.
     /// Unless it returns `Ok`, `plaintext_path` is deleted rather than left
-    /// holding part of the plaintext.
+    /// holding part of the plaintext. `sealed_path` has to be a regular file:
+    /// for a pipe there is [`Self::open_stream_to`].
     pub async fn open_stream(&self, aad: &str, sealed_path: &Path, plaintext_path: &Path) -> Result<()> {
         stream::open_stream(self, aad, sealed_path, plaintext_path).await
     }

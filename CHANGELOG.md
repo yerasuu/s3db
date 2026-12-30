@@ -4,6 +4,11 @@
 
 ### Breaking changes
 
+- **`Cipher::seal_stream` and `open_stream` only read regular files.** A pipe, a device or anything else fails at once,
+  with nothing written. `seal_stream` took the length from the file's metadata, `0` for a pipe, so it sealed an empty
+  stream and returned `Ok`: **check what you sealed from a pipe, a device or a file of `/proc`.** It also fails now for a
+  file that isn't as long as it says, or that grows or shrinks while it is read, which could give a stream that opens as
+  whole and was cut short. To open a stream that comes through a pipe, use `open_stream_to`.
 - **`s3db` builds for Linux only.** Any other `target_os`, Windows and macOS included, stops with a `compile_error!`.
   The stand-ins that other systems got are gone: no sync of directories, no owner-only modes, no guard against an older
   version opening a `redb` bucket. Nothing changes on Linux.
