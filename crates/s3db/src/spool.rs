@@ -203,7 +203,7 @@ use crate::index_hash::INDEX_HASH_KEY;
 use crate::redb_file;
 use anyhow::{Context, Result};
 use md5::{Digest, Md5};
-use redb::{ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroU64;
@@ -593,6 +593,16 @@ fn size_of_others(root: &Path, own: &Path) -> Result<u64> {
         };
     }
     Ok(size)
+}
+
+/// Whether nothing is queued in `db`.
+fn is_empty(db: &redb::Database) -> Result<bool> {
+    let read_txn = db.begin_read().context("beginning spool read transaction")?;
+    match read_txn.open_table(TABLE) {
+        Ok(table) => table.is_empty().context("looking for queued writes"),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(true),
+        Err(e) => Err(e).context("opening spool table"),
+    }
 }
 
 /// What a scan of one spool file found.
@@ -997,11 +1007,18 @@ impl SpooledBackend {
     async fn drain(&self, file: SpoolFile, has_unseen: bool, report: &mut RecoveryReport) -> Result<()> {
         let path = file.path().to_path_buf();
         let replayed = self.replay(&file, has_unseen, report).await;
+        // Asked of the file itself: a sweep that was given up may have left a write in the hand of
+        // a job of its own, and that one isn't counted, but it is still queued here alone.
+        let is_empty = file.run(|db| is_empty(db)).await;
         file.close().await?;
-        if replayed? == 0 {
+        let left = replayed?;
+        if is_empty? {
             blocking::on_path(&path, std::fs::remove_file)
                 .await
                 .with_context(|| format!("removing drained spool {}", path.display()))?;
+        } else if left == 0 {
+            // Nobody else reports what is left in this one.
+            report.still_pending += 1;
         }
         Ok(())
     }

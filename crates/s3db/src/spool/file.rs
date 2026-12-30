@@ -9,9 +9,7 @@ use crate::blocking;
 use crate::durable_dir;
 use crate::redb_file::{self, Handle, KeptFile, Lease, SIDE_FILE_CACHE_BYTES, SameFile};
 use anyhow::{Context, Result, ensure};
-use redb::{
-    ConcurrencyMode, Database, DatabaseError, ReadableDatabase, ReadableTable, ReadableTableMetadata, StorageBackend,
-};
+use redb::{ConcurrencyMode, Database, DatabaseError, ReadableDatabase, ReadableTable, StorageBackend};
 use std::fs::File;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -164,11 +162,7 @@ impl SpoolFile {
         let Some(db) = db.into_working() else {
             return;
         };
-        let empty = db.begin_read().ok().is_some_and(|txn| match txn.open_table(TABLE) {
-            Ok(table) => table.is_empty().unwrap_or(false),
-            Err(redb::TableError::TableDoesNotExist(_)) => true,
-            Err(_) => false,
-        });
+        let empty = super::is_empty(&db).unwrap_or(false);
         drop(db);
         if empty
             && same.check(&path).is_ok()

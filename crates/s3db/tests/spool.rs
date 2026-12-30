@@ -624,3 +624,42 @@ async fn a_write_with_the_number_of_a_delivered_one_is_still_delivered() {
     assert_eq!(store.get("k").await.unwrap().0, b"second");
     assert_eq!((report.resolved, report.still_pending, report.set_aside), (1, 0, 0));
 }
+
+/// A sweep that is given up may leave something of a write to be done, and the write in the queue. The
+/// next one can't touch it meanwhile, which doesn't mean that the file is empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_with_a_write_in_the_hand_of_a_stopped_sweep_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("spool");
+    let store = local(&dir.path().join("data"));
+    abandon_a_write(&store, &root, "a").await;
+    age_all(&root);
+    let flaky = Flaky::new(Arc::clone(&store), FirstPut::Hold);
+    let sweeper = Arc::new(SpooledBackend::new(flaky.clone(), &root));
+    let sweep = || {
+        let sweeper = Arc::clone(&sweeper);
+        tokio::spawn(async move { sweeper.recover_pending().await.unwrap() })
+    };
+
+    let stopped = sweep();
+    flaky.entered.notified().await;
+    // It loses to somebody else, can't read who, and has to record that: which waits for this lock.
+    assert_eq!(store.put_cas("a", b"theirs".to_vec(), None).await.unwrap(), Cas::Ok);
+    flaky.down.store(true, Ordering::SeqCst);
+    let counter = std::fs::File::open(root.join("order/counter")).unwrap();
+    counter.lock().unwrap();
+    flaky.release.notify_one();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    stopped.abort();
+    assert!(stopped.await.unwrap_err().is_cancelled());
+    flaky.down.store(false, Ordering::SeqCst);
+    age_all(&root);
+
+    let next = sweep();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    counter.unlock().unwrap();
+    assert_eq!(next.await.unwrap(), report_of(0, 1));
+    assert_eq!(spool_files(&root).len(), 1, "the write is still in it");
+    let last = sweep().await.unwrap();
+    assert_eq!((last.set_aside, last.still_pending), (1, 0), "{last:?}");
+}
