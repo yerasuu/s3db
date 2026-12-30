@@ -46,11 +46,12 @@ use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome};
 use crate::backend::{Backend, Cas, DeleteOutcome, at_second_key, get_limit, over_the_limit, permanent, second_key_of};
 #[cfg(feature = "streaming")]
 use crate::blocking;
-use crate::config::{LocalParams, MIN_MAX_GET_BYTES};
+use crate::config::{LocalParams, MIN_MAX_GET_BYTES, MIN_MAX_LIST_BYTES};
 #[cfg(feature = "streaming")]
 use crate::download::Download;
 use crate::durable_dir;
 use crate::error::ErrorKind;
+use crate::gathered::Gathered;
 use crate::range::{RangeBackend, taken_by};
 use crate::redb_file::{Handle, Lease, SameFile, begin_write, commit};
 use anyhow::{Context, Result};
@@ -189,6 +190,7 @@ pub struct RedbBackend {
     cache_bytes: usize,
     file: Arc<SameFile>,
     max_get_bytes: u64,
+    max_list_bytes: u64,
 }
 
 #[derive(Debug)]
@@ -256,6 +258,7 @@ impl RedbBackend {
             cache_bytes: cfg.redb_cache_bytes.unwrap_or(DEFAULT_CACHE_BYTES),
             file: Arc::default(),
             max_get_bytes: cfg.max_get_bytes.max(MIN_MAX_GET_BYTES),
+            max_list_bytes: cfg.max_list_bytes.max(MIN_MAX_LIST_BYTES),
         }
     }
 
@@ -432,11 +435,11 @@ impl Backend for RedbBackend {
         self
     }
 
-    /// A key is only text here.
     fn max_list_bytes(&self) -> u64 {
-        u64::MAX
+        self.max_list_bytes
     }
 
+    /// A key is only text here.
     async fn hides_nested_keys(&self) -> Result<bool> {
         Ok(false)
     }
@@ -670,6 +673,7 @@ impl Backend for RedbBackend {
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
         let db = self.database().await?;
         let prefix = prefix.to_string();
+        let mut gathered = Gathered::up_to(self.max_list_bytes, "the keys of a listing");
         db.run(move |db| {
             let read_txn = db.begin_read().context("beginning redb read transaction")?;
             let table = match read_txn.open_table(TABLE) {
@@ -690,6 +694,7 @@ impl Backend for RedbBackend {
                 if !key.starts_with(prefix.as_str()) {
                     break;
                 }
+                gathered.take(key)?;
                 let (_, body) = value.value();
                 out.push((key.to_string(), body.len() as u64));
             }

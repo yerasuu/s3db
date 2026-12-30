@@ -3,7 +3,7 @@
 
 use super::{
     DB_FILENAME, FILE_TIME_STEP, FLOOR_KEY, FilesBackend, REV_SUFFIX, clock_version, holds_object, in_one_step,
-    is_reserved, locks, read_counter, read_rev, relative_key, replace_file, visit_files, with_suffix,
+    is_reserved, locks, read_counter, read_rev, replace_file, visit_files, with_suffix,
 };
 use crate::blocking;
 use crate::error::is_corrupt;
@@ -160,6 +160,10 @@ impl FilesBackend {
         }
         Ok(Some(fault))
     }
+}
+
+fn relative_key(path: &Path, root: &Path) -> String {
+    path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned()
 }
 
 fn find(root: &Path) -> Result<Found> {

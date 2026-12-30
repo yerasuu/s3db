@@ -669,8 +669,8 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// and 32 bytes. What this crate gathers from the pages of [`Self::list_page`] has the same
     /// limit, and fails with [`ErrorKind::Refused`] over it.
     ///
-    /// `s3` and `r2` give their [`max_list_bytes`](crate::S3Params::max_list_bytes), and the
-    /// `local` engines `u64::MAX`, as they have no limit. The provided body gives 1 GiB. A
+    /// The drivers of this crate give what their config sets, as
+    /// [`max_list_bytes`](crate::S3Params::max_list_bytes) of `s3`. The provided body gives 1 GiB. A
     /// decorator has to forward it, or the limit that the application has set isn't the one used.
     fn max_list_bytes(&self) -> u64 {
         crate::config::DEFAULT_MAX_LIST_BYTES
@@ -959,6 +959,7 @@ pub fn build_backend(cfg: &BackendConfig) -> Result<Arc<dyn Backend>> {
         BackendConfig::R2(params) => Arc::new(crate::s3::S3Backend::new_r2(params)?),
         BackendConfig::Local(params) => {
             crate::config::ensure_max_get_bytes(params.max_get_bytes)?;
+            crate::config::ensure_max_list_bytes(params.max_list_bytes)?;
             Arc::new(crate::local::LocalBackend::new(params))
         }
     })

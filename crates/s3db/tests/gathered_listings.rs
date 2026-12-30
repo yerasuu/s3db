@@ -1,6 +1,8 @@
 //! What goes over a listing page by page and keeps the names has to have the limit of a listing that is asked for at
 //! once: neither the server nor whoever can write to the bucket is to decide how much memory it takes.
 
+#![allow(deprecated)] // the `files` engine
+
 use s3db::backend::is_permanent;
 use s3db::cache::CacheConfig;
 use s3db::config::LocalEngine;
@@ -16,6 +18,7 @@ use std::time::Duration;
 
 /// The lowest one that can be configured.
 const LIMIT: usize = 32 * 1024 * 1024;
+const ENGINES: [LocalEngine; 2] = [LocalEngine::Files, LocalEngine::Redb];
 const PAGE_KEYS: usize = 1000;
 const NAME_BYTES: usize = 1000;
 /// Somewhat more than fit.
@@ -168,7 +171,10 @@ async fn every_decorator_gives_the_limit_of_its_driver() {
     for decorator in decorators {
         assert_eq!(decorator.max_list_bytes(), LIMIT as u64, "{decorator:?}");
     }
-    let local = LocalParams::new(dir.path().join("b").to_str().unwrap(), LocalEngine::Redb);
-    let local = build_backend(&s3db::BackendConfig::Local(local)).unwrap();
-    assert_eq!(local.max_list_bytes(), u64::MAX);
+    for engine in ENGINES {
+        let mut local = LocalParams::new(dir.path().join("b").to_str().unwrap(), engine);
+        local.max_list_bytes = LIMIT as u64;
+        let local = build_backend(&s3db::BackendConfig::Local(local)).unwrap();
+        assert_eq!(local.max_list_bytes(), LIMIT as u64);
+    }
 }

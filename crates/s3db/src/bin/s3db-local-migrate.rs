@@ -61,6 +61,8 @@ async fn migrate(root: &str, dry_run: bool) -> Result<()> {
     let mut params = LocalParams::new(root.to_string(), LocalEngine::Files);
     // The migration takes objects of any size, so none is to be reported as unreadable for its own.
     params.max_get_bytes = u64::MAX;
+    // Nor is there another way to list them: this tool keeps every key.
+    params.max_list_bytes = u64::MAX;
     let files = FilesBackend::new(&params);
     let mut keys = files.list_prefix("").await.context("listing existing keys")?;
     keys.retain(|(key, _size)| {

@@ -32,7 +32,11 @@
   collections that `rest` shows and `destroy`. They kept every name, however many the server listed or somebody had
   stored. They fail with `ErrorKind::Refused` and return nothing. `MultiIndex::count` holds one page now and has no
   limit. The new `Backend::max_list_bytes` tells the limit: it is 1 GiB for a backend of your own unless it says
-  otherwise, and a decorator of your own should forward it. The `local` engines have none.
+  otherwise, and a decorator of your own should forward it.
+- **The `local` engines have that limit too**, for `list_prefix` and for what is gathered from several pages.
+  `LocalParams` has the same `max_list_bytes`, with the same default. Raise it for a bucket with more than some 8 million
+  keys that you list at once, or run `reencrypt` or `scan_key_usage` on. `s3db-local-migrate` and `s3db-inspect` still
+  list any number of them. With `files`, `list_page` no longer holds every name of the directories that it goes into.
 - **A listing of the `s3` and `r2` drivers that doesn't advance is an error**, `ErrorKind::Refused`: a key that is at or
   before one already listed or before the start of the page, or over 1000 pages in a row without keys. A server that sent
   the same pages in turns, or took no notice of `start-after`, kept `list_prefix`, and whatever goes page by page, busy
