@@ -344,7 +344,14 @@ async fn verify_opens_what_a_trimmed_record_leaves() {
     seeded(dir.path()).await;
     let bucket = backend(dir.path());
     let cipher = s3db::bootstrap::open_cipher(&bucket, PASSPHRASE).await.unwrap();
-    put_format(&bucket, &cipher, "app/main").await;
+    // Of a database that was destroyed, or it would need a checkpoint.
+    let format = cipher.seal(
+        "app/main/FORMAT",
+        b"\x81\xa6format\x02",
+        s3db::CompressionStrategy::None,
+    );
+    let stored = bucket.put_cas("app/main/FORMAT", format.unwrap(), None).await;
+    assert_eq!(stored.unwrap(), Cas::Ok);
     let key = "app/main/log/0000000000000000/0001";
     let mut remnant = b"s3db remnant 1\n\0".to_vec();
     let sealed = cipher.seal(&format!("{key}#remnant"), b"\x80", s3db::CompressionStrategy::None);
@@ -2159,6 +2166,148 @@ async fn verify_reports_a_log_that_ends_before_its_checkpoint() {
     let refused = refused.err().map(|error| s3db::ErrorKind::of(&error));
     assert_eq!(refused, Some(s3db::ErrorKind::Corrupt));
     report(lost);
+}
+
+/// A trimmed database with rows in an SST, and one more in the object of a large batch that wasn't flushed. The keys of
+/// both.
+async fn trimmed_database(root: &std::path::Path) -> [String; 2] {
+    use s3db::db::{Batch, Database, Options};
+    let sst = flushed_database(root, s3db::Cipher::disabled()).await;
+    let wait = std::time::Duration::from_secs(60);
+    let backend = redb(root);
+    let cipher = s3db::Cipher::disabled().into();
+    let database = Database::open(backend.clone(), cipher, "app/main", Options::default());
+    let database = database.await.unwrap();
+    assert_eq!(database.checkpoint().await.unwrap(), 3);
+    database.create_table("u", wait).await.unwrap();
+    assert_eq!(database.checkpoint().await.unwrap(), 4);
+    assert_eq!(database.trim().await.unwrap(), 2);
+    let mut large = Batch::new();
+    large.put("u", "k", vec![7u8; 100 * 1024]);
+    database.commit(large, wait).await.unwrap();
+    let page = backend.list_page("app/main/sst/", None, 10).await.unwrap();
+    // The first one had the rows of the SST, and nothing needs it any more.
+    let last = page.entries.last().unwrap().0.clone();
+    assert_eq!(page.entries.len(), 3);
+    assert!(last != sst);
+    [sst, last]
+}
+
+/// Nothing listed shows that one is gone, and reading the rows that it had is what fails.
+#[tokio::test]
+async fn verify_reports_an_object_with_rows_that_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let named = trimmed_database(dir.path()).await;
+    let prefixes = ["", "app/main/ckpt/", "app/main/log/", "app/main/sst/"];
+    for prefix in prefixes {
+        let clean = run(dir.path(), None, &["--unencrypted", "verify", prefix]);
+        assert!(clean.success, "{prefix}: {}{}", clean.stdout, clean.stderr);
+    }
+    // Retired by the flush, so nobody misses it.
+    let all = keys(dir.path(), "app/main/sst/").await;
+    let retired = all.iter().find(|key| !named.contains(key)).unwrap();
+    assert_eq!(delete_all(dir.path(), retired).await, 1);
+    let clean = run(dir.path(), None, &["--unencrypted", "verify", ""]);
+    assert!(clean.success, "{}{}", clean.stdout, clean.stderr);
+
+    for key in &named {
+        let object = stored(dir.path(), key).await;
+        assert_eq!(delete_all(dir.path(), key).await, 1);
+        for prefix in prefixes {
+            let out = run(dir.path(), None, &["--unencrypted", "verify", prefix]);
+            assert!(!out.success, "{prefix}: {}", out.stdout);
+            let lost = format!("FAIL {key}: missing");
+            assert_eq!(out.stdout.matches(&lost).count(), 1, "{prefix}: {}", out.stdout);
+            assert!(out.stdout.contains("0 failed"), "{prefix}: {}", out.stdout);
+            assert!(
+                out.stdout.contains("1 object(s) with rows of a database missing"),
+                "{prefix}: {}",
+                out.stdout
+            );
+        }
+        store_new(dir.path(), key, object).await;
+    }
+
+    // Without a checkpoint the records say it, here all of them.
+    let dir = tempfile::tempdir().unwrap();
+    let sst = flushed_database(dir.path(), s3db::Cipher::disabled()).await;
+    assert_eq!(delete_all(dir.path(), &sst).await, 1);
+    let out = run(dir.path(), None, &["--unencrypted", "verify", ""]);
+    assert!(
+        !out.success && out.stdout.contains(&format!("FAIL {sst}: missing")),
+        "{}",
+        out.stdout
+    );
+}
+
+/// It opens all the same, and with the other one gone nothing would have what was trimmed.
+#[tokio::test]
+async fn verify_reports_a_trimmed_database_with_a_single_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    trimmed_database(dir.path()).await;
+    let checkpoints = keys(dir.path(), "app/main/ckpt/").await;
+    assert_eq!(checkpoints.len(), 2);
+    let what = "1 database(s) without two checkpoints to open from";
+    for (gone, left) in [(0, 1), (1, 0)] {
+        let object = stored(dir.path(), &checkpoints[gone]).await;
+        for is_damaged in [true, false] {
+            match is_damaged {
+                true => store(dir.path(), &checkpoints[gone], b"junk".to_vec()).await,
+                false => assert_eq!(delete_all(dir.path(), &checkpoints[gone]).await, 1),
+            }
+            for prefix in ["", "app/main/ckpt/", "app/main/log/", "app/main/sst/"] {
+                let out = run(dir.path(), None, &["--unencrypted", "verify", prefix]);
+                assert!(!out.success, "{prefix}: {}", out.stdout);
+                assert_eq!(
+                    out.stdout.matches("FAIL app/main: ").count(),
+                    1,
+                    "{prefix}: {}",
+                    out.stdout
+                );
+                assert!(out.stdout.contains(&checkpoints[left]), "{prefix}: {}", out.stdout);
+                assert!(out.stdout.contains(what), "{prefix}: {}", out.stdout);
+            }
+        }
+        store_new(dir.path(), &checkpoints[gone], object).await;
+    }
+    let clean = run(dir.path(), None, &["--unencrypted", "verify", ""]);
+    assert!(clean.success, "{}{}", clean.stdout, clean.stderr);
+    assert_eq!(delete_all(dir.path(), "app/main/ckpt/").await, 2);
+    let none = run(dir.path(), None, &["--unencrypted", "verify", ""]);
+    assert!(!none.success, "{}", none.stdout);
+    assert!(
+        none.stdout
+            .contains("no checkpoint that the database can be opened from"),
+        "{}",
+        none.stdout
+    );
+
+    // One is what a database that was never trimmed has at first.
+    let dir = tempfile::tempdir().unwrap();
+    flushed_database(dir.path(), s3db::Cipher::disabled()).await;
+    {
+        use s3db::db::{Database, Options};
+        let cipher = s3db::Cipher::disabled().into();
+        let database = Database::open(redb(dir.path()), cipher, "app/main", Options::default());
+        database.await.unwrap().checkpoint().await.unwrap();
+    }
+    let clean = run(dir.path(), None, &["--unencrypted", "verify", ""]);
+    assert!(clean.success, "{}{}", clean.stdout, clean.stderr);
+}
+
+/// It has remnants and no checkpoint, for good.
+#[tokio::test]
+async fn verify_passes_what_is_left_of_a_destroyed_database() {
+    use s3db::db::Database;
+    let dir = tempfile::tempdir().unwrap();
+    trimmed_database(dir.path()).await;
+    {
+        let (backend, cipher) = (redb(dir.path()), std::sync::Arc::new(s3db::Cipher::disabled()));
+        let id = Database::id_at(backend.as_ref(), &cipher, "app/main").await.unwrap();
+        Database::destroy(backend, cipher, "app/main", id).await.unwrap();
+    }
+    let out = run(dir.path(), None, &["--unencrypted", "verify", ""]);
+    assert!(out.success, "{}{}", out.stdout, out.stderr);
 }
 
 /// How many objects there were under `prefix`, none of which is left.

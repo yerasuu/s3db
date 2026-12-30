@@ -100,14 +100,18 @@
 ### New engine, under construction
 
 - **`s3db-inspect verify` reports a record missing from the log of a database**, and exits with 1. It can't tell that
-  the last records are gone, unless a checkpoint that the prefix takes was made from them, nor that an SST that the log
-  names is. A `FORMAT`, a record or what a trimmed one leaves that opens but isn't a whole value is now a `FAIL` too,
-  which without encryption was reported as healthy.
+  the last records are gone, unless a checkpoint that the prefix takes was made from them. A
+  `FORMAT`, a record or what a trimmed one leaves that opens but isn't a whole value is now a `FAIL` too, which without
+  encryption was reported as healthy.
 - **`s3db-inspect verify` reports a database whose first record, or whole log, is gone while it has checkpoints or
   objects under `sst/`**, as a hole, whatever part of them the prefix takes. Objects under `log/` that are no records
   don't count as one.
 - **`s3db-inspect verify` reports a database whose `FORMAT` is missing while it has records, checkpoints or objects under
   `sst/`**, whatever part of them the prefix takes, and checks that a checkpoint is a whole value, as it does with the rest.
+- **`s3db-inspect verify` reports an object with rows that a database needs and is missing**, both those that `flush`
+  stored and those of large batches, and **a trimmed database that can only be opened from one checkpoint**, or from none,
+  whatever part of the database the prefix takes. Both make it exit with 1. It reads the newest checkpoint and the commits
+  after it for that.
 - **`s3db-inspect get` says what an SST or a part of a large value is**, and to check it with `verify`, instead of
   failing to decrypt it as if it were damaged.
 - **`CachedBackend` no longer downloads each SST of a database after storing it.** It read back up to 64 MiB and kept
@@ -215,7 +219,7 @@
   counted each as unreadable, and no key of a bucket with a trimmed database could have been forgotten, not even one that
   the database never used.
 - **`s3db-inspect verify` checks the objects that `flush` stores**, block by block, instead of reporting each of them as
-  damaged. It doesn't tell that an object is missing, and without encryption it can miss a change to the footer of one that
+  damaged. Without encryption it can miss a change to the footer of one that
   leaves it consistent with its blocks.
 - **`key_rotation::reencrypt` and `Step::ResealOlderFormats` of `compat::apply` refuse a bucket that holds such a
   database**, or what is left of one, before changing any object: sealing its records again in place would break it.

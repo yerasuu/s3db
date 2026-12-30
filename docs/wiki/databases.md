@@ -120,14 +120,15 @@ database.trim().await?;                         // drops the commits that nobody
   lost, the database still opens from the other one and the log, with every row, and a warning is logged. So the commits
   of a flush are dropped the next time around: the first `trim` of a database drops nothing.
 - A damaged checkpoint doesn't count as one of the two, and goes away once there are two later ones. `s3db-inspect verify`
-  tells of it. If nobody has committed since, calling `checkpoint` stores it again.
+  tells of it, and also of a trimmed database that has one left alone. If nobody has committed since, calling `checkpoint`
+  stores it again.
 - None of them stops the commits. Several processes at once are fine, and so is dying or giving up halfway: call them
   again. No row is lost, and there is nothing to repair.
 - `trim` fails with `Corrupt`, and drops nothing, while an object under `sst/` that the database needs is missing or
   damaged: the log may be the last thing that has its rows. The error names the object. Restore it from a backup, or from
   an old version if the bucket keeps them, and call `trim` again.
 - To know, `trim` downloads each object that `flush` stored once, before it drops the commits with the same rows. It takes
-  16 MiB of memory or little more, however large they are.
+  16 MiB of memory or little more, however large they are. `s3db-inspect verify <root>/` reports a missing one at any time.
 - **Check that no lifecycle rule of the bucket expires objects under the root.** Once the log is trimmed, the objects under
   `sst/` are the only ones with the rows, however old they are. A rule for the whole bucket, or for a prefix above the
   root, counts too. `s3db` can't see the rules, so nothing warns of them before an object is gone. One that only aborts

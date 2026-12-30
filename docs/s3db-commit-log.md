@@ -1269,11 +1269,15 @@ escrito que aclarar.
   una copia tiene que crear una base nueva con otro `database`, o un proceso que siguiera abierto escribiría detrás de
   un estado que ya no existe.
 - **Un punto de control dañado o borrado desde fuera** no impide abrir mientras quede el otro de los dos que se conservan
-  (secciones 7.1 y 8.3), o el registro esté entero. Uno dañado lo cuenta `s3db-inspect verify`; uno borrado, no. Con los
+  (secciones 7.1 y 8.3), o el registro esté entero. `s3db-inspect verify` cuenta uno dañado
+  y, si el registro está recortado, también que solo quede uno desde el que se pueda abrir, o ninguno, aunque el otro lo
+  borrara alguien: que cubra lo recortado lo dice el registro `flushed+1`, que no puede ser un resto. Con los
   dos perdidos y el registro recortado, abrir da `Corrupt`. Uno cambiado cuenta como dañado también sin cifrado, por su
   digest (sección 4.5), salvo que quien lo cambió lo haya calculado otra vez.
 - **Una SST borrada desde fuera** se detecta al leer una fila que podría tener, y al recortar (sección 8.3), que se niega
   mientras falte. Si sus registros ya se recortaron, sus filas se han perdido: solo están en una copia de seguridad.
+  `s3db-inspect verify` lo cuenta sin esperar a eso: busca por su nombre las SST del último punto de control que se puede
+  leer y las que nombran los registros de `flushed+1` en adelante, también los objetos `data`. Las retiradas no cuentan.
 - **Un objeto cambiado** no abre, con cifrado. Sin cifrado, `previous` detecta un registro cambiado si hay otro detrás.
   Una SST o un `data` cambiados se detectan también sin cifrado, por los `digest`, mientras el registro o el punto de
   control que los nombra sea de fiar.

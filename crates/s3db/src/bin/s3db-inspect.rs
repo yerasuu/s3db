@@ -37,6 +37,8 @@ mod shared;
 mod verify_log;
 #[path = "shared/verify_sst.rs"]
 mod verify_sst;
+#[path = "shared/verify_state.rs"]
+mod verify_state;
 
 use anyhow::{Context, Result, anyhow, bail};
 use s3db::db::{Database, DatabaseId};
@@ -47,6 +49,7 @@ use shared::printable;
 use std::collections::HashMap;
 use std::sync::Arc;
 use verify_sst::Checked;
+use verify_state::Finding;
 
 const USAGE: &str = "\
 usage: s3db-inspect (--local <dir> | --config <file.json>) [--unencrypted] <command> [args]
@@ -72,10 +75,12 @@ commands:
   schema <collection>     a Collection's migration bookkeeping
   verify <prefix>         try to decrypt everything under a prefix, report what fails
                           (large stream-sealed objects are listed, not checked).
-                          Reports a record missing from the log of a database of
-                          s3db::db, but not the ones after the last record there is,
-                          and a FORMAT missing where there are records, but no other
-                          object that is missing
+                          Of a database of s3db::db it also reports what is missing:
+                          records of its log, but not the ones after the last there
+                          is, FORMAT, and objects with rows. And a trimmed one that
+                          can't be opened from two checkpoints, as `trim` leaves it.
+                          For that it looks at the whole database, also if the
+                          prefix only takes a part
   rm <key> --yes          delete one object. Refused for one of a database of
                           s3db::db, which it would break. One called FORMAT is
                           opened to tell, and needs S3DB_PASSPHRASE
@@ -450,11 +455,11 @@ async fn get(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[Str
     }
 
     let cipher = cipher_for(backend, encryption).await?;
-    let part = match forms::is_checkpoint(key) {
-        true => forms::sealed_in_checkpoint(&sealed).with_context(|| format!("{key} is damaged"))?,
-        false => &sealed,
+    let opened = match forms::is_checkpoint(key) {
+        true => verify_state::open_checkpoint(&cipher, key, &sealed),
+        false => cipher.open(key, &sealed),
     };
-    let plain = cipher.open(key, part).with_context(|| {
+    let plain = opened.with_context(|| {
         // An SSTable of `s3db::lsm` never opens as one object, and by its name alone it can't be
         // told from an entry that ends the same.
         match key.ends_with(".sst") {
@@ -624,6 +629,9 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
     let mut skipped = 0u64;
     let mut holes = 0u64;
     let mut unformatted = 0u64;
+    let mut lost = 0u64;
+    let mut exposed = 0u64;
+    let mut states = verify_state::States::default();
     let mut log = verify_log::Holes::new(prefix);
     let mut after: Option<String> = None;
     loop {
@@ -658,6 +666,15 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
                 println!("FAIL {}", printable(&hole));
                 holes += 1;
             }
+            for finding in states.of(backend.as_ref(), &cipher, key).await? {
+                let (what, text, count) = match finding {
+                    Finding::LostRows(text) => ("FAIL", text, &mut lost),
+                    Finding::FewCheckpoints(text) => ("FAIL", text, &mut exposed),
+                    Finding::Unchecked(text) => ("SKIP", text, &mut skipped),
+                };
+                println!("{what} {}", printable(&text));
+                *count += 1;
+            }
             let (sealed, _etag) = backend.get(key).await?;
             // By its key alone, before anything that goes by the first bytes: without encryption the
             // whole of one could open as a single object, with none of its blocks looked at.
@@ -677,9 +694,7 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
                     .open(&format!("{key}#remnant"), rest)
                     .and_then(|plain| verify_log::whole(&plain))
                     .map(|()| Checked::Whole),
-                _ if forms::is_checkpoint(key) => forms::sealed_in_checkpoint(&sealed)
-                    .context("not what was stored: it is damaged")
-                    .and_then(|sealed| cipher.open(key, sealed))
+                _ if forms::is_checkpoint(key) => verify_state::open_checkpoint(&cipher, key, &sealed)
                     .and_then(|plain| verify_log::whole(&plain))
                     .map(|()| Checked::Whole),
                 _ => match cipher.open(key, &sealed) {
@@ -717,7 +732,13 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
     if unformatted > 0 {
         println!("{unformatted} database(s) without FORMAT");
     }
-    if failed > 0 || holes > 0 || unformatted > 0 {
+    if lost > 0 {
+        println!("{lost} object(s) with rows of a database missing");
+    }
+    if exposed > 0 {
+        println!("{exposed} database(s) without two checkpoints to open from");
+    }
+    if failed + holes + unformatted + lost + exposed > 0 {
         // A nonzero exit so this is usable from a cron job or a CI step
         // without parsing the output.
         std::process::exit(1);

@@ -1,0 +1,388 @@
+//! `verify` of what a database of `s3db::db` needs besides its log: the objects with its rows, and two
+//! checkpoints to open from once the log is trimmed (sections 4.5, 7.3 and 8.3 of `docs/s3db-commit-log.md`).
+//!
+//! No listing shows that one of these is gone. What names them is the newest checkpoint and the records after what it
+//! has flushed.
+
+use crate::PAGE;
+use crate::forms;
+use crate::msgpack;
+use anyhow::{Context, Result, bail};
+use futures::StreamExt;
+use s3db::{Backend, Cipher, ErrorKind};
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+use std::collections::HashSet;
+use std::pin::pin;
+
+/// The newest format of a record and of a checkpoint that this reads.
+const VERSION: u32 = 1;
+/// What a record requires, and the format of `FORMAT`, in a database that is destroyed.
+const DESTROYED: u32 = 2;
+/// How many records are read at once. Each has little more than 1 MiB.
+const MAX_READS: usize = 16;
+/// How many times it starts again because others were doing the maintenance.
+const MAX_TURNS: u32 = 8;
+
+/// What is inside the seal of the checkpoint `stored` at `key`.
+pub(crate) fn open_checkpoint(cipher: &Cipher, key: &str, stored: &[u8]) -> Result<Vec<u8>> {
+    let sealed = forms::sealed_in_checkpoint(stored).context("not what was stored: it is damaged")?;
+    cipher.open(key, sealed)
+}
+
+/// To be reported.
+pub(crate) enum Finding {
+    /// An object with rows is gone.
+    LostRows(String),
+    /// There aren't two checkpoints to open from, as trimming always leaves.
+    FewCheckpoints(String),
+    /// Something wasn't looked at.
+    Unchecked(String),
+}
+
+/// The databases that were looked into.
+#[derive(Default)]
+pub(crate) struct States(HashSet<String>);
+
+impl States {
+    /// What is wrong with the database that `key` is an object of, once for each. Also what the prefix that is being
+    /// verified leaves out counts, as with the log.
+    pub(crate) async fn of(&mut self, backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<Vec<Finding>> {
+        match forms::root_of_data(key) {
+            Some(root) if self.0.insert(root.to_string()) => look_into(backend, cipher, root).await,
+            _ => Ok(Vec::new()),
+        }
+    }
+}
+
+async fn look_into(backend: &dyn Backend, cipher: &Cipher, root: &str) -> Result<Vec<Finding>> {
+    for _ in 0..MAX_TURNS {
+        let checkpoints = checkpoints(backend, root).await?;
+        let found = State { backend, cipher, root }.look(&checkpoints).await?;
+        if found.as_ref().is_some_and(Vec::is_empty) || is_destroyed(backend, cipher, root).await? {
+            return Ok(Vec::new());
+        }
+        // What was missing may have been trimmed or replaced meanwhile, and then there are other checkpoints.
+        if let Some(found) = found
+            && self::checkpoints(backend, root).await? == checkpoints
+        {
+            return Ok(found);
+        }
+    }
+    bail!("the checkpoints of the database at {root:?} changed each time that they were looked at: run it again")
+}
+
+/// The positions of the checkpoints listed, the newest one first.
+async fn checkpoints(backend: &dyn Backend, root: &str) -> Result<Vec<u64>> {
+    let prefix = format!("{root}/ckpt/");
+    let mut found = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let page = backend.list_page(&prefix, after.as_deref(), PAGE).await?;
+        let listed = page.entries.iter().map(|(key, _)| key.as_str());
+        let listed = listed.filter(|key| forms::root_of_data(key) == Some(root));
+        found.extend(listed.filter_map(|key| key[prefix.len()..].parse::<u64>().ok()));
+        after = page.next_after;
+        if after.is_none() {
+            break;
+        }
+    }
+    found.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(found)
+}
+
+/// Whether `FORMAT` says so. Such a log is all remnants and has no checkpoint, as it should.
+async fn is_destroyed(backend: &dyn Backend, cipher: &Cipher, root: &str) -> Result<bool> {
+    let key = format!("{root}/FORMAT");
+    let (sealed, etag) = backend.get_uncached(&key).await?;
+    // One that is missing or damaged is reported on its own.
+    Ok(etag.is_some()
+        && cipher
+            .open(&key, &sealed)
+            .is_ok_and(|plain| forms::format_number(&plain).is_ok_and(|format| format == DESTROYED)))
+}
+
+#[derive(Clone, Copy)]
+struct State<'a> {
+    backend: &'a dyn Backend,
+    cipher: &'a Cipher,
+    root: &'a str,
+}
+
+/// The objects with rows as of some position.
+#[derive(Default)]
+struct Named {
+    flushed: u64,
+    ssts: HashSet<String>,
+    /// Those of large transactions, with the position of each.
+    data: Vec<(u64, String)>,
+}
+
+/// What is at a position of the log.
+enum At {
+    Nothing,
+    Remnant,
+    Record(Vec<u8>),
+}
+
+impl State<'_> {
+    /// `None` if others trimmed the log meanwhile.
+    async fn look(self, checkpoints: &[u64]) -> Result<Option<Vec<Finding>>> {
+        let is_trimmed = matches!(self.at(1).await?, At::Remnant);
+        let mut found = Vec::new();
+        let mut usable = Vec::new();
+        for &lsn in checkpoints {
+            match self.checkpoint(lsn).await? {
+                Some(checkpoint) if checkpoint.requires > VERSION => {
+                    found.push(self.newer(&self.key_of(lsn)));
+                    return Ok(Some(found));
+                }
+                Some(checkpoint) => usable.push((lsn, checkpoint)),
+                None => {}
+            }
+            // One is enough for a log that is whole.
+            if usable.len() == if is_trimmed { 2 } else { 1 } {
+                break;
+            }
+        }
+        if is_trimmed && usable.len() < 2 {
+            found.push(Finding::FewCheckpoints(self.few_checkpoints(&usable)));
+        }
+        let mut named = Named::default();
+        match usable.into_iter().next() {
+            Some((_, checkpoint)) => {
+                named.flushed = checkpoint.flushed;
+                named.ssts.extend(checkpoint.sst.into_iter().map(|sst| sst.name));
+            }
+            // Nothing tells what the records said.
+            None if is_trimmed => return Ok(Some(found)),
+            None => {}
+        }
+        if !self.follow(&mut named, &mut found).await? {
+            return Ok(None);
+        }
+        self.look_for(named, &mut found).await?;
+        Ok(Some(found))
+    }
+
+    fn key_of(self, checkpoint: u64) -> String {
+        format!("{}/ckpt/{checkpoint:020}", self.root)
+    }
+
+    fn newer(self, key: &str) -> Finding {
+        Finding::Unchecked(format!(
+            "{key}: of a newer format, so it isn't known which objects the database needs: use a newer s3db-inspect"
+        ))
+    }
+
+    fn few_checkpoints(self, usable: &[(u64, Checkpoint)]) -> String {
+        let root = self.root;
+        match usable.first() {
+            Some((lsn, _)) => format!(
+                "{root}: the log is trimmed, and the database can only be opened from one checkpoint ({}) instead of \
+                 two: if it is lost too, so is the database. Call `Database::checkpoint`, and once more after the next \
+                 commit",
+                self.key_of(*lsn)
+            ),
+            None => format!(
+                "{root}: the log is trimmed, and there is no checkpoint that the database can be opened from: restore \
+                 one from a backup"
+            ),
+        }
+    }
+
+    async fn at(self, lsn: u64) -> Result<At> {
+        let (stored, etag) = self.backend.get_uncached(&forms::log_key(self.root, lsn)).await?;
+        Ok(match etag {
+            None => At::Nothing,
+            Some(_) if stored.starts_with(forms::REMNANT) => At::Remnant,
+            Some(_) => At::Record(stored),
+        })
+    }
+
+    /// The checkpoint `lsn`, if the database can be opened from it. Verifying the object itself tells what is wrong
+    /// with one that is damaged.
+    async fn checkpoint(self, lsn: u64) -> Result<Option<Checkpoint>> {
+        let key = self.key_of(lsn);
+        let (stored, etag) = self.backend.get_uncached(&key).await?;
+        if etag.is_none() {
+            return Ok(None);
+        }
+        let Ok(plain) = open_checkpoint(self.cipher, &key, &stored) else {
+            return Ok(None);
+        };
+        // Before the rest, which a newer version may change.
+        if let Ok(Header { requires }) = msgpack::from_slice(&plain)
+            && requires > VERSION
+        {
+            return Ok(Some(Checkpoint {
+                requires,
+                applied: lsn,
+                flushed: 0,
+                sst: Vec::new(),
+            }));
+        }
+        let Ok(checkpoint) = msgpack::from_slice::<Checkpoint>(&plain) else {
+            return Ok(None);
+        };
+        if checkpoint.applied != lsn || checkpoint.flushed >= lsn {
+            return Ok(None);
+        }
+        // The rows of the records after what it has flushed are nowhere else.
+        let is_covered = !matches!(self.at(checkpoint.flushed + 1).await?, At::Remnant);
+        Ok(is_covered.then_some(checkpoint))
+    }
+
+    /// Takes `named` to the end of the log, or as far as it can be read. `false` if somebody trims it.
+    async fn follow(self, named: &mut Named, found: &mut Vec<Finding>) -> Result<bool> {
+        let reads = futures::stream::iter(named.flushed + 1..).map(|lsn| async move { (lsn, self.at(lsn).await) });
+        let mut reads = pin!(reads.buffered(MAX_READS));
+        while let Some((lsn, at)) = reads.next().await {
+            let sealed = match at? {
+                At::Nothing => break,
+                At::Remnant => return Ok(false),
+                At::Record(sealed) => sealed,
+            };
+            let key = forms::log_key(self.root, lsn);
+            match self.record(&key, &sealed) {
+                Ok(Read::Record(record)) => named.apply(lsn, record),
+                Ok(Read::Fence) => break,
+                Ok(Read::Newer) => {
+                    found.push(self.newer(&key));
+                    break;
+                }
+                Err(_) => {
+                    found.push(Finding::Unchecked(format!(
+                        "{key}: it can't be read, so the objects that it and the commits after it name weren't looked for"
+                    )));
+                    break;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn record(self, key: &str, sealed: &[u8]) -> Result<Read> {
+        let plain = self.cipher.open(key, sealed)?;
+        let Header { requires } = msgpack::from_slice(&plain)?;
+        Ok(match requires {
+            DESTROYED => Read::Fence,
+            requires if requires > VERSION => Read::Newer,
+            _ => Read::Record(msgpack::from_slice(&plain)?),
+        })
+    }
+
+    async fn look_for(self, named: Named, found: &mut Vec<Finding>) -> Result<()> {
+        let prefix = format!("{}/sst/", self.root);
+        let names = named
+            .ssts
+            .into_iter()
+            .chain(named.data.into_iter().map(|(_, name)| name));
+        let mut unseen: HashSet<String> = names.map(|name| format!("{prefix}{name}")).collect();
+        let mut from = Some(prefix.clone());
+        while let Some(after) = from.filter(|_| !unseen.is_empty()) {
+            let page = self.backend.list_page(&prefix, Some(&after), PAGE).await?;
+            for (key, _) in &page.entries {
+                unseen.remove(key);
+            }
+            from = page.next_after;
+        }
+        let mut unseen: Vec<String> = unseen.into_iter().collect();
+        unseen.sort_unstable();
+        for key in unseen {
+            // Without encryption a name can be anything, and what isn't an SST of this database isn't asked for.
+            if forms::root_of_data(&key) != Some(self.root) {
+                found.push(Finding::LostRows(format!(
+                    "{key}: the database has rows there, and no object of its own can be called so: a commit or a \
+                     checkpoint is damaged"
+                )));
+                continue;
+            }
+            // By its name too, as some stores leave keys out of listings. Not whole: it may have 64 MiB.
+            let asked = self.backend.get_range(&key, 0, 1).await;
+            match asked {
+                Err(error) if ErrorKind::of(&error) == ErrorKind::NotFound => found.push(Finding::LostRows(format!(
+                    "{key}: missing, and the database has rows there: restore it from a backup"
+                ))),
+                // Shorter than that: it is there, and damaged.
+                Err(error) if ErrorKind::of(&error) == ErrorKind::InvalidInput => {}
+                asked => drop(asked.with_context(|| format!("looking for {key}"))?),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Named {
+    /// As section 4.4 of `docs/s3db-commit-log.md` says: the changes, and then the transactions.
+    fn apply(&mut self, lsn: u64, record: Record) {
+        for edit in record.edits {
+            if let Edit::Tables { from, to, remove, add } = edit
+                && from == self.flushed
+            {
+                self.flushed = to;
+                // The SSTs have their rows now.
+                self.data.retain(|(written, _)| *written > to);
+                for name in &remove {
+                    self.ssts.remove(name);
+                }
+                self.ssts.extend(add.into_iter().map(|sst| sst.name));
+            }
+        }
+        let data = record.txns.into_iter().filter_map(|txn| txn.data);
+        self.data.extend(data.map(|data| (lsn, data.name)));
+    }
+}
+
+enum Read {
+    Record(Record),
+    /// What ends the log of a database that is being destroyed.
+    Fence,
+    Newer,
+}
+
+/// What the records and the checkpoints of every version have.
+#[derive(Deserialize)]
+struct Header {
+    requires: u32,
+}
+
+/// Of these only what is needed here: whether the rest is well formed is for whoever opens the database.
+#[derive(Deserialize)]
+struct Checkpoint {
+    requires: u32,
+    applied: u64,
+    flushed: u64,
+    sst: Vec<Object>,
+}
+
+#[derive(Deserialize)]
+struct Object {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Record {
+    txns: Vec<Txn>,
+    edits: Vec<Edit>,
+}
+
+#[derive(Deserialize)]
+struct Txn {
+    data: Option<Object>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Edit {
+    Tables {
+        from: u64,
+        to: u64,
+        remove: Vec<String>,
+        add: Vec<Object>,
+    },
+    Candidates(IgnoredAny),
+    CreateTable(IgnoredAny),
+    Options(IgnoredAny),
+    Noop,
+}

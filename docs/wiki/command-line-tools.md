@@ -24,7 +24,7 @@ Passphrases come only from the environment: `S3DB_PASSPHRASE` (for a keyring buc
 | `names <collection>` | entry names; with none, says if the prefix holds a database of `s3db::db` | no |
 | `hidden <collection> [--name <name>]... [--probe]` | look for [entries that MinIO leaves out of listings](configuration-and-backends.md#looking-for-hidden-entries) | probe objects, with `--probe` |
 | `schema <collection>` | migration state | no |
-| `verify <prefix>` | try to decrypt everything, report failures (large streams are only listed) | no |
+| `verify <prefix>` | try to decrypt everything, report failures (large streams are only listed). Of a [database](databases.md) also what is missing, and that a trimmed one has two checkpoints to open from | no |
 | `rm <key> --yes` | delete one object | yes |
 | `destroy-database <root> [--id <id>] [--leave-nothing]` | delete a whole database of `s3db::db` | with `--id` |
 | `rebind <key> --from <old-key> [--apply]` | re-seal an object that was moved without re-sealing | with `--apply` |
