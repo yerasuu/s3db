@@ -6,35 +6,45 @@ use crate::msgpack;
 use anyhow::{Context, Result};
 use s3db::Backend;
 use serde::de::IgnoredAny;
+use std::collections::HashSet;
 
 /// The holes in the logs among the keys of a listing, which have to be given in its order.
 pub(crate) struct Holes<'a> {
     prefix: &'a str,
     /// The database whose log is being listed, and the position that its next record has to have.
     log: Option<(String, u64)>,
+    /// The roots whose `FORMAT` was asked for. Not only the last one: a database below another
+    /// is listed between the checkpoints and the log of the one above.
+    asked: HashSet<String>,
 }
 
 impl<'a> Holes<'a> {
     pub(crate) fn new(prefix: &'a str) -> Self {
-        Holes { prefix, log: None }
+        Holes {
+            prefix,
+            log: None,
+            asked: HashSet::new(),
+        }
     }
 
-    /// The `FORMAT` of the database that `key` is a record of, if it is gone, to be reported. It
-    /// is written before any record, and no database can be opened without it. Asked for at the
-    /// first record listed of each database, so it has to be called before [`Self::before`].
-    pub(crate) async fn lost_format(&self, backend: &dyn Backend, key: &str) -> Result<Option<String>> {
-        let Some((root, _)) = position(key) else {
+    /// The `FORMAT` of the database that `key` is a record or a checkpoint of, if it is gone, to
+    /// be reported. It is written before both, and no database can be opened without it (section
+    /// 4.1 of `docs/s3db-commit-log.md`). Uploads in `sst/` and `blob/` don't count there: with
+    /// nothing else, a new database is created over them. Asked once for each database.
+    pub(crate) async fn lost_format(&mut self, backend: &dyn Backend, key: &str) -> Result<Option<String>> {
+        let record = position(key).map(|(root, _)| root);
+        let Some(root) = record.or_else(|| checkpoint_root(key)) else {
             return Ok(None);
         };
-        if self.log.as_ref().is_some_and(|(of, _)| of == root) {
+        if !self.asked.insert(root.to_string()) {
             return Ok(None);
         }
         // By its name, since the prefix being verified may well leave it out.
         let format = format!("{root}/FORMAT");
         let (_, etag) = backend.get_uncached(&format).await?;
-        Ok(etag.is_none().then(|| {
-            format!("{format}: missing, and there are records of its database ({key}): restore it from a backup")
-        }))
+        Ok(etag
+            .is_none()
+            .then(|| format!("{format}: missing, and its database has data ({key}): restore it from a backup")))
     }
 
     /// What is missing before `key`, to be reported. Nothing is ever deleted from a log, and a
@@ -77,13 +87,12 @@ fn position(key: &str) -> Option<(&str, u64)> {
 
 /// Whether `key` is that of an object which opens to one MessagePack value.
 pub(crate) fn is_value(key: &str) -> bool {
-    forms::root_of_format(key).is_some() || position(key).is_some() || is_checkpoint(key)
+    forms::root_of_format(key).is_some() || position(key).is_some() || checkpoint_root(key).is_some()
 }
 
-fn is_checkpoint(key: &str) -> bool {
-    forms::root_of_data(key)
-        .and_then(|root| key.strip_prefix(root))
-        .is_some_and(|rest| rest.starts_with("/ckpt/"))
+/// The database that `key` is a checkpoint of.
+fn checkpoint_root(key: &str) -> Option<&str> {
+    forms::root_of_data(key).filter(|root| key[root.len()..].starts_with("/ckpt/"))
 }
 
 /// Without encryption a damaged object opens like a healthy one, and one that was cut short is

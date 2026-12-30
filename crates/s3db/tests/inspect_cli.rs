@@ -1883,3 +1883,66 @@ async fn verify_tells_that_an_unencrypted_checkpoint_is_not_whole() {
         assert!(out.stdout.contains("1 failed"), "{}", out.stdout);
     }
 }
+
+/// Section 4.1 of the commit log spec: a checkpoint without `FORMAT` is a lost database, also with its whole log gone.
+/// Uploads alone are not: an abandoned creation or a removed database leaves them too.
+#[tokio::test]
+async fn verify_reports_a_checkpoint_left_without_format_and_log() {
+    use s3db::db::{Database, Options};
+    let dir = tempfile::tempdir().unwrap();
+    flushed_database(dir.path(), s3db::Cipher::disabled()).await;
+    {
+        let cipher = s3db::Cipher::disabled().into();
+        let database = Database::open(redb(dir.path()), cipher, "app/main", Options::default())
+            .await
+            .unwrap();
+        database.checkpoint().await.unwrap();
+    }
+    // Not the form of a checkpoint, so it says nothing of a database.
+    let entry = s3db::Cipher::disabled().seal("app/notes/ckpt/1", b"\xa5entry", s3db::CompressionStrategy::None);
+    store(dir.path(), "app/notes/ckpt/1", entry.unwrap()).await;
+    // Listed between the checkpoints and the log of `app/main`: it has to be reported once all the same.
+    let format = stored(dir.path(), "app/main/FORMAT").await;
+    store(dir.path(), "app/main/d/FORMAT", format).await;
+
+    assert_eq!(delete_all(dir.path(), "app/main/FORMAT").await, 1);
+    let with_log = run(dir.path(), None, &["--unencrypted", "verify", ""]);
+    assert!(!with_log.success, "{}", with_log.stdout);
+    assert!(
+        with_log.stdout.contains("1 database(s) without FORMAT"),
+        "{}",
+        with_log.stdout
+    );
+
+    assert!(delete_all(dir.path(), "app/main/log/").await > 0);
+    for prefix in ["", "app/main/", "app/main/ckpt/"] {
+        let out = run(dir.path(), None, &["--unencrypted", "verify", prefix]);
+        assert!(!out.success, "{prefix}: {}", out.stdout);
+        assert!(
+            out.stdout.contains("FAIL app/main/FORMAT: missing"),
+            "{prefix}: {}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains("1 database(s) without FORMAT"),
+            "{prefix}: {}",
+            out.stdout
+        );
+    }
+
+    assert!(delete_all(dir.path(), "app/main/ckpt/").await > 0);
+    let uploads = redb(dir.path()).list_page("app/main/sst/", None, 1).await.unwrap();
+    assert!(!uploads.entries.is_empty());
+    let out = run(dir.path(), None, &["--unencrypted", "verify", ""]);
+    assert!(out.success, "{}{}", out.stdout, out.stderr);
+}
+
+/// How many objects there were under `prefix`, none of which is left.
+async fn delete_all(root: &std::path::Path, prefix: &str) -> usize {
+    let backend = redb(root);
+    let page = backend.list_page(prefix, None, 1000).await.unwrap();
+    for (key, _) in &page.entries {
+        assert_eq!(backend.delete(key).await.unwrap().confirmed, 1);
+    }
+    page.entries.len()
+}
