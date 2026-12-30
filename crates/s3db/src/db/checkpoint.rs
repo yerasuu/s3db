@@ -12,6 +12,7 @@ use super::patience::{MAX_TURNS, answered, gave_up, insist, is_definitive, pause
 use super::record::{IdempotencyKey, Opened, Sst, SstName, VERSION, is_remnant};
 use super::sst::open;
 use super::state::State;
+use super::thread::computed;
 use crate::backend::Cas;
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::error::{check, fail};
@@ -25,6 +26,9 @@ use std::sync::Arc;
 const COMPRESSION: CompressionStrategy = CompressionStrategy::auto(4096);
 /// How many records are read at once.
 const MAX_READS: usize = 16;
+/// A checkpoint with more things than this takes too long to seal for the thread of the caller, and it can't
+/// be done in parts.
+const SEALED_HERE: usize = 1024;
 pub(super) const PAGE_KEYS: usize = 1000;
 
 /// Its bytes depend on the records up to `applied` and on nothing else, so all the lists have an
@@ -146,6 +150,11 @@ impl Checkpoint {
             })
     }
 
+    /// How many things it lists.
+    fn len(&self) -> usize {
+        self.tables.len() + self.sst.len() + self.retired.len() + self.keys.len()
+    }
+
     /// What goes inside the seal, and the object.
     fn seal(&self, key: &str, cipher: &Cipher) -> Result<(Vec<u8>, Vec<u8>)> {
         self.check(key)?;
@@ -193,12 +202,13 @@ impl Log {
         };
         let (lsn, flushed) = (checkpoint.applied, checkpoint.flushed);
         let key = self.root.checkpoint(lsn);
-        // With many idempotency keys it takes too long for the thread of the caller.
-        let sealing = {
+        let (plain, sealed) = if checkpoint.len() > SEALED_HERE {
             let (key, cipher) = (key.clone(), Arc::clone(&self.cipher));
-            tokio::task::spawn_blocking(move || checkpoint.seal(&key, &cipher))
+            let sealing = computed(move || checkpoint.seal(&key, &cipher));
+            sealing.await.context("sealing the checkpoint")??
+        } else {
+            checkpoint.seal(&key, &self.cipher)?
         };
-        let (plain, sealed) = sealing.await.context("sealing the checkpoint")??;
         let mut turn = 0;
         loop {
             let create = self.backend.put_cas(&key, sealed.clone(), None);

@@ -93,7 +93,6 @@ impl Log {
                 taken <= MAX_SST_BYTES
             });
             rest = rows.split_off(fit.count().max(1));
-            let rows = Arc::new(rows);
             let stored = self.store(&rows, uploads).await;
             drop_apart(rows);
             add.push(stored.map_err(Failure::Other)?);

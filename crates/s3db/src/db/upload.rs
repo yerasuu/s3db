@@ -46,18 +46,12 @@ impl Drop for Uploads {
 impl Log {
     /// Stores `rows` as one object. Each request has a name of its own: one without an answer may
     /// still arrive, and nobody names that object.
-    pub(super) async fn store(&self, rows: &Arc<Vec<Row>>, uploads: &mut Uploads) -> Result<Sst> {
+    pub(super) async fn store(&self, rows: &[Row], uploads: &mut Uploads) -> Result<Sst> {
         let mut turn = 0;
         loop {
             let name = uploads.new_name()?;
             let key = self.root.sst(&name);
-            // Sealing this much takes too long for the thread of the caller.
-            let sealing = {
-                let (rows, cipher, key) = (Arc::clone(rows), Arc::clone(&self.cipher), key.clone());
-                let database = self.database;
-                tokio::task::spawn_blocking(move || build(&rows, name, &key, database, &cipher))
-            };
-            let (object, sst) = sealing.await.context("sealing the rows")??;
+            let (object, sst) = build(rows, name, &key, self.database, &self.cipher).await?;
             let len = object.len();
             let error = match answered(self.backend.put_cas(&key, object, None), len).await {
                 Ok(Cas::Ok) => return Ok(sst),

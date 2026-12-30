@@ -63,6 +63,7 @@ mod rows;
 mod snapshot;
 mod sst;
 mod state;
+mod thread;
 mod ticket;
 mod trim;
 mod upload;

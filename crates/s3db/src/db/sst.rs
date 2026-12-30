@@ -128,7 +128,17 @@ fn filtered((table, key): At<'_>) -> Vec<u8> {
 
 /// The object with `rows`, to be stored at `key`, and how a record names it. They are in order,
 /// each with one version, and there is one at least.
-pub(super) fn build(rows: &[Row], name: SstName, key: &str, database: Id, cipher: &Cipher) -> Result<(Vec<u8>, Sst)> {
+///
+/// It takes long, so it lets others at the thread after each block. Not in a thread for what blocks: there
+/// may be none left until this ends, if those who wait for it have them all. Nor in one of its own: a clock
+/// that is paused would go on to the timeout of the caller, as nobody knows of that work.
+pub(super) async fn build(
+    rows: &[Row],
+    name: SstName,
+    key: &str,
+    database: Id,
+    cipher: &Cipher,
+) -> Result<(Vec<u8>, Sst)> {
     let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
         anyhow::bail!("{key} would have no rows");
     };
@@ -164,6 +174,7 @@ pub(super) fn build(rows: &[Row], name: SstName, key: &str, database: Id, cipher
             digest: Digest::of(&sealed),
         });
         object.extend_from_slice(&sealed);
+        tokio::task::yield_now().await;
     }
 
     let index = Index {
