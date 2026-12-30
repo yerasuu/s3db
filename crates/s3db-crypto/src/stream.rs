@@ -7,7 +7,7 @@
 
 use crate::Cipher;
 use crate::algorithm::{Scheme, Sealer};
-use crate::blocking::{self, FileReader, FileWriter};
+use crate::blocking::{self, FileId, FileReader, FileWriter, Replacement};
 use crate::cipher::NONCE_LEN;
 use anyhow::{Context, Result, bail};
 use std::fmt::Display;
@@ -169,10 +169,15 @@ pub(crate) async fn seal_stream(cipher: &Cipher, aad: &str, plaintext_path: &Pat
     let input = Arc::new(input);
     // Before anything is written, and again before the last chunk is.
     ensure_ends_at(&input, total_len, plaintext_path).await?;
-    let output = blocking::create(sealed_path)
+    let creating = || format!("creating {}", sealed_path.display());
+    let source = id_of(&input, plaintext_path)?;
+    let replacement = Replacement::begin_whole(sealed_path, source)
         .await
-        .with_context(|| format!("creating {}", sealed_path.display()))?;
-    let (mut reader, mut output) = (FileReader::new(Arc::clone(&input)), FileWriter::new(output));
+        .with_context(creating)?;
+    let (mut reader, mut output) = (
+        FileReader::new(Arc::clone(&input)),
+        FileWriter::new(replacement.file().with_context(creating)?),
+    );
 
     let (header, id) = write_header(cipher, total_len, &mut output).await?;
     let sealer = header.sealer;
@@ -197,7 +202,7 @@ pub(crate) async fn seal_stream(cipher: &Cipher, aad: &str, plaintext_path: &Pat
     // not once they've actually landed — the write only gets
     // awaited to completion on the next operation on this handle. Without
     // this, the very last `write_all` above can still be in flight when
-    // this function returns, racing the `metadata` check below (and any
+    // the file takes its name, racing the size check below (and any
     // caller reading `sealed_path` right after) against a write that
     // hasn't finished yet.
     output.flush().await?;
@@ -213,20 +218,33 @@ pub(crate) async fn seal_stream(cipher: &Cipher, aad: &str, plaintext_path: &Pat
     // read it (exactly the failure this caught in practice: a repo's
     // `.idx` landing as a bare 16-byte header with no chunk data at all —
     // before the missing `flush()` above was found and fixed).
-    let actual_len = blocking::on_path(sealed_path, std::fs::metadata)
-        .await
-        .with_context(|| format!("verifying size of {}", sealed_path.display()))?
-        .len();
     let header_len = (STREAM_MAGIC_LEN + 8 + id.len()) as u64;
     let expected_len = header_len + num_chunks * (4 + NONCE_LEN as u64 + sealer.tag_len() as u64) + total_len;
-    if actual_len != expected_len {
+    finish_at(replacement, expected_len, sealed_path).await
+}
+
+/// Of the open `source`, for the destination not to be it.
+fn id_of(source: &File, path: &Path) -> Result<FileId> {
+    let found = source
+        .metadata()
+        .with_context(|| format!("looking at {}", path.display()))?;
+    Ok(FileId::of(&found))
+}
+
+/// Gives what was written its name, `path`, if it is `len` bytes long.
+async fn finish_at(replacement: Replacement, len: u64, path: &Path) -> Result<()> {
+    let actual_len = replacement
+        .len()
+        .with_context(|| format!("verifying size of {}", path.display()))?;
+    if actual_len != len {
         bail!(
-            "incomplete sealing: {} ended up at {actual_len} bytes, expected {expected_len} \
-             (not uploaded)",
-            sealed_path.display()
+            "incomplete write of {}: it came to {actual_len} bytes, expected {len}",
+            path.display()
         );
     }
-    Ok(())
+    replacement
+        .finish()
+        .with_context(|| format!("putting {} in place", path.display()))
 }
 
 async fn ensure_ends_at(source: &Arc<File>, len: u64, path: &Path) -> Result<()> {
@@ -428,30 +446,6 @@ pub(crate) async fn opens_stream_start(cipher: &Cipher, aad: &str, mut sealed: &
     read_chunk(cipher, aad, &mut sealed, &header, 0).await.is_ok()
 }
 
-/// Deletes [`open_stream`]'s output unless the whole stream proved good. A
-/// guard rather than a cleanup on the error path, so that dropping the future
-/// midway counts too.
-struct DiscardUnlessComplete<'a> {
-    path: &'a Path,
-    complete: bool,
-}
-
-impl Drop for DiscardUnlessComplete<'_> {
-    fn drop(&mut self) {
-        if self.complete {
-            return;
-        }
-        // Resolved first so that a symlink loses the file holding the
-        // plaintext, not just the link; and only a regular file, so that a
-        // device or pipe the caller named is never unlinked.
-        if let Ok(target) = std::fs::canonicalize(self.path)
-            && target.is_file()
-        {
-            let _ = std::fs::remove_file(target);
-        }
-    }
-}
-
 /// No trailing bytes are allowed after the declared final chunk: catches an
 /// appended or duplicated extra one.
 async fn ensure_ended(input: &mut (impl AsyncRead + Unpin + ?Sized)) -> Result<()> {
@@ -557,31 +551,27 @@ pub(crate) async fn open_stream_verified(
 ///   chunk) — checked explicitly once the expected chunk count has been
 ///   read.
 ///
-/// `plaintext_path` is overwritten as chunks open, so most failures show up
-/// with some plaintext already there. It is deleted then, and also when the
-/// returned future is dropped before finishing.
+/// The plaintext goes to a new file next to `plaintext_path`, which takes its
+/// name once all of it has been authenticated: a call that fails or is dropped
+/// leaves `plaintext_path` as it was.
 pub(crate) async fn open_stream(cipher: &Cipher, aad: &str, sealed_path: &Path, plaintext_path: &Path) -> Result<()> {
     // Its length isn't needed, the header says it: opened this way so that a pipe is refused and not waited for.
     let (input, _) = blocking::open_source(sealed_path)
         .await
         .with_context(|| format!("opening {}", sealed_path.display()))?;
-    let output = blocking::create(plaintext_path)
+    let creating = || format!("creating {}", plaintext_path.display());
+    let source = id_of(&input, sealed_path)?;
+    let replacement = Replacement::begin_whole(plaintext_path, source)
         .await
-        .with_context(|| format!("creating {}", plaintext_path.display()))?;
-    let mut guard = DiscardUnlessComplete {
-        path: plaintext_path,
-        complete: false,
-    };
-    // Rebound so that it is dropped, and the file closed, before the guard
-    // runs: NFS keeps a file deleted while open, under another name.
-    let (mut input, mut output) = (FileReader::new(Arc::new(input)), FileWriter::new(output));
+        .with_context(creating)?;
+    let (mut input, mut output) = (
+        FileReader::new(Arc::new(input)),
+        FileWriter::new(replacement.file().with_context(creating)?),
+    );
 
     let total_len = copy_opened(cipher, aad, &mut input, &mut output, plaintext_path.display()).await?;
     // Same reasoning as `seal_stream`'s matching `flush()`: the last
-    // `write_all` above can still be taken-but-not-landed at this point,
-    // racing the `metadata` check below (and any caller reading
-    // `plaintext_path` right after this returns) against a write that
-    // hasn't finished.
+    // `write_all` above can still be taken-but-not-landed at this point.
     output.flush().await?;
     drop(output);
 
@@ -589,19 +579,8 @@ pub(crate) async fn open_stream(cipher: &Cipher, aad: &str, sealed_path: &Path, 
     // every `plain.len()` above was already verified against `total_len`'s
     // accounting before being handed to `write_all`, but that only proves
     // the bytes handed to the writer were correct — not that they actually
-    // landed on `plaintext_path`.
-    let actual_len = blocking::on_path(plaintext_path, std::fs::metadata)
-        .await
-        .with_context(|| format!("verifying size of {}", plaintext_path.display()))?
-        .len();
-    if actual_len != total_len {
-        bail!(
-            "incomplete write: {} ended up at {actual_len} bytes, expected {total_len}",
-            plaintext_path.display()
-        );
-    }
-    guard.complete = true;
-    Ok(())
+    // landed in the file.
+    finish_at(replacement, total_len, plaintext_path).await
 }
 
 #[cfg(test)]

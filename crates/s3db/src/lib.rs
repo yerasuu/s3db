@@ -55,8 +55,6 @@ pub mod config;
 mod creation_times;
 pub mod db;
 mod decode_error;
-#[cfg(feature = "streaming")]
-mod download;
 mod durable_dir;
 pub mod encryption_conf;
 pub mod entity;

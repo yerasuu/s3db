@@ -45,12 +45,12 @@ use super::{DB_FILENAME, MAX_VERSION, clock_version, files, next_version};
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome};
 use crate::backend::{Backend, Cas, DeleteOutcome, at_second_key, get_limit, over_the_limit, permanent, second_key_of};
 #[cfg(feature = "streaming")]
-use crate::backend::{open_upload, upload_changed};
+use crate::backend::{download_refused, open_upload, upload_changed};
 #[cfg(feature = "streaming")]
 use crate::blocking;
-use crate::config::{LocalParams, MIN_MAX_GET_BYTES, MIN_MAX_LIST_BYTES};
 #[cfg(feature = "streaming")]
-use crate::download::Download;
+use crate::blocking::{FileId, Replacement};
+use crate::config::{LocalParams, MIN_MAX_GET_BYTES, MIN_MAX_LIST_BYTES};
 use crate::durable_dir;
 use crate::error::ErrorKind;
 use crate::gathered::Gathered;
@@ -764,7 +764,14 @@ impl Backend for RedbBackend {
             crate::error::fail!(NotFound, "{key} doesn't exist in local storage");
         }
         let writing = || format!("writing {}", dest.display());
-        let download = Download::begin(dest, None).await.with_context(writing)?;
+        // Every object is in the database file, which the download must not replace.
+        let path = self.root.join(DB_FILENAME);
+        let database = blocking::on_path(&path, std::fs::metadata)
+            .await
+            .with_context(|| format!("looking at {}", path.display()))?;
+        let download = Replacement::begin(dest, None, Some(FileId::of(&database)))
+            .await
+            .map_err(|e| download_refused(e, writing()))?;
         let mut file = download.file().with_context(writing)?;
         if download.is_staged() {
             blocking::run(move || std::io::Write::write_all(&mut file, &body))

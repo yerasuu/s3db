@@ -94,8 +94,20 @@ backend.delete(key).await?.ensure_complete()?;
 
 `seal_stream` and `open_stream` read a regular file only: a pipe, a device or a directory is refused before anything is
 written, as neither has a length to tell. `seal_stream` also fails if the file isn't as long as it says, as those of
-`/proc`, or changes its length while it is read. What it wrote by then doesn't open. A stream that comes through a pipe
-is opened with `open_stream_to`.
+`/proc`, or changes its length while it is read. A stream that comes through a pipe is opened with `open_stream_to`.
+
+Both replace their destination only once the whole result is there, by way of a `.s3db-download-*` file next to it, as
+`get_stream` does below: a call that fails or is dropped leaves what was there. The destination has to be missing or a
+regular file, or a link to either, in a directory that takes new files. A pipe, a device, an open descriptor by name
+(`/dev/stdout`, `/proc/self/fd/N`) and a file that is a mount point are refused before anything is written, as a call
+that fails would leave part of a result there; `open_stream_to` writes into any writer. A process killed during a call
+can leave the `.s3db-download-*` file, after `open_stream` with plaintext in it. What the list below says of a replaced
+file holds here too.
+
+No call writes over the file it reads, whatever leads there: the same path, a symlink, a hard link or a descriptor by
+name. `seal_stream` and `open_stream` refuse a destination that is their source, and `get_stream` of the `local` driver
+one that is the object's file (`files`) or the database (`redb`), with `ErrorKind::InvalidInput`. The calls that take a
+reader and a writer, such as `open_stream_to` and `reseal_stream`, can't tell: don't give them both ends of one file.
 
 `put_stream` takes a regular file too, and anything else is `ErrorKind::InvalidInput`. A file that isn't as long as it
 says, or changes its length while it is uploaded, is `ErrorKind::Conflict` and isn't stored: what was at the key stays.

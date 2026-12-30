@@ -1,7 +1,7 @@
 //! Files that are too large to be read or written in one job, a part in each.
 
 use super::{nap, on_path, run_io};
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
 use std::path::Path;
@@ -81,23 +81,39 @@ pub fn ends_at(file: &File, len: u64) -> io::Result<bool> {
 }
 
 /// `tokio::fs::File::create`, but for pipes: it waits without a thread until somebody opens the other end, and what it
-/// returns is for [`FileWriter`] alone, as a write to it doesn't wait.
-pub async fn create(path: &Path) -> io::Result<File> {
+/// returns is for [`FileWriter`] alone, as a write to it doesn't wait. A file that `check` turns down is left as it was.
+pub async fn create(
+    path: &Path,
+    check: impl Fn(&Metadata) -> io::Result<()> + Clone + Send + 'static,
+) -> io::Result<File> {
     let mut naps = 1;
     loop {
-        let opened = on_path(path, |path| {
+        let check = check.clone();
+        let opened = on_path(path, move |path| {
             let mut options = OpenOptions::new();
-            options.write(true).create(true).truncate(true).custom_flags(O_NONBLOCK);
-            match options.open(&path) {
+            // Not emptied by opening it: `check` comes first.
+            options
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .custom_flags(O_NONBLOCK);
+            let opened = match options.open(&path) {
                 // Also what a socket says, and always will.
                 Err(e)
                     if e.raw_os_error() == Some(ENXIO)
                         && std::fs::metadata(&path).is_ok_and(|found| found.file_type().is_fifo()) =>
                 {
-                    Ok(None)
+                    return Ok(None);
                 }
-                opened => opened.map(Some),
+                opened => opened?,
+            };
+            let found = opened.metadata()?;
+            check(&found)?;
+            // A pipe or a device has nothing to empty.
+            if found.is_file() && found.len() != 0 {
+                opened.set_len(0)?;
             }
+            Ok(Some(opened))
         });
         if let Some(file) = opened.await? {
             return Ok(file);

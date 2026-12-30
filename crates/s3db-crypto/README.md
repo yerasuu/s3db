@@ -94,6 +94,9 @@ async fn round_trip(cipher: &Cipher) -> anyhow::Result<()> {
 }
 ```
 
+`seal_stream` and `open_stream` replace their destination only once the whole result is there, and leave it as it was
+if they fail. Both paths have to be of regular files.
+
 `open_stream_to` decrypts from any reader to any writer and can emit data before it finds damage further on: only `Ok`
 means the whole object was good. `open_stream_verified` checks everything before writing the first byte.
 

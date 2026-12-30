@@ -592,16 +592,28 @@ impl Cipher {
     /// chunks leave part of their nonce field out as in [`Self::seal`].
     ///
     /// `plaintext_path` has to be a regular file that stays as long as it is
-    /// while it is read. Anything else, a pipe included, is an error, and what
-    /// is at `sealed_path` by then doesn't open.
+    /// while it is read. Anything else, a pipe included, is an error.
+    ///
+    /// The stream is written to a new `.s3db-download-*` file next to
+    /// `sealed_path` and takes that name once it is whole: a call that fails or
+    /// is dropped leaves `sealed_path` as it was. So `sealed_path` has to be
+    /// missing or a regular file, or a link to either, in a directory that takes
+    /// new files. A pipe, a device, an open descriptor by name such as
+    /// `/dev/stdout` and a file that is a mount point are refused with nothing
+    /// written. So is one that is `plaintext_path` itself, by that name, another
+    /// one or a link.
     pub async fn seal_stream(&self, aad: &str, plaintext_path: &Path, sealed_path: &Path) -> Result<()> {
         stream::seal_stream(self, aad, plaintext_path, sealed_path).await
     }
 
     /// Reverses [`Self::seal_stream`] -- see `crate::stream::open_stream`.
-    /// Unless it returns `Ok`, `plaintext_path` is deleted rather than left
-    /// holding part of the plaintext. `sealed_path` has to be a regular file:
-    /// for a pipe there is [`Self::open_stream_to`].
+    /// `plaintext_path` is replaced only once every chunk has been
+    /// authenticated, as `sealed_path` is by [`Self::seal_stream`], with the same
+    /// limits to what it can be: unless this returns `Ok`, it is as it was. A
+    /// process that is killed can leave the `.s3db-download-*` file, with part of
+    /// the plaintext. Both paths have to be of regular files: for a pipe there is
+    /// [`Self::open_stream_to`]. A `plaintext_path` that is the file at
+    /// `sealed_path`, by any name, is refused.
     pub async fn open_stream(&self, aad: &str, sealed_path: &Path, plaintext_path: &Path) -> Result<()> {
         stream::open_stream(self, aad, sealed_path, plaintext_path).await
     }

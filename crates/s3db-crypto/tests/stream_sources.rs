@@ -3,8 +3,7 @@
 
 use s3db_crypto::Cipher;
 use std::fs::{File, OpenOptions};
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -63,38 +62,48 @@ async fn a_file_that_is_longer_than_it_says_is_not_sealed() {
     assert!(!dest.exists());
 }
 
-/// Seals a file into a pipe, and has `change` change it once the stream has started. What comes out of the pipe must not
-/// open.
-async fn seal_a_changing_file(change: impl FnOnce(&File) + Send + 'static) {
+/// Seals a file, and has `change` change it once the stream has started. The call must fail and leave no stream.
+async fn seal_a_changing_file(change: impl FnOnce(&File)) {
     let dir = tempfile::tempdir().unwrap();
-    let (source, pipe): (PathBuf, PathBuf) = (dir.path().join("source"), dir.path().join("pipe"));
+    let (source, dest) = (dir.path().join("source"), dir.path().join("dest"));
     File::create(&source).unwrap().set_len(LARGE).unwrap();
-    mkfifo(&pipe);
-    let (file, out) = (OpenOptions::new().write(true).open(&source).unwrap(), pipe.clone());
-    let reader = std::thread::spawn(move || {
-        let mut out = File::open(out).unwrap();
-        let mut sealed = vec![0; 1];
-        out.read_exact(&mut sealed).unwrap();
-        change(&file);
-        out.read_to_end(&mut sealed).unwrap();
-        sealed
-    });
-    let result = stream(true, &source, &pipe).await;
-    let sealed = reader.join().unwrap();
+    let file = OpenOptions::new().write(true).open(&source).unwrap();
+    let cipher = cipher();
+    let mut call = std::pin::pin!(cipher.seal_stream("k", &source, &dest));
+    let mut change = Some(change);
+    // The runtime has one thread, so the call only gets on between the looks, a part of 256 KiB at most each time.
+    let result = loop {
+        tokio::select! {
+            biased;
+            result = &mut call => break result,
+            _ = tokio::task::yield_now() => {
+                if is_writing(dir.path()) && let Some(change) = change.take() {
+                    change(&file);
+                }
+            }
+        }
+    };
+    assert!(change.is_none(), "the file wasn't changed in time");
     let error = result.unwrap_err();
-    assert!(!format!("{error:#}").contains("incomplete sealing"), "{error:#}");
-    let opened = cipher()
-        .open_stream_to("k", &mut sealed.as_slice(), &mut Vec::new())
-        .await;
-    assert!(opened.is_err(), "a stream of {} bytes opens", sealed.len());
+    assert!(!format!("{error:#}").contains("incomplete write"), "{error:#}");
+    assert!(!dest.exists());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+/// Whether there is a file in `dir` with part of a result in it.
+fn is_writing(dir: &Path) -> bool {
+    std::fs::read_dir(dir).unwrap().any(|entry| {
+        let entry = entry.unwrap();
+        entry.file_name().to_string_lossy().starts_with(".s3db-download-")
+            && entry.metadata().is_ok_and(|found| found.len() > 0)
+    })
+}
+
+#[tokio::test]
 async fn a_file_that_grows_while_it_is_sealed_makes_no_stream_that_opens() {
     seal_a_changing_file(|file| file.set_len(LARGE + 1).unwrap()).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_file_that_shrinks_while_it_is_sealed_makes_no_stream_that_opens() {
     seal_a_changing_file(|file| file.set_len(LARGE / 2).unwrap()).await;
 }

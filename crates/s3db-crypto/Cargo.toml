@@ -24,12 +24,14 @@ hmac = { version = "0.13.0", features = ["zeroize"] }
 # enums it did not define.
 serde = { version = "1.0.230", features = ["derive"] }
 sha2 = { version = "0.11.3", features = ["zeroize"] }
+# The new file that `blocking::Replacement` writes before it takes its destination's name.
+# Already in `s3db`'s tree.
+tempfile = "3.27.0"
 tokio = { version = "1.54.2", features = ["io-util", "macros", "rt", "sync"] }
 zeroize = "1.9.2"
 zstd = "0.14.5"
 
 [dev-dependencies]
-tempfile = "3.27.0"
 tokio = { version = "1.54.2", features = [
     "fs",
     "io-util",

@@ -74,12 +74,12 @@ use crate::backend::{
     over_the_limit, permanent, refused, second_key_of,
 };
 #[cfg(feature = "streaming")]
-use crate::backend::{open_upload, upload_changed};
+use crate::backend::{download_refused, open_upload, upload_changed};
 use crate::blocking;
+#[cfg(feature = "streaming")]
+use crate::blocking::{FileId, Replacement};
 use crate::bootstrap::ENCRYPTION_META_KEY;
 use crate::config::{LocalParams, MIN_MAX_GET_BYTES, MIN_MAX_LIST_BYTES};
-#[cfg(feature = "streaming")]
-use crate::download::Download;
 use crate::durable_dir::{self, SyncingFileSystems};
 use crate::error::ErrorKind;
 use crate::error::is_corrupt;
@@ -1367,16 +1367,16 @@ impl Backend for FilesBackend {
         let writing = || format!("writing {}", dest.display());
         // A missing destination directory has always been `NotFound` from this driver, and
         // callers may branch on it.
-        let failed = |e: std::io::Error| {
-            let missing = e.kind() == std::io::ErrorKind::NotFound;
-            let error = anyhow::Error::new(e).context(writing());
-            if missing { ErrorKind::NotFound.tag(error) } else { error }
+        let failed = |e: std::io::Error| match e.kind() {
+            std::io::ErrorKind::NotFound => ErrorKind::NotFound.tag(anyhow::Error::new(e).context(writing())),
+            _ => download_refused(e, writing()),
         };
-        let permissions = source
+        let found = source
             .metadata()
-            .with_context(|| format!("reading the permissions of {}", data_path.display()))?
-            .permissions();
-        let download = Download::begin(dest, Some(permissions)).await.map_err(failed)?;
+            .with_context(|| format!("reading the permissions of {}", data_path.display()))?;
+        let download = Replacement::begin(dest, Some(found.permissions()), Some(FileId::of(&found)))
+            .await
+            .map_err(failed)?;
         let mut file = download.file().map_err(failed)?;
         if download.is_staged() {
             in_one_step(move || std::io::copy(&mut source, &mut file).context("copying the body"))

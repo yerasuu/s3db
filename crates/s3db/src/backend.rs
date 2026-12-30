@@ -170,6 +170,17 @@ pub(crate) async fn open_upload(key: &str, path: &Path) -> Result<(Arc<std::fs::
     }
 }
 
+/// The error of a download that couldn't begin. One that was to write over what it reads is the caller's.
+#[cfg(feature = "streaming")]
+pub(crate) fn download_refused(error: std::io::Error, doing: String) -> anyhow::Error {
+    let is_invalid = error.kind() == std::io::ErrorKind::InvalidInput;
+    let error = anyhow::Error::new(error).context(doing);
+    match is_invalid {
+        true => ErrorKind::InvalidInput.tag(permanent(error)),
+        false => error,
+    }
+}
+
 /// Of an upload whose source isn't as long as when it was opened: what there is of it would be stored cut short.
 #[cfg(feature = "streaming")]
 pub(crate) fn upload_changed(key: &str, path: &Path) -> anyhow::Error {
@@ -800,6 +811,10 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// never remove one: it can't be told from the file of a download that is
     /// still running, in this process, another one or another machine sharing
     /// the directory. Delete them when nothing is downloading there.
+    ///
+    /// The `local` driver fails with [`ErrorKind::InvalidInput`] for a `dest`
+    /// that is the file it reads the object from: the object's own file with
+    /// `files`, the database with `redb`.
     async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
         let _ = dest;
         Err(no_streaming(key, "get_stream"))
