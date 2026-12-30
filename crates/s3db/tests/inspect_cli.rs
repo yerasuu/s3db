@@ -2506,3 +2506,42 @@ async fn destroy_database_goes_by_the_log_without_format() {
     assert!(out.success, "{}", out.stderr);
     assert_eq!(keys(dir.path(), "app/").await, [""; 0]);
 }
+
+/// Whoever writes to the bucket decides how many losses a `verify` comes to, so it remembers no more than 1000 of
+/// those it has told. One past them is told again when another object shows it, and none is left out.
+#[tokio::test]
+async fn verify_remembers_a_bounded_number_of_the_losses_that_it_has_told() {
+    const LOST: u64 = 1010;
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = backend(dir.path());
+    let cipher = s3db::bootstrap::get_or_create_cipher(&bucket, PASSPHRASE)
+        .await
+        .unwrap();
+    put_records(&bucket, &cipher, "app", &[]).await;
+    // Straight to the disk, which is far quicker: every other record, and a checkpoint of each one that is missing.
+    let write = |key: String, object: Vec<u8>| {
+        let path = dir.path().join(key);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, object).unwrap();
+    };
+    for lost in (0..LOST).map(|at| 2 * at + 1) {
+        for key in [
+            format!("app/log/{:016}/{:04}", 0, lost + 1),
+            format!("app/ckpt/{lost:020}"),
+        ] {
+            let object = sealed_whole(&cipher, &key, b"\x80");
+            write(key, object);
+        }
+    }
+    let out = run(dir.path(), Some(PASSPHRASE), &["verify", "app/"]);
+    assert!(!out.success);
+    let told: Vec<&str> = out
+        .stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("FAIL app/log/")?.split_once(": missing"))
+        .map(|(record, _)| record)
+        .collect();
+    let distinct: std::collections::HashSet<_> = told.iter().collect();
+    assert_eq!(distinct.len() as u64, LOST, "{}", out.stderr);
+    assert_eq!(told.len() as u64, LOST + (LOST - 1000));
+}

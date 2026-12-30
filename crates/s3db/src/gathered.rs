@@ -37,7 +37,12 @@ impl Gathered {
     /// [`crate::ErrorKind::Refused`] if there is no room for it. The caller must not give what it has so far for all
     /// there is.
     pub(crate) fn take(&mut self, name: &str) -> Result<()> {
-        self.left = self.left.checked_sub(taken_by(name.as_bytes())).ok_or_else(|| {
+        self.take_bytes(taken_by(name.as_bytes()))
+    }
+
+    /// [`Self::take`] for something that isn't a name, `bytes` being what it takes in memory.
+    pub(crate) fn take_bytes(&mut self, bytes: u64) -> Result<()> {
+        self.left = self.left.checked_sub(bytes).ok_or_else(|| {
             permanent(anyhow::anyhow!(
                 "{} take more than {} bytes, the most that a listing takes into memory: raise max_list_bytes",
                 self.what,

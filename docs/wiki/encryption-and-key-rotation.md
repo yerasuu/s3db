@@ -173,6 +173,8 @@ More on the spool and on failures:
   the ones still queued, and `forget_key` refuses while there are any. It also refuses while a file of that spool can't
   be looked into, because another process has it open or it changed less than a minute ago (`unseen_files` in the
   reports): stop the processes that share the directory first. Other spools' local files aren't covered.
+- The lists of both reports, and of `CounterReport`, are `Capped`: the first 1000 and the exact number of the others
+  (`omitted()`). `is_complete()`, `is_unused()` and `is_clean()` count them all.
 - If you wrap the stack in a `Backend` of your own, forward `Backend::as_spool` in it, or that spool goes unnoticed.
 - A log of an LSM table that no longer opens can be read with `Table::read_log`; do it before `forget_key` drops the
   key it was written under.

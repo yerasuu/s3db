@@ -90,7 +90,7 @@ async fn a_repair_of_more_counters_than_can_be_listed_changes_nothing() {
     assert_refused(engine(LIMIT).check_counters().await);
     assert_refused(engine(LIMIT).repair_counters().await);
     let found = engine(2 * LIMIT).check_counters().await.unwrap();
-    assert_eq!(found.missing.len(), KEYS);
+    assert_eq!(found.missing.total(), KEYS as u64);
 }
 
 /// They have no keys and still take memory, so they are gone over a part at a time.

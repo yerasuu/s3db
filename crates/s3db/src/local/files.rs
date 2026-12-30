@@ -208,28 +208,32 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Calls `visit` with every file under `root`, in no order, until it breaks.
+///
+/// A directory stays open while the ones in it are gone over, rather than have those still to do
+/// in a list: there may be any number of them side by side, but the length of a path bounds how
+/// deep they go. One deeper than the process has file descriptors for is an error.
 fn visit_files(root: &Path, mut visit: impl FnMut(&Path) -> ControlFlow<()>) -> Result<ControlFlow<()>> {
-    let mut dirs = vec![root.to_path_buf()];
-    while let Some(dir) = dirs.pop() {
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            // `lost+found` on a bucket that is a mount point, say.
-            Err(e) if dir != root && e.kind() == std::io::ErrorKind::PermissionDenied => continue,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e).with_context(|| format!("listing {}", dir.display())),
+    let open = |dir: PathBuf| match std::fs::read_dir(&dir) {
+        Ok(entries) => Ok(Some((dir, entries))),
+        // `lost+found` on a bucket that is a mount point, say.
+        Err(e) if dir != root && e.kind() == std::io::ErrorKind::PermissionDenied => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("listing {}", dir.display())),
+    };
+    let mut under_way: Vec<_> = open(root.to_path_buf())?.into_iter().collect();
+    while let Some((dir, entries)) = under_way.last_mut() {
+        let Some(entry) = entries.next() else {
+            under_way.pop();
+            continue;
         };
-        for entry in entries {
-            let entry = entry.with_context(|| format!("listing {}", dir.display()))?;
-            let file_type = entry
-                .file_type()
-                .with_context(|| format!("checking type of {}", entry.path().display()))?;
-            if file_type.is_dir() {
-                dirs.push(entry.path());
-                continue;
-            }
-            if visit(&entry.path()).is_break() {
-                return Ok(ControlFlow::Break(()));
-            }
+        let entry = entry.with_context(|| format!("listing {}", dir.display()))?;
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("checking type of {}", entry.path().display()))?;
+        if file_type.is_dir() {
+            under_way.extend(open(entry.path())?);
+        } else if visit(&entry.path()).is_break() {
+            return Ok(ControlFlow::Break(()));
         }
     }
     Ok(ControlFlow::Continue(()))

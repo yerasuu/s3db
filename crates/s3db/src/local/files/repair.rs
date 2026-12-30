@@ -6,6 +6,7 @@ use super::{
     is_reserved, locks, read_counter, read_rev, replace_file, visit_files, with_suffix,
 };
 use crate::blocking;
+use crate::capped::Capped;
 use crate::error::is_corrupt;
 use crate::gathered::Gathered;
 use crate::local::MAX_VERSION;
@@ -22,16 +23,16 @@ pub struct CounterReport {
     /// Keys whose counter isn't a number, or is one that no clock gives (above 2^62),
     /// sorted. A delete that was cut off can have left one without its object, and if it
     /// isn't a number that keeps the key from being created.
-    pub damaged: Vec<String>,
+    pub damaged: Capped<String>,
     /// Keys of the objects without a counter, sorted. They work without it, and the next
     /// write gives them one.
-    pub missing: Vec<String>,
+    pub missing: Capped<String>,
     /// Whether the record of the highest version deleted in the bucket was damaged, or
     /// below a version that is ahead of the clock. One that isn't there is no fault: a
     /// bucket where nothing was deleted has none.
     pub floor: bool,
     /// Keys whose counter couldn't be checked or written, sorted.
-    pub failures: Vec<CounterFailure>,
+    pub failures: Capped<CounterFailure>,
 }
 
 impl CounterReport {

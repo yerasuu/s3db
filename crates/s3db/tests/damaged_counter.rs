@@ -122,7 +122,7 @@ async fn a_rotation_reports_it_and_never_forgets_its_key() {
         let report = reencrypt(backend, &ring, NO_LIMIT).await.unwrap();
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
         assert_eq!(report.unreadable, ["notes/b.json"]);
-        assert_eq!((report.rewritten, report.skipped.len()), (5, 0));
+        assert_eq!((report.rewritten, report.skipped.total()), (5, 0));
         assert!(!report.is_complete());
 
         let usage = scan_key_usage(backend, &ring, &old, "").await.unwrap();
@@ -894,7 +894,7 @@ async fn an_entry_can_be_replaced_and_deleted_with_its_copy_archived_already() {
         let files = files(dir.path());
         let archived = NOTES.get_version::<u32>(&files, &cipher, "a", &version).await;
         assert_eq!(ErrorKind::of(&archived.unwrap_err()), ErrorKind::Corrupt);
-        assert_eq!(files.repair_counters().await.unwrap().damaged.len(), 1);
+        assert_eq!(files.repair_counters().await.unwrap().damaged.total(), 1);
         let archived = NOTES.get_version::<u32>(&files, &cipher, "a", &version).await;
         assert_eq!(archived.unwrap(), Some(1));
         if is_deleted {

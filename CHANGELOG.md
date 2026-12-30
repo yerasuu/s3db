@@ -50,11 +50,20 @@
   pages missed keys without a sign.
 - **The lists of reports are `Capped` instead of `Vec`**: `unreadable` of `SweepReport`, `GcReport` and `ReindexReport`,
   `failures` of `ExpiryReport`, `conflicts`, `skipped`, `missing` and `without_value` of `ReindexReport`,
-  `HashedCopyReport`, `RehashReport` and `UnhashedClearReport`, and `unmigrated` of `compat::ApplyReport`. They had an
+  `HashedCopyReport`, `RehashReport` and `UnhashedClearReport`, `unmigrated` of `compat::ApplyReport`, `skipped`,
+  `unreadable`, `set_aside_*`, `queued_files` and `unseen_files` of `ReencryptReport` and `KeyUsageReport`, and
+  `damaged`, `missing` and `failures` of `CounterReport`. They had an
   entry for each damaged or left object, however many there were, so a bucket with enough of them could use up the memory
   of every sweep. Now a list has the first 1000 (`kept()`, `iter()`) and the exact number of the others (`omitted()`).
   `is_empty()`, `total()` and the `is_complete()` of the report count them all. It isn't a slice, so that one that was cut
   isn't taken for all there is: replace `len()` by `total()`, and `&report.missing` by `report.missing.kept()`.
+- **`Collection::list_tombstones` has that limit too**, for what it returns: over `max_list_bytes` it fails with
+  `ErrorKind::Refused`, never with a part of the list. So do the tombstones of one name, damaged ones included, for
+  whoever reads them: a sweep then deletes nothing of that name, goes on with the others and returns the error.
+  A sweep now reads the tombstones of one name at a time instead of holding those of the whole collection, so it has
+  no limit on their number.
+- The `files` engine no longer keeps a list of the directories that it has yet to go into when it goes over all its
+  files, as to check or repair the version counters: any number of them could be side by side.
 - `FilesBackend::check_counters` and `repair_counters` fail with `ErrorKind::Refused`, having changed nothing, if the keys
   to repair take more than `max_list_bytes`.
 - **A listing of the `files` engine fails if it comes to a file whose name isn't UTF-8**, with `ErrorKind::Refused` and the
@@ -64,6 +73,9 @@
 
 ### Security
 
+- **Opening a crafted object no longer takes up to 128 MiB for a small one** (CWE-409). A zstd frame says how large a
+  window its decoder needs. `Cipher::open` and `open_oversized` now refuse more than 2 MiB, which is what every release
+  has written, so all stored data still opens.
 - **A listing of the `s3` and `r2` drivers with a key outside the prefix asked for is an error**, `ErrorKind::Refused`.
   With an endpoint or a proxy that ignores `prefix`, `delete_prefix`, `MultiIndex::clear` and the other sweeps deleted
   whatever it listed, up to the whole bucket with its encryption config. Nothing is deleted now. The same goes for the
@@ -345,6 +357,10 @@
   `reencrypt`, which refuses such a bucket.
 - **`s3db-inspect rebind` refuses the objects of such a database**, also without `--apply`. Each record has the digest of
   the one before, so sealing the moved ones again broke the log for good. Move them back to the keys they had instead.
+- A trim takes no more than the last 1000 checkpoints before the one that it goes by, so a database with more of them
+  deletes the rest over the next ones.
+- `s3db-inspect verify` remembers no more than the databases that the key at hand is below and the last losses that it
+  told, 1000 of them: past that a loss may be told twice, and none is left out.
 
 ### Retries
 

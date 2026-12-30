@@ -215,9 +215,9 @@ async fn a_key_that_fails_is_reported_and_the_rest_repaired() {
 
     let report = backend.repair_counters().await.unwrap();
     assert_eq!(report.damaged, ["a", "c"]);
-    assert_eq!(report.failures.len(), 1, "{report:?}");
-    assert_eq!(report.failures[0].key, "b");
-    assert!(!report.is_clean() && !report.failures[0].error.is_empty());
+    assert_eq!(report.failures.total(), 1, "{report:?}");
+    assert_eq!(report.failures.kept()[0].key, "b");
+    assert!(!report.is_clean() && !report.failures.kept()[0].error.is_empty());
     std::fs::remove_dir(&lock).unwrap();
     assert_eq!(backend.repair_counters().await.unwrap().damaged, ["b"]);
 }
@@ -289,7 +289,7 @@ async fn it_can_run_while_others_write() {
                 std::fs::rename(root.join(".s3db-tmp-damage"), counter(&root, "k")).unwrap();
                 let report = backend.repair_counters().await.unwrap();
                 assert!(report.failures.is_empty(), "{report:?}");
-                repaired += report.damaged.len();
+                repaired += report.damaged.kept().len();
                 if let Some(first) = repaired_once.take() {
                     first.send(()).unwrap();
                 }

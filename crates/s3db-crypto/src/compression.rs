@@ -6,6 +6,7 @@
 
 use anyhow::Context;
 use std::borrow::Cow;
+use std::io::{self, Write};
 
 /// [`crate::Cipher::seal`]'s one-byte compression header: `0` for
 /// stored-raw, `1` for zstd. Deliberately not used by [`crate::stream`]'s
@@ -40,6 +41,20 @@ pub(crate) const ZSTD: u8 = 1;
 const MAX_DECOMPRESSED_RATIO: usize = 1024;
 const MIN_DECOMPRESSED_BYTES: usize = 1024 * 1024;
 const MAX_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+
+/// The base 2 logarithm of the largest window of a zstd frame, 2 MiB: how much the decoder sets
+/// aside to open it, as the frame itself says, up to 128 MiB if nothing limits it. It is what the
+/// default level takes for data of unknown length, which is how every release has compressed, and
+/// the encoder is held to it so that another build of zstd can't write what this wouldn't open.
+const WINDOW_LOG: u32 = 21;
+
+/// `plaintext` as a zstd frame at the default level.
+fn compress(plaintext: &[u8]) -> io::Result<Vec<u8>> {
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 0)?;
+    encoder.window_log(WINDOW_LOG)?;
+    encoder.write_all(plaintext)?;
+    encoder.finish()
+}
 
 /// The most plaintext [`decompress`] accepts out of `compressed_len` bytes.
 /// The only place the bound is computed, so sealing and opening can't
@@ -114,7 +129,7 @@ pub(crate) fn compress_for_seal(plaintext: &[u8], compression: CompressionStrate
     if plaintext.len() < threshold_bytes || plaintext.len() > MAX_DECOMPRESSED_BYTES {
         return (NONE, Cow::Borrowed(plaintext));
     }
-    match zstd::encode_all(plaintext, 0) {
+    match compress(plaintext) {
         Ok(compressed)
             if compressed.len() < plaintext.len() && plaintext.len() <= decompressed_limit(compressed.len()) =>
         {
@@ -157,7 +172,8 @@ pub(crate) fn decompress_up_to(header: u8, payload: Vec<u8>, limit: usize) -> an
 fn decompress_bounded(payload: &[u8], limit: usize) -> anyhow::Result<Vec<u8>> {
     use std::io::Read;
 
-    let decoder = zstd::stream::read::Decoder::new(payload)?;
+    let mut decoder = zstd::stream::read::Decoder::new(payload)?;
+    decoder.window_log_max(WINDOW_LOG)?;
     // `limit + 1` so hitting exactly `limit` bytes is distinguishable from
     // overrunning it -- a payload whose real plaintext is exactly `limit`
     // bytes long is legitimate and must still decode. Saturating because the

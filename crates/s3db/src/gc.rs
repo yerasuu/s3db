@@ -326,7 +326,17 @@ pub async fn sweep(
 
     let mut first_failure = None;
     let mut unreadable = Unreadable::default();
-    for mut filings in tombstones::load_all(backend, cipher, collection).await? {
+    // One name at a time: a collection may have any number of them, damaged ones included.
+    for listed in tombstones::list_by_name(backend, collection).await? {
+        let mut filings = match listed.load(backend, cipher).await {
+            Ok(filings) => filings,
+            // Nothing of a name is deleted without all its tombstones.
+            Err(error) => {
+                collection.warn_unreadable_tombstone(&error);
+                first_failure.get_or_insert(error);
+                continue;
+            }
+        };
         let swept = sweep_tombstones(
             backend,
             cipher,

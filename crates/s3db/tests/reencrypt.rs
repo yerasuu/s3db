@@ -488,7 +488,7 @@ async fn what_something_unfinished_relies_on_is_left_alone() {
     rotate(b, &mut ring, "p2").await.unwrap();
 
     let report = reencrypt(b, &ring, NO_LIMIT).await.unwrap();
-    let mut skipped = report.skipped.clone();
+    let mut skipped = report.skipped.clone().into_kept();
     skipped.sort_by(|(a, _), (b, _)| a.cmp(b));
     assert_eq!(
         skipped,
@@ -672,7 +672,7 @@ async fn a_write_set_aside_keeps_everything_but_its_seal() {
 
     let usage = |prefix| scan_key_usage(&backend, &ring, &old, prefix);
     assert_eq!(
-        usage("notes/").await.unwrap().set_aside_under_this_key,
+        usage("notes/").await.unwrap().set_aside_under_this_key.kept(),
         std::slice::from_ref(&path)
     );
     assert!(usage("users/").await.unwrap().is_unused());

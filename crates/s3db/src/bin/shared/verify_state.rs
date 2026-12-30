@@ -7,6 +7,7 @@
 use crate::PAGE;
 use crate::forms;
 use crate::msgpack;
+use crate::verify_log::Roots;
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use s3db::{Backend, Cipher, ErrorKind};
@@ -53,14 +54,14 @@ pub(crate) enum Finding {
 
 /// The databases that were looked into.
 #[derive(Default)]
-pub(crate) struct States(HashSet<String>);
+pub(crate) struct States(Roots);
 
 impl States {
     /// What is wrong with the database that `key` is an object of, once for each. Also what the prefix that is being
     /// verified leaves out counts, as with the log.
     pub(crate) async fn of(&mut self, backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<Vec<Finding>> {
         match forms::root_of_data(key) {
-            Some(root) if self.0.insert(root.to_string()) => look_into(backend, cipher, root).await,
+            Some(root) if self.0.first_time(root, key) => look_into(backend, cipher, root).await,
             _ => Ok(Vec::new()),
         }
     }

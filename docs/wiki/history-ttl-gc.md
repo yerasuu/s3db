@@ -34,6 +34,11 @@ NOTES.restore::<Note>(b, &cipher, "h").await?;
 `restore` undoes the last delete and fails if the name has been created again with another value. It works until the
 tombstone is purged (`GcConfig::tombstone_purge_age`).
 
+`list_tombstones` returns them all at once, so it fails with `ErrorKind::Refused` if they take more than
+[`max_list_bytes`](configuration-and-backends.md#s3-parameters). A sweep reads those of one name at a time and has no
+limit on how many names there are, but it deletes nothing of a name whose tombstones alone take more than that, which
+only objects stored by somebody else can bring about, and returns the error.
+
 **A delete is not erasure.** Archived versions stay, also after `delete_without_archive` or a hard expiry. To remove
 them: `list_deleted_names`, `forget_deleted_history` (all deleted entries), `forget_history_version` (one version),
 `forget_tombstone`. `list_deleted_names` never gives an entry that is there. To be sure on stores that
