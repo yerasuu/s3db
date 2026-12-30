@@ -380,6 +380,11 @@ impl Database {
     /// database reads the commits whose rows were still in the log, and those that came later. It
     /// doesn't stop the commits, and several at once are fine.
     ///
+    /// It has no timeout of its own. If you put one around it in a runtime whose clock is paused, as in
+    /// tests, it may be over early: a checkpoint that lists more than some 1000 things (tables, objects and
+    /// idempotency keys) is sealed in a thread that such a clock doesn't wait for. That does no harm, as
+    /// with the errors below.
+    ///
     /// # Errors
     ///
     /// None of them has any effect on what is committed. After one it may be stored all the same,
