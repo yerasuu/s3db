@@ -463,3 +463,47 @@ async fn a_write_below_another_key_is_refused() {
     assert_eq!(backend.delete("repos/foo").await.unwrap().confirmed, 1);
     create(&backend, "repos/foo/config", b"9").await;
 }
+
+/// Shown under the name of another key, what was done by the listing was done to that one, or to none.
+#[tokio::test]
+async fn a_file_whose_name_is_not_utf_8_ends_a_listing() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &[u8]| dir.path().join(OsStr::from_bytes(name));
+    let backend = files(dir.path());
+    // The first one is what `b\xff.json` would be shown as.
+    for key in ["b\u{fffd}.json", "a/1.json", "c/1.json"] {
+        create(&backend, key, b"kept").await;
+    }
+    std::fs::create_dir(path(b"d\xff")).unwrap();
+    // What the engine keeps for itself is no object under any name.
+    for name in [&b"e\xff.s3dbrev"[..], b"e\xff.s3dblock", b".s3db-tmp-\xff"] {
+        std::fs::write(path(name), b"1").unwrap();
+    }
+    let real = ["a/1.json", "b\u{fffd}.json", "c/1.json"];
+    assert_eq!(keys(&backend, "").await, real);
+
+    for stray in [&b"b\xff.json"[..], b"d\xff/1.json"] {
+        std::fs::write(path(stray), b"stray").unwrap();
+        for prefix in ["", &real[1][..1], "d"] {
+            if stray[0] == b'd' && prefix == "b" || stray[0] == b'b' && prefix == "d" {
+                assert!(keys(&backend, prefix).await.len() < 2);
+                continue;
+            }
+            let error = backend.list_prefix(prefix).await.unwrap_err();
+            assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
+            assert!(s3db::backend::is_permanent(&error), "{error:#}");
+            assert!(format!("{error:#}").contains(r"\xFF"), "{error:#}");
+            s3db::delete_prefix(&backend, prefix).await.unwrap_err();
+        }
+        // It isn't under these, or comes after the page.
+        assert_eq!(keys(&backend, "a/").await, real[..1]);
+        assert_eq!(keys(&backend, "b\u{fffd}").await, real[1..2]);
+        assert_eq!(backend.list_page("", None, 1).await.unwrap().entries.len(), 1);
+        assert_eq!(backend.get(real[1]).await.unwrap().0, b"kept");
+        std::fs::remove_file(path(stray)).unwrap();
+    }
+    assert_eq!(keys(&backend, "").await, real);
+}

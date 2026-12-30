@@ -305,9 +305,8 @@ async fn a_migration_that_stops_halfway_commits_nothing() {
 }
 
 /// The listing has names that no object can be read under: a link to nothing, a link to
-/// a directory, and a name that isn't UTF-8, which is listed under another spelling.
-/// Each was stored as an empty object and reported as verified, with what was behind it
-/// left out.
+/// a directory. Each was stored as an empty object and reported as verified, with what was
+/// behind it left out. So was a name that isn't UTF-8, listed under another spelling.
 #[tokio::test]
 async fn a_listed_name_with_no_object_stops_the_migration() {
     use std::os::unix::ffi::OsStrExt;
@@ -320,17 +319,20 @@ async fn a_listed_name_with_no_object_stops_the_migration() {
     assert_eq!(files.put_cas("a", b"one".to_vec(), None).await.unwrap(), Cas::Ok);
     symlink("nowhere", dir.path().join("dangling")).unwrap();
     symlink(outside.path(), dir.path().join("linked")).unwrap();
-    std::fs::write(dir.path().join(std::ffi::OsStr::from_bytes(b"latin-\xe9")), b"two").unwrap();
+    let latin = dir.path().join(std::ffi::OsStr::from_bytes(b"latin-\xe9"));
+    std::fs::write(&latin, b"two").unwrap();
 
     for args in [&["--dry-run"][..], &[]] {
         let out = run(dir.path(), args);
         assert!(!out.success, "{args:?}: {}", out.stdout);
-        for key in [
-            "reading dangling:",
-            "reading linked:",
-            "reading latin-",
-            "3 of 4 key(s)",
-        ] {
+        assert!(out.stderr.contains(r"latin-\xE9"), "{args:?}: {}", out.stderr);
+        assert!(!dir.path().join("s3db.redb").exists());
+    }
+    std::fs::remove_file(latin).unwrap();
+    for args in [&["--dry-run"][..], &[]] {
+        let out = run(dir.path(), args);
+        assert!(!out.success, "{args:?}: {}", out.stdout);
+        for key in ["reading dangling:", "reading linked:", "2 of 3 key(s)"] {
             assert!(out.stderr.contains(key), "{args:?}: {key}: {}", out.stderr);
         }
         assert!(!dir.path().join("s3db.redb").exists());

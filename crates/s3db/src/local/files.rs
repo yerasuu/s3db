@@ -59,6 +59,10 @@
 //! directory holds the place of `a/b`, and the transaction's lock that of `a`,
 //! which every writer looks at before making a directory: see
 //! [`FilesBackend::reserve`] and [`FilesBackend::create_parents`].
+//!
+//! A file whose name isn't UTF-8 is no object: this engine never makes one, and no key can
+//! name it. A copy that changed the encoding of the names leaves such files, though, and then
+//! it is data. So a listing that comes to one fails: see [`unnameable`].
 
 mod locks;
 mod repair;
@@ -82,9 +86,11 @@ use anyhow::{Context, Result};
 use locks::{KeyLock, Mode, Queues, Turn};
 use redb::DatabaseError;
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -908,7 +914,15 @@ fn validate_key(key: &str) -> Result<()> {
 /// Whether a file or directory called `name` could be taken for, or take the
 /// place of, one of this engine's own.
 fn is_reserved(name: &str) -> bool {
-    name.ends_with(REV_SUFFIX) || name.ends_with(LOCK_SUFFIX) || name.starts_with(TMP_PREFIX)
+    is_reserved_name(OsStr::new(name))
+}
+
+/// [`is_reserved`] for a name that may not be UTF-8.
+fn is_reserved_name(name: &OsStr) -> bool {
+    let name = name.as_bytes();
+    name.ends_with(REV_SUFFIX.as_bytes())
+        || name.ends_with(LOCK_SUFFIX.as_bytes())
+        || name.starts_with(TMP_PREFIX.as_bytes())
 }
 
 /// Refuses a key whose object would overwrite this engine's own files or be
@@ -1392,6 +1406,18 @@ impl Backend for FilesBackend {
     }
 }
 
+/// The error of a listing that comes to the file at `path`, whose name isn't UTF-8.
+///
+/// Under the name it would be shown as, a caller would read, delete or expire another key, or
+/// none. Left out, it would be missing from backups and migrations without a sign, and
+/// [`crate::key_rotation::forget_key`] could drop the key that it still needs.
+fn unnameable(path: &Path) -> anyhow::Error {
+    permanent(anyhow::anyhow!(
+        "listing {path:?}: its name isn't UTF-8, so no key can name it, and a listing without it wouldn't be complete. \
+         Rename the file, or move it out of the bucket"
+    ))
+}
+
 fn relative_key(path: &Path, root: &Path) -> String {
     path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned()
 }
@@ -1407,15 +1433,16 @@ struct Scan<'a> {
 }
 
 impl Scan<'_> {
-    fn wants_key(&self, key: &str) -> bool {
-        key.starts_with(self.prefix) && self.after.is_none_or(|after| key > after)
+    fn wants_key(&self, key: &[u8]) -> bool {
+        key.starts_with(self.prefix.as_bytes()) && self.after.is_none_or(|after| key > after.as_bytes())
     }
 
     /// Whether some key starting with `below`, a directory's path and its `/`,
     /// could be wanted.
-    fn wants_dir(&self, below: &str) -> bool {
-        (below.starts_with(self.prefix) || self.prefix.starts_with(below))
-            && self.after.is_none_or(|after| below > after || after.starts_with(below))
+    fn wants_dir(&self, below: &[u8]) -> bool {
+        let prefix = self.prefix.as_bytes();
+        let is_ahead = |after: &str| below > after.as_bytes() || after.as_bytes().starts_with(below);
+        (below.starts_with(prefix) || prefix.starts_with(below)) && self.after.is_none_or(is_ahead)
     }
 }
 
@@ -1452,16 +1479,23 @@ fn walk_dir<'a>(
         // it: that puts `a.json` before what is in `a/`, as in a flat namespace.
         let mut found = Vec::new();
         for (path, file_type) in entries {
-            let key = relative_key(&path, scan.root);
+            // In bytes: a name that isn't UTF-8 has to be told from the one it would be shown as.
+            let mut key = path
+                .strip_prefix(scan.root)
+                .unwrap_or(&path)
+                .as_os_str()
+                .as_bytes()
+                .to_vec();
             if file_type.is_dir() {
-                let below = format!("{key}/");
+                key.push(b'/');
+                let below = key;
                 if scan.wants_dir(&below) {
                     found.push((below, true, path));
                 }
                 continue;
             }
-            if let Some(counted) = key.strip_suffix(REV_SUFFIX) {
-                counters.insert(counted.to_string());
+            if let Some(counted) = key.strip_suffix(REV_SUFFIX.as_bytes()) {
+                counters.insert(counted.to_vec());
             }
             if scan.wants_key(&key) {
                 found.push((key, false, path));
@@ -1479,11 +1513,11 @@ fn walk_dir<'a>(
             }
             // An object an older version stored under a reserved name has a
             // counter, unlike a sidecar or a crashed write's temp file.
-            let reserved =
-                key == DB_FILENAME || path.file_name().and_then(|name| name.to_str()).is_some_and(is_reserved);
+            let reserved = key == DB_FILENAME.as_bytes() || path.file_name().is_some_and(is_reserved_name);
             if reserved && !counters.contains(&key) {
                 continue;
             }
+            let key = String::from_utf8(key).map_err(|_| unnameable(&path))?;
             // Together, since most of the time goes in getting to a thread that may block.
             let (size, looks_unsynced) = blocking::run(move || {
                 let size = std::fs::symlink_metadata(&path).map_or(0, |found| found.len());

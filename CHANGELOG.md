@@ -38,6 +38,10 @@
   the same pages in turns, or took no notice of `start-after`, kept `list_prefix`, and whatever goes page by page, busy
   for ever. This also turns down a server that doesn't list in ascending order of key, as S3 does, where a listing by
   pages missed keys without a sign.
+- **A listing of the `files` engine fails if it comes to a file whose name isn't UTF-8**, with `ErrorKind::Refused` and the
+  path of the file. It gave such a file a name of its own making, which `get` and `delete` didn't find, or which was that
+  of another entry: a sweep could then delete or expire the wrong one. Rename the file, or move it out of the bucket.
+  `s3db-local-migrate` stops at the first one.
 
 ### Security
 
