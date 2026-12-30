@@ -2,7 +2,6 @@
 
 use super::bin::{Digest, Id};
 use super::blocks::Blocks;
-use super::checkpoint::PAGE_KEYS;
 use super::format::{FIRST_LSN, Place, has_ssts};
 use super::keys::Root;
 use super::patience::insist;
@@ -14,6 +13,15 @@ use crate::cipher::Cipher;
 use crate::error::{ErrorKind, check, fail, is_corrupt};
 use anyhow::Result;
 use std::sync::Arc;
+
+/// How many records are read before asking where the log ends. Whoever is that little behind gets to the first
+/// empty position sooner.
+const STEPS_WITHOUT_END: u32 = 16;
+/// How far ahead that is asked first, and how close to the end the answer gets.
+const PROBE: u64 = 64;
+/// How many keys are listed to see whether the log goes on after a gap. All of them are read, so with a whole page
+/// there would be many times what was asked for while others write.
+const LISTED_KEYS: usize = 16;
 
 /// The log of a database, and what this handle has read of it.
 pub(super) struct Log {
@@ -98,62 +106,107 @@ impl Log {
     /// [`Self::follow`]. `is_new` is whether the state is of a position whose next ones nobody has
     /// looked at.
     async fn follow_from(&self, mut is_new: bool) -> Result<()> {
+        // Where to stop, once it is known, and how many steps it took so far.
+        let (mut end, mut steps) = (None, 0);
+        // The last record that a listing showed.
+        let mut listed = 0;
         loop {
-            let empty = match self.advance().await? {
-                Next::Record => continue,
-                Next::Remnant => {
-                    is_new = true;
-                    continue;
+            // Before the next read: there was a record at that position, so it can't be empty after this.
+            let damaged = self.past.damaged();
+            let mut last = u64::MAX;
+            if end.is_none_or(|end| self.state.applied() < damaged.max(end)) {
+                match self.advance().await? {
+                    Next::Nothing(lsn) => last = lsn - 1,
+                    next => {
+                        // What was trimmed has to be looked at again, unless a listing was already: whoever trims
+                        // faster than this reads would keep it here.
+                        is_new |= next == Next::Remnant && listed == 0;
+                        steps += 1;
+                        if steps == STEPS_WITHOUT_END {
+                            end = Some(self.end_by_now().await?);
+                        }
+                        continue;
+                    }
                 }
-                Next::Nothing(_) if !is_new => return self.reaches_checkpoints(),
-                Next::Nothing(lsn) => lsn,
-            };
-            // The log ends at the first empty position, unless its record was lost: then there
-            // are others behind it.
-            let next = self.root.log(empty);
-            if !self.has_record_after(&next).await? {
-                return self.reaches_checkpoints();
+                check!(
+                    Corrupt,
+                    last >= listed,
+                    "{} is missing, and there are records after it: restore it from a backup",
+                    self.root.log(last + 1)
+                );
             }
-            // They may also have been written since, and that one before them: by others, or by this
-            // handle, which then is past it.
+            // The log ends there, unless a record was lost: then there are others behind it. They may also
+            // have been written since, and that one before them, so all are read to find out.
+            if std::mem::take(&mut is_new)
+                && let Some(found) = self.record_after(self.state.applied()).await?
+            {
+                (listed, end) = (found, Some(found));
+                continue;
+            }
+            // One that can be read is checked as it is loaded.
             check!(
                 Corrupt,
-                self.advance().await? != Next::Nothing(empty),
-                "{next} is missing, and there are records after it: restore it from a backup"
+                last >= damaged,
+                "{} is damaged, and the log ends at {last}, before it: restore what is missing from a backup",
+                self.root.checkpoint(damaged)
             );
+            return Ok(());
         }
     }
 
-    /// An error if the log, which was read to its end, is shorter than when a checkpoint that was found
-    /// damaged was stored: there was a record where it is of. One that can be read is checked as it is loaded.
-    fn reaches_checkpoints(&self) -> Result<()> {
-        let (end, damaged) = (self.state.applied(), self.past.damaged());
-        check!(
-            Corrupt,
-            end >= damaged,
-            "{} is damaged, and the log ends at {end}, before it: restore what is missing from a backup",
-            self.root.checkpoint(damaged)
-        );
-        Ok(())
+    /// A position that no record was past at some moment since this was called, so that whoever stops there has
+    /// every commit confirmed until then, however fast others go on writing. It is [`PROBE`] positions after the
+    /// last one at most.
+    ///
+    /// They are asked for by name. A listing would tell in one request, but some stores leave keys out of
+    /// theirs, and nobody would find out that a confirmed commit wasn't shown.
+    async fn end_by_now(&self) -> Result<u64> {
+        let mut taken = self.state.applied();
+        let mut ahead = PROBE;
+        let mut empty = loop {
+            let lsn = taken.saturating_add(ahead);
+            if !self.is_taken(lsn).await? || lsn == u64::MAX {
+                break lsn;
+            }
+            taken = lsn;
+            ahead = ahead.saturating_mul(2);
+        };
+        while empty - taken > PROBE {
+            let middle = taken + (empty - taken) / 2;
+            match self.is_taken(middle).await? {
+                true => taken = middle,
+                false => empty = middle,
+            }
+        }
+        Ok(empty - 1)
     }
 
-    /// Whether the listing shows any record after `key`. Something else can be there: whoever is about to
-    /// destroy the database puts an object in `log/` to check its listing with, and may die right then.
-    async fn has_record_after(&self, key: &str) -> Result<bool> {
+    async fn is_taken(&self, lsn: u64) -> Result<bool> {
+        let key = self.root.log(lsn);
+        let (_, etag) = insist(&key, || self.backend.get_uncached(&key)).await?;
+        Ok(etag.is_some())
+    }
+
+    /// One of the first records that the listing shows after the position `lsn`. Something else can be there:
+    /// whoever is about to destroy the database puts an object in `log/` to check its listing with, and may die
+    /// right then.
+    async fn record_after(&self, lsn: u64) -> Result<Option<u64>> {
         let records = self.root.records();
-        let mut from = Some(key.to_string());
+        let mut from = Some(self.root.log(lsn));
         while let Some(after) = from {
-            let page = insist(&records, || self.backend.list_page(&records, Some(&after), PAGE_KEYS)).await?;
-            if page.entries.iter().any(|(key, _)| self.root.record_of(key).is_some()) {
-                return Ok(true);
+            let page = insist(&records, || self.backend.list_page(&records, Some(&after), LISTED_KEYS)).await?;
+            let listed = page.entries.iter().filter_map(|(key, _)| self.root.record_of(key));
+            let last = listed.max().filter(|last| *last > lsn);
+            if last.is_some() {
+                return Ok(last);
             }
             from = page.next_after;
         }
-        Ok(false)
+        Ok(None)
     }
 
-    /// Applies what others have written, up to the first empty position. On return the state
-    /// has every commit that was confirmed before the call.
+    /// Applies what others have written. On return the state has every commit that was confirmed before the
+    /// call. It ends also if they never stop writing: then it goes no further than it has to, or little more.
     pub(super) async fn follow(&self) -> Result<()> {
         self.follow_from(false).await
     }

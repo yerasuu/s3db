@@ -96,6 +96,9 @@ memory.
 | `Database::snapshot()` | what this handle has committed or read | none |
 | `Database::latest()` | also every commit that anybody had confirmed before the call | one at least |
 
+`latest` and `Database::open` end also while others go on writing, however fast: what is committed meanwhile may be in
+them or not.
+
 A handle doesn't look for the commits of others by itself, but what it shows never goes back. The rows that are replaced
 or flushed while a snapshot exists stay in memory for it, so don't keep one for long.
 

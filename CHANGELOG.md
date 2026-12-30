@@ -119,8 +119,9 @@
 - **A write asked of `s3db::db` outside of a tokio runtime fails with `ErrorKind::InvalidInput`**, instead of a panic that
   left the handle locked for everybody. One that is polled there halfway ends as if its time were over.
 - **Reads are of a `Snapshot`**, which never changes: `Database::snapshot` is what the handle knows, without any
-  request, and `Database::latest` has every commit confirmed before the call. `Snapshot::get` returns a `Row`, with its
-  value and the version that wrote it.
+  request, and `Database::latest` has every commit confirmed before the call. It ends also while others commit faster than
+  it reads, as do `Database::open`, `flush` and `checkpoint`. `Snapshot::get` returns a `Row`, with its value and the
+  version that wrote it.
 - **`Database::flush` moves the rows out of the log** to objects under `sst/`, which frees their memory. Reads and
   conditions go on working on them, with a request or two each: `Snapshot::get` can now fail as `Unconfirmed`, `Refused`,
   `Corrupt`, `Config` or `Conflict` (the snapshot is too old), and never says that there is no row because one of those

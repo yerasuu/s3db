@@ -875,12 +875,13 @@ Cómo se valida el texto del cliente y se reduce a 16 bytes se fija en F3.
 4. Leer los registros `flushed+1` a `C`, en paralelo. Un resto entre ellos dice que hay otro punto de control más nuevo:
    volver a 2. Un hueco: `Corrupt`. Comprobar la cadena `previous` hasta `digest`. Hasta 16 lecturas a la vez.
    Los `data` que nombran entran en el estado sin leerlos, con las mismas comprobaciones que al aplicar (sección 4.2).
-5. Desde `C+1`, leer y aplicar hasta la primera posición que no está. Un resto: volver a 2.
-6. Listar `log/` detrás de esa posición, hasta la primera clave con la forma exacta de la sección 2. Si hay alguna y la
-   posición sigue vacía, falta un registro: `Corrupt`. Lo que no tenga esa forma no cuenta: quien va a borrar la base
-   deja ahí un momento un objeto para comprobar el listado (sección 9.1), y puede morirse antes de quitarlo. «Esa
-   posición» es la que se vio vacía: mientras se lista, el confirmador del mismo manejador puede ocuparla y seguir, y
-   entonces no falta nada. **Si se pasó por alto un punto de control dañado, el final no puede quedar antes que él**: su
+5. Desde `C+1`, leer y aplicar hasta la primera posición que no está, o hasta donde baste si otros no paran de escribir
+   (sección 7.2). Un resto: volver a 2.
+6. Listar `log/` detrás de lo aplicado, de 16 en 16 claves, hasta dar con alguna de la forma exacta de la sección 2. Si
+   la hay, seguir leyendo hasta la última de esas 16: existía al listar, así que si se encuentra una posición vacía
+   antes, falta un registro: `Corrupt`. Se hace una vez, y basta: lo que se escriba después no es de quien abre. Lo que
+   no tenga esa forma no cuenta: quien va a borrar la base deja ahí un momento un objeto para comprobar el listado
+   (sección 9.1), y puede morirse antes de quitarlo. **Si se pasó por alto un punto de control dañado, el final no puede quedar antes que él**: su
    clave dice que ahí hubo un registro. Si queda antes, `Corrupt`.
 
 7. Si se acaba en 0, sin punto de control ni registros, listar `sst/`. Si hay algún objeto con la forma exacta de la
@@ -913,6 +914,18 @@ Con el estado en `n`, `get log/<n+1>`:
   control: puede no haber otro posterior, y no hace falta. **Lo subido y no nombrado se olvida aquí**, no solo en
   la sección 5.3: también salta quien lee al día o vacía.
 
+**No se sigue a quien no para de escribir.** Si otros confirman más deprisa de lo que se lee, la posición vacía no llega
+nunca, y abrir, leer al día, vaciar o guardar un punto de control no acabarían. Tras 16 registros se busca una posición
+vacía por delante, pidiéndola por su nombre: cada vez el doble de lejos, desde 64, hasta que una no está, y después por
+bisección hasta que quedan 64 entre la última ocupada y la primera vacía. Las posiciones se ocupan en orden, así que en
+ese momento, posterior al principio de la llamada, no había nada detrás: quien lee hasta ella tiene todo lo confirmado
+antes de la llamada. Ahí se para, o antes si encuentra otra vacía. Lee 64 registros de más como mucho, sin contar los
+que se escriban mientras se busca.
+
+Un listado al empezar diría hasta dónde en una petición, pero solo propone (regla L): si el almacén esconde claves, la
+lectura se quedaría corta y no enseñaría un commit confirmado, sin que nadie se enterase. Una posición vacía sí lo prueba
+(R3), y cuesta unas `2·log2` de lo que falta, entre 64.
+
 **Un resto no es un registro vacío**, y un hueco no es un resto: el primero obliga a volver a un punto de control.
 
 **En F2 nadie sigue la cola en segundo plano.** El estado de un manejador avanza cuando confirma, cuando lee al día, y
@@ -921,9 +934,8 @@ con el mantenimiento o al aclarar un `Unknown`. Un seguimiento continuo llegará
 ### 7.3 Instantáneas
 
 - **Seguida**: el estado que el proceso tenga. Sin peticiones.
-- **Al día**: seguir la cola hasta encontrar una posición vacía, con al menos un `get` que haya empezado después de la
-  petición. Contiene todo commit confirmado antes de empezar. Si otros escriben más deprisa de lo que se lee, no acaba, y
-  tampoco abrir (sección 7.1): propuesta en la [sección 15](#15-preguntas-para-el-dueño).
+- **Al día**: seguir la cola hasta una posición que se vio vacía con un `get` que empezó después de la petición. Contiene
+  todo commit confirmado antes de empezar, y acaba aunque otros no paren de escribir (sección 7.2).
 
 Una instantánea es una copia del estado: nombra sus SST y los `data` de los registros `flushed+1` a `n`, y tiene en
 memoria las demás filas de esos registros. Se lee mezclándolo todo, y de cada clave vale la versión mayor: una fila en
@@ -1270,7 +1282,7 @@ anterior.
 | Commit de más de 64 KiB | 1 `PUT` más, antes, que no se repite al perder, salvo al quedarse atrás del recorte |
 | Commit que pierde `k` veces | `k+1` `PUT` y `k` `GET` |
 | Commit con una condición rota | 1 `GET` que contesta «no está», salvo que choque con otra de su registro |
-| Lectura al día | 1 `GET` que contesta «no está» |
+| Lectura al día | 1 `GET` que contesta «no está», y 1 por registro que falte. A partir de 16, unos `2·log2` de los que falten, entre 64, para saber dónde parar |
 | Leer una fila vaciada, o de un commit de más de 64 KiB | 1 `GET` del bloque por cada objeto cuyo filtro no la descarta, hasta dar con la última versión; ninguno si el bloque sigue en memoria (sección 7.4). La primera vez, además, 1 `GET` del pie de cada uno que abarca la clave |
 | Commit con condiciones sobre filas vaciadas | Lo mismo que leerlas, y cada bloque una vez para todo el lote |
 | Vaciar | 1 `GET` que contesta «no está», 1 `PUT` por SST y 1 `PUT`; solo el `GET` si no hay nada que hacer. Por cada `data`, además, 1 `GET` del pie y los de sus bloques, varios por petición |
@@ -1457,15 +1469,11 @@ S1 y S2 del [plan](s3db-f2-plan.md).
 transacción y más grande es el punto de control. Es también toda la protección de una clave de idempotencia ajena. Se
 pueden cambiar después. No bloquea F2 (P11); hace falta antes de publicar.
 
-**Leer con escritores que no paran.** `latest` y abrir leen hasta la primera posición vacía. Si otros escriben más
-deprisa, no acaban. Propuesta, sin hacer: al empezar, un listado de `log/` detrás de la posición conocida da hasta dónde
-llegaba el registro, y se para ahí. Contiene todo lo confirmado antes de la petición, y acota la lectura sin ningún
-parámetro. Cuesta un listado, y cuando faltan más de 1 000 registros, uno por cada 1 000; se puede dejar para cuando ya
-se hayan leído unos cuantos. El listado solo propone (regla L): si esconde claves, la lectura al día se quedaría corta
-sin aviso, y habría que decidir si eso se acepta. La otra opción es un plazo obligatorio, como en `commit`. Mientras
-tanto, `latest` se puede soltar a medias sin perder lo leído; abrir, no.
-
 ### Contestadas
+
+**Leer con escritores que no paran.** `latest` y abrir acaban siempre, sin plazo ni cambios en sus parámetros: se paran
+donde llegaba el registro al llamar. Se averigua pidiendo posiciones por su nombre y no con un listado, que podría
+esconder un commit confirmado (sección 7.2).
 
 El 2026-12-29 (sección 1): restos en todos los drivers, `files` fuera del motor nuevo y migrado a `redb`, claves ajenas
 admitidas, error si se repiten con otro contenido, la petición como parámetro obligatorio con una clave ajena

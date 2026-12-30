@@ -285,7 +285,8 @@ impl Database {
         Self::load(backend, cipher, root, Some(&new), options).await
     }
 
-    /// Opens the database at `root`, which has to exist.
+    /// Opens the database at `root`, which has to exist. What it shows has every commit that was confirmed
+    /// before the call, and it ends also while others go on writing, as [`Self::latest`].
     ///
     /// # Errors
     ///
@@ -626,8 +627,9 @@ impl Database {
 
     /// The database with every commit that anybody had confirmed when this was called.
     ///
-    /// It reads up to the end of the log, which takes as long as others write faster than it
-    /// reads. Dropping it halfway is fine, and [`Self::snapshot`] has what was read until then.
+    /// It ends also while others go on writing, however fast: it may have some of what is committed
+    /// meanwhile, and doesn't wait for the rest. Dropping it halfway is fine, and [`Self::snapshot`] has what was
+    /// read until then.
     ///
     /// # Errors
     ///

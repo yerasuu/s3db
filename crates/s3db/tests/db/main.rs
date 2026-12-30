@@ -3,6 +3,7 @@
 
 mod blocked_pool;
 mod bucket;
+mod busy;
 mod cached_blocks;
 mod checker;
 mod checkpoint;
