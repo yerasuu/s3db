@@ -190,7 +190,7 @@ More on the queue:
 - Of several updates queued for one key, the last one accepted stays, also between processes that share the directory
   and after a restart. Of several creations, the first one delivered stays and the rest are set aside. The `order`
   directory in the spool keeps track: don't delete it while anything is queued. It has a log for each key with queued
-  writes, with that key in it, which is compacted as it grows. A write queued with the etag of a version that no queued write expected, long
+  writes, with that key in it and the sealed body of each creation of up to 4 KiB, which is compacted as it grows. A write queued with the etag of a version that no queued write expected, long
   replaced by others, may then be set aside instead of going over them, as it would be once the queues had been empty.
 - What is queued for a key is dropped when the key is deleted through any backend that shares the directory, also if it
   was only queued and there was nothing to delete yet: `Collection::delete` (with no copy kept, so `restore` can't bring
@@ -198,8 +198,12 @@ More on the queue:
   - If nothing is at the key, and the spool can't drop what is queued (its disk fails, or its counter is damaged), the
     removal fails with `ErrorKind::Unconfirmed`: call it again.
   - `delete_cas` and `delete_object_cas` drop nothing if they delete nothing. `release_if_held_by`, `release_if_unused` and
-    `release_<field>` drop the claims of that holder, and leave those of others. They can't tell whose claim another
-    running process has queued: it stays, with a warning in the log. `release` drops it.
+    `release_<field>` drop the claims of that holder, whichever process queued them, and leave those of others. If they
+    can't tell whose claim another running process has queued (over 4 KiB, or of 0.8.x), they fail with
+    `ErrorKind::Conflict`: call `recover_pending` there, or `release`, which drops them all.
+  - If a `Collection::delete`, or another delete of the version a key has, gets no answer or its process dies, a creation
+    queued before it is set aside in `rejected` once the key has nothing: it could undo the delete, which
+    `retry_pending_purge` or `gc::sweep` may have finished by then.
 - Whatever removes a key, or all under a prefix, waits for a `recover_pending` of the same backend that is delivering a
   write to it at that moment, also one that a process that is gone had queued. The other way round, `recover_pending`
   doesn't wait: it leaves the writes of a key that is being removed for the next sweep, and counts them in `still_pending`.

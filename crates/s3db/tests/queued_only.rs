@@ -4,9 +4,9 @@
 use anyhow::{Result, bail, ensure};
 use s3db::ttl::{ExpiryConfig, ExpiryReport, expire_due, set_expiry};
 use s3db::{
-    Backend, BatchOp, Blob, Cas, Cipher, Collection, CompressionStrategy, DeleteOutcome, ErrorKind, LocalBackend,
-    LocalEngine, LocalParams, MultiIndex, RecoveryReport, RetryBackend, SecondaryIndex, Segment, ShardedIndex,
-    SpooledBackend, delete_object_cas, delete_prefix,
+    Backend, BatchOp, Blob, Cas, Cipher, Collection, CompressionStrategy, DeleteOutcome, ErrorKind, GcConfig,
+    LocalBackend, LocalEngine, LocalParams, MultiIndex, RecoveryReport, RetryBackend, SecondaryIndex, Segment,
+    ShardedIndex, SpooledBackend, delete_object_cas, delete_prefix, gc,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,6 +28,8 @@ enum Fault {
     Refused,
     /// It is done, and nobody is told.
     Unanswered,
+    /// Nor can it be found out by reading the key right after.
+    Silent,
 }
 
 /// A store with one engine under it, whose next change of a key may fail.
@@ -35,6 +37,8 @@ enum Fault {
 struct Store {
     inner: LocalBackend,
     fault: Mutex<Option<(&'static str, Fault)>>,
+    /// The key whose next read fails.
+    silent: Mutex<Option<String>>,
     reads: AtomicUsize,
 }
 
@@ -44,6 +48,7 @@ impl Store {
         Arc::new(Store {
             inner: LocalBackend::new(&params),
             fault: Mutex::default(),
+            silent: Mutex::default(),
             reads: AtomicUsize::new(0),
         })
     }
@@ -64,6 +69,9 @@ impl Store {
             bail!("the store fails");
         }
         let done = change.await?;
+        if fault == Some(Fault::Silent) {
+            *self.silent.lock().unwrap() = Some(key.to_string());
+        }
         if fault.is_some() {
             bail!("the answer was lost");
         }
@@ -85,6 +93,9 @@ impl Backend for Store {
     }
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
         self.reads.fetch_add(1, Ordering::Relaxed);
+        if self.silent.lock().unwrap().take_if(|silent| silent == key).is_some() {
+            bail!("the store doesn't answer");
+        }
         self.inner.get(key).await
     }
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
@@ -162,12 +173,6 @@ fn holder() -> String {
 }
 
 impl Removal {
-    /// Whether it only removes the value of one holder. What another running process has queued can't be looked into to
-    /// tell whose it is.
-    fn has_condition(self) -> bool {
-        matches!(self, ReleasedByHolder | ReleasedUnused)
-    }
-
     /// What `backend` has before the value is there.
     async fn prepare(self, backend: &dyn Backend) {
         let cipher = &Cipher::disabled();
@@ -335,9 +340,6 @@ async fn what_was_only_queued_does_not_come_back_after_any_removal() {
     for removal in ALL {
         let (key, body) = removal.value().await;
         for queue in [Queue::Own, Queue::Gone, Queue::Running] {
-            if removal.has_condition() && queue == Queue::Running {
-                continue;
-            }
             let dir = tempfile::tempdir().unwrap();
             let store = Store::new(dir.path());
             removal.prepare(store.as_ref()).await;
@@ -379,12 +381,10 @@ async fn a_conditional_removal_leaves_what_others_have_queued() {
                 .unwrap()
         );
         assert_eq!(delete_object_cas(backend_ref, &key, "1").await.unwrap(), Cas::Conflict);
-        if queue != Queue::Running {
-            let is_used = || async { Ok(true) };
-            let me = holder();
-            let released = BY_EMAIL.release_if_unused(backend_ref, cipher, "a", &me, is_used);
-            assert!(!released.await.unwrap(), "{queue:?}");
-        }
+        let is_used = || async { Ok(true) };
+        let me = holder();
+        let released = BY_EMAIL.release_if_unused(backend_ref, cipher, "a", &me, is_used);
+        assert!(!released.await.unwrap(), "{queue:?}");
         for backend in [Some(&backend), other.as_ref()].into_iter().flatten() {
             let _ = sweep(backend, dir.path()).await;
         }
@@ -408,10 +408,10 @@ async fn a_release_drops_the_claim_of_its_holder_alone() {
         );
         scratch.get(CLAIM).await.unwrap().0
     };
-    for queue in [Queue::Own, Queue::Gone] {
+    for queue in [Queue::Own, Queue::Gone, Queue::Running] {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path());
-        let (backend, _) = queue.with(&store, dir.path(), (CLAIM, mine.clone())).await;
+        let (backend, other) = queue.with(&store, dir.path(), (CLAIM, mine.clone())).await;
         backend.enqueue(CLAIM, yours.clone(), None).await.unwrap();
         assert!(
             BY_EMAIL
@@ -419,9 +419,181 @@ async fn a_release_drops_the_claim_of_its_holder_alone() {
                 .await
                 .unwrap()
         );
+        // First the one that has it, if it is another.
+        if let Some(other) = other {
+            let report = sweep(&other, dir.path()).await;
+            assert_eq!((report.resolved, report.set_aside), (1, 0), "{queue:?}");
+            assert!(!store.is_there(CLAIM).await, "{queue:?}");
+        }
         let report = sweep(&backend, dir.path()).await;
-        assert_eq!((report.resolved, report.set_aside), (1, 0), "{queue:?}");
+        assert_eq!(report.set_aside, 0, "{queue:?}");
         assert_eq!(store.get(CLAIM).await.unwrap().0, yours, "{queue:?}");
+    }
+}
+
+/// Nor is it said that it is released if it can't be told.
+#[tokio::test]
+async fn a_release_fails_over_a_claim_that_nobody_can_tell_the_holder_of() {
+    let cipher = &Cipher::disabled();
+    let long = "x".repeat(5000);
+    let body = {
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = Store::new(dir.path());
+        assert!(BY_EMAIL.claim_once(scratch.as_ref(), cipher, "a", &long).await.unwrap());
+        scratch.get(CLAIM).await.unwrap().0
+    };
+    for queue in [Queue::Own, Queue::Gone, Queue::Running] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let (backend, other) = queue.with(&store, dir.path(), (CLAIM, body.clone())).await;
+        let released = BY_EMAIL.release_if_held_by(backend.as_ref(), cipher, "a", &long).await;
+        let Some(other) = other else {
+            assert!(released.unwrap(), "{queue:?}");
+            let _ = sweep(&backend, dir.path()).await;
+            assert!(!store.is_there(CLAIM).await, "{queue:?}");
+            continue;
+        };
+        let refused = released.unwrap_err();
+        assert_eq!(ErrorKind::of(&refused), ErrorKind::Conflict, "{refused:#}");
+        let _ = sweep(&other, dir.path()).await;
+        assert!(
+            BY_EMAIL
+                .release_if_held_by(backend.as_ref(), cipher, "a", &long)
+                .await
+                .unwrap()
+        );
+        assert!(!store.is_there(CLAIM).await);
+    }
+}
+
+/// Whoever finishes the delete says that it is done, and nothing tells that it was by then. What was queued before isn't
+/// lost either.
+#[tokio::test]
+async fn an_unanswered_delete_that_others_finish_is_not_undone_by_the_queue() {
+    let cipher = &Cipher::disabled();
+    let (_, body) = Entry.value().await;
+    for by_sweep in [false, true] {
+        for queue in [Queue::Own, Queue::Gone, Queue::Running] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::new(dir.path());
+            Entry.store(store.as_ref()).await;
+            let (backend, other) = queue.with(&store, dir.path(), (ENTRY, body.clone())).await;
+            store.fail_next(ENTRY, Fault::Unanswered);
+            DOCS.delete(backend.as_ref(), cipher, "a").await.unwrap_err();
+            // Without the spool, as from another machine.
+            if by_sweep {
+                let config = GcConfig::default().with_tombstone_retry_age(Duration::ZERO);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let report = gc::sweep(store.as_ref(), cipher, &DOCS, &config).await.unwrap();
+                assert_eq!(report.tombstones_purged_now, 1, "{queue:?}");
+            } else {
+                assert!(DOCS.retry_pending_purge(store.as_ref(), cipher, "a").await.unwrap());
+            }
+            let report = sweep(other.as_ref().unwrap_or(&backend), dir.path()).await;
+            assert_eq!((report.resolved, report.set_aside), (0, 1), "{queue:?}");
+            assert!(!store.is_there(ENTRY).await, "{queue:?}");
+
+            // It is a delete, not a ban.
+            backend.enqueue(ENTRY, body.clone(), None).await.unwrap();
+            assert_eq!(sweep(&backend, dir.path()).await.resolved, 1, "{queue:?}");
+            assert!(store.is_there(ENTRY).await, "{queue:?}");
+        }
+    }
+}
+
+/// The log of a key is compacted as it grows, and what others still have to know stays in it.
+#[tokio::test]
+async fn a_long_log_forgets_no_removal() {
+    let cipher = &Cipher::disabled();
+    let log_of = |dir: &Path| {
+        let logs = std::fs::read_dir(dir.join("spool/order")).unwrap();
+        let mut logs = logs.map(|log| log.unwrap().path());
+        logs.find(|path| path.extension().is_some_and(|extension| extension == "log"))
+            .unwrap()
+    };
+    // Of no use, so that they go if it is compacted.
+    let blank = [b'\n'; 100];
+    for is_release in [true, false] {
+        let removal = if is_release { ReleasedByHolder } else { Entry };
+        let (key, body) = removal.value().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        if !is_release {
+            removal.store(store.as_ref()).await;
+        }
+        let (backend, other) = Queue::Running.with(&store, dir.path(), (&key, body)).await;
+        if is_release {
+            removal.run(backend.as_ref()).await.unwrap();
+        } else {
+            store.fail_next(ENTRY, Fault::Unanswered);
+            removal.run(backend.as_ref()).await.unwrap_err();
+            assert!(DOCS.retry_pending_purge(store.as_ref(), cipher, "a").await.unwrap());
+        }
+        let mut log = std::fs::File::options().append(true).open(log_of(dir.path())).unwrap();
+        std::io::Write::write_all(&mut log, &blank).unwrap();
+        for _ in 0..100 {
+            backend.enqueue(&key, vec![1], Some("1")).await.unwrap();
+            assert_eq!(backend.recover_pending().await.unwrap().set_aside, 1);
+        }
+        let log = std::fs::read(log_of(dir.path())).unwrap();
+        assert!(!log.windows(blank.len()).any(|part| part == blank), "it was compacted");
+        let _ = sweep(&other.unwrap(), dir.path()).await;
+        assert!(!store.is_there(&key).await, "{removal:?}");
+    }
+}
+
+/// The store has said that the key had another version, or none: what is queued may be of a name used again.
+#[tokio::test]
+async fn a_delete_that_did_nothing_leaves_the_queue() {
+    let (_, body) = Entry.value().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path());
+    let (backend, _) = Queue::Own.with(&store, dir.path(), (ENTRY, body)).await;
+    assert_eq!(backend.delete_cas(ENTRY, "1").await.unwrap(), Cas::Conflict);
+    assert_eq!(sweep(&backend, dir.path()).await.resolved, 1);
+    assert!(store.is_there(ENTRY).await);
+}
+
+/// It has claimed the deadline, and nobody else would come back to an entry without one.
+#[tokio::test]
+async fn an_expiry_that_goes_on_takes_what_was_queued_when_it_began() {
+    let (_, body) = Expired.value().await;
+    let newer = Cipher::disabled().seal(ENTRY, &[2], CompressionStrategy::None).unwrap();
+    for queue in [Queue::Own, Queue::Gone, Queue::Running] {
+        for is_delivered in [false, true] {
+            for is_soft in [false, true] {
+                let about = format!("{queue:?} {is_delivered} {is_soft}");
+                let dir = tempfile::tempdir().unwrap();
+                let store = Store::new(dir.path());
+                Expired.prepare(store.as_ref()).await;
+                let (backend, other) = queue.with(&store, dir.path(), (ENTRY, body.clone())).await;
+                let owner = other.as_ref().unwrap_or(&backend);
+                store.fail_next("/.expiry-at/", Fault::Silent);
+                assert_eq!(expire(backend.as_ref(), is_soft).await.failures.total(), 1, "{about}");
+                if is_delivered {
+                    assert_eq!(sweep(owner, dir.path()).await.resolved, 1, "{about}");
+                    assert!(store.is_there(ENTRY).await, "{about}");
+                }
+                assert_eq!(expire(backend.as_ref(), is_soft).await.expired, 1, "{about}");
+                let _ = sweep(owner, dir.path()).await;
+                assert!(!store.is_there(ENTRY).await, "{about}");
+            }
+        }
+
+        // What was queued since stays, as what is stored since does.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        Expired.prepare(store.as_ref()).await;
+        let (backend, other) = queue.with(&store, dir.path(), (ENTRY, body.clone())).await;
+        let owner = other.as_ref().unwrap_or(&backend);
+        store.fail_next("/.expiry-at/", Fault::Silent);
+        assert_eq!(expire(backend.as_ref(), false).await.failures.total(), 1, "{queue:?}");
+        owner.enqueue(ENTRY, newer.clone(), None).await.unwrap();
+        assert_eq!(expire(backend.as_ref(), false).await.expired, 1, "{queue:?}");
+        for backend in [owner, &backend] {
+            let _ = sweep(backend, dir.path()).await;
+        }
+        assert_eq!(store.get(ENTRY).await.unwrap().0, newer, "{queue:?}");
     }
 }
 

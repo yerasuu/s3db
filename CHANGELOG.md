@@ -203,8 +203,10 @@
     `ExpiryReport::expired` counts it.
   - **They fail with `ErrorKind::Unconfirmed` if the key has nothing but a queued write, and the disk of the spool fails or
     `order/counter` is damaged.** Call them again once that is fixed.
-  - `release_if_held_by` and `release_if_unused` only drop the claims of that holder. Whose claim another running process
-    has queued can't be told, so it stays, with a warning in the log; `SecondaryIndex::release` drops it.
+  - `release_if_held_by` and `release_if_unused` only drop the claims of that holder, also those that another running
+    process has queued: the `order` directory of the spool now has the body of each queued creation of up to 4 KiB, as
+    sealed as it was given. If there is one that nothing tells the holder of (a longer one, or of 0.8.x), they fail with
+    `ErrorKind::Conflict`. `SecondaryIndex::release` drops it.
   - What is queued goes too when the answer to a delete is lost and `Blob::delete`, or a `RetryBackend` over a
     `SpooledBackend`, finds the key gone.
 - **`clear_unhashed` and `ShardedIndex::complete_rebalance` see to the creations on their way to the old layout** (CWE-367).
@@ -232,6 +234,15 @@
   removed as nobody's, and once the manifest was delivered the blob had no contents. Nothing in this crate queues a
   manifest, only an application that copies raw objects with `enqueue`. The first sweep after the delivery removes those
   that aren't in use.
+- **A delete that got no answer is no longer undone by a queued write once somebody else finishes it** (CWE-367).
+  `Collection::retry_pending_purge` and `gc::sweep` found the entry gone and settled its tombstone, and a creation queued
+  before the delete was then delivered. `delete_cas` through a `SpooledBackend` now notes that it is about to delete the
+  version that the key has, and without an answer a creation queued earlier is **set aside in `rejected`** if the key has
+  nothing when its turn comes. The same holds if the process dies during the delete. Only for a key with something queued,
+  this takes one read more.
+- **`expire_due` also removes what was queued when a sweep that died began with an entry** (CWE-367). If that one had
+  claimed the deadline and not got further, the next one dropped the deadline and left what was queued, or had been
+  delivered since, without any. What was queued or stored after the first sweep began stays, as before.
 - **`clear_expiry` never waits for a `set_expiry` that was given up, nor is it refused over one.** That could take 31
   minutes, and the entry expired meanwhile. If the store may still apply what an earlier `set_expiry` or `clear_expiry` of
   the name sent, it now leaves a small object under `.expiry-at/` that says that there is no deadline, on any endpoint, as

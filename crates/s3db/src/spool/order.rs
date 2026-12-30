@@ -18,6 +18,8 @@ use super::{Claim, PendingWrite, SpooledBackend, TABLE, WriteSpool};
 use crate::blocking;
 use crate::durable_dir;
 use anyhow::{Context, Result, bail};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use redb::{Database, ReadableTable};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -62,7 +64,11 @@ pub(super) struct Left {
     order: u64,
     expected_etag: Option<String>,
     /// SHA-256 of its body.
-    digest: String,
+    pub(super) digest: String,
+    /// The body of a creation of up to [`MAX_NOTED_LEN`], in base64, for a removal that depends on whose it is: nobody
+    /// else can look into the queue of a process that is running. It is as sealed as it is there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
     /// If it was sent to replace a write queued before it: the etag that one had, and
     /// its op id.
     over: Option<(String, String)>,
@@ -85,6 +91,8 @@ impl Left {
             order: pending.order,
             expected_etag: pending.expected_etag.clone(),
             digest: digest(&pending.body),
+            body: (pending.expected_etag.is_none() && pending.body.len() <= MAX_NOTED_LEN)
+                .then(|| BASE64.encode(&pending.body)),
             accepted: pending.accepted,
             ..Left::default()
         }
@@ -95,11 +103,23 @@ impl Left {
         self
     }
 
+    /// Also `None` if it was damaged.
+    fn noted_body(&self) -> Option<Vec<u8>> {
+        BASE64
+            .decode(self.body.as_ref()?)
+            .ok()
+            .filter(|body| digest(body) == self.digest)
+    }
+
     pub(super) fn met_another(mut self) -> Self {
         self.has_met_another = true;
         self
     }
 }
+
+/// The largest body that a log has: far above what the claim of an index takes, and little enough to be read each time
+/// that something is done to its key.
+const MAX_NOTED_LEN: usize = 4096;
 
 /// Which of the queued writes somebody asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +175,14 @@ enum Line {
     Landed(String),
     /// The queued write with this op id is out of its queue, for good: nobody is going to send it.
     Cleared(String),
+    /// The queued write with this op id is not to be sent: somebody without access to its queue has removed what it would
+    /// create. That of a whole key is a `Settled`. 0.8.x passes over the line, but can't read what this version queued.
+    Dropped(String),
+    /// A change with this number is to delete the version that the key has. A `Settled` follows if it was done, and a
+    /// `NotRemoved` if the store said that it wasn't. With neither, nobody was told.
+    Removing(u64),
+    /// See [`Self::Removing`].
+    NotRemoved(u64),
     /// Only in the log of [`SWEPT`]. 0.8.x passes over it, and may deliver what it queued itself.
     Swept(Swept),
 }
@@ -180,6 +208,9 @@ pub(super) struct Past {
     settled: Vec<(usize, u64)>,
     landed: HashSet<String>,
     cleared: HashSet<String>,
+    dropped: HashSet<String>,
+    /// The number of each [`Line::Removing`] without a [`Line::NotRemoved`].
+    removing: HashSet<u64>,
 }
 
 impl Past {
@@ -196,6 +227,15 @@ impl Past {
             Line::Cleared(op_id) => {
                 self.cleared.insert(op_id);
             }
+            Line::Dropped(op_id) => {
+                self.dropped.insert(op_id);
+            }
+            Line::Removing(order) => {
+                self.removing.insert(order);
+            }
+            Line::NotRemoved(order) => {
+                self.removing.remove(&order);
+            }
             Line::Swept(_) => {}
         }
     }
@@ -211,6 +251,7 @@ impl Past {
     fn is_over(&self, left: &Left) -> bool {
         self.landed.contains(&left.op_id)
             || self.cleared.contains(&left.op_id)
+            || self.dropped.contains(&left.op_id)
             || self.settled.iter().any(|(_, order)| left.order < *order)
     }
 
@@ -248,6 +289,17 @@ impl Past {
     /// the counter again. One that 0.8.x delivered isn't known here, and is sent or set aside.
     pub(super) fn has_landed(&self, op_id: &str) -> bool {
         self.landed.contains(op_id)
+    }
+
+    /// Whether whoever removed what it would create has said that it isn't to be sent.
+    pub(super) fn was_dropped(&self, op_id: &str) -> bool {
+        self.dropped.contains(op_id)
+    }
+
+    /// Whether a delete of the version that the key had was sent after `pending` was queued, and nobody was told what
+    /// became of it. If the key has nothing now, it is as after that delete.
+    pub(super) fn may_be_removed(&self, pending: &PendingWrite) -> bool {
+        self.removing.iter().any(|order| pending.order < *order)
     }
 
     pub(super) fn has_met_another(&self, op_id: &str) -> bool {
@@ -426,7 +478,12 @@ impl Order {
                 Line::Cleared(op_id) => {
                     left.remove(&op_id);
                 }
-                Line::Settled(_) | Line::Landed(_) | Line::Swept(_) => {}
+                Line::Settled(_)
+                | Line::Landed(_)
+                | Line::Dropped(_)
+                | Line::Removing(_)
+                | Line::NotRemoved(_)
+                | Line::Swept(_) => {}
             })?;
             if !left.is_empty() {
                 return Ok(true);
@@ -505,14 +562,27 @@ impl Order {
         Ok(keys)
     }
 
-    /// The op ids of the writes to `key` that may still be in a queue, whoever queued them, but for those that the key is
-    /// past.
-    pub(super) fn owed(&self, key: &str) -> Result<HashSet<String>> {
+    /// The writes to `key` that may still be in a queue, whoever queued them, but for those that the key is past: the
+    /// digest of each by its op id.
+    pub(super) fn owed(&self, key: &str) -> Result<HashMap<String, String>> {
         // Which most keys don't have, and the prefixes needn't be read then.
         if !self.has_left(key)? {
-            return Ok(HashSet::new());
+            return Ok(HashMap::new());
         }
-        Ok(self.past(key)?.owed().map(|left| left.op_id.clone()).collect())
+        let past = self.past(key)?;
+        Ok(past
+            .owed()
+            .map(|left| (left.op_id.clone(), left.digest.clone()))
+            .collect())
+    }
+
+    /// The bodies of those of [`Self::owed`] whose line has it.
+    pub(super) fn noted_bodies(&self, key: &str) -> Result<Vec<(String, Vec<u8>)>> {
+        let past = self.past(key)?;
+        let bodies = past
+            .owed()
+            .filter_map(|left| Some((left.op_id.clone(), left.noted_body()?)));
+        Ok(bodies.collect())
     }
 
     /// Records writes to `key` that stay queued.
@@ -545,6 +615,21 @@ impl Order {
     /// Records that the queued write `op_id` of `key` is out of its queue.
     pub(super) fn cleared(&self, key: &str, op_id: &str) -> Result<()> {
         self.append_if_left(key, [Line::Cleared(op_id.to_string())])
+    }
+
+    /// Records that the writes `op_ids` of `key` aren't to be sent.
+    pub(super) fn drop_queued(&self, key: &str, op_ids: Vec<String>) -> Result<()> {
+        self.append_if_left(key, op_ids.into_iter().map(Line::Dropped))
+    }
+
+    /// Records that the delete of what `key` has with the number `order` is about to be sent, or that it deleted nothing.
+    pub(super) fn note_removal(&self, key: &str, order: u64, has_failed: bool) -> Result<()> {
+        let line = if has_failed {
+            Line::NotRemoved(order)
+        } else {
+            Line::Removing(order)
+        };
+        self.append_if_left(key, [line])
     }
 
     fn append_if_left(&self, key: &str, lines: impl IntoIterator<Item = Line>) -> Result<()> {
@@ -743,6 +828,7 @@ fn compacted(log: &[u8]) -> Vec<u8> {
     let (mut landed, mut cleared) = (HashSet::new(), HashSet::new());
     let mut top_settled: Option<(u64, usize)> = None;
     let mut top_swept: HashMap<&str, u64> = HashMap::new();
+    let (mut removing, mut not_removed) = (HashSet::new(), HashSet::new());
     for (at, (raw, line)) in lines.iter().enumerate() {
         match line {
             Some(Line::Left(left)) => {
@@ -759,7 +845,13 @@ fn compacted(log: &[u8]) -> Vec<u8> {
                 let top = top_swept.entry(&swept.prefix).or_default();
                 *top = swept.order.max(*top);
             }
-            None => {}
+            Some(Line::NotRemoved(order)) => {
+                not_removed.insert(*order);
+            }
+            Some(Line::Removing(order)) => {
+                removing.insert(*order);
+            }
+            Some(Line::Dropped(_)) | None => {}
         }
     }
     let delivered = lefts.iter().filter(|(op_id, _)| landed.contains(*op_id));
@@ -780,6 +872,12 @@ fn compacted(log: &[u8]) -> Vec<u8> {
     for (&op_id, _) in roots {
         kept.extend(chain_down_to(&lefts, op_id, &expected));
     }
+
+    let top_removing = removing
+        .difference(&not_removed)
+        .copied()
+        .filter(|order| top_settled.is_none_or(|(top, _)| top < *order))
+        .max();
 
     // From the end, to know what comes later.
     let orders: HashSet<u64> = lefts.values().map(|(_, left)| left.order).collect();
@@ -824,6 +922,14 @@ fn compacted(log: &[u8]) -> Vec<u8> {
                 let is_covered = above.any(|order| *order > swept.order);
                 (!is_covered).then_some(*raw)
             }
+            // Until it is out of its queue nobody may send it.
+            Some(Line::Dropped(op_id)) => {
+                let op_id = op_id.as_str();
+                (!cleared.contains(op_id) && told.insert((3, op_id))).then_some(*raw)
+            }
+            // The highest counts for the others, and so does a settled one above it.
+            Some(Line::Removing(order)) => (Some(*order) == top_removing).then_some(*raw),
+            Some(Line::NotRemoved(_)) => None,
             // Cut short, or of a newer version.
             None => Some(*raw),
         };
@@ -925,8 +1031,11 @@ fn highest_in(path: &Path) -> Result<u64> {
     for_each_line(path, |line| {
         let number = match line {
             Line::Left(left) => left.order,
-            Line::Settled(order) | Line::Swept(Swept { order, .. }) => order,
-            Line::Landed(_) | Line::Cleared(_) => 0,
+            Line::Settled(order)
+            | Line::Removing(order)
+            | Line::NotRemoved(order)
+            | Line::Swept(Swept { order, .. }) => order,
+            Line::Landed(_) | Line::Cleared(_) | Line::Dropped(_) => 0,
         };
         highest = highest.max(number);
     })?;
@@ -987,6 +1096,21 @@ impl Order {
         });
         if let Err(e) = settled.await {
             tracing::warn!(target: "s3db::spool", cause = %crate::redact::cause(e.as_ref()), "couldn't record that a key has moved on, an older queued write may still be tried on it");
+        }
+    }
+}
+
+impl Order {
+    /// [`Self::note_removal`] for each of `keys`. A failure is only logged: the delete can't depend on this directory.
+    pub(super) async fn note_removals(&self, keys: &[String], order: u64, has_failed: bool) {
+        let owned = keys.to_vec();
+        let noted = self.run(move |known| {
+            owned
+                .iter()
+                .try_for_each(|key| known.note_removal(key, order, has_failed))
+        });
+        if let Err(e) = noted.await {
+            tracing::warn!(target: "s3db::spool", cause = %crate::redact::cause(e.as_ref()), "couldn't record the delete of a key that has writes queued");
         }
     }
 }

@@ -73,7 +73,7 @@ use crate::ordinal;
 use crate::payload::{
     delete_best_effort, delete_confirmed, get_record_or_default, list_all_keys, open_record, put_json,
 };
-use crate::queued_at::{Look, before_removing_key};
+use crate::queued_at::{Look, before_removing_key, noticing_queued};
 use crate::record_format::{RecordFormat, open_readable};
 use crate::record_keys::{self, Found, Layout, Read, RecordKey, Whose, needs_hashed};
 use anyhow::Result;
@@ -212,6 +212,18 @@ struct Claim {
     /// Missing in a claim written by v0.7.1 or older.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     deadline_ms: Option<u64>,
+    /// If there was no entry, the SHA-256 of each value that was queued for it. They are due as well, and tell whoever goes
+    /// on with this claim which ones were there by then, also once they have been delivered. What was queued or stored
+    /// since is of a name used again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    queued: Vec<String>,
+}
+
+impl Claim {
+    /// Whether `sealed`, which is there now, was queued when this was made.
+    fn covers_delivered(&self, sealed: &[u8]) -> bool {
+        self.entry_etag.is_none() && !self.queued.is_empty() && self.queued.contains(&digest(sealed))
+    }
 }
 
 /// How [`expire_due`] removes an expired entry.
@@ -1276,7 +1288,8 @@ async fn expire_one(
             .await;
     }
 
-    let (_, entry_etag) = backend.get_uncached(&entry_key).await?;
+    let (read, queued) = noticing_queued(Look::AtDigests, backend.get_uncached(&entry_key)).await;
+    let (sealed, entry_etag) = read?;
     let mut purge = Purge {
         backend,
         cipher,
@@ -1289,6 +1302,7 @@ async fn expire_one(
             entry_etag,
             takeovers: 0,
             deadline_ms: (!claimed).then_some(due.deadline),
+            queued: queued.digests(),
         },
         due_id: current.due_id,
         // A marker with an id that leads to a record without one: whoever wrote it may
@@ -1297,7 +1311,8 @@ async fn expire_one(
         twin: current.next_twin(),
     };
     if let Some(earlier) = current.claim {
-        if purge.claim.entry_etag.is_some() && purge.claim.entry_etag != earlier.entry_etag {
+        let is_delivered = earlier.covers_delivered(&sealed);
+        if purge.claim.entry_etag.is_some() && purge.claim.entry_etag != earlier.entry_etag && !is_delivered {
             return purge.release(&etag).await;
         }
         purge.claim = Claim {
@@ -1367,7 +1382,7 @@ impl Purge<'_> {
         let mut refused = None;
         let mut attempt = 0;
         loop {
-            let (read, queued) = before_removing_key(Look::ForAny, backend.get_uncached(self.entry_key)).await;
+            let (read, queued) = before_removing_key(Look::AtDigests, backend.get_uncached(self.entry_key)).await;
             let (sealed, entry_etag) = read?;
             // Read after the entry: a claim still standing now proves that no
             // other sweep had deleted the entry before that read.
@@ -1378,7 +1393,7 @@ impl Purge<'_> {
             };
             if entry_etag.is_some() {
                 let rewritten = entry_etag != self.claim.entry_etag;
-                if rewritten && self.resumed {
+                if rewritten && self.resumed && !self.claim.covers_delivered(&sealed) {
                     return self.release(&claim_etag).await;
                 }
                 if refused.is_none() && attempt == MAX_UPDATE_ATTEMPTS {
@@ -1405,9 +1420,15 @@ impl Purge<'_> {
             }
             // As one that is stored and was written since the claim of an earlier sweep, one that is queued then may be
             // of a name used again: it stays.
-            let is_queued = entry_etag.is_none() && !self.resumed && !queued.is_empty();
+            let covered = queued.with_digests(&self.claim.queued);
+            let is_queued = entry_etag.is_none() && !queued.is_empty() && (!self.resumed || !covered.is_empty());
             if is_queued {
-                match queued.drop_all(backend).await {
+                let dropped = if self.resumed {
+                    queued.drop_these(backend, covered).await
+                } else {
+                    queued.drop_all(backend).await
+                };
+                match dropped {
                     Ok(Cas::Ok) => {}
                     // Delivered meanwhile: it is deleted like any other.
                     Ok(Cas::Conflict) => {
