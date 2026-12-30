@@ -12,7 +12,7 @@
 //! ([`crate::range::RangeBackend`]) underneath, which today only
 //! [`crate::local::RedbBackend`] gives.
 
-use crate::backend::{Backend, Cas, permanent};
+use crate::backend::{Backend, Cas, freeing, permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, cas_backoff};
 use crate::error::ErrorKind;
@@ -526,7 +526,8 @@ impl SecondaryIndex {
             // Refusing where there is no conditional delete would leave every claim on
             // such a backend unreleasable. A conflict: released, confirmed, or rewritten
             // by `reencrypt` with the same pointer.
-            if delete_unchanged(backend, &key, &etag).await? == Cas::Ok {
+            // `freeing`: a claim given up on the way to a spool would otherwise take the value again.
+            if freeing(delete_unchanged(backend, &key, &etag)).await? == Cas::Ok {
                 return Ok(true);
             }
         }

@@ -58,7 +58,7 @@
 //! reason about and CAS correctly than a family of them, and a rebalance is
 //! expected to be rare and short-lived, not a steady-state operation.
 
-use crate::backend::{Backend, Cas, delete_marking};
+use crate::backend::{Backend, Cas, delete_marking, freeing};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS};
 use crate::error::is_corrupt;
@@ -1461,7 +1461,8 @@ async fn release_entry(backend: &dyn Backend, cipher: &Cipher, key: &str, releas
         }
         // Also where there is no conditional delete: refusing would leave every claim
         // on such a backend unreleasable.
-        if delete_unchanged(backend, key, &etag).await? == Cas::Ok {
+        // `freeing`: a claim given up on the way to a spool would otherwise take the value again.
+        if freeing(delete_unchanged(backend, key, &etag)).await? == Cas::Ok {
             return Ok(());
         }
     }

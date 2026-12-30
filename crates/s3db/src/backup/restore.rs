@@ -531,7 +531,8 @@ pub async fn abandon_restore(
     // newer cursor is all it can take, never an entry. Checkpoints are conditional
     // writes, so the restore it was of fails at its next one, as if abandoned a moment
     // later, or had none left to write and is complete.
-    if delete_unchanged(dest_backend, &key, &etag).await? == Cas::Conflict {
+    // What was given up on the way to a spool under this backend mustn't bring the record back.
+    if freeing(delete_unchanged(dest_backend, &key, &etag)).await? == Cas::Conflict {
         crate::error::fail!(
             Conflict,
             "abandon_restore: {key} changed underneath this call, nothing was abandoned"

@@ -4,12 +4,13 @@
 use anyhow::{Context, Result};
 use s3db::atomic::{AtomicBackend, BatchOp, BatchOutcome};
 use s3db::backup::{
-    BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,
+    BackupOptions, Destination, OnExisting, RestoreOptions, RestoreProgress, Source, abandon_restore,
+    backup_collection, restore_collection,
 };
 use s3db::key_rotation::{KeyRing, forget_key, get_or_create_keyring, rotate};
 use s3db::{
     Backend, Cas, Cipher, Collection, CompressionStrategy, DeleteOutcome, LocalBackend, LocalEngine, LocalParams,
-    RecoveryReport, SecondaryIndex, Segment, SpooledBackend,
+    RecoveryReport, SecondaryIndex, Segment, ShardedIndex, SpooledBackend, put_json,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -590,6 +591,81 @@ async fn a_restore_waits_for_a_cursor_that_was_given_up() {
     store.release.notify_one();
     restore.await.unwrap();
     assert_eq!(inner.get(CURSOR).await.unwrap().1, None);
+}
+
+/// The creation would bring the record back after it was abandoned, and no other backup could be restored then.
+#[tokio::test]
+async fn abandoning_a_restore_waits_for_a_cursor_that_was_given_up() {
+    static NOTES: Collection = Collection::new("notes");
+    const CURSOR: &str = "notes/.restore.json";
+    let dir = tempfile::tempdir().unwrap();
+    let store = Slow::new(dir.path());
+    let backend = spooled(&store, dir.path());
+    let writer = backend.clone();
+    let begin = async move {
+        let cipher = Cipher::disabled();
+        put_json(writer.as_ref(), CURSOR, &RestoreProgress::default(), None, &cipher).await
+    };
+    give_up(&store, begin).await;
+    // Another attempt got its record in first.
+    let cipher = Cipher::disabled();
+    let record = RestoreProgress::default();
+    let written = put_json(store.inner.as_ref(), CURSOR, &record, None, &cipher).await;
+    assert_eq!(written.unwrap(), Cas::Ok);
+
+    let mut abandoning = Box::pin(abandon_restore(backend.as_ref(), &cipher, &NOTES));
+    assert!(is_waiting(&mut abandoning).await);
+    store.release.notify_one();
+    abandoning.await.unwrap();
+    assert_eq!(store.inner.get(CURSOR).await.unwrap().1, None);
+}
+
+/// As [`a_release_waits_for_a_claim_that_was_given_up`]: the claim would take the value again for its own holder.
+#[tokio::test]
+async fn a_release_by_holder_waits_for_a_claim_that_was_given_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Slow::new(dir.path());
+    let backend = spooled(&store, dir.path());
+    let cipher = Cipher::disabled();
+    give_up(&store, claim_of(&backend, 1)).await;
+    assert!(claim_of(&backend, 1).await.unwrap());
+
+    let mut release = Box::pin(BY_EMAIL.release_if_held_by(backend.as_ref(), &cipher, "a", &1u32));
+    assert!(is_waiting(&mut release).await);
+    store.release.notify_one();
+    assert!(release.await.unwrap());
+    let held = BY_EMAIL
+        .resolve::<u32>(store.inner.as_ref(), &cipher, "a")
+        .await
+        .unwrap();
+    assert_eq!(held.1, None);
+}
+
+#[tokio::test]
+async fn a_sharded_release_waits_for_a_claim_that_was_given_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Slow::new(dir.path());
+    let backend = spooled(&store, dir.path());
+    let cipher = Cipher::disabled();
+    let index = Arc::new(ShardedIndex::new("notes.index", "email", Segment::Raw));
+    let claim = |raw: &'static str| {
+        let (index, backend) = (index.clone(), backend.clone());
+        async move {
+            let cipher = Cipher::disabled();
+            index.claim_once(backend.as_ref(), &cipher, raw, &1u32).await
+        }
+    };
+    // The first claim of an index also writes what is kept about it, which is not the change to hold here.
+    assert!(claim("b").await.unwrap());
+    give_up(&store, claim("a")).await;
+    assert!(claim("a").await.unwrap());
+
+    let mut release = Box::pin(index.release(backend.as_ref(), &cipher, "a"));
+    assert!(is_waiting(&mut release).await);
+    store.release.notify_one();
+    release.await.unwrap();
+    let held = index.resolve::<u32>(store.inner.as_ref(), &cipher, "a").await.unwrap();
+    assert_eq!(held.1, None);
 }
 
 /// How many times it was woken.

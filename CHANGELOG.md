@@ -150,6 +150,10 @@
   answers keeps no other restore of the collection from beginning. On an endpoint without conditional deletes (R2, MinIO)
   that leaves the 20 bytes of a marker there. If another runner has written the record meanwhile, it is left and the call
   fails with `ErrorKind::Conflict`.
+- **`abandon_restore`, `SecondaryIndex::release_if_held_by` and `release_if_unused`, and `ShardedIndex::release` wait for
+  the writes of their key given up through the same `SpooledBackend`**, so that a creation still on its way can't bring
+  back the record or the claim they removed. They fail with `ErrorKind::Conflict` if that write isn't going on, and, for
+  31 minutes, if a runtime that was shut down took it along.
 - **Nor does a creation without an answer bring back what was deleted after it** (CWE-367). Nothing is refused for it: a
   delete of such a key leaves the 20 bytes of a marker, on AWS S3 too, which reads as no object. Only where the creation
   was over a marker and the endpoint has no conditional deletes, `delete_object_cas` and what uses it fail with
