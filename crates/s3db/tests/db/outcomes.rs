@@ -585,9 +585,66 @@ async fn a_refusal_after_attempts_that_were_not_sent_is_a_refusal() {
     assert!(is_permanent(&error), "{error:#}");
 }
 
-/// Its handle is used from two runtimes, and the one that was committing goes away.
+/// Nobody goes on with what would only panic again.
+#[tokio::test]
+async fn a_store_that_panics_fails_those_who_wait_and_leaves_a_handle_that_works() {
+    let (_dir, backend, store, database) = through_store().await;
+    store.next(Op::Put, &key(2), Fault::After(Box::pin(async { panic!("on purpose") })));
+    let (first, second) = tokio::join!(
+        database.commit(one("t", "k", "first"), WAIT),
+        behind(&database, one("t", "k", "second"), WAIT),
+    );
+    let first = unknown(&first.unwrap_err());
+    assert_not_stored(second, ErrorKind::Unavailable);
+    // The one in doubt is sent again, by whoever asks for it.
+    assert!(database.settle(&first, WAIT).await.unwrap());
+    database.commit(one("t", "k", "third"), WAIT).await.unwrap();
+    assert_eq!(values(backend.as_ref()).await, ["first", "third"]);
+}
+
+/// They poll their call in a thread of their own, so it isn't dropped with the runtime.
 #[test]
-fn a_runtime_that_is_shut_down_leaves_a_handle_that_works() {
+fn callers_whose_own_runtime_is_shut_down_are_told_so() {
+    let runtime = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let (own, other) = (runtime(), runtime());
+    let (_dir, backend, store, database) = other.block_on(through_store());
+    let (_never, held) = hold();
+    store.next(Op::Put, &key(2), held);
+    let commit = |value: &'static str| {
+        let (handle, database) = (own.handle().clone(), database.clone());
+        std::thread::spawn(move || handle.block_on(database.commit(one("t", "k", value), WAIT)))
+    };
+    let first = commit("first");
+    while store.has_faults() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let second = commit("second");
+    std::thread::sleep(Duration::from_millis(50));
+    own.shutdown_background();
+    let first = unknown(&first.join().unwrap().unwrap_err());
+    assert_not_stored(second.join().unwrap(), ErrorKind::Unavailable);
+    other.block_on(async {
+        assert!(database.settle(&first, WAIT).await.unwrap());
+        assert_eq!(values(backend.as_ref()).await, ["first"]);
+    });
+}
+
+/// Its handle is used from two runtimes, and the one that was committing goes away. Those who wait in the other one
+/// get what they asked for, whether the request on its way got to the store or not.
+#[test]
+fn a_runtime_that_is_shut_down_leaves_its_commits_to_another() {
+    for is_stored in [false, true] {
+        shut_down_with_commits(is_stored);
+    }
+}
+
+fn shut_down_with_commits(is_stored: bool) {
     let runtime = || {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -599,8 +656,15 @@ fn a_runtime_that_is_shut_down_leaves_a_handle_that_works() {
     let (_dir, backend, store, database) = waiting.block_on(through_store());
     let (release, held) = hold();
     store.next(Op::Put, &key(2), held);
-    let (_never, held) = hold();
-    store.next(Op::Put, &key(3), held);
+    let never = Box::pin(std::future::pending());
+    store.next(
+        Op::Put,
+        &key(3),
+        match is_stored {
+            true => Fault::ReplyAfter(never),
+            false => Fault::After(never),
+        },
+    );
 
     let before = store.requests();
     let first = committing.spawn({
@@ -629,13 +693,10 @@ fn a_runtime_that_is_shut_down_leaves_a_handle_that_works() {
             behind(&database, one("t", "k", "third"), WAIT),
             shut_down,
         );
-        let second = unknown(&second.unwrap_err());
-        assert_eq!(second.lsn(), 3);
-        assert_not_stored(third, ErrorKind::Unavailable);
-
-        assert_eq!(database.commit(one("t", "k", "fourth"), WAIT).await.unwrap().lsn(), 4);
-        assert_eq!(values(backend.as_ref()).await, ["first", "second", "fourth"]);
-        assert_eq!(ids(backend.as_ref()).await[2], second.record());
+        // There is a table in between.
+        assert_eq!((second.unwrap().lsn(), third.unwrap().lsn()), (3, 5));
+        assert_eq!(database.commit(one("t", "k", "fourth"), WAIT).await.unwrap().lsn(), 6);
+        assert_eq!(values(backend.as_ref()).await, ["first", "second", "third", "fourth"]);
     });
 }
 

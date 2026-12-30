@@ -160,6 +160,13 @@ enum Callers {
     /// The same, in their own runtime, once the others have ended.
     Stay,
     Leave,
+    /// Like [`Self::Move`], and their runtime is shut down.
+    Escape,
+}
+
+fn stop(runtime: Runtime, callers: Callers) -> Option<Runtime> {
+    // Otherwise it is dropped here.
+    (callers != Callers::Escape).then_some(runtime)
 }
 
 /// Commits of every kind in a runtime that stops after so many turns, and then all that a handle does in
@@ -201,6 +208,7 @@ fn stop_after(turns: usize, callers: Callers, has_rival: bool) {
     if callers == Callers::Leave {
         calls.clear();
     }
+    let stopped = stop(stopped, callers);
 
     other.block_on(async {
         let mut batch = one("t", "after", "7");
@@ -212,7 +220,7 @@ fn stop_after(turns: usize, callers: Callers, has_rival: bool) {
         let latest = database.latest().await.unwrap();
         assert_eq!(latest.get("t", "after").await.unwrap().unwrap().version, after, "{at}");
     });
-    let driving = if callers == Callers::Stay { &stopped } else { &other };
+    let driving = stopped.as_ref().filter(|_| callers == Callers::Stay).unwrap_or(&other);
     driving.block_on(async {
         let mut before = None;
         let latest = database.latest().await.unwrap();
@@ -236,7 +244,7 @@ fn stop_after(turns: usize, callers: Callers, has_rival: bool) {
 
 #[test]
 fn a_runtime_that_stops_at_any_point_of_a_commit_does_not_stop_the_others() {
-    for callers in [Callers::Move, Callers::Stay, Callers::Leave] {
+    for callers in [Callers::Move, Callers::Stay, Callers::Leave, Callers::Escape] {
         for has_rival in [false, true] {
             // More than it takes to end all of them.
             std::thread::scope(|scope| {
@@ -245,6 +253,48 @@ fn a_runtime_that_stops_at_any_point_of_a_commit_does_not_stop_the_others() {
                 }
             });
         }
+    }
+}
+
+/// With threads of its own, it goes on running for a while after some of its tasks are gone.
+#[test]
+fn a_runtime_that_is_shut_down_while_it_runs_fails_no_call_of_others() {
+    let other = runtime();
+    for round in 0..150 {
+        let committing = Builder::new_multi_thread()
+            .worker_threads(3)
+            .enable_all()
+            .build()
+            .unwrap();
+        other.block_on(async {
+            let database = at_once(Turns::over(&with_old_row().await.0)).await;
+            let own = database.clone();
+            let own = committing.spawn(async move { own.commit(large("own", "0"), WAIT).await });
+            let batches = [large("a", "1"), insert("b", "2"), large("c", "3"), large("d", "4")];
+            let calls = batches.map(|batch| database.commit(batch, SOON));
+            let shut_down = async {
+                let time = std::time::Instant::now();
+                while time.elapsed() < Duration::from_micros(round * 20) {
+                    tokio::task::yield_now().await;
+                }
+                committing.shutdown_background();
+            };
+            let (versions, ()) = tokio::join!(futures::future::join_all(calls), shut_down);
+            let mut before = None;
+            for (version, key) in versions.into_iter().zip(["a", "b", "c", "d"]) {
+                let version = version.unwrap_or_else(|error| panic!("{key} in round {round}: {error:#}"));
+                assert!(before < Some(version), "{key} in round {round}");
+                before = Some(version);
+            }
+            // Its caller was dropped with the runtime, unless it was polled before that.
+            if let Ok(Err(error)) = own.await {
+                let kind = ErrorKind::of(&error);
+                assert!(
+                    [ErrorKind::Unavailable, ErrorKind::Unconfirmed].contains(&kind),
+                    "{error:#}"
+                );
+            }
+        });
     }
 }
 
@@ -481,13 +531,12 @@ fn runtimes_that_stop_all_the_time_lose_nothing() {
         let (backend, _) = with_old_row().await;
         (Arc::clone(&backend), at_once(Turns::over(&backend)).await)
     });
-    // The runtimes are kept until the end: whoever waits for one that is shut down is told so.
-    let (_runtimes, versions): (Vec<_>, Vec<_>) = std::thread::scope(|scope| {
+    let versions: Vec<_> = std::thread::scope(|scope| {
         let threads: Vec<_> = (0..THREADS)
             .map(|thread| {
                 let database = &database;
                 scope.spawn(move || {
-                    let own = runtime();
+                    let mut own = runtime();
                     let mut versions = Vec::new();
                     for round in 0..ROUNDS {
                         let calls = ["a", "b"].map(|name| {
@@ -504,16 +553,19 @@ fn runtimes_that_stop_all_the_time_lose_nothing() {
                         own.block_on(begin(&mut calls, (thread * 7 + round * 5) % 23));
                         if round % 3 == thread % 3 {
                             std::thread::sleep(Duration::from_millis(400));
+                        } else if round % 3 == (thread + 1) % 3 {
+                            // The one before is shut down, and its callers go on in another.
+                            own = runtime();
                         }
                         for call in calls {
                             versions.push(own.block_on(call).unwrap());
                         }
                     }
-                    (own, versions)
+                    versions
                 })
             })
             .collect();
-        threads.into_iter().map(|thread| thread.join().unwrap()).unzip()
+        threads.into_iter().map(|thread| thread.join().unwrap()).collect()
     });
     let versions = versions.concat();
     other.block_on(async {

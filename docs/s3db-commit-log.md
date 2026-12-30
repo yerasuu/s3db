@@ -554,10 +554,18 @@ No hay nada que recuperar. Un `PUT` en vuelo llega o no; si llega, es un commit 
 abre la base (sección 7.1) y sigue. Los objetos subidos y no nombrados los recoge la sección 9.
 
 Soltar el último manejador es lo mismo: ya nadie espera, así que el confirmador acaba la petición que tenga en marcha y
-para. La tarea solo existe mientras alguien espera, en el ejecutor de quien la hizo falta. Si el confirmador muere solo
-(su ejecutor se apaga), quien espera recibe `Unknown` si su transacción estaba en vuelo, con `lsn` y `record`, y
-`Unavailable` si no. El manejador sigue valiendo: la siguiente llamada arranca otra tarea, y la posición que quedó en
-duda sigue en duda.
+para. La tarea solo existe mientras alguien espera, en el ejecutor de quien la hizo falta.
+
+**Si ese ejecutor se apaga, sigue otro.** La tarea se destruye, y con ella sus peticiones y sus subidas. Las transacciones
+que no iban en ningún registro vuelven a la cola, a su sitio, y el registro en vuelo queda en duda con quienes esperan por
+él. Se avisa a todas las llamadas que esperan, y la primera de un ejecutor que siga vivo arranca otra tarea, que empieza
+por el paso 4. Solo fallan las del propio ejecutor apagado, que ya no pueden esperar, y a ninguna se le dice «no se
+escribió» de algo guardado. Si no espera nadie, la siguiente llamada arranca la tarea, y lo que retenían los que se fueron
+se suelta sin esperar a ella.
+
+Si la tarea muere por un pánico, nadie la repite, porque volvería a pasar: quien espera recibe `Unknown` si su transacción
+estaba en vuelo, con `lsn` y `record`, y `Unavailable` si no. El manejador sigue valiendo: la siguiente llamada arranca otra
+tarea, y la posición que quedó en duda sigue en duda.
 
 **Un ejecutor vivo también puede dejar de avanzar**: uno de un solo hilo, en cuanto vuelve su `block_on`. Su tarea ni
 termina ni falla, y retendría los commits de los demás. Por eso cada llamada que espera vigila la tarea si es de otro

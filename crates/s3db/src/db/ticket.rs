@@ -164,21 +164,27 @@ impl Caller {
 }
 
 impl Waiter {
-    /// The answer, or what can be said without one after `timeout`, or if the task died.
-    pub(super) async fn answer(mut self, timeout: Duration) -> Result<Done> {
-        let answered = tokio::select! {
+    /// The answer, or what can be said without one after `timeout`, if the task panicked, or once there is no way
+    /// to go on, which `stopped` tells of.
+    pub(super) async fn answer(
+        mut self,
+        timeout: Duration,
+        stopped: impl Future<Output = anyhow::Error>,
+    ) -> Result<Done> {
+        let failed = tokio::select! {
             biased;
-            answered = &mut self.answer => Ok(answered),
-            slept = sleep(timeout) => Err(slept),
+            // First, so that it is polled also if there is no time at all: calls that are always too short would
+            // never find out that nobody drives the runtime of the task.
+            error = stopped => Some(error),
+            answered = &mut self.answer => match answered {
+                Ok(answer) => return answer,
+                Err(_) => Some(ErrorKind::Unavailable.tag(anyhow::anyhow!("the task that was committing panicked"))),
+            },
+            slept = sleep(timeout) => slept.err(),
         };
-        let (kind, cause) = match answered {
-            Ok(Ok(answer)) => return answer,
-            Ok(Err(_)) => (
-                ErrorKind::Unavailable,
-                "the runtime that was committing was shut down".to_string(),
-            ),
-            Err(Ok(())) => (ErrorKind::Unavailable, format!("no answer in {timeout:?}")),
-            Err(Err(error)) => (ErrorKind::of(&error), format!("{error:#}")),
+        let (kind, cause) = match failed {
+            Some(error) => (ErrorKind::of(&error), format!("{error:#}")),
+            None => (ErrorKind::Unavailable, format!("no answer in {timeout:?}")),
         };
         let (stage, found_no_room) = self.leave();
         // It may have come between the deadline and leaving. None comes after that.

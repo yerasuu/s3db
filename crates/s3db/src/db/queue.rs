@@ -3,7 +3,7 @@
 //! that lost its position goes back to where it was.
 
 use super::Options;
-use super::committer::InDoubt;
+use super::committer::{Group, InDoubt};
 use super::drive::{PATIENCE, Reachable};
 use super::error::same_failure;
 use super::ticket::{Ticket, Waiter, Work};
@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::runtime;
 use tokio::sync::Notify;
+use tokio::sync::futures::Notified;
 
 /// What a record is closed at. The first transaction goes in whatever its size.
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
@@ -29,6 +30,8 @@ pub(super) struct Queue {
     inner: Mutex<Inner>,
     /// There may be more for the record that is being filled.
     arrived: Notify,
+    /// Nobody serves the queue any more, and there are some who wait.
+    vacated: Notify,
 }
 
 #[derive(Default)]
@@ -47,6 +50,9 @@ struct Inner {
     /// The task that serves the queue. Whoever sets this starts it.
     post: Option<Post>,
     posts: u64,
+    /// The runtime that dropped the last task halfway, until there is another one. Only being shut down makes it
+    /// do that.
+    shut_down: Option<runtime::Id>,
     /// How many times it was taken from a runtime since a position was last decided.
     taken: u32,
 }
@@ -58,6 +64,17 @@ pub(super) struct Post {
     pub(super) number: u64,
     pub(super) work: Arc<Reachable<()>>,
     runtime: runtime::Id,
+}
+
+/// What there is to do about the task for one who waits.
+pub(super) enum Watched {
+    /// To drop what it was left at, if it wasn't yet, which puts in the queue all that it had. And then to start
+    /// one in this place.
+    Relieved(Post, Option<Left>),
+    /// To look again after so long, or once the queue is [vacated](Queue::vacated).
+    Waits(Duration),
+    /// Nothing. The runtime of the caller was shut down, so it can't start any and may not even wait.
+    ShutDown,
 }
 
 /// What the task before was left at.
@@ -170,6 +187,7 @@ impl Inner {
     /// A place for a task of `runtime`, instead of the one there was.
     fn new_post(&mut self, runtime: runtime::Id) -> Post {
         self.posts += 1;
+        self.shut_down = None;
         let post = Post {
             number: self.posts,
             work: Arc::new(Reachable::new(PATIENCE * 2_u32.pow(self.taken.min(MAX_DOUBLINGS)))),
@@ -195,6 +213,14 @@ impl Inner {
         gone
     }
 
+    /// The callers of the record in doubt, once all have left with no task to notice: their rows would take up
+    /// memory until the next call.
+    fn forget_group(&mut self) -> Option<Group> {
+        let in_doubt = self.in_doubt.as_mut().filter(|_| self.post.is_none())?;
+        let is_over = in_doubt.group.tickets().all(|ticket| ticket.caller.is_gone());
+        is_over.then(|| std::mem::take(&mut in_doubt.group))
+    }
+
     fn clear(&mut self) -> BTreeMap<u64, Ticket> {
         self.waiting = Load::default();
         std::mem::take(&mut self.tickets)
@@ -207,6 +233,7 @@ impl Queue {
             options,
             inner: Mutex::default(),
             arrived: Notify::new(),
+            vacated: Notify::new(),
         }
     }
 
@@ -229,19 +256,36 @@ impl Queue {
         (waiter, post)
     }
 
-    /// Relieves the task that serves the queue if its runtime doesn't run it any more, or returns when to look
-    /// again. Whoever gets its place drops what it was left at, which puts here all that it had, and then
-    /// starts a task.
+    /// Relieves the task that serves the queue if its runtime doesn't run it any more, or there is none left.
     ///
     /// Not if it is of `here`, the runtime of the caller, which is running: another one would fare no better.
-    pub(super) fn relieve(&self, here: runtime::Id) -> Result<(Post, Left), Duration> {
+    pub(super) fn relieve(&self, here: runtime::Id) -> Watched {
         let mut inner = self.lock();
-        let post = inner.post.as_ref().filter(|post| post.runtime != here);
+        let Some(post) = &inner.post else {
+            let has_group = inner
+                .in_doubt
+                .as_ref()
+                .is_some_and(|in_doubt| !in_doubt.group.is_empty());
+            if inner.tickets.is_empty() && !has_group {
+                return Watched::Waits(PATIENCE);
+            }
+            if inner.shut_down == Some(here) {
+                return Watched::ShutDown;
+            }
+            return Watched::Relieved(inner.new_post(here), None);
+        };
+        if post.runtime == here {
+            return Watched::Waits(PATIENCE);
+        }
         // With the queue locked, so that it can't be over, and somebody else at it, by the time that it is
         // taken. The task locks them the other way round, but this doesn't wait for it.
-        let left = post.ok_or(PATIENCE)?.work.take_if_stopped()?;
-        inner.taken = inner.taken.saturating_add(1);
-        Ok((inner.new_post(here), left))
+        match post.work.take_if_stopped() {
+            Ok(left) => {
+                inner.taken = inner.taken.saturating_add(1);
+                Watched::Relieved(inner.new_post(here), Some(left))
+            }
+            Err(wait) => Watched::Waits(wait),
+        }
     }
 
     /// A position was decided, so whoever has the task gets somewhere with it.
@@ -254,10 +298,19 @@ impl Queue {
         }
     }
 
+    /// Comes when the queue is left with some who wait and without a task. One has to be asking for it by the
+    /// time that it looks with [`Self::relieve`], or it may come in between.
+    pub(super) fn vacated(&self) -> Notified<'_> {
+        self.vacated.notified()
+    }
+
     /// Forgets the ticket of a caller who left. `true` if it was still waiting for room.
     pub(super) fn leave(&self, number: u64) -> bool {
         let mut inner = self.lock();
+        let group = inner.forget_group();
         let Some(ticket) = inner.tickets.remove(&number) else {
+            drop(inner);
+            drop(group);
             return false;
         };
         let had_room = number < inner.admitted;
@@ -269,7 +322,7 @@ impl Queue {
         self.arrived.notify_one();
         drop(inner);
         // Only now, as its upload may be dropped with it.
-        drop(ticket);
+        drop((ticket, group));
         !had_room
     }
 
@@ -353,23 +406,33 @@ impl Queue {
 
     /// The task with the place `number` is gone halfway, with `in_doubt` and `tickets`.
     ///
-    /// If its work was taken from it, whoever did starts another one, which finds all of it here. Otherwise its
-    /// runtime was shut down: those who are here can't wait for it, and the next one to come starts another.
+    /// Another one finds all of it here. It is started by whoever took the work from this one. Or, if its
+    /// runtime was shut down, by the first to notice of those who wait in another, or by the next one to come.
     pub(super) fn abandon(&self, number: u64, in_doubt: Option<InDoubt>, tickets: impl Iterator<Item = Ticket>) {
         let mut inner = self.lock();
         inner.in_doubt = in_doubt.or(inner.in_doubt.take());
-        if inner.post.as_ref().is_some_and(|post| post.number != number) {
-            let gone = inner.give_back(tickets);
-            // They are tasks of the runtime that stopped, and wouldn't end either.
-            let Inner { tickets, in_doubt, .. } = &mut *inner;
-            let beaten = in_doubt.iter_mut().flat_map(|in_doubt| &mut in_doubt.group.beaten);
-            let stopped = tickets.values_mut().chain(beaten);
-            let uploads: Vec<_> = stopped.filter_map(|ticket| ticket.work.stop_upload()).collect();
-            drop(inner);
-            drop((gone, uploads));
-            return;
+        let own = inner.post.take_if(|post| post.number == number);
+        if own.as_ref().is_some_and(|post| post.work.has_panicked()) {
+            return Self::fail(inner);
         }
-        inner.post = None;
+        inner.shut_down = own.as_ref().map(|post| post.runtime).or(inner.shut_down);
+        let gone = inner.give_back(tickets);
+        // They are tasks of the runtime that stopped, and wouldn't end either.
+        let Inner { tickets, in_doubt, .. } = &mut *inner;
+        let beaten = in_doubt.iter_mut().flat_map(|in_doubt| &mut in_doubt.group.beaten);
+        let stopped = tickets.values_mut().chain(beaten);
+        let uploads: Vec<_> = stopped.filter_map(|ticket| ticket.work.stop_upload()).collect();
+        let group = inner.forget_group();
+        drop(inner);
+        if own.is_some() {
+            // All of them, as nobody may be driving the first one either.
+            self.vacated.notify_waiters();
+        }
+        drop((gone, uploads, group));
+    }
+
+    /// Everybody here finds out that there will be no answer. The next one to come starts another task.
+    fn fail(mut inner: MutexGuard<'_, Inner>) {
         inner.in_flight = Load::default();
         let group = inner
             .in_doubt

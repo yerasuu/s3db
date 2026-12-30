@@ -9,7 +9,7 @@ use crate::open::{create, open, open_with};
 use crate::sst::named;
 use crate::trim::trimmed;
 use futures::future::join_all;
-use s3db::db::{Batch, Database, Options, Snapshot, Unknown, Version};
+use s3db::db::{Batch, Database, Options, Snapshot, Version};
 use s3db::{Backend, ErrorKind};
 use sha2::{Digest, Sha256};
 use std::pin::pin;
@@ -608,7 +608,7 @@ fn runtime() -> Runtime {
     Builder::new_current_thread().enable_all().build().unwrap()
 }
 
-/// Everybody is told what is true, and the handle goes on in another runtime.
+/// Another one goes on with all of them, in their order.
 #[test]
 fn a_runtime_can_be_shut_down_at_any_turn_while_commits_are_resolved() {
     let waiting = runtime();
@@ -627,24 +627,18 @@ fn a_runtime_can_be_shut_down_at_any_turn_while_commits_are_resolved() {
         });
         drop(committing);
         waiting.block_on(async {
+            let opened = open(Arc::clone(&backend)).await.unwrap();
+            assert!(!has_rows_of(&opened, 0).await || turns >= LARGE, "after {turns} turns");
+            let mut before = None;
             for (number, commit) in commits.into_iter().enumerate() {
-                let is_stored = match commit.await {
-                    Ok(_) => true,
-                    Err(error) => match error.downcast_ref::<Unknown>() {
-                        Some(unknown) => database.settle(unknown, WAIT).await.unwrap(),
-                        None => {
-                            assert_eq!(ErrorKind::of(&error), ErrorKind::Unavailable, "{error:#}");
-                            false
-                        }
-                    },
-                };
-                assert!(!is_stored || turns >= LARGE, "{number} after {turns} turns");
-                assert_eq!(
-                    has_rows_of(&database, number).await,
-                    is_stored,
-                    "{number} after {turns} turns"
-                );
+                let version = commit.await.unwrap();
+                assert!(before < Some(version), "{number} after {turns} turns");
+                before = Some(version);
+                assert!(has_rows_of(&database, number).await, "{number} after {turns} turns");
             }
+            let latest = database.latest().await.unwrap();
+            let last = (LARGE - 1).to_string();
+            assert_eq!(read(&latest, "t", "last").await, Some(last), "after {turns} turns");
             database.commit(one("t", "last", "after"), WAIT).await.unwrap();
             let reopened = open(backend).await.unwrap().snapshot();
             assert_eq!(read(&reopened, "t", "last").await.unwrap(), "after");

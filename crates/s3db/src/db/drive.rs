@@ -70,6 +70,7 @@ struct Watch {
     /// When it was woken to see if it is polled, which it wasn't since.
     asked: Option<Instant>,
     waker: Option<Waker>,
+    is_being_polled: bool,
 }
 
 impl<T> Reachable<T> {
@@ -82,6 +83,7 @@ impl<T> Reachable<T> {
                 polled: Instant::now(),
                 asked: None,
                 waker: None,
+                is_being_polled: false,
             }),
         }
     }
@@ -92,6 +94,11 @@ impl<T> Reachable<T> {
 
     pub(super) fn set_patience(&self, patience: Duration) {
         self.watch().patience = patience;
+    }
+
+    /// For whoever finds the work dropped halfway. Then it panicked, and would again if somebody went on with it.
+    pub(super) fn has_panicked(&self) -> bool {
+        self.watch().is_being_polled
     }
 
     pub(super) fn put(&self, work: impl Future<Output = T> + Send + 'static) {
@@ -157,11 +164,13 @@ impl<T> Future for Drive<T> {
             let mut watch = self.0.watch();
             watch.polled = Instant::now();
             watch.asked = None;
+            watch.is_being_polled = true;
             if !watch.waker.as_ref().is_some_and(|last| last.will_wake(context.waker())) {
                 watch.waker = Some(context.waker().clone());
             }
         }
         let polled = left.as_mut().poll(context);
+        self.0.watch().is_being_polled = false;
         if polled.is_ready() {
             *work = None;
         }

@@ -6,9 +6,9 @@
 //! one is left for the next.
 //!
 //! The task is of the runtime of whoever needed it first, which may stop being driven with others still
-//! waiting. So those of other runtimes watch it, and one of them goes on from where it was left. A thread of
-//! the handle would need no watching, but then the requests, waits and timeouts of a call would go by
-//! another clock and another runtime than the call.
+//! waiting, or be shut down. So those of other runtimes watch it, and one of them goes on from where it was
+//! left. A thread of the handle would need no watching, but then the requests, waits and timeouts of a call
+//! would go by another clock and another runtime than the call.
 
 use super::batch::{Batch, Resolved, Writes, validate_table_name};
 use super::bin::{Digest, Id};
@@ -17,7 +17,7 @@ use super::error::{Unknown, not_stored, same_failure};
 use super::log::Log;
 use super::lookup::{Failure, Objects, Wanted};
 use super::patience::{answered, is_definitive, pause};
-use super::queue::{Post, Queue, Size, Step};
+use super::queue::{Post, Queue, Size, Step, Watched};
 use super::record::{Edit, Opened, Record, Txn, VERSION, is_remnant};
 use super::rows::drop_apart;
 use super::state::{Current, Flushed, Tail};
@@ -28,7 +28,6 @@ use crate::backend::{Cas, is_permanent, is_unsent, never_deleted};
 use crate::error::{ErrorKind, check, fail};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
-use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -213,13 +212,7 @@ impl Committer {
         if let Some(post) = post {
             self.start(&post, &runtime);
         }
-        tokio::select! {
-            biased;
-            // First, so that it is polled also if there is no time at all: calls that are always too short
-            // would never find out otherwise.
-            never = self.watch() => match never {},
-            done = waiter.answer(timeout) => done,
-        }
+        waiter.answer(timeout, self.watch()).await
     }
 
     /// Starts the task that has the place `post` in `runtime`.
@@ -238,26 +231,44 @@ impl Committer {
         runtime.spawn(Drive(Arc::clone(&post.work)));
     }
 
-    /// Has a task of this runtime go on if that of another one stops, for as long as this is polled.
-    async fn watch(self: &Arc<Self>) -> Infallible {
-        // It fails if there is no runtime, and that ends the call wherever it waits for its answer.
-        while let Ok(runtime) = here() {
+    /// Has a task of this runtime go on if that of another one stops or is dropped, for as long as this is polled.
+    /// It ends if there is no way to, with why: then there is none to wait for an answer either.
+    async fn watch(self: &Arc<Self>) -> anyhow::Error {
+        loop {
+            let runtime = match here() {
+                Ok(runtime) => runtime,
+                Err(error) => return error,
+            };
+            let vacated = self.queue.vacated();
+            tokio::pin!(vacated);
+            vacated.as_mut().enable();
             let wait = match self.queue.relieve(runtime.id()) {
-                Ok((post, left)) => {
-                    tracing::debug!(target: "s3db::db", "nobody drives the runtime that was committing: going on in another");
+                Watched::Relieved(post, left) => {
+                    tracing::debug!(
+                        target: "s3db::db",
+                        was_shut_down = left.is_none(),
+                        "the runtime that was committing stopped: going on in another"
+                    );
                     // Its request may still arrive. It is of a record in doubt from here on, and is looked for
                     // before anything else is sent.
                     drop(left);
                     self.start(&post, &runtime);
                     continue;
                 }
-                Err(wait) => wait,
+                Watched::Waits(wait) => wait,
+                Watched::ShutDown => {
+                    return ErrorKind::Unavailable.tag(anyhow::anyhow!("the runtime of the call was shut down"));
+                }
             };
-            if sleep(wait).await.is_err() {
-                break;
+            let slept = tokio::select! {
+                biased;
+                () = vacated => Ok(()),
+                slept = sleep(wait) => slept,
+            };
+            if let Err(error) = slept {
+                return error;
             }
         }
-        std::future::pending().await
     }
 
     /// Whether the next position was trimmed. The records from there on may not exist any more, so
@@ -917,7 +928,7 @@ impl Turn {
 }
 
 impl Drop for Turn {
-    /// If it isn't over, its runtime was shut down, or another one goes on.
+    /// If it isn't over, its runtime was shut down, or it was taken from it, or it panicked.
     fn drop(&mut self) {
         if self.is_over {
             return;

@@ -171,14 +171,24 @@ impl Apart {
         matches!(&self.upload, Upload::Running(running) if running.task.is_finished())
     }
 
-    /// Waits for what [`Self::start`] began. It can be dropped halfway and called again.
+    /// Waits for what [`Self::start`] began. It can be dropped halfway and called again. Without an error the
+    /// object may still have to be stored, by another [`Self::start`].
     pub(super) async fn end(&mut self) -> Result<()> {
         if let Upload::Running(running) = &mut self.upload {
             let ended = (&mut running.task).await;
             // Before anything else: a task that ended can't be waited for again.
             self.upload = Upload::Pending;
-            let stored = ended.context("storing the rows")?.context("the upload was stopped")?;
-            self.upload = Upload::Done(Box::new(stored?));
+            let stored = match ended {
+                Ok(stored) => stored,
+                Err(error) if error.is_cancelled() => None,
+                Err(error) => return Err(error).context("storing the rows"),
+            };
+            match stored {
+                Some(stored) => self.upload = Upload::Done(Box::new(stored?)),
+                // Nobody stops one that is waited for but its runtime, when it is shut down. The task that waits
+                // is of the same one: here it is dropped too, and another runtime goes on with both.
+                None => tokio::task::yield_now().await,
+            }
         }
         Ok(())
     }
