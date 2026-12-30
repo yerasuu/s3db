@@ -155,6 +155,7 @@ mod content_md5;
 mod expected_etag;
 mod listing;
 mod marker;
+mod probing;
 mod resolver;
 #[cfg(feature = "streaming")]
 mod upload;

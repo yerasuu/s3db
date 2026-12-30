@@ -9,16 +9,16 @@
 //! wrong whatever the order. It is then used as one without conditional deletes.
 
 use super::conditional_put::{PAUSE, WRITERS};
-use super::{
-    DELETE_PROBE_PREFIX, PROBE_WAIT, S3Backend, WRONG_ETAG, is_not_found, raw_status, status_is_permanent, tag_if,
-};
+use super::probing::Probing;
+use super::{DELETE_PROBE_PREFIX, S3Backend, WRONG_ETAG, is_not_found, raw_status, status_is_permanent, tag_if};
 use crate::backend::is_permanent;
+use crate::pulse::Pulse;
 use anyhow::{Context, Result};
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use futures::future::join_all;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 const BODY: &[u8] = b"s3db conditional delete probe";
 
@@ -85,7 +85,7 @@ enum Race {
 #[derive(Debug, Default)]
 pub(super) struct ConditionalDelete {
     verdict: OnceLock<Verdict>,
-    probing: tokio::sync::Mutex<()>,
+    probing: Probing,
 }
 
 impl S3Backend {
@@ -99,16 +99,14 @@ impl S3Backend {
         if let Some(&known) = state.verdict.get() {
             return Ok(known);
         }
-        // Whoever comes during a probe waits for that one only, and not for long. If it fails they ask side by
-        // side: one after another, their timeouts would add up while the endpoint is down.
-        let _first = match state.probing.try_lock() {
-            Ok(first) => Some(first),
-            Err(_) => {
-                // Not for longer: nobody may be driving the runtime of that one.
-                drop(tokio::time::timeout(PROBE_WAIT, state.probing.lock()).await);
-                None
-            }
-        };
+        let pulse = Pulse::new();
+        pulse.follow(self.find_out_conditional_delete(&pulse)).await
+    }
+
+    /// For the call that `pulse` follows. The verdict is remembered.
+    async fn find_out_conditional_delete(&self, pulse: &Arc<Pulse>) -> Result<Verdict> {
+        let state = &self.conditional_delete;
+        let _first = state.probing.turn(pulse).await;
         if let Some(&known) = state.verdict.get() {
             return Ok(known);
         }

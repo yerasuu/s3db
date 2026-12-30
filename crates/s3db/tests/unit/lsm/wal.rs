@@ -11,7 +11,8 @@ fn test_cipher() -> Cipher {
 const TEST_AAD: &str = "tables/widgets\0lsm-wal";
 
 async fn open_log(path: PathBuf, cipher: Cipher, aad: String) -> Result<Wal> {
-    let lock = WalLock::acquire(&path).await?;
+    let log = path.clone();
+    let lock = halfway::run(|holder| async move { WalLock::acquire(&log, &holder).await }).await?;
     Ok(Wal::recover(lock, path, cipher, aad, false).await?.wal)
 }
 

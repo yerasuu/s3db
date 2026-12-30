@@ -10,6 +10,7 @@
 
 use super::acknowledge::{Acknowledge, Progress, Ticket};
 use super::compactor::{self, CompactionReport};
+use super::halfway::{self, Holder};
 use super::lease::{WriterAccess, WriterLease, stored_last_opened};
 use super::manifest::{self, Generation, Manifest, ManifestEntry};
 use super::memtable::{MemValue, Memtable};
@@ -345,9 +346,22 @@ impl Table {
     ///
     /// A lease given to an `open` that fails isn't released, so other holders have
     /// to wait until it expires; its own can acquire it again at once.
+    ///
+    /// Left halfway in a runtime that nobody drives any more, or not polled, it keeps no other `open` of this process
+    /// from the log: that one waits for up to a second to see if somebody goes on with it. If somebody does later, this
+    /// one fails with [`ErrorKind::Conflict`].
     pub async fn open(config: TableConfig, access: WriterAccess, acknowledge: Acknowledge) -> Result<Self> {
         // First: also when this call fails, the log may hold rows that are nowhere else.
         keep_log_out(&config);
+        halfway::run(|holder| Self::open_as(holder, config, access, acknowledge)).await
+    }
+
+    async fn open_as(
+        holder: Holder,
+        config: TableConfig,
+        access: WriterAccess,
+        acknowledge: Acknowledge,
+    ) -> Result<Self> {
         // Here and not at the first flush, which would fail with rows already
         // acknowledged.
         crate::error::check!(
@@ -373,7 +387,7 @@ impl Table {
         // Not in `acquire`: a log that can't be written to can still be read.
         super::wal::require_sync(&config.wal_path).await?;
         // Before healing, which already replaces the file.
-        let lock = WalLock::acquire(&config.wal_path).await?;
+        let lock = WalLock::acquire(&config.wal_path, &holder).await?;
         // Before the table is claimed: an open that claimed it and then refused the
         // log would leave its rows looking older than another writer's, and every
         // later open would refuse them for that.
