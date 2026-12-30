@@ -129,6 +129,7 @@ What isn't protected:
 
 - The directories of other processes, and those this process hasn't opened yet. Keep downloads away from them.
 - A directory that a symlink in one of those leads to, when the destination is named by its own path and not through it.
+  The `files` engine follows no link inside its bucket, so nothing of a bucket is found that way.
 
 `put_stream` takes a regular file too, and anything else is `ErrorKind::InvalidInput`. A file that isn't as long as it
 says, or changes its length while it is uploaded, is `ErrorKind::Conflict` and isn't stored: what was at the key stays.

@@ -120,6 +120,11 @@ No key can name a file whose name isn't UTF-8, such as one that a copy left with
 `engine = "files"` a listing that comes to one fails with `ErrorKind::Refused` and the path of the file, instead of
 leaving it out or showing it under the name of another key. Rename it, or move it out of the bucket.
 
+`files` follows no symbolic link inside its bucket, though the bucket directory itself may be one. A call on a key that
+comes to a link (the object, a sidecar or a directory above it) fails with `ErrorKind::Config`, and so does a listing
+that reaches one, instead of leaving out what is behind it. To put part of a bucket on another disk, bind mount a
+directory there.
+
 `redb_cache_bytes` limits the memory in which the `redb` engine keeps pages of its database: 64 MiB if not set, for each
 backend that is open. The system caches the file as well, so a higher limit helps little; where memory is short, a lower
 one costs little. A write can go beyond it by its own size. Versions up to 0.8.1 refuse a config that has it.

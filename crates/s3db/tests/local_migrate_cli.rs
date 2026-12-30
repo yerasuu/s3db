@@ -304,11 +304,11 @@ async fn a_migration_that_stops_halfway_commits_nothing() {
     assert_eq!(ErrorKind::of(&error), ErrorKind::Conflict, "{error:#}");
 }
 
-/// The listing has names that no object can be read under: a link to nothing, a link to
-/// a directory. Each was stored as an empty object and reported as verified, with what was
-/// behind it left out. So was a name that isn't UTF-8, listed under another spelling.
+/// A link to nothing or to a directory was stored as an empty object and reported as verified,
+/// with what was behind it left out. So was a name that isn't UTF-8, listed under another
+/// spelling. Now either stops the run before anything is written.
 #[tokio::test]
-async fn a_listed_name_with_no_object_stops_the_migration() {
+async fn a_link_or_a_name_that_is_no_key_stops_the_migration() {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::symlink;
 
@@ -317,27 +317,27 @@ async fn a_listed_name_with_no_object_stops_the_migration() {
     let dir = tempfile::tempdir().unwrap();
     let files = files_backend(dir.path());
     assert_eq!(files.put_cas("a", b"one".to_vec(), None).await.unwrap(), Cas::Ok);
-    symlink("nowhere", dir.path().join("dangling")).unwrap();
-    symlink(outside.path(), dir.path().join("linked")).unwrap();
-    let latin = dir.path().join(std::ffi::OsStr::from_bytes(b"latin-\xe9"));
-    std::fs::write(&latin, b"two").unwrap();
-
-    for args in [&["--dry-run"][..], &[]] {
-        let out = run(dir.path(), args);
-        assert!(!out.success, "{args:?}: {}", out.stdout);
-        assert!(out.stderr.contains(r"latin-\xE9"), "{args:?}: {}", out.stderr);
-        assert!(!dir.path().join("s3db.redb").exists());
-    }
-    std::fs::remove_file(latin).unwrap();
-    for args in [&["--dry-run"][..], &[]] {
-        let out = run(dir.path(), args);
-        assert!(!out.success, "{args:?}: {}", out.stdout);
-        for key in ["reading dangling:", "reading linked:", "2 of 3 key(s)"] {
-            assert!(out.stderr.contains(key), "{args:?}: {key}: {}", out.stderr);
+    let stops = |named: &str| {
+        for args in [&["--dry-run"][..], &[]] {
+            let out = run(dir.path(), args);
+            assert!(!out.success, "{args:?}: {}", out.stdout);
+            assert!(out.stderr.contains(named), "{args:?}: {named}: {}", out.stderr);
+            assert!(!dir.path().join("s3db.redb").exists());
         }
-        assert!(!dir.path().join("s3db.redb").exists());
+    };
+
+    for (name, target) in [
+        ("dangling", std::path::Path::new("nowhere")),
+        ("linked", outside.path()),
+    ] {
+        symlink(target, dir.path().join(name)).unwrap();
+        stops(&format!("{name}\" is a symbolic link"));
+        let keys = vec!["a".to_string(), name.to_string()];
+        redb_backend(dir.path()).migrate_files(keys).await.unwrap_err();
+        redb_backend(dir.path()).get("a").await.unwrap_err();
+        std::fs::remove_file(dir.path().join(name)).unwrap();
     }
-    let keys = vec!["a".to_string(), "dangling".to_string()];
-    redb_backend(dir.path()).migrate_files(keys).await.unwrap_err();
-    redb_backend(dir.path()).get("a").await.unwrap_err();
+    let latin = dir.path().join(std::ffi::OsStr::from_bytes(b"latin-\xe9"));
+    std::fs::write(latin, b"two").unwrap();
+    stops(r"latin-\xE9");
 }
