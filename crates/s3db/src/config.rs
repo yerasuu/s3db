@@ -18,11 +18,23 @@ use zeroize::Zeroizing;
 /// give it file permissions to match.
 pub type Secret = Zeroizing<String>;
 
-/// [`S3Params::max_get_bytes`] and [`R2Params::max_get_bytes`] when a config leaves it out.
+/// `max_get_bytes` of any driver when a config leaves it out.
 const DEFAULT_MAX_GET_BYTES: u64 = 256 * 1024 * 1024;
+/// The least that `max_get_bytes` can be: with room to spare for the largest objects that this
+/// crate reads whole without saying how long they are, the records of [`crate::db`] among them.
+pub(crate) const MIN_MAX_GET_BYTES: u64 = 32 * 1024 * 1024;
 
 fn default_max_get_bytes() -> u64 {
     DEFAULT_MAX_GET_BYTES
+}
+
+pub(crate) fn ensure_max_get_bytes(max_get_bytes: u64) -> anyhow::Result<()> {
+    crate::error::check!(
+        Config,
+        max_get_bytes >= MIN_MAX_GET_BYTES,
+        "max_get_bytes is {max_get_bytes}, and it takes {MIN_MAX_GET_BYTES} at least to read what s3db stores"
+    );
+    Ok(())
 }
 
 /// Which storage driver a bucket entry uses, and that driver's own
@@ -178,6 +190,15 @@ pub struct LocalParams {
     /// such memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redb_cache_bytes: Option<usize>,
+    /// The largest object that is taken into memory, as [`S3Params::max_get_bytes`]: 256 MiB if
+    /// not set and 32 MiB at least. [`crate::build_backend`] refuses less, and an engine that is
+    /// made without it takes 32 MiB then.
+    ///
+    /// With the [`LocalEngine::Redb`] engine it is also for
+    /// [`put_stream`](crate::Backend::put_stream), [`get_stream`](crate::Backend::get_stream) and
+    /// [`get_stream_to`](crate::Backend::get_stream_to), which hold the object in memory there.
+    #[serde(default = "default_max_get_bytes")]
+    pub max_get_bytes: u64,
 }
 
 impl LocalParams {
@@ -189,6 +210,7 @@ impl LocalParams {
             bucket: bucket.into(),
             engine,
             redb_cache_bytes: None,
+            max_get_bytes: DEFAULT_MAX_GET_BYTES,
         }
     }
 }

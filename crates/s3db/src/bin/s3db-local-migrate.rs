@@ -58,7 +58,10 @@ async fn main() -> Result<()> {
 async fn migrate(root: &str, dry_run: bool) -> Result<()> {
     // This tool's whole job is reading the deprecated format to migrate off it.
     #[allow(deprecated)]
-    let files = FilesBackend::new(&LocalParams::new(root.to_string(), LocalEngine::Files));
+    let mut params = LocalParams::new(root.to_string(), LocalEngine::Files);
+    // The migration takes objects of any size, so none is to be reported as unreadable for its own.
+    params.max_get_bytes = u64::MAX;
+    let files = FilesBackend::new(&params);
     let mut keys = files.list_prefix("").await.context("listing existing keys")?;
     keys.retain(|(key, _size)| {
         let leftover = is_local_leftover(key);

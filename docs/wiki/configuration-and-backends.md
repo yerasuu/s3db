@@ -57,7 +57,7 @@ let r2 = R2Params::new("b", "account", "k", "s".to_string().into());
 - Compacting an [LSM table](lsm-tables.md) reads its SSTables whole however large they are, since the manifest says how
   long each one is. `reencrypt` and `scan_key_usage` do depend on the limit: with a larger object in the bucket they stop
   with that error, so raise it for them.
-- The `local` engines have no such limit.
+- The `local` engines have the same limit, see [below](#local-parameters-and-engines).
 
 Answers of `s3` and `r2` that aren't objects have a limit of their own, which can't be changed and is above anything that
 S3 sends: 8 MiB for a page of a listing or the answer to a batch delete, 1 MiB for the rest, errors included. A longer
@@ -94,6 +94,15 @@ directory copied without the version counters (`<key>.s3dbrev`), the lock files 
 `redb_cache_bytes` limits the memory in which the `redb` engine keeps pages of its database: 64 MiB if not set, for each
 backend that is open. The system caches the file as well, so a higher limit helps little; where memory is short, a lower
 one costs little. A write can go beyond it by its own size. Versions up to 0.8.1 refuse a config that has it.
+
+`max_get_bytes` limits how large an object is read into memory whole, as for [`s3`](#s3-parameters): 256 MiB if
+not set, 32 MiB at least, `ErrorKind::Refused` for a larger one. Versions up to 0.8.1 refuse a config that has it.
+
+- `files` streams an object without holding it in memory, so `put_stream`, `get_stream` and `get_stream_to` have no
+  limit there.
+- `redb` can't: it holds the whole object in memory, so there the limit is for those three as well. It also reads an
+  object whole before it tells how long it is, and with it the memory of one is taken for a moment even if it is refused.
+- `s3db-local-migrate` moves objects of any size. Raise the limit to read those over it afterwards.
 
 Neither engine is for a directory shared between machines (NFS and the like).
 

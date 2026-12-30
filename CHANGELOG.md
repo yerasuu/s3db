@@ -13,6 +13,10 @@
   larger objects with `get`, or to run `reencrypt` or `scan_key_usage` on a bucket that has them. `get_range`, the streams
   and compacting LSM tables aren't limited, and `get_range` no longer downloads the rest of an object from a server that
   ignores `Range`.
+- **Nor do the `local` engines.** `LocalParams` has the same `max_get_bytes`, with the same default, and `get` fails with
+  `ErrorKind::Refused` for a larger object. With `redb` so do `put_stream`, `get_stream` and `get_stream_to`, which hold
+  the object in memory there: raise it if you stream larger ones. With `files` the streams have no limit.
+  `s3db-local-migrate` still moves objects of any size.
 
 ### MinIO
 
@@ -42,6 +46,8 @@
   process. Now it is 8 MiB at most for a page of a listing and a batch delete, and 1 MiB for anything else.
 - **A 404 whose text can't be read is an error.** It was taken for a missing key, though it could be the bucket that is
   missing. Nor is such a 409 taken for a conflict.
+- **The `files` engine no longer reads a whole object to know its etag** when it has lost its version counter and is
+  written or deleted, nor a version counter (`<key>.s3dbrev`) too long to be a number, which is `ErrorKind::Corrupt`.
 
 ### Several runtimes
 

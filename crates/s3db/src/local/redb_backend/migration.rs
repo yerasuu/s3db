@@ -2,7 +2,6 @@
 //! having them all in memory: what `s3db-local-migrate` runs.
 
 use super::{FilesData, RedbBackend, load};
-use crate::backend::Backend;
 use crate::config::{LocalEngine, LocalParams};
 use crate::local::FilesBackend;
 use anyhow::{Context, Result, bail};
@@ -37,6 +36,8 @@ impl RedbBackend {
             self.root.to_string_lossy().into_owned(),
             LocalEngine::Files,
         ));
+        // `max_get_bytes` isn't for these reads: leaving out the objects over it would lose them.
+        let limit = u64::MAX;
         let etag_floor = files.etag_floor().await.context("reading the etag floor")?;
         let db = self.open_to_write(FilesData::Migrating).await?;
         let runtime = Handle::current();
@@ -45,7 +46,7 @@ impl RedbBackend {
             // Lazy: each object is read as the transaction asks for it.
             let entries = keys.into_iter().map(|key| {
                 let (body, etag) = runtime
-                    .block_on(files.read_object(&key))
+                    .block_on(files.read_object(&key, limit))
                     .with_context(|| format!("reading {key}"))?;
                 // What is listed but not there (a link to nothing, say) reads as
                 // absent, which must not be stored as an empty object.
@@ -74,7 +75,7 @@ impl RedbBackend {
         } in read
         {
             let (body, etag) = self
-                .get(&key)
+                .read(&key, limit)
                 .await
                 .with_context(|| format!("reading back {key} from the migrated redb file"))?;
             let etag_kept = etag.is_some() && (original.is_none() || etag == original);

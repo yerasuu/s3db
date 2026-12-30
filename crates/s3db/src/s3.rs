@@ -151,7 +151,7 @@ pub(crate) use conditional_put::is_probe_body as is_put_probe_body;
 use crate::backend::{Backend, Cas, DeleteOutcome, is_permanent};
 #[cfg(feature = "streaming")]
 use crate::blocking;
-use crate::config::{R2Params, S3Params};
+use crate::config::{MIN_MAX_GET_BYTES, R2Params, S3Params, ensure_max_get_bytes};
 #[cfg(feature = "streaming")]
 use crate::download::Download;
 use crate::error::ErrorKind;
@@ -218,9 +218,6 @@ const MAX_KEY_BYTES: usize = 1024;
 /// The longest part of a key between slashes that RustFS and MinIO take, each
 /// one being a directory on their disks.
 const MAX_SEGMENT_BYTES: usize = 255;
-/// The least that `max_get_bytes` can be: with room to spare for the largest objects that this
-/// crate reads whole without saying how long they are, the records of [`crate::db`] among them.
-const MIN_MAX_GET_BYTES: u64 = 32 * 1024 * 1024;
 /// What the store answers, with a 400, to a body that isn't the one its checksum is of.
 const BAD_DIGEST: &str = "BadDigest";
 /// Where [`S3Backend::conditional_delete`] and
@@ -464,11 +461,7 @@ impl S3Backend {
     }
 
     fn limit_reads(self, max_get_bytes: u64) -> Result<Self> {
-        crate::error::check!(
-            Config,
-            max_get_bytes >= MIN_MAX_GET_BYTES,
-            "max_get_bytes is {max_get_bytes}, and it takes {MIN_MAX_GET_BYTES} at least to read what s3db stores"
-        );
+        ensure_max_get_bytes(max_get_bytes)?;
         Ok(S3Backend { max_get_bytes, ..self })
     }
 
@@ -657,15 +650,11 @@ impl Backend for S3Backend {
     }
 
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
-        let limit = self.max_get_bytes.max(crate::backend::known_size().unwrap_or(0));
+        let limit = crate::backend::get_limit(self.max_get_bytes);
         let (body, etag) = self.read(key, limit).await?;
         if etag.is_some() {
-            let body = body.ok_or_else(|| {
-                crate::backend::permanent(anyhow::anyhow!(
-                    "{key} has more than {limit} bytes, the most that is read into memory: raise max_get_bytes, or \
-                     read it by ranges or as a stream"
-                ))
-            })?;
+            let body =
+                body.ok_or_else(|| crate::backend::over_the_limit(key, limit, "read it by ranges or as a stream"))?;
             if body != marker::BODY {
                 return Ok((body, etag));
             }

@@ -81,6 +81,7 @@ use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::io::Read;
 
 mod listing;
 pub(crate) mod rewrites;
@@ -975,7 +976,25 @@ enum EntryOutcome {
 }
 
 pub(crate) fn digest(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+    hex(Sha256::digest(bytes).as_slice())
+}
+
+/// [`digest`] of all that `source` has, without holding it in memory.
+pub(crate) fn digest_of(mut source: impl Read) -> std::io::Result<String> {
+    let mut digest = Sha256::new();
+    let mut part = vec![0; 64 * 1024];
+    loop {
+        match source.read(&mut part) {
+            Ok(0) => return Ok(hex(digest.finalize().as_slice())),
+            Ok(read) => digest.update(&part[..read]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn hex(digest: &[u8]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 async fn rewrite_one<Old, New, F>(

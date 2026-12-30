@@ -43,10 +43,10 @@ mod migration;
 use super::shared_database::SharedDatabase;
 use super::{DB_FILENAME, MAX_VERSION, clock_version, files, next_version};
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome};
-use crate::backend::{Backend, Cas, DeleteOutcome, at_second_key, permanent, second_key_of};
+use crate::backend::{Backend, Cas, DeleteOutcome, at_second_key, get_limit, over_the_limit, permanent, second_key_of};
 #[cfg(feature = "streaming")]
 use crate::blocking;
-use crate::config::LocalParams;
+use crate::config::{LocalParams, MIN_MAX_GET_BYTES};
 #[cfg(feature = "streaming")]
 use crate::download::Download;
 use crate::durable_dir;
@@ -188,6 +188,7 @@ pub struct RedbBackend {
     root: PathBuf,
     cache_bytes: usize,
     file: Arc<SameFile>,
+    max_get_bytes: u64,
 }
 
 #[derive(Debug)]
@@ -254,7 +255,41 @@ impl RedbBackend {
             root: PathBuf::from(&cfg.bucket),
             cache_bytes: cfg.redb_cache_bytes.unwrap_or(DEFAULT_CACHE_BYTES),
             file: Arc::default(),
+            max_get_bytes: cfg.max_get_bytes.max(MIN_MAX_GET_BYTES),
         }
+    }
+
+    /// What [`Backend::get`] returns. An object of more than `limit` bytes is an error.
+    ///
+    /// By then `redb` has it in memory once, as it reads a value whole and only then tells how
+    /// long it is, but it lets go of it at once.
+    async fn read(&self, key: &str, limit: u64) -> Result<(Vec<u8>, Option<String>)> {
+        let db = self.database().await?;
+        let key = key.to_string();
+        let second = second_key_of(&key);
+        db.run(move |db| {
+            let read_txn = db.begin_read().context("beginning redb read transaction")?;
+            let table = match read_txn.open_table(TABLE) {
+                Ok(table) => table,
+                // No write has ever happened yet -- an empty bucket, not an
+                // error; every other driver's `get` on a missing key
+                // returns the same (empty bytes, no etag).
+                Err(redb::TableError::TableDoesNotExist(_)) => return Ok((Vec::new(), None)),
+                Err(e) => return Err(e).context("opening redb table"),
+            };
+            match table.get(key.as_str()).context("reading from redb")? {
+                Some(guard) => {
+                    let (version, body) = guard.value();
+                    ensure_within(limit, &key, body)?;
+                    Ok((body.to_vec(), Some(version.to_string())))
+                }
+                None => {
+                    refuse_at_second_key(&table, &key, second.as_deref())?;
+                    Ok((Vec::new(), None))
+                }
+            }
+        })
+        .await
     }
 
     async fn database(&self) -> Result<Lease<Opened>> {
@@ -368,6 +403,13 @@ fn load(
     Ok(inserted)
 }
 
+fn ensure_within(limit: u64, key: &str, body: &[u8]) -> Result<()> {
+    if body.len() as u64 > limit {
+        return Err(over_the_limit(key, limit, "read it by ranges"));
+    }
+    Ok(())
+}
+
 /// Fails if what `key`, which has nothing, is for is at `second`, see
 /// [`crate::backend::or_at_second_key`]. Every key fits here, but a bucket that was in the
 /// `files` engine has them where that one put them.
@@ -404,31 +446,7 @@ impl Backend for RedbBackend {
     }
 
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
-        let db = self.database().await?;
-        let key = key.to_string();
-        let second = second_key_of(&key);
-        db.run(move |db| {
-            let read_txn = db.begin_read().context("beginning redb read transaction")?;
-            let table = match read_txn.open_table(TABLE) {
-                Ok(table) => table,
-                // No write has ever happened yet -- an empty bucket, not an
-                // error; every other driver's `get` on a missing key
-                // returns the same (empty bytes, no etag).
-                Err(redb::TableError::TableDoesNotExist(_)) => return Ok((Vec::new(), None)),
-                Err(e) => return Err(e).context("opening redb table"),
-            };
-            match table.get(key.as_str()).context("reading from redb")? {
-                Some(guard) => {
-                    let (version, body) = guard.value();
-                    Ok((body.to_vec(), Some(version.to_string())))
-                }
-                None => {
-                    refuse_at_second_key(&table, &key, second.as_deref())?;
-                    Ok((Vec::new(), None))
-                }
-            }
-        })
-        .await
+        self.read(key, get_limit(self.max_get_bytes)).await
     }
 
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
@@ -683,10 +701,19 @@ impl Backend for RedbBackend {
         // copy. Acceptable for what this mode is for (see the crate's
         // local-mode design doc): a caller that genuinely needs bounded
         // memory for very large blobs on `Local` should stay on the
-        // `Files` engine.
-        let body = blocking::read(source)
+        // `Files` engine. Hence the limit, and `get_stream` couldn't give back
+        // what is over it either.
+        let limit = self.max_get_bytes;
+        let body = blocking::read_up_to(source, limit)
             .await
-            .with_context(|| format!("reading {}", source.display()))?;
+            .with_context(|| format!("reading {}", source.display()))?
+            .ok_or_else(|| {
+                permanent(anyhow::anyhow!(
+                    "{key}: {} has more than {limit} bytes, the most that engine = \"redb\" takes into memory: raise \
+                     max_get_bytes",
+                    source.display()
+                ))
+            })?;
         let db = self.writable_database().await?;
         let key = key.to_string();
         db.run(move |db| -> Result<()> {
@@ -817,6 +844,7 @@ impl RangeBackend for RedbBackend {
     async fn range(&self, start_key: &str, end_key: &str) -> Result<Vec<(String, Vec<u8>)>> {
         let db = self.database().await?;
         let (start, end) = (start_key.to_string(), end_key.to_string());
+        let limit = self.max_get_bytes;
         db.run(move |db| {
             let read_txn = db.begin_read().context("beginning redb read transaction")?;
             let table = match read_txn.open_table(TABLE) {
@@ -828,6 +856,7 @@ impl RangeBackend for RedbBackend {
             for entry in table.range(start.as_str()..end.as_str()).context("scanning redb")? {
                 let (key, value) = entry.context("reading redb range entry")?;
                 let (_, body) = value.value();
+                ensure_within(limit, key.value(), body)?;
                 out.push((key.value().to_string(), body.to_vec()));
             }
             Ok(out)

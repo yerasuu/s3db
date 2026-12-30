@@ -65,17 +65,18 @@ mod repair;
 
 use super::{DB_FILENAME, MAX_VERSION, UNNUMBERED_PREFIX, clock_version, next_version, redb_backend, version_at};
 use crate::backend::{
-    Backend, Cas, DeleteOutcome, ListPage, at_second_key, clash, clash_for_good, displaced, is_refused, permanent,
-    refused, second_key_of,
+    Backend, Cas, DeleteOutcome, ListPage, at_second_key, clash, clash_for_good, displaced, get_limit, is_refused,
+    over_the_limit, permanent, refused, second_key_of,
 };
 use crate::blocking;
 use crate::bootstrap::ENCRYPTION_META_KEY;
-use crate::config::LocalParams;
+use crate::config::{LocalParams, MIN_MAX_GET_BYTES};
 #[cfg(feature = "streaming")]
 use crate::download::Download;
 use crate::durable_dir::{self, SyncingFileSystems};
 use crate::error::ErrorKind;
 use crate::error::is_corrupt;
+use crate::migrate::{digest, digest_of};
 use crate::redb_file;
 use anyhow::{Context, Result};
 use locks::{KeyLock, Mode, Queues, Turn};
@@ -95,6 +96,8 @@ const LOCK_SUFFIX: &str = ".s3dblock";
 /// Prefix of the file a write fills before renaming it into place. A crash in
 /// between leaves it behind.
 pub(super) const TMP_PREFIX: &str = ".s3db-tmp-";
+/// Far more than a number takes. Whatever is longer isn't read.
+const MAX_COUNTER_BYTES: u64 = 1024;
 /// How many random characters follow [`TMP_PREFIX`].
 const TMP_RANDOM_LEN: usize = 6;
 /// Names the floor's counter and lock files (`.s3db-etag-floor.s3dbrev`,
@@ -148,7 +151,7 @@ fn highest_counter(root: &Path) -> Result<u64> {
     let mut highest = 0;
     let _ = visit_files(root, |path| {
         if path.to_str().is_some_and(|path| path.ends_with(REV_SUFFIX))
-            && let Ok(counter) = std::fs::read_to_string(path)
+            && let Ok(counter) = read_counter(path)
             && let Ok(version) = counter.trim().parse::<u64>()
             && version <= MAX_VERSION
         {
@@ -177,10 +180,18 @@ fn highest_lost(root: &Path) -> Result<u64> {
 
 /// Whether the object at `path` has no counter, or one above [`MAX_VERSION`].
 fn lost_its_version(path: &Path) -> bool {
-    match std::fs::read_to_string(with_suffix(path, REV_SUFFIX)) {
+    match read_counter(&with_suffix(path, REV_SUFFIX)) {
         Ok(counter) => counter.trim().parse::<u64>().is_ok_and(|version| version > MAX_VERSION),
         Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     }
+}
+
+/// The text of the version counter at `path`. One that is too long for a number is an error of
+/// the same kind as one that isn't text.
+fn read_counter(path: &Path) -> std::io::Result<String> {
+    let bytes = blocking::read_up_to_here(path, MAX_COUNTER_BYTES)?;
+    let text = bytes.and_then(|bytes| String::from_utf8(bytes).ok());
+    text.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "not a number"))
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -264,6 +275,7 @@ pub struct FilesBackend {
     durable_dirs: DurableDirs,
     syncing: Arc<SyncingFileSystems>,
     queues: Queues,
+    max_get_bytes: u64,
 }
 
 impl FilesBackend {
@@ -280,6 +292,7 @@ impl FilesBackend {
             durable_dirs: DurableDirs::default(),
             syncing: Arc::default(),
             queues: Queues::default(),
+            max_get_bytes: cfg.max_get_bytes.max(MIN_MAX_GET_BYTES),
         }
     }
 
@@ -322,8 +335,9 @@ impl FilesBackend {
 
     /// What [`Backend::get`] reads, without looking for `redb` data first: the migration
     /// reads each object while the database it is filling is open, which that check can
-    /// take for one already in use. `key` must have been validated.
-    pub(super) async fn read_object(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+    /// take for one already in use. `key` must have been validated. An object of more than
+    /// `limit` bytes is an error.
+    pub(super) async fn read_object(&self, key: &str, limit: u64) -> Result<(Vec<u8>, Option<String>)> {
         validate_key(key)?;
         // Even if something is there: under an alias it is another key's object,
         // which must not be taken for this one's.
@@ -339,8 +353,9 @@ impl FilesBackend {
             return Ok((Vec::new(), None));
         };
         let data_path = self.data_path(key);
-        let bytes = match blocking::read(&data_path).await {
-            Ok(b) => b,
+        let bytes = match blocking::read_up_to(&data_path, limit).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Err(over_the_limit(key, limit, "read it by ranges or as a stream")),
             // A directory holds other keys: this one was deleted, or its
             // creation failed on it, which leaves the lock file read above.
             Err(e) if is_absent(&e) || e.kind() == std::io::ErrorKind::IsADirectory => {
@@ -642,8 +657,9 @@ impl FilesBackend {
     /// key known to have no counter, with its lock held.
     async fn stored_unnumbered_etag(&self, key: &str) -> Result<Option<String>> {
         let path = self.data_path(key);
-        match blocking::read(&path).await {
-            Ok(body) => Ok(Some(unnumbered_etag(&body))),
+        // Not limited as a read is, or an object over the limit couldn't be replaced or deleted.
+        match blocking::on_path(&path, |path| digest_of(File::open(path)?)).await {
+            Ok(digest) => Ok(Some(unnumbered(&digest))),
             Err(e) if is_absent(&e) || e.kind() == std::io::ErrorKind::IsADirectory => Ok(None),
             Err(e) => Err(path_error(e, &path, "reading")),
         }
@@ -981,16 +997,18 @@ fn path_error(error: std::io::Error, path: &Path, doing: &str) -> anyhow::Error 
 /// Reads the decimal counter in `path`, or `None` if it doesn't exist yet. One
 /// that isn't a number is damage, not a failure of the disk: no retry reads it.
 async fn read_rev(path: &Path) -> Result<Option<u64>> {
-    match blocking::read(path).await {
-        Ok(bytes) => {
-            let counter = std::str::from_utf8(&bytes)
-                .map_err(anyhow::Error::new)
-                .and_then(|digits| Ok(digits.trim().parse()?))
-                .with_context(|| format!("{}: invalid version counter", path.display()))
-                .map_err(|e| crate::error::ErrorKind::Corrupt.tag(e))?;
-            Ok(Some(counter))
-        }
+    let invalid = |error: anyhow::Error| {
+        let error = error.context(format!("{}: invalid version counter", path.display()));
+        ErrorKind::Corrupt.tag(error)
+    };
+    match blocking::on_path(path, |path| read_counter(&path)).await {
+        Ok(digits) => digits
+            .trim()
+            .parse()
+            .map(Some)
+            .map_err(|e| invalid(anyhow::Error::new(e))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err(invalid(anyhow::Error::new(e))),
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
 }
@@ -1010,7 +1028,11 @@ fn version_by_time_of(file: &std::fs::Metadata) -> u64 {
 /// The etag of an object that has no version counter. Made from the body, so that it
 /// stays the same until somebody writes there and is never that of another value.
 fn unnumbered_etag(body: &[u8]) -> String {
-    format!("{UNNUMBERED_PREFIX}{}", crate::migrate::digest(body))
+    unnumbered(&digest(body))
+}
+
+fn unnumbered(digest: &str) -> String {
+    format!("{UNNUMBERED_PREFIX}{digest}")
 }
 
 fn remove_if_present(path: &Path) -> Result<()> {
@@ -1121,7 +1143,7 @@ impl Backend for FilesBackend {
         }
         validate_key(key)?;
         self.check_directory().await?;
-        self.read_object(key).await
+        self.read_object(key, get_limit(self.max_get_bytes)).await
     }
 
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {

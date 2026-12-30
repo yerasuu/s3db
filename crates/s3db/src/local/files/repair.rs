@@ -3,7 +3,7 @@
 
 use super::{
     DB_FILENAME, FILE_TIME_STEP, FLOOR_KEY, FilesBackend, REV_SUFFIX, clock_version, holds_object, in_one_step,
-    is_reserved, locks, read_rev, relative_key, replace_file, visit_files, with_suffix,
+    is_reserved, locks, read_counter, read_rev, relative_key, replace_file, visit_files, with_suffix,
 };
 use crate::blocking;
 use crate::error::is_corrupt;
@@ -179,7 +179,7 @@ fn look_at(key: &str, path: &Path, found: &mut Found) {
     // With a counter of its own it is an object that an older version stored under such a
     // name, and a number would take the place of its contents.
     if let Some(counted) = key.strip_suffix(REV_SUFFIX).filter(|_| !has_counter) {
-        let version = std::fs::read_to_string(path)
+        let version = read_counter(path)
             .ok()
             .and_then(|counter| counter.trim().parse().ok())
             .filter(|version| *version <= MAX_VERSION);

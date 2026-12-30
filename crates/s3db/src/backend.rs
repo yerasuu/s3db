@@ -380,8 +380,20 @@ pub(crate) async fn of_size<F: Future>(bytes: u64, read: F) -> F::Output {
 }
 
 /// How long the object being read is, if the call being run comes from [`of_size`].
-pub(crate) fn known_size() -> Option<u64> {
+fn known_size() -> Option<u64> {
     KNOWN_SIZE.try_with(|bytes| *bytes).ok()
+}
+
+/// How much the [`Backend::get`] being run may take into memory, by a driver whose config says `max_get_bytes`.
+pub(crate) fn get_limit(max_get_bytes: u64) -> u64 {
+    max_get_bytes.max(known_size().unwrap_or(0))
+}
+
+/// The error for an object over that limit. `instead` is what can be done without raising it.
+pub(crate) fn over_the_limit(key: &str, limit: u64, instead: &str) -> anyhow::Error {
+    permanent(anyhow::anyhow!(
+        "{key} has more than {limit} bytes, the most that is read into memory: raise max_get_bytes, or {instead}"
+    ))
 }
 
 /// Runs `call`, which reads `usual` or creates it, a key whose object goes to `second`
@@ -572,9 +584,10 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// Raw body + an opaque version token ("etag"), or empty bytes and
     /// `None` if `key` doesn't exist yet.
     ///
-    /// All of it is held in memory. `s3` and `r2` fail with [`ErrorKind::Refused`] for an
-    /// object over their `max_get_bytes`, whatever length the server gives.
-    /// [`Self::get_range`] and [`Self::get_stream`] have no such limit.
+    /// All of it is held in memory. The drivers of this crate fail with [`ErrorKind::Refused`]
+    /// for an object over their `max_get_bytes`, whatever length a server gives.
+    /// [`Self::get_range`] has no such limit, nor has [`Self::get_stream`] but for the `redb`
+    /// engine, which holds the whole object in memory there too.
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)>;
     /// Compare-and-swap write. `expected_etag = None` means "must not exist
     /// yet". A driver with no native conditional-write support (e.g. a
@@ -923,6 +936,9 @@ pub fn build_backend(cfg: &BackendConfig) -> Result<Arc<dyn Backend>> {
     Ok(match cfg {
         BackendConfig::S3(params) => Arc::new(crate::s3::S3Backend::new(params)?),
         BackendConfig::R2(params) => Arc::new(crate::s3::S3Backend::new_r2(params)?),
-        BackendConfig::Local(params) => Arc::new(crate::local::LocalBackend::new(params)),
+        BackendConfig::Local(params) => {
+            crate::config::ensure_max_get_bytes(params.max_get_bytes)?;
+            Arc::new(crate::local::LocalBackend::new(params))
+        }
     })
 }

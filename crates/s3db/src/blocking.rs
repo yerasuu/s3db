@@ -21,7 +21,8 @@ mod stream;
 pub(crate) use stream::{FileWriter, copy_to, fold_file, upload_body};
 
 use std::collections::VecDeque;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -86,6 +87,28 @@ pub(crate) async fn on_path<T: Send + 'static>(
 /// `tokio::fs::read`.
 pub(crate) async fn read(path: &Path) -> io::Result<Vec<u8>> {
     on_path(path, std::fs::read).await
+}
+
+/// `None` if the file at `path` has more than `limit` bytes.
+pub(crate) async fn read_up_to(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    on_path(path, move |path| read_up_to_here(&path, limit)).await
+}
+
+/// [`read_up_to`], for a job of its own.
+pub(crate) fn read_up_to_here(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    let file = File::open(path)?;
+    let found = file.metadata()?;
+    // Reading a directory is an error, whatever its size.
+    if found.is_file() && found.len() > limit {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    // Exact, since callers keep what they read. A failure to allocate is an error and not the end of the process.
+    let exact = if found.is_file() { found.len() } else { 0 };
+    bytes.try_reserve_exact(exact.try_into().unwrap_or(usize::MAX))?;
+    // It can have grown since, or be something else than a file.
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= limit).then_some(bytes))
 }
 
 struct Job<F, T> {
