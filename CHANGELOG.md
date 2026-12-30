@@ -523,6 +523,11 @@
   landed or its key was deleted since. Nothing is lost, but nothing is applied by itself either. **To have them
   delivered, call `recover_pending` with 0.8.x before upgrading**, until `still_pending` and `skipped_files` are zero.
   Upgrade every process that shares the directory: a 0.8.x one still delivers what it finds in the files of the others.
+- **What is queued is stored in another form.** The body of a queued write is now MessagePack binary, and takes its own
+  size. It was a list of numbers, which takes twice as much of the limit of the queue, and of the disk, for the bytes from
+  128 on: half of those of a sealed value. What earlier versions left queued is read as before. **Those versions can't
+  read what this one queues**: they count it as still pending and leave it there. To go back to one, call
+  `recover_pending` with this version first, until nothing is left.
 - **A queued update that lost to another write is set aside** in `rejected`, not dropped with a warning: it had been
   accepted. The files there have a new field, `order`, higher the later the write was queued.
 - **A delete that fails leaves what is queued for its key.** It used to drop it before the delete was sent.

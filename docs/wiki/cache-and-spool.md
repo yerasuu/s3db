@@ -124,7 +124,8 @@ What `enqueue` promises, and what it doesn't:
   again. Where that matters use `put_cas`, or delete through a backend that shares the directory. Updates can't do this.
 - It has a limit for the whole directory, and then returns `ErrorKind::Overloaded`: 256 MiB, or what you set in
   `ResilienceConfig::max_queued_bytes` or `SpooledBackend::with_max_queued_bytes`. The files of other processes count
-  whole, some 70 KiB each to begin with, and may not shrink once delivered. A body takes up to twice its size.
+  whole, some 70 KiB each to begin with, and may not shrink once delivered. A write takes the size of its body and some
+  100 bytes more.
   A write that alone is over the limit is `ErrorKind::InvalidInput`: trying again wouldn't help.
   **Use the same value in every process that shares the directory.** Each goes by its own: with different ones the
   directory can grow up to the highest, and the processes with a lower one are refused meanwhile.
@@ -171,6 +172,10 @@ Up to 0.8.1 every failed write was queued. Two things to do:
   had failed: `recover_pending` sets it aside in `rejected`, unless it had landed or its key is known to have been
   deleted since. Nothing is lost, but somebody has to look at the files. Upgrade every process that shares the
   directory.
+
+The new version stores what it queues in another form, and still reads the old one. 0.8.x can't read the new one: it
+reports those writes as still pending and leaves them there. So to go back to 0.8.x, call `recover_pending` with the new
+version first, until nothing is left.
 
 ## Other helpers
 

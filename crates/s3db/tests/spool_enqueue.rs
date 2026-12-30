@@ -183,6 +183,18 @@ async fn the_limit_of_the_queue_can_be_lower_or_higher() {
     spool.enqueue("k", vec![1; 600], None).await.unwrap();
 }
 
+/// The limit is of what goes to disk, so that is what a body takes there, whatever its bytes are.
+#[tokio::test]
+async fn a_body_takes_its_own_size_in_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, spool) = spooled(dir.path());
+    let spool = spool.with_max_queued_bytes(NonZeroU64::new(100_000).unwrap());
+    let body: Vec<u8> = (0..=255).cycle().take(99_800).collect();
+    spool.enqueue("k", body.clone(), None).await.unwrap();
+    assert_eq!(spool.recover_pending().await.unwrap().resolved, 1);
+    assert_eq!(store.get("k").await.unwrap().0, body);
+}
+
 /// Each goes by its own limit, over what they all have queued.
 #[tokio::test]
 async fn processes_with_different_limits_share_a_directory() {

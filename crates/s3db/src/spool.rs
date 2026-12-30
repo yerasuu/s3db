@@ -159,8 +159,9 @@
 //! A write of one of the keys that `enqueue` refuses, which releases up to v0.7.1 queued, is
 //! dropped with a warning, and counted in [`RecoveryReport::resolved`].
 //!
-//! A process that still runs 0.8.x and shares the directory delivers, by its own rules, what
-//! it finds in the file of one that is gone, and drops what conflicts. Upgrade them all.
+//! A process that still runs 0.8.x and shares the directory can't read the bodies that this version
+//! queues, as they are stored in another form. It counts them as still pending, and leaves them for this
+//! one. But it goes on delivering, by its own rules, what 0.8.x queued. Upgrade them all.
 //!
 //! # Sweeps and files
 //!
@@ -217,6 +218,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 use tokio::sync::{Notify, OnceCell};
 
+mod body;
 mod file;
 mod order;
 mod queued;
@@ -264,6 +266,7 @@ const MIN_ORPHAN_AGE: Duration = Duration::from_secs(60);
 struct PendingWrite {
     key: String,
     expected_etag: Option<String>,
+    #[serde(with = "body")]
     body: Vec<u8>,
     /// Higher than that of every write queued before it in the same directory, by any
     /// process. Zero if an earlier version queued it, which is before all of those.
@@ -835,9 +838,9 @@ impl SpooledBackend {
     /// What counts is the writes queued by this backend, as they are stored, plus the whole
     /// size of the files of the others in the directory, as nobody can look into those. Such a
     /// file takes some 70 KiB to begin with, and may not shrink when its writes are delivered,
-    /// so leave room for what each process may have had queued. A body takes up to twice its
-    /// size, and one that doesn't fit in the limit by itself is refused however empty the queue
-    /// is. Processes that queue at the same moment may go over the limit by a write each.
+    /// so leave room for what each process may have had queued. A write takes the size of its body
+    /// and some 100 bytes more, and one that doesn't fit in the limit by itself is refused however empty
+    /// the queue is. Processes that queue at the same moment may go over the limit by a write each.
     ///
     /// **Give every process that shares the directory the same value.** It isn't stored there:
     /// each goes by its own, over what they all have queued. With different ones, the directory
