@@ -273,24 +273,32 @@ async fn it_can_run_while_others_write() {
     let backend = Arc::new(files(dir.path()));
     assert_eq!(backend.put_cas("k", b"0".to_vec(), None).await.unwrap(), Cas::Ok);
     let is_done = Arc::new(AtomicBool::new(false));
+    // Before anybody writes, so that one damaged counter is there to be found: a writer may replace each of the
+    // later ones before a repair gets to it.
+    let (repaired_once, first_repair) = tokio::sync::oneshot::channel();
     let repairs = tokio::spawn({
         let (root, is_done) = (dir.path().to_path_buf(), Arc::clone(&is_done));
         async move {
             // As another process would have it.
             let backend = files(&root);
             let mut repaired = 0;
-            while !is_done.load(Ordering::Relaxed) {
+            let mut repaired_once = Some(repaired_once);
+            while repaired_once.is_some() || !is_done.load(Ordering::Relaxed) {
                 // Replaced whole, as no reader sees half a counter.
                 std::fs::write(root.join(".s3db-tmp-damage"), "garbage").unwrap();
                 std::fs::rename(root.join(".s3db-tmp-damage"), counter(&root, "k")).unwrap();
                 let report = backend.repair_counters().await.unwrap();
                 assert!(report.failures.is_empty(), "{report:?}");
                 repaired += report.damaged.len();
+                if let Some(first) = repaired_once.take() {
+                    first.send(()).unwrap();
+                }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             repaired
         }
     });
+    first_repair.await.unwrap();
     let writers: Vec<_> = (0..4)
         .map(|_| tokio::spawn(count_up(Arc::clone(&backend), 20)))
         .collect();
