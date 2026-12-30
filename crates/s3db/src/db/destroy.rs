@@ -528,7 +528,12 @@ impl Demolition {
     async fn look_marked(&self) -> Result<String> {
         match self.look().await? {
             Some((Stored::Destroyed(_), etag)) => Ok(etag),
-            _ => Err(gone()),
+            Some((Stored::Live(_), _)) => fail!(
+                Corrupt,
+                "{} was put back while the database was being destroyed: call this again",
+                self.log.root.format()
+            ),
+            None => Err(gone()),
         }
     }
 

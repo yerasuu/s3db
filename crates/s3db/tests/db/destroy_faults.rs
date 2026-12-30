@@ -1,7 +1,7 @@
 //! Destroying a database on a store that fails, by somebody who dies halfway, and while others write.
 //! The clock is paused.
 
-use crate::checkpoint::{has_all, key as checkpoint_key, put_row, with_checkpoint_in_memory};
+use crate::checkpoint::{has_all, key as checkpoint_key, overwrite, put_row, with_checkpoint_in_memory};
 use crate::commit::{WAIT, one, read, with_table};
 use crate::destroy::{BOTH, Remains, assert_destroyed, destroy, fenced, id_there, is_fence};
 use crate::log::{HEADER, key};
@@ -651,4 +651,26 @@ async fn what_a_listing_is_checked_with_is_nothing_of_a_database() {
     let database = create(Arc::clone(&backend)).await.unwrap();
     database.create_table("t", WAIT).await.unwrap();
     assert_eq!(open(backend).await.unwrap().snapshot().lsn(), 1);
+}
+
+/// Somebody puts it back while the rest is being deleted. That isn't another call having ended.
+#[tokio::test(start_paused = true)]
+async fn a_format_that_comes_back_does_not_end_it_well() {
+    for remains in BOTH {
+        let (backend, database) = with_checkpoint_in_memory().await;
+        let id = database.id();
+        let store = Store::over(&backend);
+        let (before, other) = (backend.get(FORMAT).await.unwrap().0, Arc::clone(&backend));
+        let restored = async move { overwrite(other.as_ref(), FORMAT, before).await };
+        let fault = Fault::Then(Box::pin(restored), Box::new(Fault::Fail));
+        store.next(Op::Delete, &checkpoint_key(7), fault);
+        let through: Arc<dyn Backend> = store.clone();
+        let error = destroy(&through, id, remains).await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+        assert_destroyed(open(Arc::clone(&backend)).await);
+        destroy(&backend, id, remains).await.unwrap();
+        if remains == Remains::Nothing {
+            assert_eq!(backend.list_prefix("").await.unwrap(), []);
+        }
+    }
 }
