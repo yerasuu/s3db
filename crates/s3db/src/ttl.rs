@@ -61,7 +61,7 @@ mod move_deadline;
 pub(crate) use move_deadline::move_deadline;
 use move_deadline::{give_up_original, replace_damaged_copy, what_counts};
 
-use crate::backend::{Backend, Cas, before_removing, delete_marking, is_permanent, noticing_late};
+use crate::backend::{Backend, Cas, delete_marking, is_permanent, noticing_late};
 use crate::capped::Capped;
 use crate::cipher::Cipher;
 use crate::clock;
@@ -73,6 +73,7 @@ use crate::ordinal;
 use crate::payload::{
     delete_best_effort, delete_confirmed, get_record_or_default, list_all_keys, open_record, put_json,
 };
+use crate::queued_at::{Look, before_removing_key};
 use crate::record_format::{RecordFormat, open_readable};
 use crate::record_keys::{self, Found, Layout, Read, RecordKey, Whose, needs_hashed};
 use anyhow::Result;
@@ -934,6 +935,9 @@ pub(crate) async fn has_expiry_record(
 /// replaced as [`clear_expiry`] does it: a small object stays for each until the name is given
 /// a deadline again.
 ///
+/// An entry with a deadline that is only [queued](crate::SpooledBackend::enqueue) expires as well: the write is dropped,
+/// and a soft expiry has no copy of it to keep.
+///
 /// An entry that couldn't be expired doesn't stop the ones after it, and is **not
 /// an error of this call**: it is in [`ExpiryReport::failures`]. Its markers stay
 /// in place, so the next sweep picks it up where this one left it. An entry that
@@ -1363,7 +1367,8 @@ impl Purge<'_> {
         let mut refused = None;
         let mut attempt = 0;
         loop {
-            let (sealed, entry_etag) = before_removing(backend.get_uncached(self.entry_key)).await?;
+            let (read, queued) = before_removing_key(Look::ForAny, backend.get_uncached(self.entry_key)).await;
+            let (sealed, entry_etag) = read?;
             // Read after the entry: a claim still standing now proves that no
             // other sweep had deleted the entry before that read.
             let (marker, marker_etag) =
@@ -1383,9 +1388,7 @@ impl Purge<'_> {
                     ));
                 }
                 if let Some(refusal) = refused {
-                    if let Err(e) = self.give_back(&claim_etag).await {
-                        tracing::warn!(target: "s3db::ttl", collection = %self.collection.prefix, name = %crate::redact::name(&self.due.name), cause = %crate::redact::cause(e.as_ref()), "couldn't release an entry that was not expired, the next sweep retries it");
-                    }
+                    self.give_back_or_warn(&claim_etag).await;
                     return Err(refusal);
                 }
                 if rewritten {
@@ -1400,7 +1403,26 @@ impl Purge<'_> {
                     continue;
                 }
             }
+            // As one that is stored and was written since the claim of an earlier sweep, one that is queued then may be
+            // of a name used again: it stays.
+            let is_queued = entry_etag.is_none() && !self.resumed && !queued.is_empty();
+            if is_queued {
+                match queued.drop_all(backend).await {
+                    Ok(Cas::Ok) => {}
+                    // Delivered meanwhile: it is deleted like any other.
+                    Ok(Cas::Conflict) => {
+                        tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
+                        continue;
+                    }
+                    // Without this the next sweep would be one that goes on with this claim.
+                    Err(e) => {
+                        self.give_back_or_warn(&claim_etag).await;
+                        return Err(e);
+                    }
+                }
+            }
             let outcome = match entry_etag {
+                None if is_queued => SoftPurge::Confirmed(PurgeState::Purged),
                 // Nor was there one when this claim was made, so no sweep removed it.
                 None if self.claim.entry_etag.is_none() => return self.drop_markers(&claim_etag).await,
                 None => SoftPurge::Confirmed(PurgeState::Purged),
@@ -1441,6 +1463,12 @@ impl Purge<'_> {
                     attempt += 1;
                 }
             }
+        }
+    }
+
+    async fn give_back_or_warn(&self, claim_etag: &str) {
+        if let Err(e) = self.give_back(claim_etag).await {
+            tracing::warn!(target: "s3db::ttl", collection = %self.collection.prefix, name = %crate::redact::name(&self.due.name), cause = %crate::redact::cause(e.as_ref()), "couldn't release an entry that was not expired, the next sweep retries it");
         }
     }
 

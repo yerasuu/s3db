@@ -193,6 +193,20 @@
   the sweep was given up, and fails with `ErrorKind::Conflict` if nobody goes on with it. Nobody waits over other keys.
   - A sweep leaves the queued writes of a key that is being removed for the next one, and counts them in
     `RecoveryReport::still_pending`.
+- **Nor does a queued write whose key had nothing in the store yet** (CWE-367). `Collection::delete`,
+  `delete_without_archive`, `Blob::delete`, `ShardedIndex::release`, `SecondaryIndex::release_if_held_by` and
+  `release_if_unused` (so the `release_<field>` of an entity) and `expire_due` read the key first. For one that was only
+  queued they found nothing, returned `Ok`, and the next `recover_pending` created it: **a deleted entry, a freed value or
+  an expired one came back.** They now drop what was queued, by any process that shares the spool directory, as a plain
+  `delete` did. If the removal fails, it stays queued. With nothing queued they make no request more.
+  - No copy is kept of an entry that was only queued: `Collection::restore` can't bring it back, nor after a soft expiry.
+    `ExpiryReport::expired` counts it.
+  - **They fail with `ErrorKind::Unconfirmed` if the key has nothing but a queued write, and the disk of the spool fails or
+    `order/counter` is damaged.** Call them again once that is fixed.
+  - `release_if_held_by` and `release_if_unused` only drop the claims of that holder. Whose claim another running process
+    has queued can't be told, so it stays, with a warning in the log; `SecondaryIndex::release` drops it.
+  - What is queued goes too when the answer to a delete is lost and `Blob::delete`, or a `RetryBackend` over a
+    `SpooledBackend`, finds the key gone.
 - **`clear_unhashed` and `ShardedIndex::complete_rebalance` see to the creations on their way to the old layout** (CWE-367).
   One that landed after them was left where nobody looks, though the report was complete or the rebalance over. They wait
   for those that were given up through a `SpooledBackend`, and fail with `ErrorKind::Conflict`, for up to 31 minutes, over

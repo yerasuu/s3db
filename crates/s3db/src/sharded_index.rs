@@ -72,6 +72,7 @@ use crate::nesting::{ensure_index_listed, index_may_nest, is_witness, may_create
 use crate::payload::{
     decode, delete_unchanged, encode, get_cached_record, get_record_or_default, list_all_keys, put_json,
 };
+use crate::queued_at::{Look, QueuedAt, before_removing_key};
 use crate::record_format::RecordFormat;
 use crate::reindex::{Entities, ReindexReport};
 use crate::shard::shard_of;
@@ -836,7 +837,8 @@ impl ShardedIndex {
     }
 
     /// Frees `raw` in every layout it is in. Releasing a segment nobody
-    /// claimed is not an error.
+    /// claimed is not an error. A claim of it that was [queued](crate::SpooledBackend::enqueue)
+    /// before is dropped.
     ///
     /// # Errors
     ///
@@ -849,9 +851,13 @@ impl ShardedIndex {
         // What is being released, kept across retries so that starting over
         // doesn't delete a claim somebody else made after this one was freed.
         let mut releasing = None;
+        // What was queued before for any of its keys goes too.
+        let mut queued = QueuedAt::default();
         for _ in 0..MAX_EPOCH_CHANGES {
             if releasing.is_none() {
-                let found = before_removing(self.stored(backend, cipher, raw, epoch)).await?;
+                let read = self.stored(backend, cipher, raw, epoch);
+                let (found, noticed) = before_removing_key(Look::ForAny, read).await;
+                let found = found?;
                 // Same as in `resolve`: only on the current layout is it sure
                 // to be the claim to release.
                 let now = self
@@ -862,8 +868,13 @@ impl ShardedIndex {
                     continue;
                 }
                 if found.is_none() {
-                    return Ok(());
+                    if noticed.drop_all(backend).await? == Cas::Ok {
+                        return Ok(());
+                    }
+                    // Delivered meanwhile.
+                    continue;
                 }
+                queued = noticed;
                 releasing = found;
             }
             if let Some(releasing) = &releasing {
@@ -878,10 +889,15 @@ impl ShardedIndex {
             let now = self
                 .fetch_epoch(backend, cipher, Read::Uncached, Asker::Lookup(raw))
                 .await?;
-            if now.prefix_bits == epoch.prefix_bits {
+            if now.prefix_bits != epoch.prefix_bits {
+                epoch = now;
+                continue;
+            }
+            // Last, or a release that fails would lose it.
+            if queued.drop_all(backend).await? == Cas::Ok {
                 return Ok(());
             }
-            epoch = now;
+            releasing = None;
         }
         Err(self.epoch_kept_changing())
     }

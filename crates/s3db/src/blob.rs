@@ -61,7 +61,7 @@
 //! `put_stream`/`get_stream` are for; this is for the wide middle ground
 //! between one object and a file.
 
-use crate::backend::{Backend, Cas, before_removing, delete_marking, is_clash, is_refused};
+use crate::backend::{Backend, Cas, delete_marking, is_clash, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::collection::{MAX_UPDATE_ATTEMPTS, UPDATE_BASE_BACKOFF};
@@ -72,6 +72,7 @@ use crate::payload::{
     MAX_OBJECT_BYTES, SweepReport, delete_best_effort, get_cached_record, get_record_or_default, list_all_keys,
     open_record, put_json, sweep_matching,
 };
+use crate::queued_at::{Look, before_removing_key};
 use crate::record_format::{RecordFormat, open_readable};
 use crate::record_keys::stored_as;
 use anyhow::{Context, Result};
@@ -739,7 +740,8 @@ impl Blob {
     /// finds nothing to delete.
     ///
     /// A manifest that can't be read (damaged, or sealed with another key) is
-    /// removed all the same, and its parts are left for that sweep.
+    /// removed all the same, and its parts are left for that sweep. One that was
+    /// [queued](crate::SpooledBackend::enqueue) before is dropped, and so are its parts left.
     ///
     /// # Errors
     ///
@@ -755,9 +757,14 @@ impl Blob {
         for attempt in 0..MAX_UPDATE_ATTEMPTS {
             // Uncached, or a blob another process has created since it was last
             // looked for would be reported as deleted and stay there.
-            let (sealed, etag) = before_removing(backend.get_uncached(&manifest_key)).await?;
+            let (read, queued) = before_removing_key(Look::ForAny, backend.get_uncached(&manifest_key)).await;
+            let (sealed, etag) = read?;
             let Some(etag) = etag else {
-                return self.sweep_generations(backend, name, retired).await;
+                if queued.drop_all(backend).await? == Cas::Ok {
+                    return self.sweep_generations(backend, name, retired).await;
+                }
+                tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
+                continue;
             };
             let manifest = open_readable::<BlobManifest>(&manifest_key, &sealed, cipher)?.and_then(|manifest| {
                 if Self::is_generation(&manifest.generation) {
@@ -782,10 +789,12 @@ impl Blob {
                 // retried. Either way that manifest is no longer the blob's.
                 Ok(Cas::Conflict) => retired.extend(generation),
                 // The request may have landed and only its reply been lost.
-                Err(e) => match backend.get_uncached(&manifest_key).await {
-                    Ok((_, current)) if current.as_ref() != Some(&etag) => {
+                Err(e) => match before_removing_key(Look::ForAny, backend.get_uncached(&manifest_key)).await {
+                    (Ok((_, current)), queued) if current.as_ref() != Some(&etag) => {
                         retired.extend(generation);
-                        return self.sweep_generations(backend, name, retired).await;
+                        if queued.drop_all(backend).await? == Cas::Ok {
+                            return self.sweep_generations(backend, name, retired).await;
+                        }
                     }
                     _ => return Err(e),
                 },

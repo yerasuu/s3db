@@ -162,6 +162,7 @@ pub(super) struct Past {
     /// The number of each [`Line::Settled`], and which line it is.
     settled: Vec<(usize, u64)>,
     landed: HashSet<String>,
+    cleared: HashSet<String>,
 }
 
 impl Past {
@@ -411,7 +412,10 @@ impl Order {
                 Line::Landed(op_id) => {
                     past.landed.insert(op_id);
                 }
-                Line::Cleared(_) | Line::Swept(_) => {}
+                Line::Cleared(op_id) => {
+                    past.cleared.insert(op_id);
+                }
+                Line::Swept(_) => {}
             }
             at += 1;
         })?;
@@ -421,6 +425,23 @@ impl Order {
         let over_key = swept.filter(|swept| key.starts_with(&swept.prefix));
         past.settled.extend(over_key.map(|swept| (0, swept.order)));
         Ok(past)
+    }
+
+    /// The op ids of the writes to `key` that may still be in a queue, whoever queued them, but for those that the key is
+    /// past.
+    pub(super) fn owed(&self, key: &str) -> Result<HashSet<String>> {
+        // Which most keys don't have, and the prefixes needn't be read then.
+        if !self.has_left(key)? {
+            return Ok(HashSet::new());
+        }
+        let past = self.past(key)?;
+        let newest = past.settled.iter().map(|(_, order)| *order).max();
+        let is_over = |left: &Left| past.landed.contains(&left.op_id) || past.cleared.contains(&left.op_id);
+        let owed = past
+            .left
+            .values()
+            .filter(|left| Some(left.order) >= newest && !is_over(left));
+        Ok(owed.map(|left| left.op_id.clone()).collect())
     }
 
     /// Records writes to `key` that stay queued.

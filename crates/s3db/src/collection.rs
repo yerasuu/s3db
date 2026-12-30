@@ -17,6 +17,7 @@ use crate::payload::{
     decode, delete_confirmed, encode, get_cached_record, get_json, get_json_uncached, get_named_record_or_default,
     list_all_keys, object_exists, open_json, open_record, put_json,
 };
+use crate::queued_at::{Look, before_removing_key};
 use crate::record_format::{RecordFormat, decode_readable, ensure_known};
 use crate::record_keys::{self, Found};
 use crate::tombstones::{self, Filed, Filings};
@@ -1389,6 +1390,9 @@ impl Collection {
     /// The tombstones of earlier deletes of the name go, except those that a newer version
     /// of s3db wrote. This one is the last all the same.
     ///
+    /// What was [queued](crate::SpooledBackend::enqueue) before for the entry is dropped, by whichever process that shares
+    /// the spool directory, and no copy of it is kept: an entry that was only queued can't be restored.
+    ///
     /// `Ok` means the entry is gone. [`PurgeState::Pending`] means that its
     /// tombstone, this call's or an earlier one's, couldn't be marked `Purged`:
     /// a second call, [`Self::retry_pending_purge`] or [`crate::gc::sweep`]
@@ -1409,6 +1413,9 @@ impl Collection {
     /// there, and its tombstone stays `Pending`: the delete is owed, and a
     /// second call, [`Self::retry_pending_purge`] or [`crate::gc::sweep`]
     /// settles it.
+    ///
+    /// [`ErrorKind::Unconfirmed`] too if the entry isn't there, and what is queued for it couldn't be dropped because the
+    /// disk of the spool fails or its counter is damaged: it could still be created.
     ///
     /// An entry that doesn't decrypt is refused because it may only be sealed
     /// under another key. [`Self::delete_without_archive`] removes it anyway.
@@ -1454,11 +1461,18 @@ impl Collection {
             // for an entry that is still there.
             // Uncached, or an entry another process has created since it was
             // last looked for would be reported as deleted and stay there.
-            let (sealed, etag) = before_removing(backend.get_uncached(&key)).await.with_context(|| {
+            let (read, queued) = before_removing_key(Look::ForAny, backend.get_uncached(&key)).await;
+            let (sealed, etag) = read.with_context(|| {
                 format!("reading {name} before deleting it -- refusing to delete without a confirmed read")
             })?;
             let Some(etag) = etag else {
-                return self.settle_absent(backend, cipher, name).await;
+                let state = self.settle_absent(backend, cipher, name).await?;
+                // Last, or a delete that fails would lose it.
+                if queued.drop_all(backend).await? == Cas::Ok {
+                    return Ok(state);
+                }
+                tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
+                continue;
             };
             let attempt_outcome = match archive {
                 Archive::Required => self.purge_soft(backend, cipher, name, &sealed, &etag).await?,

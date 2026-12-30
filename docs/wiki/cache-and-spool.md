@@ -192,8 +192,14 @@ More on the queue:
   directory in the spool keeps track: don't delete it while anything is queued. It has a log for each key with queued
   writes, which is compacted as it grows. A write queued with the etag of a version that no queued write expected, long
   replaced by others, may then be set aside instead of going over them, as it would be once the queues had been empty.
-- What is queued for a key is dropped when the key is deleted through any backend that shares the directory. If the
-  delete fails, it stays queued.
+- What is queued for a key is dropped when the key is deleted through any backend that shares the directory, also if it
+  was only queued and there was nothing to delete yet: `Collection::delete` (with no copy kept, so `restore` can't bring
+  it back), `Blob::delete`, `expire_due`, `release` and the rest. If the delete fails, it stays queued.
+  - If nothing is at the key, and the spool can't drop what is queued (its disk fails, or its counter is damaged), the
+    removal fails with `ErrorKind::Unconfirmed`: call it again.
+  - `delete_cas` and `delete_object_cas` drop nothing if they delete nothing. `release_if_held_by`, `release_if_unused` and
+    `release_<field>` drop the claims of that holder, and leave those of others. They can't tell whose claim another
+    running process has queued: it stays, with a warning in the log. `release` drops it.
 - Whatever removes a key, or all under a prefix, waits for a `recover_pending` of the same backend that is delivering a
   write to it at that moment, also one that a process that is gone had queued. The other way round, `recover_pending`
   doesn't wait: it leaves the writes of a key that is being removed for the next sweep, and counts them in `still_pending`.

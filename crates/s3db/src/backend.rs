@@ -420,6 +420,9 @@ pub(crate) fn may_mark_deleted() -> bool {
 /// `read` can also be the listing that a removal goes by, for a caller that takes everything under a prefix for removed
 /// once it is listed as empty. The same is done before it for each creation of a key under that prefix, and for no other.
 ///
+/// It says nothing of what is queued. So for a key that [`crate::SpooledBackend::enqueue`] takes, which is any but those of
+/// this crate's own records, a removal reads with [`crate::queued_at::before_removing_key`] instead.
+///
 /// Not a method of [`Backend`], as in [`before_creating`], and it takes [`Backend::get_uncached`], as a cache would
 /// answer by itself. A decorator from outside this crate that runs the call in another task hides this from what is
 /// under it.

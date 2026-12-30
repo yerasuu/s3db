@@ -48,7 +48,10 @@
 //!   what the key has before using it.
 //! - The key was deleted, also with all that was under a prefix of it ([`crate::delete_prefix`],
 //!   [`crate::MultiIndex::clear`]), or a later update queued for it is there, through a backend that
-//!   shares the spool directory: the write is older than that, and is dropped.
+//!   shares the spool directory: the write is older than that, and is dropped. So it is if the removal found nothing at
+//!   the key, as [`crate::Collection::delete`] of an entry that is only queued. One of a single version, as
+//!   [`Backend::delete_cas`], deletes nothing then and drops nothing, and
+//!   [`crate::SecondaryIndex::release_if_held_by`] drops the claims of that holder alone, of those that can be looked into.
 //! - The store fails: it stays queued for the next sweep, also if retrying alone won't fix
 //!   it (a `403`, say), which is logged as a warning: credentials or a clock can be put
 //!   right, and the write is still owed then.
@@ -256,6 +259,7 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::Notify;
 
 mod body;
+mod dropping;
 mod file;
 mod order;
 mod pulse;
@@ -1460,9 +1464,24 @@ impl SpooledBackend {
         self.spool.send(change, (mark, turn), work)?.await
     }
 
-    /// Runs `read`, a read of `key`. See [`crate::backend::before_removing`] and [`crate::backend::noticing_late`] for
-    /// what it does more if it comes from there.
+    /// Runs `read`, a read of `key`. See [`crate::queued_at`] for what it does more if it comes from there, besides
+    /// [`Self::read_in_turn`].
     async fn read<F>(&self, key: &str, read: impl Fn() -> F) -> Result<(Vec<u8>, Option<String>)>
+    where
+        F: Future<Output = Result<(Vec<u8>, Option<String>)>>,
+    {
+        if let Some(which) = crate::queued_at::dropping() {
+            return watched(self.drop_queued(key, &which, read())).await;
+        }
+        match crate::queued_at::looks_for_queued() {
+            Some(look) => watched(self.read_noticing(key, look, read)).await,
+            None => self.read_in_turn(key, read).await,
+        }
+    }
+
+    /// See [`crate::backend::before_removing`] and [`crate::backend::noticing_late`] for what it does more than `read` if it
+    /// comes from there.
+    async fn read_in_turn<F>(&self, key: &str, read: impl Fn() -> F) -> Result<(Vec<u8>, Option<String>)>
     where
         F: Future<Output = Result<(Vec<u8>, Option<String>)>>,
     {

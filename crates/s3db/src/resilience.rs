@@ -61,6 +61,7 @@ use crate::cache::{CacheConfig, CachedBackend};
 use crate::metrics::SharedMetrics;
 use crate::permits::Permits;
 use crate::pulse::Pulse;
+use crate::queued_at::{Look, noticing_queued};
 use anyhow::Result;
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -726,12 +727,20 @@ impl RetryBackend {
         }
     }
 
-    /// Whether `key` is gone, retried like [`Self::confirm_own_write`].
+    /// Whether `key` is gone, retried like [`Self::confirm_own_write`]. A delete that this confirms was answered with an
+    /// error, or with a conflict, so a spool under this layer has kept what is queued for the key: it is dropped here.
     async fn confirm_absent(&self, key: &str) -> Result<bool> {
         let mut attempt = 0;
         loop {
-            match self.attempt(self.inner.get(key)).await {
-                Ok((_, etag)) => return Ok(etag.is_none()),
+            let read = self.attempt(self.inner.get(key));
+            let (read, queued) = noticing_queued(Look::ForAny, read).await;
+            let confirmed = match read {
+                Ok((_, Some(_))) => return Ok(false),
+                Ok((_, None)) => queued.drop_all(self.inner.as_ref()).await,
+                Err(err) => Err(err),
+            };
+            match confirmed {
+                Ok(dropped) => return Ok(dropped == Cas::Ok),
                 Err(err) if is_final(&err) => return Err(err),
                 Err(err) if attempt >= self.max_retries => return Err(err),
                 Err(_) => {

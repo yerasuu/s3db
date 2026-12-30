@@ -12,7 +12,7 @@
 //! ([`crate::range::RangeBackend`]) underneath, which today only
 //! [`crate::local::RedbBackend`] gives.
 
-use crate::backend::{Backend, Cas, before_removing, permanent};
+use crate::backend::{Backend, Cas, permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, cas_backoff};
 use crate::error::ErrorKind;
@@ -22,6 +22,7 @@ use crate::nesting::{index_may_nest, may_create};
 use crate::payload::{
     Unconditional, decode, delete_unchanged, delete_whatever_is_there, encode, get_json, get_json_uncached,
 };
+use crate::queued_at::{Look, QueuedAt, before_removing_key};
 use crate::range::{as_range, taken_by};
 use crate::reindex::{Entities, ReindexReport};
 use crate::txn::TxnOp;
@@ -30,6 +31,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 /// A type with a cheap, natural byte representation for use as an index
 /// segment -- so a field that's already a `u64`/fixed-size id/raw bytes
@@ -441,8 +443,9 @@ impl SecondaryIndex {
     /// On a [`Backend`] from outside this crate without [`Backend::delete_cas`] the pointer
     /// is checked just before a plain delete: a claim made between those two requests is lost.
     ///
-    /// A claim still queued with [`crate::SpooledBackend::enqueue`] isn't there to be seen,
-    /// so it stays queued; [`Self::release`] drops it.
+    /// A claim of `holder` still queued with [`crate::SpooledBackend::enqueue`] is dropped, and
+    /// those of others stay queued. Whose one is that another running process has queued can't
+    /// be told: it stays too, with a warning in the log. [`Self::release`] drops them all.
     ///
     /// # Errors
     ///
@@ -519,8 +522,22 @@ impl SecondaryIndex {
         let key = self.key(raw)?;
         for _ in 0..MAX_UPDATE_ATTEMPTS {
             let read = get_json_uncached::<T>(backend, &key, cipher);
-            let (held, etag) = before_removing(read).await?;
-            let Some(etag) = etag else { return Ok(true) };
+            let (read, queued) = before_removing_key(Look::AtValues, read).await;
+            let (held, etag) = read?;
+            let Some(etag) = etag else {
+                let of_holder = self.queued_by(cipher, &key, &queued, holder)?;
+                if of_holder.is_empty() {
+                    return Ok(true);
+                }
+                if is_used().await? {
+                    return Ok(false);
+                }
+                // Those alone: one queued since may be of an entry that `is_used` hasn't seen.
+                if queued.drop_these(backend, of_holder).await? == Cas::Ok {
+                    return Ok(true);
+                }
+                continue;
+            };
             if held != *holder || is_used().await? {
                 return Ok(false);
             }
@@ -532,6 +549,23 @@ impl SecondaryIndex {
             }
         }
         crate::error::fail!(Conflict, "{key}: kept changing while it was being released")
+    }
+
+    /// The op ids of the claims in `queued` that are of `holder`.
+    fn queued_by<T>(&self, cipher: &Cipher, key: &str, queued: &QueuedAt, holder: &T) -> Result<HashSet<String>>
+    where
+        T: DeserializeOwned + PartialEq,
+    {
+        let mut of_holder = HashSet::new();
+        for write in queued.writes() {
+            let plain = cipher
+                .open(key, &write.body)
+                .map_err(|e| ErrorKind::Corrupt.context(e, format!("couldn't open a claim queued for {key}")))?;
+            if decode::<T>(key, &plain)? == *holder {
+                of_holder.insert(write.op_id.clone());
+            }
+        }
+        Ok(of_holder)
     }
 
     /// Settles a claim once the entry it points to holds `raw`. `false` if somebody else

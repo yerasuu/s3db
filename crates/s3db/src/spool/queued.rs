@@ -133,7 +133,7 @@ impl SpooledBackend {
     /// Waits for the sweeps of this backend that have a sibling file open, and keeps
     /// others from opening one: nobody else can look into it until they end, and it
     /// looks new for as long.
-    async fn claim_siblings(&self) -> Result<Vec<Arc<Claim>>> {
+    pub(super) async fn claim_siblings(&self) -> Result<Vec<Arc<Claim>>> {
         let mut paths = Vec::new();
         let old_enough = self.spool.orphan_candidates(&mut paths).await?;
         paths.extend(old_enough.into_iter().map(|(path, _)| path));
