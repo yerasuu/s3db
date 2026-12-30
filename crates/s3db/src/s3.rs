@@ -101,7 +101,7 @@
 //!
 //! What arrives damaged isn't returned either. The SDK compares downloads with the checksum that S3
 //! has of the object. R2 gives none, so there it is the MD5 in the ETag, unless that has another
-//! form, as for an object uploaded in parts. [`Backend::get`] fails, for a decorator to retry,
+//! form, as for an object uploaded in parts. With both, [`Backend::get`] fails, for a decorator to retry,
 //! [`Backend::get_stream`] downloads it again and [`Backend::get_stream_to`] fails, though the
 //! writer has the bytes by then. A range can't be checked.
 //!
@@ -493,9 +493,10 @@ impl S3Backend {
                     )));
                 };
                 let md5 = self.expected_md5(&out);
-                let body = body::up_to(limit, out.body, out.content_length)
-                    .await
-                    .with_context(|| format!("reading body of {key}"))?;
+                let body = match body::up_to(limit, out.body, out.content_length).await {
+                    Err(error) if body::is_damaged(error.as_ref()) => return Err(damaged(key)),
+                    body => body.with_context(|| format!("reading body of {key}"))?,
+                };
                 let body = match (body, md5) {
                     (Some(body), Some(md5)) => Some(md5.check(body).await?.ok_or_else(|| damaged(key))?),
                     (body, _) => body,
@@ -1165,7 +1166,10 @@ async fn copy_body(
     let mut actual_len: i64 = 0;
     let mut md5 = md5.map(|expected| (expected, Md5::new()));
     while let Some(chunk) = object.body.next().await {
-        let chunk = chunk.with_context(|| format!("reading body of {key}"))?;
+        let chunk = match chunk {
+            Err(error) if body::is_damaged(&error) => return Ok(Copied::Damaged),
+            chunk => chunk.with_context(|| format!("reading body of {key}"))?,
+        };
         actual_len += chunk.len() as i64;
         if let Some((_, digest)) = &mut md5 {
             digest.update(&chunk);
@@ -1321,7 +1325,7 @@ fn ensure_listable(key: &str) -> Result<()> {
 /// [`ErrorKind::Corrupt`], which would say that what is stored is.
 fn damaged(key: &str) -> anyhow::Error {
     ErrorKind::Unconfirmed.tag(anyhow::anyhow!(
-        "damaged download of {key}: the MD5 of what arrived isn't the one in the ETag of the object"
+        "damaged download of {key}: what arrived doesn't have the checksum that the store gives for the object"
     ))
 }
 

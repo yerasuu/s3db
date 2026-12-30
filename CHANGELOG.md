@@ -44,6 +44,14 @@
 - **A write that a store turns down as damaged on its way (`BadDigest`) is sent again**, by `RetryBackend` and by
   `put_stream`, on S3 as well as on R2. It was taken for a request that can never succeed.
 
+### Damaged downloads
+
+- **`get_stream` downloads an object again if it doesn't match the checksum that S3 has of it**, up to four times in all,
+  as it already did on R2. It failed at the first one. What it writes to directly, such as a pipe or a device, still
+  gets one attempt.
+- **A download from S3 that doesn't match its checksum is `ErrorKind::Unconfirmed`**, from `get`, `get_stream` and
+  `get_stream_to`, as on R2. It was `ErrorKind::Other`.
+
 ### Memory
 
 - **The `s3` and `r2` drivers no longer read an answer of any length that isn't an object.** Listings, the answers to

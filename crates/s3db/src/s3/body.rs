@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use aws_sdk_s3::primitives::ByteStream;
+use aws_smithy_checksums::body::validate;
 
 /// `None` if there are more than `limit` bytes. As few more as arrive together are read then, or none if the server
 /// says so in `declared`, which it may leave out or get wrong. The rest stays unread: the connection is closed.
@@ -25,4 +26,10 @@ pub(super) async fn up_to(limit: u64, mut body: ByteStream, declared: Option<i64
     }
     taken.shrink_to_fit();
     Ok(Some(taken))
+}
+
+/// Whether `error`, of reading a body, is the one that the SDK ends it with if it doesn't have the checksum that the
+/// store gave along with it.
+pub(super) fn is_damaged(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| error.source()).any(|error| error.is::<validate::Error>())
 }
