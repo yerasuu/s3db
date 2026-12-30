@@ -414,7 +414,7 @@ impl Log {
     }
 
     /// The positions of the checkpoints listed before the one at `lsn`, in order.
-    async fn checkpoints_before(&self, lsn: u64) -> Result<Vec<u64>> {
+    pub(super) async fn checkpoints_before(&self, lsn: u64) -> Result<Vec<u64>> {
         let (prefix, end) = (self.root.checkpoints(), self.root.checkpoint(lsn));
         let mut found = Vec::new();
         let mut from = Some(prefix.clone());

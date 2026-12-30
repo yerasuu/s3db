@@ -217,14 +217,20 @@ enum There {
     Damaged(String),
 }
 
+/// The position that a checkpoint was asked for, once it is stored. 0 if there are no records.
+pub(super) enum Placed {
+    /// Nothing was there before.
+    New(u64),
+    Known(u64),
+}
+
 impl Log {
-    /// Follows the log and stores its state. The position that it is of, or 0 if there are no
-    /// records.
-    pub(super) async fn checkpoint(&self) -> Result<u64> {
+    /// Follows the log and stores its state.
+    pub(super) async fn checkpoint(&self) -> Result<Placed> {
         // A handle that only does this would never see anything new.
         self.follow().await?;
         let Some(checkpoint) = self.state.checkpoint(self.database) else {
-            return Ok(0);
+            return Ok(Placed::Known(0));
         };
         let (lsn, flushed) = (checkpoint.applied, checkpoint.flushed);
         let key = self.root.checkpoint(lsn);
@@ -243,7 +249,10 @@ impl Log {
             let error = match answered(put, sealed.len()).await {
                 Ok(Cas::Ok) => {
                     self.past.has_checkpoint(lsn, flushed, &plain);
-                    return Ok(lsn);
+                    return Ok(match damaged {
+                        None => Placed::New(lsn),
+                        Some(_) => Placed::Known(lsn),
+                    });
                 }
                 Ok(Cas::Conflict) => anyhow::anyhow!("the store says that {key} changed, and it is the same"),
                 Err(error) if is_definitive(&error) => return Err(error),
@@ -253,7 +262,7 @@ impl Log {
                 There::Nothing => damaged = None,
                 There::Same => {
                     self.past.has_checkpoint(lsn, flushed, &plain);
-                    return Ok(lsn);
+                    return Ok(Placed::Known(lsn));
                 }
                 There::Damaged(etag) => {
                     if damaged.is_none() {

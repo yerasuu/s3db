@@ -858,10 +858,10 @@ async fn a_checkpoint_that_says_something_else_is_not_taken_for_the_own_one() {
         // Whoever has no need for it goes on.
         has_all(&database).await;
     }
-    // The same inside another seal is the same.
+    // The same inside another seal is the same. It is the only one, so another one comes after it.
     let plain = rmp_serde::to_vec_named(&sound).unwrap();
     overwrite(backend.as_ref(), &key(7), sealed_bytes(&key(7), &plain)).await;
-    assert_eq!(database.checkpoint().await.unwrap(), 7);
+    assert_eq!(database.checkpoint().await.unwrap(), 8);
     has_all(&open(backend).await.unwrap()).await;
 }
 

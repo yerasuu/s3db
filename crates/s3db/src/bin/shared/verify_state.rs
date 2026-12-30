@@ -183,8 +183,7 @@ impl State<'_> {
         match usable.first() {
             Some((lsn, _)) => format!(
                 "{root}: the log is trimmed, and the database can only be opened from one checkpoint ({}) instead of \
-                 two: if it is lost too, so is the database. Call `Database::checkpoint`, and once more after the next \
-                 commit",
+                 two: if it is lost too, so is the database. Call `Database::checkpoint`",
                 self.key_of(*lsn)
             ),
             None => format!(

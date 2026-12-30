@@ -168,6 +168,9 @@
 - **`Database::checkpoint` replaces a damaged checkpoint of the same position.** It failed with `ErrorKind::Corrupt` until
   there was another commit. Only one whose digest is wrong is replaced: one that is whole and says something else, is under
   another key or is of a newer version stays as it is, and is an error.
+- **`Database::checkpoint` is enough to have two good checkpoints again.** With the older one damaged or lost and nobody
+  committing, there was no way to store a second one, and losing the other was losing the database. It now adds a commit
+  without changes then, and stores a checkpoint of it. The damaged one stays until the next `trim`.
 - **`Database::trim` drops from the log the commits that the stored checkpoints make needless**, and the older checkpoints,
   and returns how many commits it dropped. Call it after `flush` and `checkpoint`: nothing calls it by itself. No row is
   lost. Each commit leaves an object of some 200 bytes for good, so that no write that arrives late takes its place. A

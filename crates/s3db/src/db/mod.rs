@@ -69,6 +69,7 @@ mod record;
 mod relay;
 mod rows;
 mod snapshot;
+mod spare;
 mod sst;
 mod state;
 mod thread;
@@ -549,6 +550,10 @@ impl Database {
     /// database reads the commits whose rows were still in the log, and those that came later. It
     /// doesn't stop the commits, and several at once are fine.
     ///
+    /// With the log trimmed, the database can only be opened from a checkpoint, so there should be two. If the others are
+    /// damaged or lost and nobody has committed since the newest one, this adds a commit without changes and stores
+    /// another one, whose position it returns. A damaged one stays until [`Self::trim`] deletes it.
+    ///
     /// It has no timeout of its own. If you put one around it in a runtime whose clock is paused, as in
     /// tests, it may be over early: a checkpoint that lists more than some 1000 things (tables, objects and
     /// idempotency keys) is sealed in a thread that such a clock doesn't wait for. That does no harm, as
@@ -565,8 +570,9 @@ impl Database {
     ///   something else, or that is sealed under a key that this handle doesn't have. It stays as it is, and
     ///   is no obstacle once there is another commit. One that is damaged is replaced.
     /// - `Config`: a newer version of this crate writes to the database.
+    /// - `InvalidInput`: a commit had to be added, and the call was polled outside of a runtime of tokio.
     pub async fn checkpoint(&self) -> Result<u64> {
-        self.0.log.checkpoint().await
+        self.0.checkpoint().await
     }
 
     /// Drops from the log the commits that nobody has to read any more, and returns how many. What they

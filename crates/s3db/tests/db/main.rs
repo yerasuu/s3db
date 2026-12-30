@@ -34,6 +34,7 @@ mod outside_runtime;
 mod read;
 mod read_ahead;
 mod rotation;
+mod spare;
 mod sst;
 mod stalls;
 mod store;
