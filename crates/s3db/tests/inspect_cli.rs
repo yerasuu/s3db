@@ -1736,6 +1736,44 @@ async fn verify_of_part_of_a_log_looks_for_holes_only_within_it() {
     assert!(first.success, "{}", first.stdout);
 }
 
+/// Neither is one sealed object, and a failure to decrypt one reads as damage.
+#[tokio::test]
+async fn get_says_what_an_sst_and_a_blob_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let cipher = s3db::bootstrap::get_or_create_cipher(redb(dir.path()).as_ref(), PASSPHRASE)
+        .await
+        .unwrap();
+    let sst = flushed_database(dir.path(), cipher).await;
+    let blob = "app/main/blob/00000000000000000007-0123456789abcdef0123456789abcdef";
+    store_new(dir.path(), blob, b"part".to_vec()).await;
+
+    for (key, what) in [(sst.as_str(), "an SST"), (blob, "a part of a large value")] {
+        // By its key alone: no passphrase is asked for.
+        let out = run(dir.path(), None, &["get", key]);
+        assert!(!out.success, "{}", out.stdout);
+        assert!(out.stderr.contains(what), "{}", out.stderr);
+        assert!(out.stderr.contains(&format!("verify {key}")), "{}", out.stderr);
+        assert!(out.stderr.contains("\"app/main\""), "{}", out.stderr);
+    }
+}
+
+#[tokio::test]
+async fn get_says_that_an_sstable_is_not_one_sealed_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = dir.path().join("bucket");
+    seeded(&bucket).await;
+    let sstable = flushed_table(&bucket, &dir.path().join("t.wal")).await;
+
+    let out = run(&bucket, Some(PASSPHRASE), &["get", &sstable]);
+    assert!(!out.success, "{}", out.stdout);
+    assert!(out.stderr.contains("SSTable"), "{}", out.stderr);
+    assert!(out.stderr.contains(&format!("verify {sstable}")), "{}", out.stderr);
+}
+
+async fn store_new(root: &std::path::Path, key: &str, object: Vec<u8>) {
+    assert_eq!(redb(root).put_cas(key, object, None).await.unwrap(), Cas::Ok);
+}
+
 /// Without encryption a record or a `FORMAT` that was cut short opens like any other.
 #[tokio::test]
 async fn verify_tells_that_an_unencrypted_record_or_format_is_not_whole() {

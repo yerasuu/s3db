@@ -406,6 +406,22 @@ async fn get(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[Str
         return Ok(());
     }
 
+    // Told by the key, before the first bytes: without encryption they could look like anything.
+    if let Some(root) = forms::root_of_data(key) {
+        let what = match key.strip_prefix(root) {
+            Some(rest) if rest.starts_with("/sst/") => Some("an SST, sealed block by block,"),
+            Some(rest) if rest.starts_with("/blob/") => Some("a part of a large value"),
+            _ => None,
+        };
+        if let Some(what) = what {
+            bail!(
+                "{key} is {what} of the s3db::db database at {root:?} ({} bytes): this command doesn't decrypt it. \
+                 Check it with `verify {key}`",
+                sealed.len()
+            );
+        }
+    }
+
     // A large object (a release asset, a pack) is sealed chunk by chunk by
     // `seal_stream`, a different on-disk format from the one `open` reads.
     // Without this the tool reports it as a decrypt failure, which reads
@@ -420,7 +436,17 @@ async fn get(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[Str
     }
 
     let cipher = cipher_for(backend, encryption).await?;
-    let plain = cipher.open(key, &sealed).with_context(|| format!("decrypting {key}"))?;
+    let plain = cipher.open(key, &sealed).with_context(|| {
+        // An SSTable of `s3db::lsm` never opens as one object, and by its name alone it can't be
+        // told from an entry that ends the same.
+        match key.ends_with(".sst") {
+            true => format!(
+                "decrypting {key}: if it is an SSTable of s3db::lsm it is sealed block by block, and `verify {key}` \
+                 checks it"
+            ),
+            false => format!("decrypting {key}"),
+        }
+    })?;
     // An entry of a hashed index, whose value its name doesn't show.
     let (indexed, plain) = match s3db::index_hash::HashedEntry::parse(&plain) {
         Ok(entry) => (entry.indexed, entry.stored),
