@@ -231,7 +231,7 @@ impl Options {
     /// flushes by itself. All else goes on meanwhile: reads, [`Database::flush`], [`Database::create_table`] and
     /// [`Database::settle`].
     ///
-    /// What counts is what this handle has in memory: keys, values and some 300 bytes for each row, also of the
+    /// What counts is what this handle has in memory: keys, values and some 230 bytes for each row, also of the
     /// rows that were flushed or replaced and that a [`Snapshot`] still needs. A batch over 64 KiB, whose rows
     /// aren't in memory, counts as little more than 1 MiB whatever its size: a flush needs a part of each at once.
     ///

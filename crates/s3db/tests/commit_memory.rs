@@ -1,12 +1,12 @@
-//! How much memory the commits of `s3db::db` keep once nobody waits for them, in a runtime that nobody drives any
-//! more: what they were left at must not depend on it.
+//! How much memory the commits of `s3db::db` take: their rows once they are stored, and what they were left at once
+//! nobody waits for them, in a runtime that nobody drives any more.
 //!
 //! Each case runs in a process of its own, as what is measured is the memory of the whole process.
 
 use anyhow::Result;
 use s3db::cipher::SALT_LEN;
 use s3db::db::{Batch, Database, NewDatabase, Options};
-use s3db::{Backend, Cas, Cipher, DeleteOutcome, ListPage, LocalBackend, LocalEngine, LocalParams};
+use s3db::{Backend, Cas, Cipher, DeleteOutcome, ErrorKind, ListPage, LocalBackend, LocalEngine, LocalParams};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,6 +17,7 @@ const MIB: usize = 1 << 20;
 const COMMITS: usize = 4;
 /// Of 1 MiB, in each commit.
 const ROWS: usize = 12;
+const UNFLUSHED: usize = 32 * MIB;
 const WAIT: Duration = Duration::from_secs(60);
 
 /// It keeps nothing of the rows, whose memory would count too.
@@ -166,27 +167,94 @@ fn child() {
     drop((stopped, database));
 }
 
+/// Commits small rows until there is no more memory for them.
+#[test]
+#[ignore = "run by the others"]
+fn small_rows() {
+    let Ok(order) = std::env::var(CASE_VAR) else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let params = LocalParams::new(dir.path().to_string_lossy().into_owned(), LocalEngine::Redb);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let cipher = Arc::new(Cipher::derive("test passphrase", &[7; SALT_LEN]).unwrap());
+        let options = Options::default()
+            .with_batch_wait(Duration::ZERO)
+            .with_max_unflushed_bytes(UNFLUSHED);
+        let store = Arc::new(LocalBackend::new(&params));
+        let database = Database::open_or_create(store, cipher, "app/main", NewDatabase::new(1000), options);
+        let database = database.await.unwrap();
+        database.create_table("t", WAIT).await.unwrap();
+        // For what is reserved once.
+        let mut rows = 0_u32;
+        let mut before = None;
+        loop {
+            let mut batch = Batch::new();
+            for number in rows..rows + 1000 {
+                let number = if order == "scattered" {
+                    number.reverse_bits()
+                } else {
+                    number
+                };
+                batch.put("t", number.to_be_bytes(), "12345678");
+            }
+            match database.commit(batch, Duration::from_secs(1)).await {
+                Ok(_) => rows += 1000,
+                Err(error) => {
+                    assert_eq!(ErrorKind::of(&error), ErrorKind::Overloaded, "{error:#}");
+                    break;
+                }
+            }
+            before.get_or_insert_with(private_memory);
+        }
+        let grown = private_memory() - before.unwrap();
+        println!("\nrows: {rows}\ngrown: {grown}");
+    });
+}
+
+/// Neither more than the limit, nor so much less that commits wait for a flush that isn't needed.
+#[test]
+fn the_memory_for_small_rows_is_what_they_take() {
+    for order in ["ascending", "scattered"] {
+        let number = run("small_rows", order);
+        let (rows, grown) = (number("rows:"), number("grown:"));
+        println!("{order}: {rows} rows, {grown} bytes, {} for each", grown / rows);
+        assert!(
+            grown <= UNFLUSHED + UNFLUSHED / 20,
+            "{order}: {grown} bytes go over the limit"
+        );
+        // 12 bytes of key and value, and what the maps and the allocator add.
+        assert!(rows >= UNFLUSHED / 250, "{order}: only {rows} rows fit");
+    }
+}
+
 fn assert_frees_all(case: &str) {
+    let number = run("child", case);
+    println!("{case}: {} and then {} MiB", number("during:"), number("grown:"));
+    if case != "stored" {
+        assert!(number("during:") >= ROWS, "nothing was measured");
+    }
+    assert!(number("grown:") <= 8, "{case}: {} MiB stay", number("grown:"));
+}
+
+fn run(test: &str, case: &str) -> impl Fn(&str) -> usize {
     let ran = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "child", "--ignored", "--nocapture"])
+        .args(["--exact", test, "--ignored", "--nocapture"])
         .env(CASE_VAR, case)
         // Memory that was freed goes back, instead of being kept by each thread.
         .env("MALLOC_ARENA_MAX", "1")
         .env("MALLOC_MMAP_THRESHOLD_", "65536")
         .output()
         .unwrap();
-    let out = String::from_utf8_lossy(&ran.stdout);
+    let out = String::from_utf8_lossy(&ran.stdout).into_owned();
     let err = String::from_utf8_lossy(&ran.stderr);
     assert!(ran.status.success(), "{out}\n{err}");
-    let number = |name: &str| -> usize {
+    move |name| {
         let line = out.lines().find_map(|line| line.strip_prefix(name)).unwrap();
         line.trim().parse().unwrap()
-    };
-    println!("{case}: {} and then {} MiB", number("during:"), number("grown:"));
-    if case != "stored" {
-        assert!(number("during:") >= ROWS, "nothing was measured");
     }
-    assert!(number("grown:") <= 8, "{case}: {} MiB stay", number("grown:"));
 }
 
 #[test]

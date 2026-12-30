@@ -286,7 +286,8 @@
 - **Commits wait for a flush once the rows that aren't flushed take up 256 MiB of memory**, and end as
   `ErrorKind::Overloaded`, with nothing written, if there is none within their timeout. Whoever wrote faster than somebody
   called `flush` used up the memory of every process with the database open. `Options::with_max_unflushed_bytes` changes
-  the limit, 16 MiB at least. Any process can flush. Reads, `flush`, `create_table` and `settle` don't wait. Nothing
+  the limit, 16 MiB at least. A row takes up its key, its value and some 230 bytes, so those are some million small rows.
+  Any process can flush. Reads, `flush`, `create_table` and `settle` don't wait. Nothing
   flushes by itself, so a database that nobody maintains stops taking commits.
 - **It is not for real data yet.** Nothing merges or deletes the objects that
   `flush` stores.

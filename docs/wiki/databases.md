@@ -163,7 +163,7 @@ database open. Reads, `flush`, `create_table` and `settle` go on.
 let options = Options::default().with_max_unflushed_bytes(1024 * 1024 * 1024); // 16 MiB at least
 ```
 
-- Each row counts as its key, its value and some 300 bytes, so 256 MiB are some 800 000 small rows. A batch over 64 KiB
+- Each row counts as its key, its value and some 230 bytes, so 256 MiB are some million small rows. A batch over 64 KiB
   counts as little more than 1 MiB whatever its size, so they are some 250 of those.
 - Flush well before that, by time or by how much is written: a commit that waits for a flush of another process may take
   some 3 seconds more to find out.
