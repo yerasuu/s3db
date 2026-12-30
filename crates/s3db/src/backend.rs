@@ -170,14 +170,19 @@ pub(crate) async fn open_upload(key: &str, path: &Path) -> Result<(Arc<std::fs::
     }
 }
 
-/// The error of a download that couldn't begin. One that was to write over what it reads is the caller's.
+/// The error of writing a download. A destination that is refused is the caller's doing.
 #[cfg(feature = "streaming")]
 pub(crate) fn download_refused(error: std::io::Error, doing: String) -> anyhow::Error {
-    let is_invalid = error.kind() == std::io::ErrorKind::InvalidInput;
+    let class = match error.kind() {
+        std::io::ErrorKind::InvalidInput => Some(ErrorKind::InvalidInput),
+        // What the destination's place can't do: moving it mends that.
+        std::io::ErrorKind::Unsupported => Some(ErrorKind::Config),
+        _ => None,
+    };
     let error = anyhow::Error::new(error).context(doing);
-    match is_invalid {
-        true => ErrorKind::InvalidInput.tag(permanent(error)),
-        false => error,
+    match class {
+        Some(class) => class.tag(permanent(error)),
+        None => error,
     }
 }
 
@@ -813,8 +818,8 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// the directory. Delete them when nothing is downloading there.
     ///
     /// The `local` driver fails with [`ErrorKind::InvalidInput`] for a `dest`
-    /// that is the file it reads the object from: the object's own file with
-    /// `files`, the database with `redb`.
+    /// inside its bucket, by whatever name leads there, and for one written in
+    /// place that has several hard links.
     async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
         let _ = dest;
         Err(no_streaming(key, "get_stream"))

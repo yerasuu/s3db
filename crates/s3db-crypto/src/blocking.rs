@@ -20,6 +20,7 @@
 mod files;
 mod nap;
 mod replacement;
+mod tree;
 
 pub use files::{FileReader, FileWriter, PART, ends_at, open_source, read_part};
 pub use nap::nap;

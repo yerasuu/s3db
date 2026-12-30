@@ -22,6 +22,13 @@
   and put the object over its own file, and with `redb` over the database, **which left the bucket as that one object.**
   A destination named by descriptor (`/proc/self/fd/N`) was emptied before it was read. All of them now fail with
   nothing written; `get_stream` with `ErrorKind::InvalidInput`.
+- **`Backend::get_stream` of the `local` driver writes nothing inside its bucket.** A destination there could be another
+  object, its version counter, a lock file or the database, and with `files` a download over the object being written
+  raced with `put`: **if you ever downloaded into the bucket directory, check what is in it.** Every name that leads in
+  is refused (`..`, symlinks, bind mounts, what is mounted inside the bucket, an open descriptor), and so is a path
+  through the bucket to a link that leads out, with `ErrorKind::InvalidInput` and nothing written. So is a destination
+  written in place (by descriptor, or a file that is a mount point) that has more than one hard link. Download outside
+  the bucket; to write an object, use `put_cas` or `put_stream`.
 - **`Backend::put_stream` only uploads regular files**, with every driver and wrapper. A pipe, a device or anything else
   is `ErrorKind::InvalidInput`, with nothing written. The `s3` and `r2` drivers took the length from the file's metadata,
   `0` for a pipe, so they **stored an empty object over what was there and returned `Ok`: check what you uploaded from a

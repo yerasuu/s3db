@@ -80,23 +80,20 @@ pub fn ends_at(file: &File, len: u64) -> io::Result<bool> {
     Ok(file.metadata()?.len() == len && file.read_at(&mut [0], len)? == 0)
 }
 
-/// `tokio::fs::File::create`, but for pipes: it waits without a thread until somebody opens the other end, and what it
+/// `tokio::fs::File::create` of a file that is there already, but for pipes: it waits without a thread until somebody opens the other end, and what it
 /// returns is for [`FileWriter`] alone, as a write to it doesn't wait. A file that `check` turns down is left as it was.
 pub async fn create(
     path: &Path,
-    check: impl Fn(&Metadata) -> io::Result<()> + Clone + Send + 'static,
+    check: impl Fn(&File, &Metadata) -> io::Result<()> + Clone + Send + 'static,
 ) -> io::Result<File> {
     let mut naps = 1;
     loop {
         let check = check.clone();
         let opened = on_path(path, move |path| {
             let mut options = OpenOptions::new();
-            // Not emptied by opening it: `check` comes first.
-            options
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .custom_flags(O_NONBLOCK);
+            // Not emptied by opening it: `check` comes first. Nor created: what gets here is
+            // there, and a name that leads elsewhere by now must not leave a file behind.
+            options.write(true).custom_flags(O_NONBLOCK);
             let opened = match options.open(&path) {
                 // Also what a socket says, and always will.
                 Err(e)
@@ -108,7 +105,7 @@ pub async fn create(
                 opened => opened?,
             };
             let found = opened.metadata()?;
-            check(&found)?;
+            check(&opened, &found)?;
             // A pipe or a device has nothing to empty.
             if found.is_file() && found.len() != 0 {
                 opened.set_len(0)?;
