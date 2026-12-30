@@ -388,3 +388,57 @@ async fn how_long_the_thread_is_kept_with_many_rows() {
         }
     }
 }
+
+/// A large transaction with `rows` rows of the length `len`, all of them behind those of [`fill`].
+fn large_batch(txn: usize, rows: usize, len: usize) -> Batch {
+    // Without anything that repeats, or it would be opened much faster.
+    let digests = (0..len.div_ceil(32)).flat_map(|part| Sha256::digest(format!("{txn} {part}")).to_vec());
+    let value: Vec<u8> = digests.take(len).collect();
+    let mut batch = Batch::new();
+    for row in 0..rows {
+        batch.put("t", format!("z{txn:04}{row:06}"), value.as_slice());
+    }
+    batch
+}
+
+/// Whoever stops waiting for a flush also drops what it has read ahead of large transactions.
+#[tokio::test]
+async fn a_flush_that_is_dropped_halfway_does_not_free_what_it_read_ahead_there() {
+    const TXNS: usize = 20;
+    const EACH: usize = 10_000;
+    let (_dir, _backend, database) = with_table().await;
+    // More than what is copied at once, so that it gives way with everything read ahead.
+    fill(&database, 0..60_000, "x").await;
+    for txn in 0..TXNS {
+        database.commit(large_batch(txn, EACH, 1), WAIT).await.unwrap();
+    }
+    let (mut least, mut least_here) = (Duration::MAX, Duration::MAX);
+    for round in 0..3 {
+        // As many rows as that, dropped here.
+        let rows: Vec<_> = (0..TXNS * EACH).map(|row| (name(row), vec![b'x'])).collect();
+        let start = Instant::now();
+        drop(rows);
+        let here = start.elapsed();
+        let mut longest = Duration::ZERO;
+        // How many times it gives way until it has read them depends on the store.
+        for polls in [20, 80, 160] {
+            let mut flush = Box::pin(database.flush(WAIT));
+            assert!(leave_after(polls, flush.as_mut()).await.is_none());
+            let start = Instant::now();
+            drop(flush);
+            longest = longest.max(start.elapsed());
+        }
+        println!("{round}: dropped in {longest:?}, and as many rows here in {here:?}");
+        (least, least_here) = (least.min(longest), least_here.min(here));
+    }
+    // Nothing of those counts, and the next one does it all.
+    assert!(database.flush(WAIT).await.unwrap());
+    let latest = database.latest().await.unwrap();
+    for txn in 0..TXNS {
+        for row in [0, EACH / 2, EACH - 1] {
+            assert!(latest.get("t", format!("z{txn:04}{row:06}")).await.unwrap().is_some());
+        }
+    }
+    let share = least.as_secs_f64() / least_here.as_secs_f64();
+    assert!(share < 0.4, "dropping it took {share} of the time that its rows take");
+}

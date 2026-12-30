@@ -6,6 +6,7 @@ use super::log::Log;
 use super::lookup::MAX_READS;
 use super::patience::insist;
 use super::record::Place;
+use super::rows::drop_apart;
 use super::sst::{Live, MAX_BLOCK_BYTES, Row};
 use super::state::View;
 use crate::error::check;
@@ -62,25 +63,25 @@ impl<'a> Merge<'a> {
             run: run.max(1),
             rows: 0,
         });
-        let origins: Vec<Origin<'a>> = std::iter::once(Origin::Memory(None)).chain(objects).collect();
+        let origins = std::iter::once(Origin::Memory(None)).chain(objects);
+        // Before anything is read, so that whatever was is dropped with it.
+        let mut merge = Merge {
+            log,
+            view,
+            sources: origins.map(Source::new).collect(),
+            heads: BinaryHeap::new(),
+            last: None,
+        };
         // One after another they would take long: each has a request or two to make.
-        let mut sources = Vec::with_capacity(data.len() + 1);
-        let mut origins = origins.into_iter();
-        while sources.len() <= data.len() {
-            let some = origins.by_ref().take(MAX_READS);
-            sources.extend(try_join_all(some.map(|origin| Source::open(origin, log, view))).await?);
+        for some in merge.sources.chunks_mut(MAX_READS) {
+            try_join_all(some.iter_mut().map(|source| source.advance(log, view))).await?;
         }
-        let heads = sources.iter().enumerate().filter_map(|(number, source)| {
+        let heads = merge.sources.iter().enumerate().filter_map(|(number, source)| {
             let next = source.next.as_ref()?;
             Some(Reverse((next.place(), Reverse(next.version), number)))
         });
-        Ok(Merge {
-            log,
-            view,
-            heads: heads.collect(),
-            sources,
-            last: None,
-        })
+        merge.heads = heads.collect();
+        Ok(merge)
     }
 
     /// The next rows. It stops once they take [`COPIED_AT_ONCE`], and there are none only at the
@@ -111,15 +112,26 @@ impl<'a> Merge<'a> {
     }
 }
 
+impl Drop for Merge<'_> {
+    /// Whoever waits for a flush may leave with all that was read ahead still here, up to a million rows, and
+    /// then this is in a thread of the runtime.
+    fn drop(&mut self) {
+        let rows = self.sources.iter_mut().map(|source| std::mem::take(&mut source.rows));
+        let left: Vec<_> = rows.filter(|rows| rows.len() > 0).collect();
+        if !left.is_empty() {
+            drop_apart(left);
+        }
+    }
+}
+
 impl<'a> Source<'a> {
-    async fn open(origin: Origin<'a>, log: &Log, view: &View) -> Result<Self> {
-        let mut source = Source {
+    /// At its start: it has a row once it [advances](Self::advance).
+    fn new(origin: Origin<'a>) -> Self {
+        Source {
             origin,
             next: None,
             rows: Vec::new().into_iter(),
-        };
-        source.advance(log, view).await?;
-        Ok(source)
+        }
     }
 
     /// Goes on to the next row, reading more if it has to.
