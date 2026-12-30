@@ -1,0 +1,63 @@
+//! How much memory the write queue keeps its pages in: little, however much it holds.
+//!
+//! Each case runs in a process of its own, as what is measured is the memory of the whole process.
+
+use s3db::{Backend, LocalBackend, LocalEngine, LocalParams, SpooledBackend};
+use std::num::NonZeroU64;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+
+const DIR_VAR: &str = "S3DB_TEST_SIDE_FILES_DIR";
+const OBJECTS: usize = 40;
+const MIB: usize = 1 << 20;
+
+/// How much more memory, in MiB, a process has after the test `case`.
+fn growth(case: &str) -> usize {
+    let dir = tempfile::tempdir().unwrap();
+    let ran = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", case, "--ignored", "--nocapture"])
+        .env(DIR_VAR, dir.path())
+        // Memory that was freed goes back, instead of being kept by each thread.
+        .env("MALLOC_ARENA_MAX", "1")
+        .env("MALLOC_MMAP_THRESHOLD_", "65536")
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&ran.stdout);
+    let err = String::from_utf8_lossy(&ran.stderr);
+    assert!(ran.status.success(), "{out}\n{err}");
+    let grown = out.lines().find_map(|line| line.split_once("grown: ")).unwrap().1;
+    grown.trim().parse().unwrap()
+}
+
+fn private_memory() -> usize {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find_map(|line| line.strip_prefix("RssAnon:")).unwrap();
+    line.trim().trim_end_matches(" kB").parse::<usize>().unwrap() * 1024
+}
+
+fn store(dir: &Path) -> Arc<dyn Backend> {
+    let mut params = LocalParams::new(dir.join("store").to_string_lossy().into_owned(), LocalEngine::Redb);
+    params.redb_cache_bytes = Some(0);
+    Arc::new(LocalBackend::new(&params))
+}
+
+#[tokio::test]
+#[ignore = "run by the_queue_keeps_little_in_memory"]
+async fn queue_child() {
+    let Some(dir) = std::env::var_os(DIR_VAR) else { return };
+    let dir = Path::new(&dir);
+    let limit = NonZeroU64::new(1 << 40).unwrap();
+    let spool = SpooledBackend::new(store(dir), dir.join("spool")).with_max_queued_bytes(limit);
+    let before = private_memory();
+    for i in 0..OBJECTS {
+        spool.enqueue(&format!("{i:04}"), vec![200; MIB], None).await.unwrap();
+    }
+    println!("\ngrown: {}", private_memory().saturating_sub(before) / MIB);
+}
+
+#[test]
+fn the_queue_keeps_little_in_memory() {
+    let grown = growth("queue_child");
+    assert!(grown < 48, "{grown} MiB");
+}

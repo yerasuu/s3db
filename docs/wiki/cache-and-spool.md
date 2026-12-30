@@ -128,6 +128,15 @@ What `enqueue` promises, and what it doesn't:
 - It refuses the keys this crate keeps its own state in (`.conf/encryption.json`, tombstones, deadlines and the like)
   with `ErrorKind::InvalidInput`.
 
+If the disk of the queue is full or fails:
+
+- The call that finds it returns the error, and the next one opens the file again: it works as soon as the disk does, with
+  nothing to restart. No other process can take the queue meanwhile.
+- **`ErrorKind::Unconfirmed` from `enqueue`** means that the write may be queued or not. You can queue it again
+  with the same bytes: a sweep that finds both applies them once. After any other error it isn't queued.
+- If the file of the queue is gone from its directory, `enqueue` fails with `ErrorKind::Config`. Put it back, or make a new
+  `SpooledBackend`.
+
 More on the queue:
 
 - Of several updates queued for one key, the last one accepted stays, also between processes that share the directory

@@ -1,10 +1,10 @@
 //! What a spool still owes the store, for whoever must not go on until it is
 //! delivered. See the notes of [`super`].
 
-use super::{Claim, SpooledBackend, file_claim, open_if_unlocked, pending_in, pending_one, restore_modified};
+use super::file::SpoolFile;
+use super::{Claim, SpooledBackend, file_claim, pending_in, pending_one, restore_modified};
 use crate::blocking;
 use anyhow::Result;
-use redb::Database;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -50,16 +50,16 @@ impl SpooledBackend {
         let mut queued = Queued::default();
         // One may be sealed under the key that is about to be forgotten.
         self.spool.writes_ended().await;
-        if let Some((path, db)) = self.spool.own.get() {
-            let outcome = self.left_in_own(db, counts).await;
-            queued.add(path, outcome);
+        if let Some(own) = self.spool.own.get() {
+            let outcome = self.left_in_own(own, counts).await;
+            queued.add(own.path(), outcome);
         }
         let _sweeps_ended = self.claim_siblings().await?;
         for (path, modified) in self.spool.orphan_candidates(&mut queued.not_seen).await? {
-            match open_if_unlocked(path.clone()).await {
+            match SpoolFile::open_if_unlocked(path.clone()).await {
                 Ok(None) => queued.not_seen.push(path),
-                Ok(Some(db)) => {
-                    let outcome = left_in_orphan(db, counts).await;
+                Ok(Some(file)) => {
+                    let outcome = left_in_orphan(file, counts).await;
                     restore_modified(&path, modified).await;
                     queued.add(&path, outcome);
                 }
@@ -92,15 +92,15 @@ impl SpooledBackend {
 
     /// Waits for whoever is delivering a write, or deleting its key, to end: it may be gone
     /// by then.
-    async fn left_in_own(&self, db: &Arc<Database>, counts: Counts<'_>) -> Result<usize> {
-        let scan = pending_in(Arc::clone(db)).await?;
+    async fn left_in_own(&self, own: &SpoolFile, counts: Counts<'_>) -> Result<usize> {
+        let scan = pending_in(own).await?;
         let mut left = scan.undecodable;
         for (op_id, pending) in scan.pending {
             if !counts(&pending.key, &pending.body) {
                 continue;
             }
             let _claim = self.spool.claim_waiting(&op_id).await;
-            if pending_one(Arc::clone(db), op_id).await?.is_some() {
+            if pending_one(own, op_id).await?.is_some() {
                 left += 1;
             }
         }
@@ -108,9 +108,9 @@ impl SpooledBackend {
     }
 }
 
-async fn left_in_orphan(db: Arc<Database>, counts: Counts<'_>) -> Result<usize> {
-    let scan = pending_in(Arc::clone(&db)).await;
-    super::close(db).await?;
+async fn left_in_orphan(file: SpoolFile, counts: Counts<'_>) -> Result<usize> {
+    let scan = pending_in(&file).await;
+    file.close().await?;
     let scan = scan?;
     let pending = scan.pending.iter().filter(|(_, write)| counts(&write.key, &write.body));
     Ok(pending.count() + scan.undecodable)

@@ -11,6 +11,7 @@
 //! don't, whichever comes first.
 
 use super::files::TMP_PREFIX;
+use crate::redb_file;
 use anyhow::{Context, Result};
 use redb::backends::FileBackend;
 use redb::{ConcurrencyMode, Database, DatabaseError, StorageBackend, StorageError};
@@ -86,9 +87,7 @@ impl SharedDatabase {
 }
 
 fn open(path: &Path, mode: ConcurrencyMode, cache: usize) -> Result<Database, DatabaseError> {
-    let mut builder = Database::builder();
-    builder.set_cache_size(cache);
-    builder.set_concurrency_mode(mode);
+    let builder = redb_file::builder(mode, cache);
     for _ in 1..LOCK_ATTEMPTS {
         match builder.create(path) {
             Err(DatabaseError::DatabaseAlreadyOpen) => std::thread::sleep(LOCK_RETRY),

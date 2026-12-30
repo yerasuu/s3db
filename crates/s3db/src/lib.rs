@@ -83,6 +83,7 @@ pub mod range;
 mod record_format;
 mod record_keys;
 mod redact;
+mod redb_file;
 mod reindex;
 pub mod request_cache;
 pub mod resilience;

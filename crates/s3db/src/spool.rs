@@ -198,12 +198,12 @@ use crate::backend::{Backend, Cas, DeleteOutcome, ListPage};
 use crate::blocking;
 use crate::bootstrap::ENCRYPTION_META_KEY;
 use crate::collection::Collection;
-use crate::durable_dir;
-use crate::error::check;
+use crate::error::{ErrorKind, check};
 use crate::index_hash::INDEX_HASH_KEY;
+use crate::redb_file;
 use anyhow::{Context, Result};
 use md5::{Digest, Md5};
-use redb::{Database, DatabaseError, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
+use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroU64;
@@ -212,10 +212,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 use tokio::sync::{Notify, OnceCell};
 
+mod file;
 mod order;
 mod queued;
 mod rejected;
 
+use file::SpoolFile;
 use order::{Left, Order};
 pub(crate) use queued::{Counts, Queued};
 pub(crate) use rejected::Rejected;
@@ -292,11 +294,8 @@ struct WriteSpool {
     /// this instance's file name, and recovery leaves other owners' files be.
     owner: Option<String>,
     order: Order,
-    own: OnceCell<(PathBuf, Arc<Database>)>,
+    own: OnceCell<SpoolFile>,
     max_queued_bytes: NonZeroU64,
-    /// What the writes in `own` take. Only this instance changes that file, so nobody else
-    /// has to be asked.
-    queued_bytes: Arc<Mutex<u64>>,
     /// Op ids a task of this process is acting on, the writes on their way, and the files it has adopted (see
     /// [`file_claim`]) — see [`Claim`].
     claims: Arc<Claims>,
@@ -351,7 +350,6 @@ impl WriteSpool {
             owner,
             own: OnceCell::new(),
             max_queued_bytes: DEFAULT_MAX_QUEUED_BYTES,
-            queued_bytes: Arc::default(),
             claims: Arc::default(),
         }
     }
@@ -405,33 +403,17 @@ impl WriteSpool {
         }
     }
 
-    async fn database(&self) -> Result<&Arc<Database>> {
-        let (_, db) = self
-            .own
+    /// The file of this instance, with a name of its own if it has to be created.
+    async fn own_file(&self) -> Result<&SpoolFile> {
+        self.own
             .get_or_try_init(|| async {
                 let stem = self.owned_name(&random_op_id()?);
                 let path = self.root.join(format!("{stem}.{DB_EXTENSION}"));
-                let root = self.root.clone();
-                blocking::run(move || -> Result<(PathBuf, Arc<Database>)> {
-                    // Before creating a database that nobody would use.
-                    durable_dir::require_sync(&root)?;
-                    durable_dir::create_dir(&root, &std::fs::DirBuilder::new())
-                        .with_context(|| format!("creating {}", root.display()))?;
-                    let db = Database::create(&path).with_context(|| format!("opening {}", path.display()))?;
-                    // Database::create leaves the umask's mode (typically 0644); the spool holds
-                    // pending write bodies and key names, so keep it owner-only.
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-                        .with_context(|| format!("restricting {}", path.display()))?;
-                    // Its commits only sync the file, not its name.
-                    durable_dir::sync_dir(&root).with_context(|| format!("syncing {}", root.display()))?;
-                    Ok((path, Arc::new(db)))
-                })
-                .await
-                .context("spool open task panicked")?
+                blocking::run(move || SpoolFile::create(path))
+                    .await
+                    .context("spool open task panicked")?
             })
-            .await?;
-        Ok(db)
+            .await
     }
 
     /// Queues a write, and records its order for the processes that can't look in here. All in
@@ -443,11 +425,10 @@ impl WriteSpool {
         expected_etag: Option<&str>,
         body: Vec<u8>,
     ) -> Result<()> {
-        self.database().await?;
-        let (own, db) = self.own.get().cloned().context("the spool file is open by now")?;
+        let file = self.own_file().await?;
+        let own = file.path().to_path_buf();
         let order = self.order.clone();
         let root = self.root.clone();
-        let queued_bytes = Arc::clone(&self.queued_bytes);
         let max_queued_bytes = self.max_queued_bytes.get();
         let mut pending = PendingWrite {
             key: key.to_string(),
@@ -456,15 +437,15 @@ impl WriteSpool {
             order: 0,
             accepted: true,
         };
-        blocking::run(move || -> Result<()> {
+        file.run_if_there(move |db| -> Result<()> {
             let others = size_of_others(&root, &own)?;
-            let write_txn = db.begin_write().context("beginning spool write transaction")?;
+            let write_txn = redb_file::begin_write(db)?;
             // Inside the transaction, so that `Order::forget` never misses a write that has
             // its number and isn't in the table yet.
             pending.order = order.next(std::slice::from_ref(&pending.key))?;
             let serialized = rmp_serde::to_vec_named(&pending).context("serializing pending write")?;
             let size = serialized.len() as u64;
-            let mut queued = queued_bytes.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut queued = db.queued_bytes();
             // Not `Overloaded`: that asks for another try, and this never fits.
             check!(
                 InvalidInput,
@@ -487,40 +468,39 @@ impl WriteSpool {
                     .insert(claim.op_id.as_str(), serialized.as_slice())
                     .context("recording pending write")?;
             }
-            write_txn.commit().context("committing spool write")?;
-            *queued += size;
+            let committed = redb_file::commit(write_txn, "queueing a write");
+            match &committed {
+                Ok(()) => *queued += size,
+                // It may be queued, and then what is done to its key from now on has to find it.
+                Err(e) if ErrorKind::of(e) == ErrorKind::Unconfirmed => {}
+                Err(_) => return committed,
+            }
             drop(queued);
             // Not an error: the write is queued, and whoever got one would think it isn't.
             if let Err(e) = order.leave(&pending.key, [Left::of(&claim.op_id, &pending)]) {
                 tracing::warn!(target: "s3db::spool", key = %crate::redact::key(&pending.key), cause = %crate::redact::cause(e.as_ref()), "couldn't record the order of a queued write, the next sweep of this process does");
             }
-            Ok(())
+            committed
         })
         .await
-        .context("spool record task panicked")?
     }
 
-    /// Takes a write out of `db`, this instance's file or one it has adopted.
-    async fn clear_intent(&self, db: &Arc<Database>, claim: &Arc<Claim>) -> Result<()> {
-        let is_own = self.own.get().is_some_and(|(_, own)| Arc::ptr_eq(own, db));
-        let queued_bytes = is_own.then(|| Arc::clone(&self.queued_bytes));
-        let (db, claim) = (Arc::clone(db), Arc::clone(claim));
-        blocking::run(move || -> Result<()> {
-            let write_txn = db.begin_write().context("beginning spool write transaction")?;
+    /// Takes a write out of `file`, this instance's or one it has adopted.
+    async fn clear_intent(&self, file: &SpoolFile, claim: &Arc<Claim>) -> Result<()> {
+        let claim = Arc::clone(claim);
+        file.run(move |db| -> Result<()> {
+            let write_txn = redb_file::begin_write(db)?;
             let size = {
                 let mut table = write_txn.open_table(TABLE).context("opening spool table")?;
                 let removed = table.remove(claim.op_id.as_str()).context("clearing pending write")?;
                 removed.map_or(0, |write| write.value().len() as u64)
             };
-            write_txn.commit().context("committing spool clear")?;
-            if let Some(queued) = queued_bytes {
-                let mut queued = queued.lock().unwrap_or_else(PoisonError::into_inner);
-                *queued = queued.saturating_sub(size);
-            }
+            redb_file::commit(write_txn, "clearing a queued write")?;
+            let mut queued = db.queued_bytes();
+            *queued = queued.saturating_sub(size);
             Ok(())
         })
         .await
-        .context("spool clear task panicked")?
     }
 
     /// Sibling spool files under `root` old enough to be adopted — see
@@ -528,7 +508,7 @@ impl WriteSpool {
     /// are added to `skipped`. Whether a candidate is actually abandoned is only
     /// known once opening it succeeds.
     async fn orphan_candidates(&self, skipped: &mut Vec<PathBuf>) -> Result<Vec<(PathBuf, SystemTime)>> {
-        let own = self.own.get().map(|(path, _)| path.clone());
+        let own = self.own.get().map(|file| file.path().to_path_buf());
         let (root, owner) = (self.root.clone(), self.owner.clone());
         let (found, young) = blocking::run(move || {
             let mut young = Vec::new();
@@ -589,21 +569,8 @@ impl Drop for WriteSpool {
     /// short-lived process doesn't leave one empty file per run behind for
     /// the next recovery sweep to clean up.
     fn drop(&mut self) {
-        let Some((path, db)) = self.own.take() else {
-            return;
-        };
-        // Still shared with an in-flight blocking task: not ours to close.
-        let Ok(db) = Arc::try_unwrap(db) else {
-            return;
-        };
-        let empty = db.begin_read().ok().is_some_and(|txn| match txn.open_table(TABLE) {
-            Ok(table) => table.is_empty().unwrap_or(false),
-            Err(redb::TableError::TableDoesNotExist(_)) => true,
-            Err(_) => false,
-        });
-        drop(db);
-        if empty && let Err(e) = std::fs::remove_file(&path) {
-            tracing::warn!(target: "s3db::spool", path = %path.display(), error = %e, "removing empty spool file");
+        if let Some(file) = self.own.take() {
+            file.close_and_tidy();
         }
     }
 }
@@ -638,8 +605,8 @@ struct Scan {
     undecodable: usize,
 }
 
-async fn pending_in(db: Arc<Database>) -> Result<Scan> {
-    blocking::run(move || -> Result<Scan> {
+async fn pending_in(file: &SpoolFile) -> Result<Scan> {
+    file.run(|db| -> Result<Scan> {
         let read_txn = db.begin_read().context("beginning spool read transaction")?;
         let table = match read_txn.open_table(TABLE) {
             Ok(table) => table,
@@ -662,11 +629,10 @@ async fn pending_in(db: Arc<Database>) -> Result<Scan> {
         Ok(scan)
     })
     .await
-    .context("spool scan task panicked")?
 }
 
-async fn pending_one(db: Arc<Database>, op_id: String) -> Result<Option<PendingWrite>> {
-    blocking::run(move || -> Result<Option<PendingWrite>> {
+async fn pending_one(file: &SpoolFile, op_id: String) -> Result<Option<PendingWrite>> {
+    file.run(move |db| -> Result<Option<PendingWrite>> {
         let read_txn = db.begin_read().context("beginning spool read transaction")?;
         let table = match read_txn.open_table(TABLE) {
             Ok(table) => table,
@@ -681,27 +647,6 @@ async fn pending_one(db: Arc<Database>, op_id: String) -> Result<Option<PendingW
             .context("deserializing pending write")
     })
     .await
-    .context("spool read task panicked")?
-}
-
-/// `None` when another owner still holds `path` open — a live process's
-/// spool, not an orphan.
-async fn open_if_unlocked(path: PathBuf) -> Result<Option<Arc<Database>>> {
-    blocking::run(move || match Database::open(&path) {
-        Ok(db) => Ok(Some(Arc::new(db))),
-        Err(DatabaseError::DatabaseAlreadyOpen) => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("opening orphaned spool {}", path.display())),
-    })
-    .await
-    .context("spool open task panicked")?
-}
-
-/// `redb` can panic while closing a damaged file, so the last handle is dropped
-/// where that turns into an error for this file alone.
-async fn close(db: Arc<Database>) -> Result<()> {
-    blocking::run(move || drop(db))
-        .await
-        .context("closing the spool file panicked, it is damaged")
 }
 
 /// Puts back the time an orphan had before it was opened: `redb` rewrites a file
@@ -897,8 +842,11 @@ impl SpooledBackend {
     /// [`crate::ErrorKind::InvalidInput`] if the write alone is over the limit of the queue,
     /// [`crate::ErrorKind::Overloaded`] if the queue is full ([`Self::with_max_queued_bytes`]), and
     /// [`crate::ErrorKind::InvalidInput`] for a key that this crate keeps its own state in. Any other
-    /// is of the local disk. After an error nothing is queued, unless it was the commit to disk
-    /// that failed, when it can't be told. If the call is cancelled the write may be queued.
+    /// is of the local disk: [`crate::ErrorKind::Unconfirmed`] if it was the commit to disk that
+    /// failed, and then the write may be queued or not. After any other error it isn't. A disk
+    /// that was full or failed stops nothing for good: the next call opens the file again. If the
+    /// file is no longer in its directory, or is another one, this is
+    /// [`crate::ErrorKind::Config`]. If the call is cancelled the write may be queued.
     pub async fn enqueue(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<()> {
         check!(
             InvalidInput,
@@ -923,15 +871,15 @@ impl SpooledBackend {
         let mut skipped = Vec::new();
         let candidates = self.spool.orphan_candidates(&mut skipped).await;
         let has_unseen = !skipped.is_empty();
-        if let Some((_, db)) = self.spool.own.get() {
-            self.leave_own(db).await;
+        if let Some(own) = self.spool.own.get() {
+            self.leave_own(own).await;
         }
         for (path, modified) in candidates.iter().flatten() {
             self.leave_orphan(path, *modified).await;
         }
-        if let Some((path, db)) = self.spool.own.get() {
-            let replayed = self.replay(Arc::clone(db), has_unseen, &mut report).await;
-            report.contain(path, replayed.map(drop));
+        if let Some(own) = self.spool.own.get() {
+            let replayed = self.replay(own, has_unseen, &mut report).await;
+            report.contain(own.path(), replayed.map(drop));
         }
         report.skipped_files += skipped.len();
         for (path, modified) in candidates? {
@@ -945,15 +893,15 @@ impl SpooledBackend {
 
     /// Records the order of the writes of this instance that nobody has in hand:
     /// [`Self::enqueue`] does it, so this is for what it couldn't record.
-    async fn leave_own(&self, db: &Arc<Database>) {
+    async fn leave_own(&self, own: &SpoolFile) {
         let left = async {
             let mut claims = Vec::new();
-            for (op_id, _) in pending_in(Arc::clone(db)).await?.pending {
+            for (op_id, _) in pending_in(own).await?.pending {
                 claims.extend(self.spool.claim(&op_id));
             }
             // Again, now that they can't change: one that was delivered since must not be
             // there, or an older version could go over it.
-            let mut pending = pending_in(Arc::clone(db)).await?.pending;
+            let mut pending = pending_in(own).await?.pending;
             pending.retain(|(op_id, _)| claims.iter().any(|claim| claim.op_id == *op_id));
             self.leave(pending, &claims).await
         };
@@ -970,11 +918,11 @@ impl SpooledBackend {
             return;
         };
         let left = async {
-            let Some(db) = open_if_unlocked(path.to_path_buf()).await? else {
+            let Some(file) = SpoolFile::open_if_unlocked(path.to_path_buf()).await? else {
                 return Ok(());
             };
-            let scan = pending_in(Arc::clone(&db)).await;
-            close(db).await?;
+            let scan = pending_in(&file).await;
+            file.close().await?;
             restore_modified(path, modified).await;
             self.leave(scan?.pending, [&claim]).await
         };
@@ -1006,12 +954,16 @@ impl SpooledBackend {
     /// Forgets the order of what is no longer queued anywhere. Nothing depends on it, so a
     /// failure is only logged.
     async fn forget_order(&self) {
-        let own = self.spool.own.get().cloned();
         let owner = self.spool.owner.clone();
-        let forgotten = self
-            .spool
-            .ordering(move |order| order.forget(own, |path| may_be_adopted(owner.as_deref(), path)));
-        if let Err(e) = forgotten.await {
+        let is_spool = move |path: &Path| may_be_adopted(owner.as_deref(), path);
+        let forgotten = match self.spool.own.get() {
+            Some(own) => {
+                let (order, path) = (self.spool.order.clone(), own.path().to_path_buf());
+                own.run(move |db| order.forget(Some((&path, db)), is_spool)).await
+            }
+            None => self.spool.ordering(move |order| order.forget(None, is_spool)).await,
+        };
+        if let Err(e) = forgotten {
             tracing::warn!(target: "s3db::spool", cause = %crate::redact::cause(e.as_ref()), "couldn't clear the order of delivered writes");
         }
     }
@@ -1029,12 +981,12 @@ impl SpooledBackend {
             report.skipped_files += 1;
             return Ok(());
         };
-        let outcome = match open_if_unlocked(path.to_path_buf()).await {
+        let outcome = match SpoolFile::open_if_unlocked(path.to_path_buf()).await {
             Ok(None) => {
                 report.skipped_files += 1;
                 return Ok(());
             }
-            Ok(Some(db)) => self.drain(path, db, has_unseen, report).await,
+            Ok(Some(file)) => self.drain(file, has_unseen, report).await,
             Err(e) => Err(e),
         };
         restore_modified(path, modified).await;
@@ -1042,11 +994,12 @@ impl SpooledBackend {
     }
 
     /// Replays an orphan's entries and deletes it once empty.
-    async fn drain(&self, path: &Path, db: Arc<Database>, has_unseen: bool, report: &mut RecoveryReport) -> Result<()> {
-        let replayed = self.replay(Arc::clone(&db), has_unseen, report).await;
-        close(db).await?;
+    async fn drain(&self, file: SpoolFile, has_unseen: bool, report: &mut RecoveryReport) -> Result<()> {
+        let path = file.path().to_path_buf();
+        let replayed = self.replay(&file, has_unseen, report).await;
+        file.close().await?;
         if replayed? == 0 {
-            blocking::on_path(path, std::fs::remove_file)
+            blocking::on_path(&path, std::fs::remove_file)
                 .await
                 .with_context(|| format!("removing drained spool {}", path.display()))?;
         }
@@ -1055,8 +1008,8 @@ impl SpooledBackend {
 
     /// Replays one spool file's entries; returns how many are still pending. `has_unseen`
     /// is that of [`Self::redo`].
-    async fn replay(&self, db: Arc<Database>, has_unseen: bool, report: &mut RecoveryReport) -> Result<usize> {
-        let scan = pending_in(Arc::clone(&db)).await?;
+    async fn replay(&self, file: &SpoolFile, has_unseen: bool, report: &mut RecoveryReport) -> Result<usize> {
+        let scan = pending_in(file).await?;
         let mut still_pending = scan.undecodable;
         for (op_id, _) in scan.pending {
             // Held by another sweep or a delete, or being queued right now: theirs to
@@ -1065,19 +1018,19 @@ impl SpooledBackend {
                 continue;
             };
             // The scan above may predate the owner clearing it.
-            let Some(pending) = pending_one(Arc::clone(&db), op_id.clone()).await? else {
+            let Some(pending) = pending_one(file, op_id.clone()).await? else {
                 continue;
             };
             let key = crate::redact::key(&pending.key);
             match self.redo(&claim, &pending, has_unseen).await {
                 Ok(Redone::Settled) => {
-                    self.spool.clear_intent(&db, &claim).await?;
+                    self.spool.clear_intent(file, &claim).await?;
                     report.resolved += 1;
                 }
                 Ok(Redone::SetAside(reason)) => match self.spool.set_aside(&claim, pending).await {
                     Ok(path) => {
                         tracing::warn!(target: "s3db::spool", op_id, key, set_aside = %path.display(), reason, "set aside a queued write, to be resolved by hand");
-                        self.spool.clear_intent(&db, &claim).await?;
+                        self.spool.clear_intent(file, &claim).await?;
                         report.set_aside += 1;
                     }
                     Err(e) => {
@@ -1088,7 +1041,7 @@ impl SpooledBackend {
                 Err(e) if crate::backend::never_lands(&e) => match self.spool.set_aside(&claim, pending).await {
                     Ok(path) => {
                         tracing::warn!(target: "s3db::spool", op_id, key, set_aside = %path.display(), cause = %crate::redact::cause(e.as_ref()), "set aside a pending write that the store can never hold, to be resolved by hand");
-                        self.spool.clear_intent(&db, &claim).await?;
+                        self.spool.clear_intent(file, &claim).await?;
                         report.set_aside += 1;
                     }
                     Err(e) => {
@@ -1263,12 +1216,12 @@ impl SpooledBackend {
         is_gone: impl FnOnce(&T) -> bool,
     ) -> Result<T> {
         let doomed: HashSet<&str> = keys.iter().map(String::as_str).collect();
-        let own = self.spool.own.get().map(|(_, db)| db);
+        let own = self.spool.own.get();
         let mut held = Vec::new();
-        if let Some(db) = own {
-            for (op_id, pending) in pending_in(Arc::clone(db)).await?.pending {
+        if let Some(own) = own {
+            for (op_id, pending) in pending_in(own).await?.pending {
                 if doomed.contains(pending.key.as_str()) {
-                    held.push((db, self.spool.claim_waiting(&op_id).await));
+                    held.push((own, self.spool.claim_waiting(&op_id).await));
                 }
             }
         }
@@ -1279,8 +1232,11 @@ impl SpooledBackend {
                 let claims = held.iter().map(|(_, claim)| claim);
                 self.spool.settle(keys, number, claims).await;
             }
-            for (db, claim) in &held {
-                self.spool.clear_intent(db, claim).await?;
+            for (own, claim) in &held {
+                // Whatever kept it there: the keys are gone, so it can't say that nothing was done.
+                let cleared = self.spool.clear_intent(own, claim).await;
+                cleared
+                    .map_err(|e| ErrorKind::Unconfirmed.context(e, "deleted, but a queued write of it may remain"))?;
             }
         }
         Ok(outcome)

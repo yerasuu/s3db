@@ -38,10 +38,8 @@
 //! arbitrary `[start, end)` bound — the primitive
 //! [`crate::index::SecondaryIndex::resolve_range`] uses.
 
-mod handle;
 mod migration;
 
-use self::handle::{Handle, Lease, Opened};
 use super::shared_database::SharedDatabase;
 use super::{DB_FILENAME, MAX_VERSION, clock_version, files, next_version};
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome};
@@ -54,15 +52,14 @@ use crate::download::Download;
 use crate::durable_dir;
 use crate::error::ErrorKind;
 use crate::range::RangeBackend;
+use crate::redb_file::{Handle, Lease, SameFile, begin_write, commit};
 use anyhow::{Context, Result};
-use redb::{
-    CommitError, Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Table, TableDefinition,
-    WriteTransaction,
-};
+use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Table, TableDefinition};
+use std::ops::Deref;
 #[cfg(feature = "streaming")]
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 const TABLE: TableDefinition<&str, (u64, &[u8])> = TableDefinition::new("s3db");
 const FLOOR_TABLE: TableDefinition<(), u64> = TableDefinition::new("s3db_etag_floor");
@@ -187,7 +184,26 @@ pub(super) fn has_table(db: &impl ReadableDatabase) -> Result<bool> {
 pub struct RedbBackend {
     /// Opened by the first use, so that construction stays synchronous and infallible, as every
     /// other driver's `new()`.
-    db: Handle,
+    db: Handle<Opened>,
+    root: PathBuf,
+    cache_bytes: usize,
+    file: Arc<SameFile>,
+}
+
+#[derive(Debug)]
+struct Opened {
+    db: SharedDatabase,
+    /// Whether the file system syncs directories. Where it doesn't, the name of the database
+    /// may never have got to disk, and no commit can be confirmed. Reading it is fine.
+    takes_writes: bool,
+}
+
+impl Deref for Opened {
+    type Target = Database;
+
+    fn deref(&self) -> &Database {
+        &self.db
+    }
 }
 
 /// Opens the database in `root`, creating it if it is missing or empty.
@@ -228,56 +244,47 @@ fn open_database(root: &std::path::Path, cache_bytes: usize, files_data: FilesDa
     if refuses && !missing && !has_table(&*db)? && files::holds_data(root)? {
         return Err(refusal(root));
     }
-    Ok(Opened {
-        db,
-        takes_writes,
-        failed: AtomicBool::new(false),
-    })
-}
-
-fn begin_write(db: &Database) -> Result<WriteTransaction> {
-    let mut write_txn = db.begin_write().context("beginning redb write transaction")?;
-    // What it does anyway where processes share the file. With a single sync for the pages and
-    // the header that names them, one that fails can leave the header on disk and not the pages,
-    // which the system then shows until it forgets them.
-    write_txn.set_two_phase_commit(true);
-    Ok(write_txn)
-}
-
-fn commit(write_txn: WriteTransaction, doing: &'static str) -> Result<()> {
-    write_txn.commit().map_err(|error| match error {
-        // Rolled back.
-        CommitError::TransactionPoisoned => anyhow::Error::new(error).context(doing),
-        // It may have failed after the commit was on disk.
-        _ => ErrorKind::Unconfirmed.context(error, format!("{doing}, which may have been stored or not")),
-    })
+    Ok(Opened { db, takes_writes })
 }
 
 impl RedbBackend {
     pub fn new(cfg: &LocalParams) -> Self {
         RedbBackend {
-            db: Handle::new(
-                PathBuf::from(&cfg.bucket),
-                cfg.redb_cache_bytes.unwrap_or(DEFAULT_CACHE_BYTES),
-            ),
+            db: Handle::default(),
+            root: PathBuf::from(&cfg.bucket),
+            cache_bytes: cfg.redb_cache_bytes.unwrap_or(DEFAULT_CACHE_BYTES),
+            file: Arc::default(),
         }
     }
 
-    async fn database(&self) -> Result<Lease> {
-        self.db.lease(FilesData::Refuse).await
+    async fn database(&self) -> Result<Lease<Opened>> {
+        self.open(FilesData::Refuse).await
+    }
+
+    async fn open(&self, files_data: FilesData) -> Result<Lease<Opened>> {
+        let (root, cache_bytes, file) = (self.root.clone(), self.cache_bytes, Arc::clone(&self.file));
+        self.db
+            .lease(move || {
+                let path = root.join(DB_FILENAME);
+                file.check(&path)?;
+                let opened = open_database(&root, cache_bytes, files_data)?;
+                file.remember(&path)?;
+                Ok(opened)
+            })
+            .await
     }
 
     /// [`Self::database`], to write to it.
-    async fn writable_database(&self) -> Result<Lease> {
+    async fn writable_database(&self) -> Result<Lease<Opened>> {
         self.open_to_write(FilesData::Refuse).await
     }
 
-    async fn open_to_write(&self, files_data: FilesData) -> Result<Lease> {
-        let db = self.db.lease(files_data).await?;
-        if db.takes_writes() {
+    async fn open_to_write(&self, files_data: FilesData) -> Result<Lease<Opened>> {
+        let db = self.open(files_data).await?;
+        if db.database().takes_writes {
             Ok(db)
         } else {
-            Err(durable_dir::refusal(self.db.root()))
+            Err(durable_dir::refusal(&self.root))
         }
     }
 

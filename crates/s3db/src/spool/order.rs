@@ -370,14 +370,14 @@ impl Order {
 
     /// Removes the logs of keys with nothing queued. Only once there is no queue but
     /// `own`, this process's: what is in another's can't be told.
-    pub(super) fn forget(&self, own: Option<(PathBuf, Arc<Database>)>, spool: impl Fn(&Path) -> bool) -> Result<()> {
+    pub(super) fn forget(&self, own: Option<(&Path, &Database)>, spool: impl Fn(&Path) -> bool) -> Result<()> {
         let logs = self.logs()?;
         if logs.is_empty() {
             return Ok(());
         }
         // Before the lock, in the order in which a write that is being queued takes them.
         // Until it ends no other can be queued here.
-        let own_txn = own.as_ref().map(|(_, db)| db.begin_write()).transpose()?;
+        let own_txn = own.map(|(_, db)| db.begin_write()).transpose()?;
         let mut queued = HashSet::new();
         if let Some(txn) = &own_txn {
             let table = txn.open_table(TABLE).context("opening spool table")?;
@@ -392,7 +392,7 @@ impl Order {
         let listing = || format!("listing {}", self.root.display());
         for entry in std::fs::read_dir(&self.root).with_context(listing)? {
             let path = entry.with_context(listing)?.path();
-            if spool(&path) && own.as_ref().is_none_or(|(own, _)| *own != path) {
+            if spool(&path) && own.is_none_or(|(own, _)| own != path) {
                 return Ok(());
             }
         }

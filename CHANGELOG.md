@@ -403,6 +403,19 @@
 
 ### Write spool
 
+- **The queue works again after its disk was full or failed.** One read or write of its file that failed left `enqueue`,
+  `recover_pending` and the deletes through that `SpooledBackend` failing until the process ended, with what was queued
+  waiting for another process. The call that finds the failure still fails, and the next one opens the file again. Its
+  locks are held all the while, so no other process takes the queue meanwhile.
+- **An `enqueue` that fails while it is being committed is now `ErrorKind::Unconfirmed`**, as the write may be queued; it
+  was `Other`. After any other error nothing was queued. A delete that was done, but couldn't take out of the queue what
+  it made too old, is `Unconfirmed` as well.
+- **`enqueue` fails with `ErrorKind::Config` if the file of the queue is gone from its directory**, or is another one. It
+  returned `Ok` for a write that nobody would find once the process ended.
+- **Each `enqueue` and each record cleared takes one more sync.** With a single one, a write that failed could look stored
+  and be gone after a power loss.
+- **The queue keeps at most 8 MiB of each of its files in memory**, and not up to 1 GiB. `recover_pending` still reads all
+  that is queued in a file at once.
 - **A queued write that was delivered is not sent again if its record couldn't be cleared**, as when the process died
   just then. If the key had been deleted meanwhile from a machine that doesn't share the spool directory, the next
   `recover_pending` created it again, unless its history showed the value. If it had been written instead, the delivered

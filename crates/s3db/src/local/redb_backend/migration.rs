@@ -34,7 +34,7 @@ impl RedbBackend {
     pub async fn migrate_files(&self, keys: Vec<String>) -> Result<usize> {
         #[allow(deprecated)] // reading the deprecated format to move off it
         let files = FilesBackend::new(&LocalParams::new(
-            self.db.root().to_string_lossy().into_owned(),
+            self.root.to_string_lossy().into_owned(),
             LocalEngine::Files,
         ));
         let etag_floor = files.etag_floor().await.context("reading the etag floor")?;
@@ -79,7 +79,7 @@ impl RedbBackend {
                 .with_context(|| format!("reading back {key} from the migrated redb file"))?;
             let etag_kept = etag.is_some() && (original.is_none() || etag == original);
             if !etag_kept || <[u8; 32]>::from(Sha256::digest(&body)) != digest {
-                let root = self.db.root().display();
+                let root = self.root.display();
                 bail!(
                     "verification failed: {key} doesn't read back identical from {root}/s3db.redb -- \
                      old per-key files under {root} were left untouched, nothing was deleted, do not \

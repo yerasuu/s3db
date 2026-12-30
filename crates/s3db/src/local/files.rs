@@ -76,9 +76,10 @@ use crate::download::Download;
 use crate::durable_dir::{self, SyncingFileSystems};
 use crate::error::ErrorKind;
 use crate::error::is_corrupt;
+use crate::redb_file;
 use anyhow::{Context, Result};
 use locks::{KeyLock, Mode, Queues, Turn};
-use redb::{DatabaseError, ReadOnlyDatabase};
+use redb::DatabaseError;
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -224,7 +225,7 @@ fn refuse_redb_data(root: &Path) -> Result<()> {
     if root.join(format!("{DB_FILENAME}{REV_SUFFIX}")).exists() || !is_redb_file(&path)? {
         return Ok(());
     }
-    let why = match ReadOnlyDatabase::open(&path) {
+    let why = match redb_file::open_read_only(&path) {
         Ok(db) => {
             if !redb_backend::has_table(&db)? {
                 return Ok(());
