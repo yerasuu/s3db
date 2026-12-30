@@ -49,7 +49,7 @@ use crate::gathered::Gathered;
 use crate::index::Segment;
 use crate::naming::validate_path;
 use crate::nesting::{index_may_nest, may_create};
-use crate::payload::{SweepReport, delete_confirmed, encode, get_json, sweep_prefix};
+use crate::payload::{SweepReport, Unconditional, delete_whatever_is_there, encode, get_json, sweep_prefix};
 use crate::reindex::{Entities, ReindexReport};
 use crate::txn::TxnOp;
 use crate::txn_update::UpdateOp;
@@ -283,11 +283,17 @@ impl MultiIndex {
 
     /// Drops one membership. Removing one that isn't there is not an error.
     ///
+    /// It reads the entry to delete that version of it, so that `member` can be added again
+    /// even if the store never answers. Not so on an endpoint without conditional deletes (R2,
+    /// MinIO): that would take a marker for each member ever removed, which every listing of
+    /// `raw` would go through. There it is a plain [`Backend::delete`], and after one without
+    /// an answer [`Self::add`] fails with [`crate::ErrorKind::Conflict`] for up to 31 minutes.
+    ///
     /// # Errors
     ///
     /// `member` may still be listed under `raw`; removing it again is safe.
     pub async fn remove(&self, backend: &dyn Backend, raw: &str, member: &str) -> Result<()> {
-        delete_confirmed(backend, &self.entry_key(raw, member)?).await
+        delete_whatever_is_there(backend, &self.entry_key(raw, member)?, Unconditional::Delete).await
     }
 
     /// Every member of `raw`, in key order, each one's entry opened with

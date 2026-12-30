@@ -6,7 +6,7 @@ use s3db::atomic::{AtomicBackend, BatchOp, BatchOutcome};
 use s3db::key_rotation::{KeyRing, forget_key, get_or_create_keyring, rotate};
 use s3db::{
     Backend, Cas, Cipher, CompressionStrategy, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, RecoveryReport,
-    SpooledBackend,
+    SecondaryIndex, Segment, SpooledBackend,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -488,6 +488,74 @@ async fn a_delete_waits_for_a_write_that_was_given_up() {
     store.release.notify_one();
     delete.await.unwrap().ensure_complete().unwrap();
     assert_eq!(store.value().await, None);
+}
+
+static BY_EMAIL: SecondaryIndex = SecondaryIndex::new("notes", "email", Segment::Raw);
+
+/// The creation finds the value taken only until it is released.
+#[tokio::test]
+async fn a_release_waits_for_a_claim_that_was_given_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Slow::new(dir.path());
+    let backend = spooled(&store, dir.path());
+    let cipher = Cipher::disabled();
+    let holder = async || {
+        let found = BY_EMAIL.resolve::<u32>(store.inner.as_ref(), &cipher, "a").await;
+        found.unwrap().0
+    };
+    assert!(claim_of(&backend, 1).await.unwrap());
+    give_up(&store, claim_of(&backend, 2)).await;
+
+    let mut release = Box::pin(BY_EMAIL.release(backend.as_ref(), "a"));
+    assert!(is_waiting(&mut release).await);
+    assert_eq!(holder().await, Some(1));
+    store.release.notify_one();
+    release.await.unwrap();
+    assert_eq!(holder().await, None);
+    assert!(claim_of(&backend, 3).await.unwrap());
+}
+
+/// `holder` claims `a`.
+fn claim_of(backend: &Arc<SpooledBackend>, holder: u32) -> impl Future<Output = Result<bool>> + Send + 'static {
+    let backend = backend.clone();
+    async move {
+        let cipher = Cipher::disabled();
+        BY_EMAIL.claim_once(backend.as_ref(), &cipher, "a", &holder).await
+    }
+}
+
+#[test]
+fn a_claim_cut_off_by_a_shutdown_comes_back_after_no_release() {
+    let driven = undriven();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Slow::new(dir.path());
+    let backend = spooled(&store, dir.path());
+    assert!(driven.block_on(claim_of(&backend, 1)).unwrap());
+    shut_down_with(&store, true, claim_of(&backend, 2));
+    driven.block_on(cut_off(BY_EMAIL.release(backend.as_ref(), "a")));
+}
+
+/// It names the version it deletes, so it takes no later claim, and can be repeated.
+#[test]
+fn a_release_cut_off_by_a_shutdown_keeps_nobody_from_the_value() {
+    let driven = undriven();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Slow::new(dir.path());
+    let backend = spooled(&store, dir.path());
+    assert!(driven.block_on(claim_of(&backend, 1)).unwrap());
+    let releaser = backend.clone();
+    shut_down_with(
+        &store,
+        true,
+        async move { BY_EMAIL.release(releaser.as_ref(), "a").await },
+    );
+    driven.block_on(async {
+        // The second time there is nothing to release.
+        for _ in 0..2 {
+            BY_EMAIL.release(backend.as_ref(), "a").await.unwrap();
+        }
+        assert!(claim_of(&backend, 2).await.unwrap());
+    });
 }
 
 /// How many times it was woken.

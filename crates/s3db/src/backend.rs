@@ -267,6 +267,8 @@ tokio::task_local! {
     static NEVER_DELETED: ();
     /// Set while [`marking_deleted`] is calling into the driver, to `true` once it asked.
     static MAY_MARK_DELETED: Cell<bool>;
+    /// Set while [`freeing`] is calling into the store.
+    static FREEING: ();
     /// The keys given to [`before_committing`] while it reads one of them, or
     /// writes the record that commits them.
     static COMMITTING: Arc<[String]>;
@@ -393,6 +395,21 @@ async fn marking_deleted(backend: &dyn Backend, key: &str, expected_etag: &str) 
 /// Whether the delete being run comes from [`delete_marking`] or [`delete_or_mark`].
 pub(crate) fn may_mark_deleted() -> bool {
     MAY_MARK_DELETED.try_with(|asked| asked.set(true)).is_ok()
+}
+
+/// Runs `delete`, a [`Backend::delete_cas`] in the place of a plain [`Backend::delete`]: whoever asked for it wants the
+/// key without a value, so [`crate::SpooledBackend`] first waits for the writes of it that were given up, as before a
+/// plain one. Each would otherwise store its value after this.
+///
+/// Not a method of [`Backend`], as in [`before_creating`]. A decorator from outside this
+/// crate that runs the call in another task hides this from a spool under it.
+pub(crate) async fn freeing<F: Future>(delete: F) -> F::Output {
+    FREEING.scope((), delete).await
+}
+
+/// Whether the delete being run comes from [`freeing`].
+pub(crate) fn is_freeing() -> bool {
+    FREEING.try_with(|()| ()).is_ok()
 }
 
 /// Runs `read`, the read of a key about to be created by a batch that isn't

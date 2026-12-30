@@ -5,8 +5,8 @@ use md5::{Digest, Md5};
 use s3db::db::{Batch, Database, NewDatabase, Options};
 use s3db::key_rotation::{forget_key, get_or_create_keyring, reencrypt, rotate};
 use s3db::{
-    Backend, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, ErrorKind, RetryBackend, S3Backend, S3Params,
-    delete_object_cas, object_exists,
+    Backend, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, ErrorKind, MultiIndex, RetryBackend, S3Backend,
+    S3Params, SecondaryIndex, Segment, delete_object_cas, object_exists,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
@@ -524,6 +524,115 @@ async fn late_replacements_and_conditional_deletes_block_nothing() {
     assert_eq!(store.stored("k").unwrap(), b"3");
     s3.delete("k").await.unwrap().ensure_complete().unwrap();
     assert_eq!(store.stored("k"), None);
+}
+
+const BY_EMAIL: SecondaryIndex = SecondaryIndex::new("idx", "email", Segment::Raw);
+const BY_GENRE: MultiIndex = MultiIndex::new("idx", "genre", Segment::Raw);
+
+/// Deleted on condition, or replaced by a marker where there is no such delete.
+#[tokio::test]
+async fn a_late_release_keeps_nobody_from_the_value_and_takes_no_later_claim() {
+    for ignores_delete_conditions in [false, true] {
+        let endpoint = Endpoint {
+            ignores_delete_conditions,
+            ..Endpoint::default()
+        };
+        let removal = if ignores_delete_conditions { "PUT" } else { "DELETE" };
+        let (store, s3) = Store::start(endpoint).await;
+        let (s3, cipher) = (twice(s3), cipher());
+        let (key, typed) = (BY_EMAIL.key("a").unwrap(), BY_EMAIL.key_typed(&7u64));
+        assert!(BY_EMAIL.claim_once(&s3, &cipher, "a", &1u32).await.unwrap());
+        assert!(BY_EMAIL.claim_once_typed(&s3, &cipher, &7u64, &1u32).await.unwrap());
+        for key in [&key, &typed] {
+            store.next(&format!("{removal} {key}"), Mishap::Late);
+        }
+        // Another attempt gets there.
+        BY_EMAIL.release(&s3, "a").await.unwrap();
+        BY_EMAIL.release_typed(&s3, &7u64).await.unwrap();
+
+        assert!(BY_EMAIL.claim_once(&s3, &cipher, "a", &2u32).await.unwrap());
+        assert!(BY_EMAIL.claim_once_typed(&s3, &cipher, &7u64, &2u32).await.unwrap());
+        store.land();
+        assert_eq!(BY_EMAIL.resolve(&s3, &cipher, "a").await.unwrap().0, Some(2u32));
+        let held = BY_EMAIL.resolve_typed(&s3, &cipher, &7u64).await.unwrap();
+        assert_eq!(held.0, Some(2u32));
+    }
+}
+
+#[tokio::test]
+async fn a_release_that_was_never_answered_can_be_repeated_and_claimed_after() {
+    let (store, s3) = Store::start(Endpoint::default()).await;
+    let cipher = cipher();
+    let key = BY_EMAIL.key("a").unwrap();
+    assert!(BY_EMAIL.claim_once(&s3, &cipher, "a", &1u32).await.unwrap());
+    store.next(&format!("DELETE {key}"), Mishap::Late);
+    assert!(BY_EMAIL.release(&s3, "a").await.is_err());
+    BY_EMAIL.release(&s3, "a").await.unwrap();
+    assert!(BY_EMAIL.claim_once(&s3, &cipher, "a", &2u32).await.unwrap());
+    store.land();
+    assert_eq!(BY_EMAIL.resolve(&s3, &cipher, "a").await.unwrap().0, Some(2u32));
+}
+
+#[tokio::test]
+async fn a_late_removal_of_a_member_keeps_nobody_from_adding_it_again() {
+    let (store, s3) = Store::start(Endpoint::default()).await;
+    let (s3, cipher) = (twice(s3), cipher());
+    let key = BY_GENRE.entry_key("action", "work").unwrap();
+    BY_GENRE.add_member(&s3, &cipher, "action", "work").await.unwrap();
+    store.next(&format!("DELETE {key}"), Mishap::Late);
+    BY_GENRE.remove(&s3, "action", "work").await.unwrap();
+    BY_GENRE.add_member(&s3, &cipher, "action", "work").await.unwrap();
+    store.land();
+    assert!(BY_GENRE.contains(&s3, &cipher, "action", "work").await.unwrap());
+}
+
+/// A marker for each member ever removed would stay, so it goes with a plain delete there.
+#[tokio::test]
+async fn without_conditional_deletes_a_removed_member_leaves_nothing() {
+    let endpoint = Endpoint {
+        ignores_delete_conditions: true,
+        ..Endpoint::default()
+    };
+    let (store, s3) = Store::start(endpoint).await;
+    let cipher = cipher();
+    let key = BY_GENRE.entry_key("action", "work").unwrap();
+    BY_GENRE.add_member(&s3, &cipher, "action", "work").await.unwrap();
+    BY_GENRE.remove(&s3, "action", "work").await.unwrap();
+    assert_eq!(store.stored(&key), None);
+
+    // And a late one can't take what is added after it.
+    BY_GENRE.add_member(&s3, &cipher, "action", "work").await.unwrap();
+    store.next(&format!("DELETE {key}"), Mishap::Late);
+    BY_GENRE.remove(&s3, "action", "work").await.unwrap();
+    let error = BY_GENRE.add_member(&s3, &cipher, "action", "work").await.unwrap_err();
+    assert_refused(&error, &key);
+}
+
+/// The claim got no answer either, and lands after the release that found nothing.
+#[tokio::test]
+async fn a_late_claim_does_not_come_back_after_its_release() {
+    let (store, s3) = Store::start(Endpoint::default()).await;
+    let cipher = cipher();
+    store.next(&format!("PUT {}", BY_EMAIL.key("a").unwrap()), Mishap::Late);
+    assert!(BY_EMAIL.claim_once(&s3, &cipher, "a", &1u32).await.is_err());
+    BY_EMAIL.release(&s3, "a").await.unwrap();
+    store.land();
+    assert_eq!(BY_EMAIL.resolve::<u32>(&s3, &cipher, "a").await.unwrap().0, None);
+    assert!(BY_EMAIL.claim_once(&s3, &cipher, "a", &2u32).await.unwrap());
+}
+
+/// One read and one delete, once it is known what the endpoint can do.
+#[tokio::test]
+async fn a_release_takes_one_read_more() {
+    let (store, s3) = Store::start(Endpoint::default()).await;
+    let cipher = cipher();
+    let key = BY_EMAIL.key("a").unwrap();
+    for _ in 0..2 {
+        assert!(BY_EMAIL.claim_once(&s3, &cipher, "a", &1u32).await.unwrap());
+        store.take_seen();
+        BY_EMAIL.release(&s3, "a").await.unwrap();
+    }
+    assert_eq!(store.take_seen(), [format!("GET {key}"), format!("DELETE {key}")]);
 }
 
 /// The log of a database goes by whether its positions are taken, so it copes by itself.

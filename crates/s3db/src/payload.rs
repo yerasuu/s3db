@@ -5,7 +5,8 @@
 //! the same, so nothing above this module noticed the switch.
 
 use crate::backend::{
-    Backend, Cas, DeleteOutcome, ListPage, before_creating, delete_marking, delete_or_mark, is_refused,
+    Backend, Cas, DeleteOutcome, ListPage, before_creating, delete_marking, delete_or_mark, freeing, is_permanent,
+    is_refused,
 };
 use crate::capped::Capped;
 use crate::cipher::{Cipher, CompressionStrategy};
@@ -466,6 +467,55 @@ pub(crate) async fn delete_unchanged(backend: &dyn Backend, key: &str, etag: &st
     }
     delete_confirmed(backend, key).await?;
     Ok(Cas::Ok)
+}
+
+/// What [`delete_whatever_is_there`] does on an endpoint without conditional deletes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unconditional {
+    /// It leaves a marker, see [`delete_object_cas`]. For keys that are used again.
+    Mark,
+    /// It deletes the key with no condition. For keys that mostly aren't: their markers would stay for good, and every
+    /// listing would go through them.
+    Delete,
+}
+
+/// [`delete_confirmed`] that names the version it deletes, for a key that may be written again soon. A plain delete that
+/// gets no answer may land over whatever is written next, so the `s3` and `r2` drivers refuse to write the key
+/// for as long as it can. One of a version that is gone by then does nothing.
+///
+/// It takes one read more. The delete is a plain one all the same
+/// - if there is nothing at `key`: what was queued for it in a [`crate::SpooledBackend`] has to go, and a creation without
+///   an answer mustn't store it later. A plain delete sees to both;
+/// - if `key` changed after it was read: a plain delete doesn't spare what others write either;
+/// - if its version can't be read or deleted on condition, by an error that is for good. A plain delete may still do.
+///
+/// # Errors
+///
+/// `key` may still be there, or not.
+pub(crate) async fn delete_whatever_is_there(
+    backend: &dyn Backend,
+    key: &str,
+    unconditional: Unconditional,
+) -> Result<()> {
+    let etag = match backend.get_uncached(key).await {
+        Ok((_, etag)) => etag,
+        Err(error) if is_permanent(&error) || is_corrupt(&error) => None,
+        // The store is failing now, and a plain delete would likely be the one that gets no answer.
+        Err(error) => return Err(error.context(format!("reading {key} to delete it"))),
+    };
+    if let Some(etag) = etag {
+        let deleted = match unconditional {
+            Unconditional::Mark => freeing(delete_marking(backend, key, &etag)).await,
+            Unconditional::Delete => freeing(backend.delete_cas(key, &etag)).await,
+        };
+        match deleted {
+            Ok(Cas::Ok) => return Ok(()),
+            Ok(Cas::Conflict) => {}
+            Err(error) if is_permanent(&error) => {}
+            Err(error) => return Err(error.context(format!("deleting {key}"))),
+        }
+    }
+    delete_confirmed(backend, key).await
 }
 
 /// Whether something is stored at `key`. No cache answers, so what another process has just

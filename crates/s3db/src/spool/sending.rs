@@ -45,6 +45,9 @@ pub(super) enum Kind {
     /// It only replaces or deletes the versions it names, or creates what isn't there. So it undoes no other of these,
     /// but a creation does undo a delete.
     Conditional,
+    /// It only deletes the version it names, and what was sent before it mustn't bring the key back: see
+    /// [`crate::backend::freeing`]. So it goes after others as [`Self::Delete`] does, and undoes none that comes later.
+    Freeing,
     /// It only deletes, whatever is there.
     Delete,
     /// It stores a value over whatever is there, or does different things to its keys.
@@ -65,13 +68,17 @@ impl Change {
     /// store tells which came first, and whoever tries a write again must not depend on the answer to the one
     /// before.
     fn waits_for(&self, late: &Late) -> bool {
-        !(self.kind == Kind::Conditional && late.kind == Kind::Conditional)
+        !(self.kind == Kind::Conditional && matches!(late.kind, Kind::Conditional | Kind::Freeing))
     }
 
     /// Whether this one comes to the same if one of `cut_off`, of the same key, lands after it. A repeated delete does:
     /// the key ends without a value in any order.
     fn stands_before(&self, cut_off: Kind) -> bool {
-        self.kind == cut_off && cut_off != Kind::Unconditional
+        match self.kind {
+            Kind::Conditional => matches!(cut_off, Kind::Conditional | Kind::Freeing),
+            Kind::Freeing | Kind::Delete => matches!(cut_off, Kind::Freeing | Kind::Delete),
+            Kind::Unconditional => false,
+        }
     }
 }
 

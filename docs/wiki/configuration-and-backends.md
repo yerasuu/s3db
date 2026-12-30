@@ -463,8 +463,10 @@ what comes next from being undone:
 - **This affects availability after network errors.** A key that was deleted with `delete` while the network failed can
   stay without a value for up to 31 minutes. For a key that is soon written again, delete with
   `delete_object_cas`, as the entries of a `Collection` are: it never keeps anybody from writing.
-  The same goes for `SecondaryIndex::release` and `MultiIndex::remove`, which are plain deletes: that value, or that
-  member, can't be claimed or added again meanwhile. `SecondaryIndex::release_if_held_by` deletes on condition.
+  The releases of `SecondaryIndex` and `ShardedIndex` go that way too, and so does `MultiIndex::remove` where the endpoint has
+  conditional deletes. Where it doesn't (R2, MinIO), a member whose removal got no answer can't be added again meanwhile:
+  deleting it on condition would leave a marker for each member ever removed. `release` and `remove` are still plain
+  deletes if there was nothing to delete, or if somebody wrote the claim or the member at that moment.
 - Only when it isn't known what became of the request. If there was no connection (a name that doesn't resolve, a refused
   or timed out connection), if the store answered with an error, or if an upload broke before its end, nothing is
   remembered. A `502`, a `504` or a `520` to `524` is of a proxy that got no answer either, so it counts as none.
@@ -499,8 +501,9 @@ AWS S3 general purpose buckets document the condition. Where the check fails:
 
 - What the crate deletes at a key that is used again is replaced, with `If-Match`, by a **marker**: the 20 bytes
   `s3db deleted object` and a newline. That covers entries and blobs (`delete`, `expire_due`, `gc::sweep`), the keys of
-  a failed `txn::run`, the locks of `run_update` and index claims, moved ones included. So a write that lands meanwhile
-  is never deleted unseen. The `s3`/`r2` drivers take a marker for no object: reads don't find it, listings leave it
+  a failed `txn::run`, the locks of `run_update` and index claims, moved ones and those of `release` included. So a write
+  that lands meanwhile is never deleted unseen, but for one that `SecondaryIndex::release` meets, which frees the value
+  whoever has it. The members of a `MultiIndex` get no marker: there `remove` is a plain delete. The `s3`/`r2` drivers take a marker for no object: reads don't find it, listings leave it
   out and a create replaces it.
 - A direct call to `Backend::delete_cas` returns an error and deletes nothing. For your own raw keys use
   `delete_object_cas(backend, key, &etag)`: it deletes on condition where the endpoint can and leaves a marker where it

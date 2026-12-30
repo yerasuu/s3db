@@ -19,7 +19,9 @@ use crate::error::ErrorKind;
 use crate::index_hash::{HashedEntry, IndexHasher};
 use crate::naming::validate_segment;
 use crate::nesting::{index_may_nest, may_create};
-use crate::payload::{decode, delete_confirmed, delete_unchanged, encode, get_json, get_json_uncached};
+use crate::payload::{
+    Unconditional, decode, delete_unchanged, delete_whatever_is_there, encode, get_json, get_json_uncached,
+};
 use crate::range::{as_range, taken_by};
 use crate::reindex::{Entities, ReindexReport};
 use crate::txn::TxnOp;
@@ -418,12 +420,17 @@ impl SecondaryIndex {
     /// Frees `raw`, whoever holds it: see [`Self::release_if_held_by`] to check
     /// first. Releasing one nobody claimed is not an error.
     ///
+    /// It reads the claim, whatever it holds, to delete that version of it. So if the store
+    /// never answers, `raw` can be claimed again without waiting until the delete can't land
+    /// any more, as after a plain [`Backend::delete`]. On an endpoint without
+    /// conditional deletes a marker stays in its place, see [`crate::delete_object_cas`].
+    ///
     /// # Errors
     ///
     /// `raw` may still be claimed, and still resolve. Releasing it again is
     /// safe unless somebody else could have claimed it since.
     pub async fn release(&self, backend: &dyn Backend, raw: &str) -> Result<()> {
-        delete_confirmed(backend, &self.key(raw)?).await
+        delete_whatever_is_there(backend, &self.key(raw)?, Unconditional::Mark).await
     }
 
     /// Frees `raw` only while it points at `holder`, so that whoever lost the
@@ -761,7 +768,7 @@ impl SecondaryIndex {
     ///
     /// Same as [`Self::release`].
     pub async fn release_typed(&self, backend: &dyn Backend, raw: &(impl IndexKey + ?Sized)) -> Result<()> {
-        delete_confirmed(backend, &self.key_typed(raw)).await
+        delete_whatever_is_there(backend, &self.key_typed(raw), Unconditional::Mark).await
     }
 
     /// Opt-in alternative to [`Self::claim_once`]: the pointer entry

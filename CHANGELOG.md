@@ -138,8 +138,14 @@
   when a retry succeeded. It then took a later write of the key, whose writer had been told that it was stored. Now
   `put_cas`, `put_stream` and all that uses them fail for those keys with `ErrorKind::Conflict` and nothing sent, until it
   can't land any more; the error has the key and the seconds left. **This affects availability after network errors**: for
-  keys that are written again soon, use `delete_object_cas`, which blocks nothing, as the entries of a `Collection` do.
+  keys that are written again soon, use `delete_object_cas`, which blocks nothing, as the entries of a `Collection` and
+  the claims of an index do.
   Deleting again, reads and other keys work. Nothing is blocked if no connection was made or the store answered.
+- **`SecondaryIndex::release`, `release_typed` and `MultiIndex::remove` delete the version they read**, so that a value or a
+  member can be claimed or added again at once if the store never answers. That takes one read more, and they fail if it
+  can't be read for now. On an endpoint without conditional deletes (R2, MinIO) a released claim leaves the 20 bytes of a
+  marker, as with `release_if_held_by`. `MultiIndex::remove` stays a plain delete there, so that removed members don't pile
+  up in listings: after one without an answer, `add` of that member fails with `ErrorKind::Conflict` for up to 31 minutes.
 - **Nor does a creation without an answer bring back what was deleted after it** (CWE-367). Nothing is refused for it: a
   delete of such a key leaves the 20 bytes of a marker, on AWS S3 too, which reads as no object. Only where the creation
   was over a marker and the endpoint has no conditional deletes, `delete_object_cas` and what uses it fail with

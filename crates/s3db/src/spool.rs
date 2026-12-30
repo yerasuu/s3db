@@ -1522,7 +1522,11 @@ impl Backend for SpooledBackend {
         let (inner, key, etag) = (Arc::clone(&self.inner), key.to_string(), expected_etag.to_string());
         let keys = vec![key.clone()];
         let delete = async move { inner.delete_cas(&key, &etag).await };
-        self.delete_keys(keys, Kind::Conditional, delete, |outcome| *outcome == Cas::Ok)
+        let kind = match crate::backend::is_freeing() {
+            true => Kind::Freeing,
+            false => Kind::Conditional,
+        };
+        self.delete_keys(keys, kind, delete, |outcome| *outcome == Cas::Ok)
             .await
     }
 

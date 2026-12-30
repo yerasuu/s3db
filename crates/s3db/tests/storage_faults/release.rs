@@ -22,8 +22,8 @@ async fn an_index_claim_that_is_still_there_was_not_released() {
     let backend = backend.as_ref();
     BY_EMAIL.claim_once(backend, &cipher, "a", &1u32).await.unwrap();
     BY_EMAIL.claim_once_typed(backend, &cipher, &7u64, &1u32).await.unwrap();
-    backend.next(Op::Delete, &BY_EMAIL.key("a").unwrap(), Fault::Fail);
-    backend.next(Op::Delete, &BY_EMAIL.key_typed(&7u64), Fault::Fail);
+    backend.next(Op::DeleteCas, &BY_EMAIL.key("a").unwrap(), Fault::Fail);
+    backend.next(Op::DeleteCas, &BY_EMAIL.key_typed(&7u64), Fault::Fail);
 
     assert!(BY_EMAIL.release(backend, "a").await.is_err());
     assert!(BY_EMAIL.release_typed(backend, &7u64).await.is_err());
@@ -34,6 +34,52 @@ async fn an_index_claim_that_is_still_there_was_not_released() {
     assert_eq!(left, (None, None));
     let left = BY_EMAIL.resolve_typed::<u32>(backend, &cipher, &7u64).await.unwrap();
     assert_eq!(left, (None, None));
+}
+
+/// It frees the value whoever has it, also if somebody writes the claim between its read and its delete.
+#[tokio::test]
+async fn a_release_takes_a_claim_that_changes_meanwhile_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let key = BY_EMAIL.key("a").unwrap();
+    let store = backend.as_ref();
+    BY_EMAIL.claim_once(store, &cipher, "a", &1u32).await.unwrap();
+    let (other, other_cipher) = (backend.sibling(), cipher.clone());
+    let confirm = async move {
+        let confirmed = BY_EMAIL.confirm_claim(other.as_ref(), &other_cipher, "a", &1u32).await;
+        assert!(confirmed.unwrap());
+    };
+    backend.next(Op::DeleteCas, &key, Fault::After(Box::pin(confirm)));
+
+    BY_EMAIL.release(store, "a").await.unwrap();
+    assert!(!backend.has_faults());
+    assert!(BY_EMAIL.claim_once(store, &cipher, "a", &2u32).await.unwrap());
+}
+
+/// What can't be read, or not deleted on condition, can be given up all the same.
+#[tokio::test]
+async fn a_claim_and_a_member_go_without_their_version_being_known() {
+    const BY_GENRE: MultiIndex = MultiIndex::new("idx", "genre", Segment::Raw);
+    let dir = tempfile::tempdir().unwrap();
+    let (faulty, cipher) = Faulty::new(dir.path());
+    let unconditional = Unconditional(faulty.clone());
+    let entry = BY_GENRE.entry_key("action", "work").unwrap();
+    for (store, is_damaged) in [(faulty.as_ref() as &dyn Backend, true), (&unconditional, false)] {
+        assert!(BY_EMAIL.claim_once(store, &cipher, "a", &1u32).await.unwrap());
+        BY_GENRE.add_member(store, &cipher, "action", "work").await.unwrap();
+        if is_damaged {
+            faulty.next(Op::Get, &BY_EMAIL.key("a").unwrap(), Fault::Corrupt);
+            faulty.next(Op::Get, &entry, Fault::Corrupt);
+        }
+        BY_EMAIL.release(store, "a").await.unwrap();
+        BY_GENRE.remove(store, "action", "work").await.unwrap();
+        assert!(!faulty.has_faults());
+        assert_eq!(BY_EMAIL.resolve::<u32>(store, &cipher, "a").await.unwrap().0, None);
+        assert!(!BY_GENRE.contains(store, &cipher, "action", "work").await.unwrap());
+        // Nor is it an error that there is none.
+        BY_EMAIL.release(store, "a").await.unwrap();
+        BY_GENRE.remove(store, "action", "work").await.unwrap();
+    }
 }
 
 /// The holder is read before the delete, so a claim that changes hands in
@@ -79,7 +125,7 @@ async fn a_member_that_is_still_there_was_not_removed() {
     let (backend, cipher) = Faulty::new(dir.path());
     let backend = backend.as_ref();
     BY_GENRE.add_member(backend, &cipher, "action", "work").await.unwrap();
-    backend.next(Op::Delete, "idx/genre/action/work.json", Fault::Fail);
+    backend.next(Op::DeleteCas, "idx/genre/action/work.json", Fault::Fail);
 
     assert!(BY_GENRE.remove(backend, "action", "work").await.is_err());
     assert!(BY_GENRE.contains(backend, &cipher, "action", "work").await.unwrap());
