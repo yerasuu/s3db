@@ -1907,10 +1907,10 @@ async fn verify_tells_that_an_unencrypted_checkpoint_is_not_whole() {
     }
 }
 
-/// Section 4.1 of the commit log spec: a checkpoint without `FORMAT` is a lost database, also with its whole log gone.
-/// Uploads alone are not: an abandoned creation or a removed database leaves them too.
+/// Section 4.1 of the commit log spec: a checkpoint or an SST without `FORMAT` is a lost database, also with its whole
+/// log gone.
 #[tokio::test]
-async fn verify_reports_a_checkpoint_left_without_format_and_log() {
+async fn verify_reports_what_is_left_without_format_and_log() {
     use s3db::db::{Database, Options};
     let dir = tempfile::tempdir().unwrap();
     flushed_database(dir.path(), s3db::Cipher::disabled()).await;
@@ -1956,8 +1956,46 @@ async fn verify_reports_a_checkpoint_left_without_format_and_log() {
     assert!(delete_all(dir.path(), "app/main/ckpt/").await > 0);
     let uploads = redb(dir.path()).list_page("app/main/sst/", None, 1).await.unwrap();
     assert!(!uploads.entries.is_empty());
+    for prefix in ["", "app/main/sst/"] {
+        let out = run(dir.path(), None, &["--unencrypted", "verify", prefix]);
+        assert!(!out.success, "{prefix}: {}", out.stdout);
+        assert!(
+            out.stdout.contains("FAIL app/main/FORMAT: missing"),
+            "{prefix}: {}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains("1 database(s) without FORMAT") && out.stdout.contains("1 hole(s)"),
+            "{prefix}: {}",
+            out.stdout
+        );
+    }
+}
+
+/// Section 7.1 of the commit log spec: an SST is only stored for a table, which is in the log.
+#[tokio::test]
+async fn verify_reports_a_database_whose_whole_log_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    flushed_database(dir.path(), s3db::Cipher::disabled()).await;
+    assert_eq!(delete_all(dir.path(), "app/main/log/0000000000000000/0001").await, 1);
+    let first = "FAIL app/main/log/0000000000000000/0001: missing";
+    // With others behind it, it is a hole like any other.
     let out = run(dir.path(), None, &["--unencrypted", "verify", ""]);
-    assert!(out.success, "{}{}", out.stdout, out.stderr);
+    assert!(!out.success, "{}", out.stdout);
+    assert_eq!(out.stdout.matches(first).count(), 1, "{}", out.stdout);
+    assert!(out.stdout.contains("1 hole(s)"), "{}", out.stdout);
+
+    assert!(delete_all(dir.path(), "app/main/log/").await > 0);
+    // Whatever is under `sst/` without the name of an SST of a database says nothing of one.
+    let entry = s3db::Cipher::disabled().seal("app/notes/sst/1", b"\xa5entry", s3db::CompressionStrategy::None);
+    store(dir.path(), "app/notes/sst/1", entry.unwrap()).await;
+    for prefix in ["", "app/main/sst/"] {
+        let out = run(dir.path(), None, &["--unencrypted", "verify", prefix]);
+        assert!(!out.success, "{prefix}: {}", out.stdout);
+        assert_eq!(out.stdout.matches(first).count(), 1, "{prefix}: {}", out.stdout);
+        assert!(out.stdout.contains("0 failed"), "{prefix}: {}", out.stdout);
+        assert!(out.stdout.contains("1 hole(s)"), "{prefix}: {}", out.stdout);
+    }
 }
 
 /// How many objects there were under `prefix`, none of which is left.

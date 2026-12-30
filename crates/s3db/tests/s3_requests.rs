@@ -363,16 +363,16 @@ async fn losing_a_position_of_the_log_sends_no_head() {
     let missing = || (404, "<Error><Code>NoSuchKey</Code></Error>".to_string());
     let (backend, seen) = server(move |n| match n {
         // `FORMAT`, the first record and what is above the root.
-        0 | 1 | 4 => missing(),
-        // The checkpoints and the records.
-        2 | 3 => (
+        0 | 1 | 5 => missing(),
+        // The checkpoints, the records and the SSTs.
+        2..=4 => (
             200,
             "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>".to_string(),
         ),
         // `FORMAT` is written. A log that nobody could write to yet isn't read.
-        5 => (200, String::new()),
-        6 => (412, "<Error><Code>PreconditionFailed</Code></Error>".to_string()),
-        7 => missing(),
+        6 => (200, String::new()),
+        7 => (412, "<Error><Code>PreconditionFailed</Code></Error>".to_string()),
+        8 => missing(),
         _ => (200, String::new()),
     })
     .await;
@@ -382,7 +382,7 @@ async fn losing_a_position_of_the_log_sends_no_head() {
     let database = database.await.unwrap();
     database.create_table("t", Duration::from_secs(60)).await.unwrap();
     let seen = seen.lock().unwrap();
-    let sent: Vec<_> = seen[6..]
+    let sent: Vec<_> = seen[7..]
         .iter()
         .map(|(line, _)| line.split(['?', ' ']).next().unwrap())
         .collect();

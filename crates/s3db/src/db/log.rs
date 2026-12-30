@@ -1,6 +1,7 @@
 //! Reading the log, sections 7.1 and 7.2 of `docs/s3db-commit-log.md`.
 
 use super::bin::{Digest, Id};
+use super::format::{FIRST_LSN, has_ssts};
 use super::keys::Root;
 use super::patience::insist;
 use super::record::{Opened, is_remnant};
@@ -35,6 +36,28 @@ enum Next {
 impl Log {
     /// Reads what there is of it, for a handle that is about to be given out.
     pub(super) async fn read_whole(&self) -> Result<()> {
+        self.start().await?;
+        if self.state.applied() > 0 {
+            return Ok(());
+        }
+        let ssts = self.root.ssts();
+        if !insist(&ssts, || has_ssts(self.backend.as_ref(), &self.root)).await? {
+            return Ok(());
+        }
+        // Somebody may have written to the database since that look, and then the log has it by now.
+        self.start().await?;
+        check!(
+            Corrupt,
+            self.state.applied() > 0,
+            "{} is missing, and there are objects under {ssts} that were stored after it: the log was lost, restore \
+             it from a backup",
+            self.root.log(FIRST_LSN)
+        );
+        Ok(())
+    }
+
+    /// Goes on to the newest checkpoint, and from there to the end of the log.
+    async fn start(&self) -> Result<()> {
         self.load_checkpoint(self.state.applied(), 0).await?;
         self.follow_from(true).await
     }

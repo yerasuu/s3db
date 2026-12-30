@@ -629,6 +629,10 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
                 println!("FAIL {}", printable(&lost));
                 unformatted += 1;
             }
+            if let Some(lost) = log.lost_log(backend.as_ref(), key).await? {
+                println!("FAIL {}", printable(&lost));
+                holes += 1;
+            }
             if let Some(hole) = log.before(backend.as_ref(), key).await? {
                 println!("FAIL {}", printable(&hole));
                 holes += 1;

@@ -62,6 +62,11 @@ impl Root {
         format!("{}/sst/{}", self.0, name.as_str())
     }
 
+    /// The prefix of every SST, those of large transactions included.
+    pub(super) fn ssts(&self) -> String {
+        format!("{}/sst/", self.0)
+    }
+
     /// The prefix of every checkpoint.
     pub(super) fn checkpoints(&self) -> String {
         format!("{}/ckpt/", self.0)

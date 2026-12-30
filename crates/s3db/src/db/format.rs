@@ -3,7 +3,8 @@
 
 use super::NewDatabase;
 use super::bin::Id;
-use super::forms::format_number;
+use super::checkpoint::PAGE_KEYS;
+use super::forms::{format_number, root_of_data};
 use super::keys::Root;
 use super::patience::{MAX_TURNS, gave_up, is_definitive, pause};
 use crate::backend::{Backend, Cas, for_database, is_permanent};
@@ -157,10 +158,10 @@ impl Place<'_> {
         etag.map(|_| Format::open(&key, &sealed, self.cipher)).transpose()
     }
 
-    /// Whether the log or the checkpoints have anything. The log is listed too: an age-based
-    /// lifecycle rule or a partial restore can take the first record along with `FORMAT` and
-    /// leave later ones, which a new database would run into. The first record is still asked
-    /// for by name, since some stores leave keys out of listings.
+    /// Whether the log or the checkpoints have anything, or there is an SST. The log is listed too:
+    /// an age-based lifecycle rule or a partial restore can take the first record along with `FORMAT`
+    /// and leave later ones, which a new database would run into. The first record is still asked for
+    /// by name, since some stores leave keys out of listings.
     async fn has_data(&self) -> Result<bool> {
         let (_, first) = self.backend.get_uncached(&self.root.log(FIRST_LSN)).await?;
         if first.is_some() {
@@ -171,7 +172,10 @@ impl Place<'_> {
             return Ok(true);
         }
         let records = self.backend.list_page(&self.root.records(), None, 1).await?;
-        Ok(!records.entries.is_empty())
+        if !records.entries.is_empty() {
+            return Ok(true);
+        }
+        has_ssts(self.backend, self.root).await
     }
 
     /// Some stores leave the objects below another one out of listings.
@@ -187,6 +191,14 @@ impl Place<'_> {
         }
         Ok(())
     }
+}
+
+/// Whether there is an object that only a database which had a record can have: it is stored for a
+/// table, and creating the table was a record. By its whole name, as the SSTables of `s3db::lsm` may
+/// be in the same place.
+pub(super) async fn has_ssts(backend: &dyn Backend, root: &Root) -> Result<bool> {
+    let page = backend.list_page(&root.ssts(), None, PAGE_KEYS).await?;
+    Ok(page.entries.iter().any(|(key, _)| root_of_data(key).is_some()))
 }
 
 pub(super) fn creation_in_doubt(root: &Root, error: &anyhow::Error) -> anyhow::Error {

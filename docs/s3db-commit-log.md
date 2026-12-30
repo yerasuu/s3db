@@ -160,12 +160,15 @@ Los dos últimos son 1 como mínimo.
 Crear una base:
 
 1. `get FORMAT`. Si está, usarlo.
-2. Si no está, y existe `log/<1>` o hay algo en `ckpt/` o en `log/`, **leer `FORMAT` otra vez**: entre las dos
+2. Si no está, y existe `log/<1>`, hay algo en `ckpt/` o en `log/`, o hay un objeto en `sst/`, **leer `FORMAT` otra vez**: entre las dos
    lecturas, otro proceso pudo crear la base y escribir en ella. Si ahora está, usarlo. Si no, `Corrupt`: como va
    siempre antes que todo lo demás, se ha perdido, y crear otro escondería los datos.
    `log/` se lista (una clave) porque una regla de ciclo de vida por antigüedad o una restauración a medias pueden
    llevarse `FORMAT` y `log/<1>` y dejar registros posteriores; `log/<1>` se sigue pidiendo por su nombre porque un
    almacén puede esconder claves en los listados.
+   En `sst/` solo cuentan los nombres con la forma exacta de la sección 2, porque las tablas de `s3db::lsm` pueden estar
+   bajo la misma raíz. Uno así no lo deja una creación a medias: se sube para una tabla, y crear la tabla fue un
+   registro. Si alguien borra una base a mano, tiene que borrar también `sst/` antes de crear otra en su sitio.
 3. Mirar los prefijos de la raíz (sección 2.1) y crearlo si no existe. Si ya existe, o no se sabe, volver a 1, con las
    esperas de la sección 5.7.
 
@@ -174,8 +177,9 @@ del almacén termina en cuanto llega, tal cual, salvo que una creación anterior
 `Unconfirmed`, porque `Refused` diría que no se escribió nada (sección 10), y aún puede llegar. Volver a llamar siempre
 vale: o encuentra esa base o crea una.
 
-Abrir sin crear sigue los pasos 1 y 2, con las mismas vueltas, y da `NotFound` si tampoco hay registro ni punto de
-control. Quien espera encontrar una base tiene que usar esa: con la raíz mal escrita, la otra crea una vacía.
+Abrir sin crear sigue los pasos 1 y 2, con las mismas vueltas, y da `NotFound` si tampoco hay registro, punto de
+control ni objeto en `sst/`. Quien espera encontrar una base tiene que usar esa: con la raíz mal escrita, la otra crea
+una vacía.
 
 Las opciones que cambian el estado que resulta del registro, como estas dos, tienen que estar aquí, y sus cambios en el
 registro (`Options`, sección 4.4), nunca en la configuración del proceso: dos procesos con valores distintos tendrían
@@ -772,6 +776,10 @@ Cómo se valida el texto del cliente y se reduce a 16 bytes se fija en F3.
    `Corrupt`. «Esa posición» es la que se vio vacía: mientras se lista, el confirmador del mismo manejador puede ocuparla
    y seguir, y entonces no falta nada.
 
+7. Si se acaba en 0, sin punto de control ni registros, listar `sst/`. Si hay algún objeto con la forma exacta de la
+   sección 2, repetir los pasos 2 a 6: alguien pudo escribir entre tanto. Si se vuelve a acabar en 0, `Corrupt`: se
+   subió para una tabla, y crearla fue un registro, así que el registro entero se ha perdido.
+
 Volver a 2 tiene que dar un punto de control mayor que el anterior, y **si se vuelve por un resto en `m`, con
 `flushed ≥ m`**: los que no llegan se descartan sin leer sus registros. Si no lo da en 8 vueltas (sección 5.7),
 `Corrupt`: hay un resto que nada cubre, o el listado esconde claves. El estado no cambia hasta tenerlo todo leído y
@@ -909,7 +917,9 @@ y cumple la regla N, pero no escribe ninguno ni borra objetos**: eso es F4.
 - **Abandonados.** Listar `sst/` y `blob/` hasta los nombres con LSN menor que `n − K`. Los que ni están vivos ni en
   `retired` se confirman en un `Candidates`. **Solo después de ver ese registro en el registro común**, en la posición
   `p`, se borran los que tampoco nombra el estado en `p`: entre el listado y `p` pudo nombrarlos alguien. Si el
-  resultado del commit no se sabe, no se borra nada.
+  resultado del commit no se sabe, no se borra nada. Que un objeto esté abandonado no quiere decir que la base esté
+  vacía: solo se sube con la tabla ya en el registro, y por eso crear y abrir lo toman por señal de que hubo uno
+  (secciones 4.1 y 7.1).
 
 Solo se tocan nombres con la forma exacta de la sección 2. Así, una base cuya raíz esté dentro de otra
 (`x` y `x/sst`) no pierde nada.
@@ -948,6 +958,9 @@ escrito que aclarar.
 
 - **Un registro borrado desde fuera** en medio se detecta: por la comprobación del paso 6 al abrir, o por la cadena
   `previous` en el primer registro que quede detrás.
+- **El registro entero borrado desde fuera**, con los puntos de control o sin ellos, se detecta si queda algún objeto en
+  `sst/` (paso 7 al abrir). Si nunca se subió ninguno, la base se abre vacía. `s3db-inspect verify` lo cuenta como un
+  hueco, y como `FORMAT` perdido si falta también. `blob/` no se mira: aún no se escribe nada ahí.
 - **El último registro borrado desde fuera no se detecta.** La base parece terminar antes, y el siguiente commit ocupa
   su sitio. Tampoco se detecta devolver el bucket entero a una copia anterior. Quien restaure una copia tiene que
   crear una base nueva con otro `database`, o un proceso que siguiera abierto escribiría detrás de un estado que ya no
@@ -981,7 +994,7 @@ niegan entonces con la misma detección, antes de escribir nada: sellar otra vez
 la cadena. La restauración mira el destino y también los nombres que trae la copia, que pudo hacer una versión anterior.
 Lo que el almacén esconde no se busca por su nombre: estas operaciones van por el mismo listado y no lo tocan.
 
-**Borrar por prefijo tampoco distingue una base.** Sin `log/`, y con `FORMAT`, se abriría vacía y sin error.
+**Borrar por prefijo tampoco distingue una base.** Sin `log/` ni `sst/`, y con `FORMAT`, se abriría vacía y sin error.
 `delete_prefix` y `MultiIndex::clear` se niegan si hay algún objeto de una base bajo el prefijo, y miran el listado
 entero antes de borrar nada. No tienen clave para abrir un `FORMAT` cifrado, así que lo toman siempre por el de una
 base. Vuelven a mirar cada página antes de borrarla, porque al borrar un objeto aparece lo que el almacén escondía debajo.
@@ -1000,7 +1013,7 @@ base. Vuelven a mirar cada página antes de borrarla, porque al borrar un objeto
 | Commit con condiciones sobre filas vaciadas | Lo mismo que leerlas, y cada bloque una vez para todo el lote |
 | Vaciar | 1 `GET` que contesta «no está», 1 `PUT` por SST y 1 `PUT`. Por cada `data`, además, 1 `GET` del pie y los de sus bloques, varios por petición |
 | Punto de control | 1 `GET` que contesta «no está» y 1 `PUT`; si ya estaba, 1 `GET` más |
-| Abrir | 3 `GET`, 2 listados y un `GET` por registro desde `flushed` |
+| Abrir | 3 `GET`, 2 listados y un `GET` por registro desde `flushed`. Sin ningún registro, 1 listado más |
 | Recorte | 1 `GET` y 1 `PUT` por registro. Además, 1 `GET` del punto de control, 1 listado, 1 borrado si hay anteriores, y como mucho unos 20 `GET` para encontrar dónde seguir y 32 de restos |
 
 Un resto pesa del orden de 100 a 200 bytes con su sello, más lo que cueste su clave (cálculo, no medida).

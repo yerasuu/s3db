@@ -31,8 +31,9 @@
 - **`s3db-inspect verify` reports a record missing from the log of a database**, and exits with 1. It can't tell that
   the last records are gone, nor that an SST that the log names is. A `FORMAT`, a record or what a trimmed one leaves
   that opens but isn't a whole value is now a `FAIL` too, which without encryption was reported as healthy.
-- **`s3db-inspect verify` reports a database whose `FORMAT` is missing while it has records or checkpoints**, whatever
-  part of them the prefix takes, and checks that a checkpoint is a whole value, as it does with the rest.
+- **`s3db-inspect verify` reports a database whose whole log is gone while it has objects under `sst/`**, as a hole.
+- **`s3db-inspect verify` reports a database whose `FORMAT` is missing while it has records, checkpoints or objects under
+  `sst/`**, whatever part of them the prefix takes, and checks that a checkpoint is a whole value, as it does with the rest.
 - **`s3db-inspect get` says what an SST or a part of a large value is**, and to check it with `verify`, instead of
   failing to decrypt it as if it were damaged.
 - **`CachedBackend` no longer downloads each SST of a database after storing it.** It read back up to 64 MiB and kept
@@ -75,6 +76,9 @@
   lost. Each commit leaves an object of some 200 bytes for good, so that no write that arrives late takes its place. A
   handle that is behind, or that was stopped with a commit on its way, goes on from the checkpoint, and `settle` still
   tells whether a trimmed commit is stored.
+- **A database that lost its log doesn't open as an empty one** if `flush` or a large batch had stored any object under
+  `sst/`: `Database::open` and `open_or_create` fail with `ErrorKind::Corrupt`, also with `FORMAT` gone, and nothing is
+  created over what is left. To create a new database where another one was deleted by hand, delete its `sst/` too.
 - **It is not for real data yet.** What isn't flushed stays in memory, and nothing merges or deletes the objects that
   `flush` stores.
 - **It doesn't work on the `files` engine**, bare or under any decorator of this crate: it fails with

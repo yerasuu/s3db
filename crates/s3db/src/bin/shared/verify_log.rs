@@ -1,5 +1,5 @@
-//! `verify` of the log of a database of `s3db::db`: that neither a record nor the `FORMAT` that
-//! they need is missing, and that what opens is a whole value.
+//! `verify` of the log of a database of `s3db::db`: that neither a record, nor all of them, nor the
+//! `FORMAT` that they need is missing, and that what opens is a whole value.
 
 use crate::forms;
 use crate::msgpack;
@@ -16,6 +16,8 @@ pub(crate) struct Holes<'a> {
     /// The roots whose `FORMAT` was asked for. Not only the last one: a database below another
     /// is listed between the checkpoints and the log of the one above.
     asked: HashSet<String>,
+    /// The roots with an SST whose log was looked for.
+    looked: HashSet<String>,
 }
 
 impl<'a> Holes<'a> {
@@ -24,16 +26,16 @@ impl<'a> Holes<'a> {
             prefix,
             log: None,
             asked: HashSet::new(),
+            looked: HashSet::new(),
         }
     }
 
-    /// The `FORMAT` of the database that `key` is a record or a checkpoint of, if it is gone, to
-    /// be reported. It is written before both, and no database can be opened without it (section
-    /// 4.1 of `docs/s3db-commit-log.md`). Uploads in `sst/` and `blob/` don't count there: with
-    /// nothing else, a new database is created over them. Asked once for each database.
+    /// The `FORMAT` of the database that `key` is a record, a checkpoint or an SST of, if it is
+    /// gone, to be reported. It is written before all of them, and no database can be opened without
+    /// it (section 4.1 of `docs/s3db-commit-log.md`). Asked once for each database.
     pub(crate) async fn lost_format(&mut self, backend: &dyn Backend, key: &str) -> Result<Option<String>> {
         let record = position(key).map(|(root, _)| root);
-        let Some(root) = record.or_else(|| checkpoint_root(key)) else {
+        let Some(root) = record.or_else(|| checkpoint_root(key)).or_else(|| sst_root(key)) else {
             return Ok(None);
         };
         if !self.asked.insert(root.to_string()) {
@@ -45,6 +47,32 @@ impl<'a> Holes<'a> {
         Ok(etag
             .is_none()
             .then(|| format!("{format}: missing, and its database has data ({key}): restore it from a backup")))
+    }
+
+    /// The first record of the database that `key` is an SST of, if its whole log is gone, to be
+    /// reported. An SST is only stored for a table, and creating that was a record (section 7.1 of
+    /// `docs/s3db-commit-log.md`). Looked for once for each database.
+    pub(crate) async fn lost_log(&mut self, backend: &dyn Backend, key: &str) -> Result<Option<String>> {
+        let Some(root) = sst_root(key) else {
+            return Ok(None);
+        };
+        if !self.looked.insert(root.to_string()) {
+            return Ok(None);
+        }
+        let first = forms::log_key(root, 1);
+        let (_, etag) = backend.get_uncached(&first).await?;
+        if etag.is_some() {
+            return Ok(None);
+        }
+        let records = backend.list_page(&format!("{root}/log/"), None, 1).await?;
+        if !records.entries.is_empty() {
+            // With others behind it, it is a hole, which `before` reports.
+            return Ok(None);
+        }
+        Ok(Some(format!(
+            "{first}: missing, as the rest of the log, and there are objects that were stored after it ({key}): restore \
+             it from a backup"
+        )))
     }
 
     /// What is missing before `key`, to be reported. Nothing is ever deleted from a log, and a
@@ -93,6 +121,11 @@ pub(crate) fn is_value(key: &str) -> bool {
 /// The database that `key` is a checkpoint of.
 fn checkpoint_root(key: &str) -> Option<&str> {
     forms::root_of_data(key).filter(|root| key[root.len()..].starts_with("/ckpt/"))
+}
+
+/// The database that `key` is an SST of, or the rows of a large transaction, which are stored alike.
+fn sst_root(key: &str) -> Option<&str> {
+    forms::root_of_data(key).filter(|root| key[root.len()..].starts_with("/sst/"))
 }
 
 /// Without encryption a damaged object opens like a healthy one, and one that was cut short is

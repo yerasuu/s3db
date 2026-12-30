@@ -1,7 +1,7 @@
 //! Creating and opening a database: what is stored, what is refused, and who else may be
 //! doing it at the same time.
 
-use crate::commit::WAIT;
+use crate::commit::{WAIT, one, read, with_table};
 use crate::store::{Fault, Op, Store, cipher, objects, put, redb};
 use s3db::cipher::SALT_LEN;
 use s3db::db::{Database, NewDatabase, Options};
@@ -20,6 +20,7 @@ use std::time::Duration;
 
 const ROOT_VAR: &str = "S3DB_TEST_DB_PEER_ROOT";
 const FORMAT: &str = "app/main/FORMAT";
+const UPLOAD: &str = "app/main/sst/00000000000000000001-0123456789abcdef0123456789abcdef.sst";
 const FIRST_RECORD: &str = "app/main/log/0000000000000000/0001";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,7 +206,7 @@ async fn a_database_is_not_created_below_an_object() {
 async fn a_database_that_lost_its_format_is_not_created_again() {
     // The second one: whatever deletes by age takes the first record along with `FORMAT`.
     let later = "app/main/log/0000000000000000/0002";
-    for left in [FIRST_RECORD, later, "app/main/ckpt/00000000000000000007"] {
+    for left in [FIRST_RECORD, later, "app/main/ckpt/00000000000000000007", UPLOAD] {
         let dir = tempfile::tempdir().unwrap();
         let backend = redb(dir.path());
         put(backend.as_ref(), left, b"anything").await;
@@ -213,6 +214,69 @@ async fn a_database_that_lost_its_format_is_not_created_again() {
         assert_eq!(kind(create(Arc::clone(&backend)).await), ErrorKind::Corrupt, "{left}");
         assert_eq!(kind(open(Arc::clone(&backend)).await), ErrorKind::Corrupt, "{left}");
         assert_eq!(objects(backend.as_ref()).await, before);
+    }
+}
+
+/// Its objects are only stored for a table, which was in the log by then.
+#[tokio::test(start_paused = true)]
+async fn a_database_that_lost_its_whole_log_is_not_an_empty_one() {
+    for has_checkpoint in [false, true] {
+        let (_dir, backend, database) = with_table().await;
+        database.commit(one("t", "k", "v"), WAIT).await.unwrap();
+        assert!(database.flush(WAIT).await.unwrap());
+        if has_checkpoint {
+            database.checkpoint().await.unwrap();
+        }
+        for prefix in ["app/main/log/", "app/main/ckpt/"] {
+            for (key, _) in backend.list_prefix(prefix).await.unwrap() {
+                let _ = backend.delete(&key).await.unwrap();
+            }
+        }
+        let before = objects(backend.as_ref()).await;
+        for opened in [open(Arc::clone(&backend)).await, create(Arc::clone(&backend)).await] {
+            let error = opened.unwrap_err();
+            assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+            assert!(format!("{error:#}").contains(FIRST_RECORD), "{error:#}");
+        }
+        assert_eq!(objects(backend.as_ref()).await, before);
+    }
+}
+
+/// The SSTables of `s3db::lsm` can be under the same root.
+#[tokio::test]
+async fn what_is_not_of_a_database_under_sst_tells_of_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = redb(dir.path());
+    for name in ["1760000000000-0123456789abcdef.sst", "0"] {
+        put(backend.as_ref(), &format!("app/main/sst/{name}"), b"anything").await;
+    }
+    assert_eq!(kind(open(Arc::clone(&backend)).await), ErrorKind::NotFound);
+    let created = create(Arc::clone(&backend)).await.unwrap();
+    assert_eq!(id(&open(backend).await.unwrap()), id(&created));
+}
+
+/// The log was still empty when it was read, and not when the objects are listed.
+#[tokio::test]
+async fn a_database_written_to_while_it_is_opened_did_not_lose_its_log() {
+    for is_trimmed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = redb(dir.path());
+        let database = create(Arc::clone(&backend)).await.unwrap();
+        let store = Store::over(&backend);
+        let other = async move {
+            database.create_table("t", WAIT).await.unwrap();
+            database.commit(one("t", "k", "v"), WAIT).await.unwrap();
+            assert!(database.flush(WAIT).await.unwrap());
+            if is_trimmed {
+                database.checkpoint().await.unwrap();
+                assert_eq!(database.trim().await.unwrap(), 2);
+            }
+        };
+        store.next(Op::List, "app/main/sst/", Fault::After(Box::pin(other)));
+        let opened = open(store.clone()).await.unwrap();
+        assert!(!store.has_faults());
+        assert_eq!(opened.snapshot().lsn(), 3);
+        assert_eq!(read(&opened.snapshot(), "t", "k").await.unwrap(), "v");
     }
 }
 
