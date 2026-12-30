@@ -16,7 +16,9 @@ let many = USERS.get_many::<User>(b, &cipher, &names, s3db::MemoryBudget::defaul
 ```
 
 `list_all` and `find_all` take `&Arc<dyn Backend>` and `&Arc<Cipher>`; they fetch the whole collection on every call,
-so keep them for small collections and admin tools. `list_names_page` follows key order, which differs from name order
+so keep them for small collections and admin tools. They fail with `ErrorKind::Refused`, and return nothing, if the values
+that they return take more than `max_list_bytes` (1 GiB if not set): for more, go over `list_names_page` and load each page
+with `get_many`. `list_names_page` follows key order, which differs from name order
 when one name starts with another or the collection uses a hash prefix. `BatchLoader::load_many` does the bounded
 fan-out over raw keys; `MemoryBudget` (default 64 objects of 256 KiB) sets the concurrency.
 
@@ -91,8 +93,8 @@ names only, which anyone with write access to the bucket can create: **never dec
 `members_with` returns payloads, `clear` drops all members of a value, and refuses (`ErrorKind::Refused`) if there is a
 database of `s3db::db` among them.
 
-`members`, `members_with` and `members_unverified` hold all the names in memory, and with `s3` and `r2` they fail with
-`ErrorKind::Refused` if those take more than `max_list_bytes` (1 GiB if not set). `count`, `count_unverified` and `clear`
+`members`, `members_with` and `members_unverified` hold all the names in memory, and fail with `ErrorKind::Refused` if
+those take more than `max_list_bytes` (1 GiB if not set), or if the payloads of `members_with` do. `count`, `count_unverified` and `clear`
 go page by page and have no limit.
 
 ## Hot unique index: `ShardedIndex`
@@ -124,7 +126,8 @@ let range: Vec<(String, Pointer)> = BY_EMAIL.resolve_range(b, &cipher, "a", "c")
 ```
 
 The entries are held in memory together. If they have more than `max_get_bytes` in all (256 MiB if not set), the call fails
-with `ErrorKind::Refused` and returns none: ask for shorter ranges, or raise the limit.
+with `ErrorKind::Refused` and returns none: ask for shorter ranges, or raise the limit. It counts them as they are stored
+and once more decompressed.
 
 ## Hashed indexes
 
@@ -194,7 +197,8 @@ If a lookup misses, don't clear: the old index is intact, and what the copy made
 has with the same stored for it. The others are left and listed in the report: `missing` (never copied, or released
 since), `conflicts` (it has the value with something else) and `skipped` (not entries of this index, or they don't open,
 or their name doesn't say which value it is). Don't run the copy again for a value released since, which would bring it
-back. Once you know that none is needed, pass the lists to `Backend::delete_many`.
+back. Once you know that none is needed, pass the `kept()` keys of each list to `Backend::delete_many`. A list keeps 1000
+at most: while its `omitted()` isn't 0, run `clear_unhashed` again for the others.
 
 Under `Segment::Raw`, a name that is also valid base64, as every UUID and most hexadecimal digests are, can be a text
 or a typed key. In a `SecondaryIndex` it is deleted only if the hashed index has both, as after the two copies above,
@@ -251,4 +255,5 @@ let report = BY_EMAIL
     .await?;
 ```
 
-`report.conflicts` lists values two entries claim, `report.unreadable` the damaged objects.
+`report.conflicts` lists values two entries claim, `report.unreadable` the damaged objects. Each keeps the first 1000
+and counts the rest in `omitted()`.

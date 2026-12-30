@@ -297,7 +297,12 @@ fn without_credential(error: serde_json::Error) -> serde_json::Error {
 /// leaves one beside the live files. The `files` engine knows the difference
 /// and refuses every operation when the data is in the database.
 async fn local_backend(dir: &str) -> Result<Arc<dyn Backend>> {
-    let open = |engine| build_backend(&BackendConfig::Local(s3db::LocalParams::new(dir.to_string(), engine)));
+    let open = |engine| {
+        let mut params = s3db::LocalParams::new(dir.to_string(), engine);
+        // A directory given by its path has no config to raise the limit in.
+        params.max_list_bytes = u64::MAX;
+        build_backend(&BackendConfig::Local(params))
+    };
     #[allow(deprecated)]
     let files = open(s3db::LocalEngine::Files)?;
     let has_database = std::path::Path::new(dir).join("s3db.redb").is_file();

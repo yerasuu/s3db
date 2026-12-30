@@ -211,10 +211,10 @@ async fn a_newer_tombstone_is_refused_and_left() {
         config.tombstone_purge_age = Duration::ZERO;
         let report = s3db::gc::sweep(&backend, &cipher, &USERS, &config).await.unwrap();
         assert!(!report.is_complete(), "{engine:?}");
-        assert_eq!(report.unreadable.len(), 1, "{engine:?}: {report:?}");
-        assert_eq!(report.unreadable[0].key, TOMBSTONE, "{engine:?}");
+        assert_eq!(report.unreadable.total(), 1, "{engine:?}: {report:?}");
+        assert_eq!(report.unreadable.kept()[0].key, TOMBSTONE, "{engine:?}");
         // Not `Corrupt`, for which the remedy is to delete it.
-        assert_eq!(report.unreadable[0].kind, ErrorKind::Config, "{engine:?}");
+        assert_eq!(report.unreadable.kept()[0].kind, ErrorKind::Config, "{engine:?}");
 
         assert_eq!(backend.get(TOMBSTONE).await.unwrap(), before, "{engine:?}");
     }
@@ -362,9 +362,9 @@ async fn a_blob_with_a_newer_manifest_is_refused_and_left() {
         .await
         .unwrap();
     assert!(!swept.is_complete());
-    assert_eq!(swept.unreadable.len(), 1, "{swept:?}");
-    assert_eq!(swept.unreadable[0].key, BLOB_MANIFEST);
-    assert_eq!(swept.unreadable[0].kind, ErrorKind::Config);
+    assert_eq!(swept.unreadable.total(), 1, "{swept:?}");
+    assert_eq!(swept.unreadable.kept()[0].key, BLOB_MANIFEST);
+    assert_eq!(swept.unreadable.kept()[0].kind, ErrorKind::Config);
 
     assert_eq!(list_all_keys(&backend, "files/").await.unwrap(), before);
     assert_eq!(backend.get(BLOB_MANIFEST).await.unwrap().1, etag);

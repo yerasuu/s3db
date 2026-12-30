@@ -118,7 +118,7 @@ async fn both_expire() {
 
             let report = expire(&backend).await;
 
-            assert_eq!(report.failures.len(), 0, "{report:?}");
+            assert_eq!(report.failures.total(), 0, "{report:?}");
             assert_eq!(report.stale_markers, 0, "{report:?}");
             assert_eq!(report.expired, 1 + u64::from(same_deadline), "{report:?}");
             assert_eq!(value(&backend, second).await, None);
@@ -621,8 +621,8 @@ async fn the_files_engine_goes_on_with_what_was_moved() {
     let moved = move_times(&live).await;
 
     assert_eq!(moved.outcome(Step::MoveTimes), Some(&StepOutcome::done(1)), "{moved:?}");
-    assert_eq!(moved.unmigrated.len(), 1);
-    assert!(moved.unmigrated[0].key.starts_with("repos/.created/.by-hash/"));
+    assert_eq!(moved.unmigrated.total(), 1);
+    assert!(moved.unmigrated.kept()[0].key.starts_with("repos/.created/.by-hash/"));
     assert_eq!(live.recover_pending().await.unwrap().resolved, 0, "nothing is owed");
     assert!(keys(&live, "repos/.expiry-at/").await == ["repos/.expiry-at/a.json/b.json"]);
     assert_eq!(deadline(&live, "a.json/b").await, Some(at(5)));
@@ -711,7 +711,7 @@ async fn a_damaged_record_is_left_and_named() {
     let moved = move_times(&remote).await;
 
     assert_eq!(moved.outcome(Step::MoveTimes), Some(&StepOutcome::done(1)));
-    assert_eq!(moved.unmigrated.len(), 1);
-    assert_eq!(moved.unmigrated[0].key, damaged);
+    assert_eq!(moved.unmigrated.total(), 1);
+    assert_eq!(moved.unmigrated.kept()[0].key, damaged);
     assert_eq!(deadline(&remote, "a.json/b").await, Some(at(FAR)));
 }

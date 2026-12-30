@@ -7,6 +7,7 @@
 use crate::backend::{
     Backend, Cas, DeleteOutcome, ListPage, before_creating, delete_marking, delete_or_mark, is_refused,
 };
+use crate::capped::Capped;
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::db::{may_reach_database, refuse_deleting_databases};
 use crate::error::{ErrorKind, UnreadableObject, is_corrupt, of_record, undecodable};
@@ -220,6 +221,25 @@ pub(crate) fn open_json<T: DeserializeOwned + Default>(
         return Ok((T::default(), None));
     }
     Ok((decode(key, &open(key, &sealed, cipher)?)?, etag))
+}
+
+/// [`get_json`] for a key that was listed, and how many bytes the value was decoded from. `None`
+/// for one deleted since, which only the store can say: a cache may still remember as absent a key
+/// created since.
+pub(crate) async fn get_listed_json<T: DeserializeOwned>(
+    backend: &dyn Backend,
+    key: &str,
+    cipher: &Cipher,
+) -> Result<Option<(T, usize)>> {
+    let mut found = backend.get(key).await?;
+    if found.1.is_none() {
+        found = backend.get_uncached(key).await?;
+    }
+    let (sealed, Some(_)) = found else {
+        return Ok(None);
+    };
+    let plain = open(key, &sealed, cipher)?;
+    Ok(Some((decode(key, &plain)?, plain.len())))
 }
 
 /// Reads back what [`encode`] made of a value.
@@ -522,7 +542,7 @@ pub struct SweepReport {
     /// What the orphan sweeps of [`crate::Blob`] couldn't go by, each once and sorted
     /// by key: they deleted no part that depends on it. Every such sweep has them again until
     /// they are repaired or deleted. Always empty in the reports of other calls.
-    pub unreadable: Vec<UnreadableObject>,
+    pub unreadable: Capped<UnreadableObject>,
 }
 
 impl SweepReport {
@@ -544,7 +564,7 @@ impl SweepReport {
         self.attempted += attempted;
         self.confirmed += confirmed;
         self.remaining += remaining;
-        self.unreadable.extend(unreadable);
+        self.unreadable.append(unreadable);
     }
 }
 

@@ -194,10 +194,10 @@ async fn an_unreadable_tombstone_does_not_keep_the_others_from_being_retried() {
 
         assert!(!report.is_complete(), "{engine:?}");
         assert_eq!(report.tombstones_purged_now, 1, "{engine:?}");
-        assert_eq!(report.unreadable.len(), 1, "{engine:?}: {report:?}");
-        assert_eq!(report.unreadable[0].key, "users/.deleted/0.json", "{engine:?}");
+        assert_eq!(report.unreadable.total(), 1, "{engine:?}: {report:?}");
+        assert_eq!(report.unreadable.kept()[0].key, "users/.deleted/0.json", "{engine:?}");
         assert!(
-            report.unreadable[0].error.contains("tombstone of 0"),
+            report.unreadable.kept()[0].error.contains("tombstone of 0"),
             "{engine:?}: {report:?}"
         );
         assert_eq!(value(&backend, &cipher).await, None, "{engine:?}");

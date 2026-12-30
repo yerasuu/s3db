@@ -66,8 +66,9 @@ could list new ones for ever. Each key takes its length and 32 bytes, so by defa
 the whole bucket that way, so raise the limit for a bucket with more objects than that. `list_page` holds one page and has
 no such limit, but what s3db gathers from several pages has the same one: the members of one value of a `MultiIndex`, the
 names that `find_hidden` finds, the entries of earlier secrets that `clear_unhashed` compares, the collections that
-[the browser](rest-browser.md) shows. The `local` engines have no limit for listings. Versions up to 0.8.1 refuse a config
-that has it.
+[the browser](rest-browser.md) shows. So do, apart from the names, the values that `list_all`, `find_all` and
+`members_with` load. The `local` engines have the same limit, see [below](#local-parameters-and-engines).
+Versions up to 0.8.1 refuse a config that has it.
 
 A listing also has to advance. A page with a key at or before one already listed, or one that isn't in ascending order,
 fails with `ErrorKind::Refused`, and so do over 1000 pages in a row without keys: going on would never end, or would miss
@@ -115,6 +116,10 @@ shows them. That is also what it takes data of the `files` engine for if all tha
 directory copied without the version counters (`<key>.s3dbrev`), the lock files (`<key>.s3dblock`) and
 `.conf/encryption.json`: it opens as an empty bucket, with the files left as they were.
 
+No key can name a file whose name isn't UTF-8, such as one that a copy left with its name in another encoding. With
+`engine = "files"` a listing that comes to one fails with `ErrorKind::Refused` and the path of the file, instead of
+leaving it out or showing it under the name of another key. Rename it, or move it out of the bucket.
+
 `redb_cache_bytes` limits the memory in which the `redb` engine keeps pages of its database: 64 MiB if not set, for each
 backend that is open. The system caches the file as well, so a higher limit helps little; where memory is short, a lower
 one costs little. A write can go beyond it by its own size. Versions up to 0.8.1 refuse a config that has it.
@@ -128,6 +133,10 @@ not set, 32 MiB at least, `ErrorKind::Refused` for a larger one. Versions up to 
   object whole before it tells how long it is, and with it the memory of one is taken for a moment even if it is refused.
   And the limit is for all the objects of one [range scan](queries-and-indexes.md#range-queries) together.
 - `s3db-local-migrate` moves objects of any size. Raise the limit to read those over it afterwards.
+
+`max_list_bytes` limits how much memory the keys of one listing may take, as for [`s3`](#s3-parameters) and with the same
+exceptions: 1 GiB if not set, 32 MiB at least, `ErrorKind::Refused` for a longer one. `s3db-local-migrate` and
+`s3db-inspect` list a directory given by its path whatever it takes. Versions up to 0.8.1 refuse a config that has it.
 
 Neither engine is for a directory shared between machines (NFS and the like).
 

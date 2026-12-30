@@ -258,7 +258,10 @@ async fn a_rehash_after_an_older_secret_was_put_back_shares_no_directory_with_th
         let found = slugs(hasher).resolve::<String>(&b, &c, "ubik").await.unwrap();
         assert_eq!(found.0.as_deref(), Some("w3"), "{report:?}");
     }
-    assert!(of_lost.iter().any(|key| report.missing.contains(key)), "{report:?}");
+    assert!(
+        of_lost.iter().any(|key| report.missing.kept().contains(key)),
+        "{report:?}"
+    );
 }
 
 /// Anybody who can write to the bucket can make a directory of any generation,

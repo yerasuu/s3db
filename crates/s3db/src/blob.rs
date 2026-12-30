@@ -892,7 +892,7 @@ impl Blob {
         // look like orphans. Empty if there is no blob, which no generation is.
         let live = self.stored_manifest(backend, cipher, name).await?.0.generation;
         let mut report = self.sweep_all_but(backend, cipher, name, &live, min_age_ms).await?;
-        report.unreadable.sort_by(|a, b| a.key.cmp(&b.key));
+        report.unreadable.sort_by_key(|left| left.key.clone());
         Ok(report)
     }
 
@@ -1042,7 +1042,7 @@ impl Blob {
                 Err(error) => self.leave_unreadable(&name, manifest_key, &error, &mut report),
             }
         }
-        report.unreadable.sort_by(|a, b| a.key.cmp(&b.key));
+        report.unreadable.sort_by_key(|left| left.key.clone());
         Ok(report)
     }
 

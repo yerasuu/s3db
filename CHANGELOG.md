@@ -19,7 +19,8 @@
   `s3db-local-migrate` still moves objects of any size.
 - **`RangeBackend::range` and `SecondaryIndex::resolve_range` fail if what they find has more than `max_get_bytes` in all**, with
   `ErrorKind::Refused`, instead of taking any amount into memory. Ask for shorter ranges or raise the limit. That
-  includes the entries that `resolve_range` reads one by one, those whose value the end of the range begins with. The new
+  includes the entries that `resolve_range` reads one by one, those whose value the end of the range begins with, and it
+  counts them decompressed too: a few stored megabytes could open to gigabytes. The new
   `RangeBackend::max_range_bytes` tells the limit, 256 MiB for a backend of your own unless it says otherwise.
 
 - **`Backend::list_prefix` of the `s3` and `r2` drivers fails once its keys take more than 1 GiB of memory**, with
@@ -32,12 +33,34 @@
   collections that `rest` shows and `destroy`. They kept every name, however many the server listed or somebody had
   stored. They fail with `ErrorKind::Refused` and return nothing. `MultiIndex::count` holds one page now and has no
   limit. The new `Backend::max_list_bytes` tells the limit: it is 1 GiB for a backend of your own unless it says
-  otherwise, and a decorator of your own should forward it. The `local` engines have none.
+  otherwise, and a decorator of your own should forward it.
+- **The `local` engines have that limit too**, for `list_prefix` and for what is gathered from several pages.
+  `LocalParams` has the same `max_list_bytes`, with the same default. Raise it for a bucket with more than some 8 million
+  keys that you list at once, or run `reencrypt` or `scan_key_usage` on. `s3db-local-migrate` and `s3db-inspect` still
+  list any number of them. With `files`, `list_page` no longer holds every name of the directories that it goes into.
+- **The values that `Collection::list_all`, `find_all` and `MultiIndex::members_with` return have the same limit**, apart
+  from the names: over `max_list_bytes` they fail with `ErrorKind::Refused` and return nothing. They kept them all, up to
+  the whole bucket. Each counts what it was decoded from and the size of its type. For more, load each `list_names_page`
+  with `get_many`, or raise the limit. `find_all` only keeps, and counts, what the predicate accepts. The three now stop
+  at the first entry that can't be read instead of reading the rest before failing.
 - **A listing of the `s3` and `r2` drivers that doesn't advance is an error**, `ErrorKind::Refused`: a key that is at or
   before one already listed or before the start of the page, or over 1000 pages in a row without keys. A server that sent
   the same pages in turns, or took no notice of `start-after`, kept `list_prefix`, and whatever goes page by page, busy
   for ever. This also turns down a server that doesn't list in ascending order of key, as S3 does, where a listing by
   pages missed keys without a sign.
+- **The lists of reports are `Capped` instead of `Vec`**: `unreadable` of `SweepReport`, `GcReport` and `ReindexReport`,
+  `failures` of `ExpiryReport`, `conflicts`, `skipped`, `missing` and `without_value` of `ReindexReport`,
+  `HashedCopyReport`, `RehashReport` and `UnhashedClearReport`, and `unmigrated` of `compat::ApplyReport`. They had an
+  entry for each damaged or left object, however many there were, so a bucket with enough of them could use up the memory
+  of every sweep. Now a list has the first 1000 (`kept()`, `iter()`) and the exact number of the others (`omitted()`).
+  `is_empty()`, `total()` and the `is_complete()` of the report count them all. It isn't a slice, so that one that was cut
+  isn't taken for all there is: replace `len()` by `total()`, and `&report.missing` by `report.missing.kept()`.
+- `FilesBackend::check_counters` and `repair_counters` fail with `ErrorKind::Refused`, having changed nothing, if the keys
+  to repair take more than `max_list_bytes`.
+- **A listing of the `files` engine fails if it comes to a file whose name isn't UTF-8**, with `ErrorKind::Refused` and the
+  path of the file. It gave such a file a name of its own making, which `get` and `delete` didn't find, or which was that
+  of another entry: a sweep could then delete or expire the wrong one. Rename the file, or move it out of the bucket.
+  `s3db-local-migrate` stops at the first one.
 
 ### Security
 

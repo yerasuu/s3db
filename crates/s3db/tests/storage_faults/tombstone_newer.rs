@@ -178,8 +178,8 @@ async fn a_move_leaves_a_tombstone_that_a_newer_version_has_just_written() {
         matches!(report.steps[0].1, StepOutcome::Done { changed: 0, .. }),
         "{report:?}"
     );
-    assert_eq!(report.unmigrated.len(), 1, "{report:?}");
-    assert_eq!(report.unmigrated[0].key, SHARED);
+    assert_eq!(report.unmigrated.total(), 1, "{report:?}");
+    assert_eq!(report.unmigrated.kept()[0].key, SHARED);
     assert_eq!(record(backend.as_ref(), &cipher, SHARED).await["format"], 99);
 }
 

@@ -351,9 +351,12 @@ async fn deletes_of_the_other_collections_are_settled() {
     let applied = apply(&backend, &cipher, &options).await.unwrap();
     assert!(!applied.is_complete());
     assert_eq!(applied.outcome(Step::SettleDeletes), Some(&StepOutcome::done(1)));
-    assert_eq!(applied.unmigrated.len(), 1, "{applied:?}");
+    assert_eq!(applied.unmigrated.total(), 1, "{applied:?}");
     assert_eq!(
-        (applied.unmigrated[0].step, applied.unmigrated[0].key.as_str()),
+        (
+            applied.unmigrated.kept()[0].step,
+            applied.unmigrated.kept()[0].key.as_str()
+        ),
         (Step::SettleDeletes, damaged.as_str())
     );
     let (_, settled) = OTHERS.list_tombstones(&backend, &cipher).await.unwrap().remove(0);
@@ -382,7 +385,7 @@ async fn an_index_copy_reports_an_entry_it_cannot_read() {
         Some(&StepOutcome::done(1)),
         "{applied:?}"
     );
-    assert_eq!(applied.unmigrated[0].key, "idx/email/ana@x.json");
+    assert_eq!(applied.unmigrated.kept()[0].key, "idx/email/ana@x.json");
 }
 
 /// Two entries with an old version each, and the keys of what is stored of those.
@@ -410,8 +413,8 @@ async fn a_sweep_keeps_the_history_of_an_entry_it_cannot_read() {
     let report = sweep(&backend, &cipher, &NOTES, &prune()).await.unwrap();
     assert!(!report.is_complete());
     assert_eq!(report.history_versions_pruned, 1);
-    assert_eq!(unreadable_keys(&report.unreadable), ["notes/a.json"]);
-    assert_eq!(report.unreadable[0].kind, ErrorKind::Corrupt);
+    assert_eq!(unreadable_keys(report.unreadable.kept()), ["notes/a.json"]);
+    assert_eq!(report.unreadable.kept()[0].kind, ErrorKind::Corrupt);
     let left = keys(&backend, "notes/.history/").await;
     assert_eq!(left, history[..2], "that of `a` stays, that of `b` goes");
 
@@ -483,7 +486,7 @@ async fn a_tombstone_that_cannot_be_read_only_stops_what_needs_it() {
     tokio::time::sleep(Duration::from_millis(5)).await;
     let report = sweep(&backend, &cipher, &NOTES, &prune()).await.unwrap();
     assert!(!report.is_complete());
-    assert_eq!(unreadable_keys(&report.unreadable), [tombstone.as_str()]);
+    assert_eq!(unreadable_keys(report.unreadable.kept()), [tombstone.as_str()]);
     assert_eq!(keys(&backend, "notes/.history/a/").await, history);
     assert!(dir.path().join(&tombstone).exists());
     NOTES.restore::<u32>(&backend, &cipher, "a").await.unwrap_err();
@@ -698,10 +701,10 @@ async fn a_reindex_goes_on_past_it_and_reports_it() {
             assert_eq!(report.entities, 2);
             assert_eq!(report.indexed, 2 - u64::from(is_index_damaged));
             let expected = &["notes/a.json", place][..1 + usize::from(is_index_damaged)];
-            assert_eq!(unreadable_keys(&report.unreadable), expected);
+            assert_eq!(unreadable_keys(report.unreadable.kept()), expected);
             assert!(report.unreadable.iter().all(|left| left.kind == ErrorKind::Corrupt));
             if is_index_damaged {
-                let error = &report.unreadable[1].error;
+                let error = &report.unreadable.kept()[1].error;
                 assert!(error.contains("couldn't index entry \"b\""), "{error}");
             }
         }
@@ -759,7 +762,7 @@ async fn a_reindex_during_a_rebalance_says_which_place_is_damaged() {
     damage(dir.path(), &place);
 
     let report = sharded().reindex(&backend, &cipher, &NOTES, pointer).await.unwrap();
-    assert_eq!(unreadable_keys(&report.unreadable), [place.as_str()]);
+    assert_eq!(unreadable_keys(report.unreadable.kept()), [place.as_str()]);
 }
 
 #[tokio::test]
@@ -782,7 +785,7 @@ async fn the_maintenance_of_the_other_collections_goes_on() {
 
     let scanner = MaintenanceScanner::new(GcConfig::default().with_tombstone_purge_age(Duration::ZERO));
     let reports = scanner.run(&backend, &cipher, &[&NOTES, &OTHERS]).await.unwrap();
-    assert_eq!(unreadable_keys(&reports[0].gc.unreadable), [damaged.as_str()]);
+    assert_eq!(unreadable_keys(reports[0].gc.unreadable.kept()), [damaged.as_str()]);
     assert_eq!([reports[0].is_complete(), reports[1].is_complete()], [false, true]);
     // What was done with the damaged collection isn't lost.
     assert_eq!([reports[0].expiry.expired, reports[1].expiry.expired], [1, 1]);
@@ -970,7 +973,7 @@ async fn a_reindex_with_another_key_or_type_reports_every_entry() {
         assert!(!report.is_complete());
         assert_eq!((report.entities, report.indexed), (0, 0));
         let all = ["notes/a.json", "notes/b.json", "notes/c.json"];
-        assert_eq!(unreadable_keys(&report.unreadable), all);
+        assert_eq!(unreadable_keys(report.unreadable.kept()), all);
     }
     assert!(keys(&backend, "idx/").await.is_empty());
 }
@@ -1087,7 +1090,10 @@ async fn an_orphan_sweep_reports_manifests_that_cannot_be_read_and_goes_on() {
     assert_eq!(report.confirmed, 1, "{report:?}");
     assert!(!report.is_complete());
     let long_manifest = format!("docs/{too_long}.json");
-    assert_eq!(unreadable_keys(&report.unreadable), ["docs/a.json", &long_manifest]);
+    assert_eq!(
+        unreadable_keys(report.unreadable.kept()),
+        ["docs/a.json", &long_manifest]
+    );
     let kinds: Vec<_> = report.unreadable.iter().map(|left| left.kind).collect();
     assert_eq!(kinds, [ErrorKind::Corrupt, ErrorKind::Refused]);
     assert!(keys(&backend, "docs/.parts/z/").await.is_empty());
@@ -1096,7 +1102,7 @@ async fn an_orphan_sweep_reports_manifests_that_cannot_be_read_and_goes_on() {
     std::fs::write(counter(dir.path(), "docs/a.json"), was).unwrap();
     let report = sweep().await.unwrap();
     assert_eq!(report.confirmed, 1, "{report:?}");
-    assert_eq!(unreadable_keys(&report.unreadable), [&long_manifest]);
+    assert_eq!(unreadable_keys(report.unreadable.kept()), [&long_manifest]);
     assert_eq!(keys(&backend, "docs/.parts/a/").await.len(), 1);
 }
 
@@ -1116,13 +1122,13 @@ async fn a_sweep_reports_the_entry_that_keeps_a_delete_unconfirmed() {
 
     let report = sweep(&backend, &cipher, &NOTES, &config).await.unwrap();
     assert_eq!((report.tombstones_retried, report.tombstones_purged_now), (1, 0));
-    assert_eq!(unreadable_keys(&report.unreadable), ["notes/a.json"]);
-    assert_eq!(report.unreadable[0].kind, ErrorKind::Corrupt);
+    assert_eq!(unreadable_keys(report.unreadable.kept()), ["notes/a.json"]);
+    assert_eq!(report.unreadable.kept()[0].kind, ErrorKind::Corrupt);
 
     // Once, although the history asks for it too.
     let both = config.with_history_max_age(Some(Duration::ZERO));
     let report = sweep(&backend, &cipher, &NOTES, &both).await.unwrap();
-    assert_eq!(unreadable_keys(&report.unreadable), ["notes/a.json"]);
+    assert_eq!(unreadable_keys(report.unreadable.kept()), ["notes/a.json"]);
 
     std::fs::write(counter(dir.path(), "notes/a.json"), was).unwrap();
     let report = sweep(&backend, &cipher, &NOTES, &config).await.unwrap();
@@ -1150,9 +1156,9 @@ async fn a_sweep_reports_the_damaged_tombstone_of_an_earlier_delete() {
 
     let report = sweep(&backend, &cipher, &NOTES, &GcConfig::default()).await.unwrap();
     assert!(!report.is_complete());
-    assert_eq!(unreadable_keys(&report.unreadable), [earlier.as_str()]);
-    assert_eq!(report.unreadable[0].kind, ErrorKind::Corrupt);
-    let error = &report.unreadable[0].error;
+    assert_eq!(unreadable_keys(report.unreadable.kept()), [earlier.as_str()]);
+    assert_eq!(report.unreadable.kept()[0].kind, ErrorKind::Corrupt);
+    let error = &report.unreadable.kept()[0].error;
     assert!(error.contains("an earlier delete of a:"), "{error}");
 
     std::fs::write(counter(dir.path(), &earlier), was).unwrap();
@@ -1178,5 +1184,5 @@ async fn a_sweep_reports_every_tombstone_of_a_name_that_none_of_them_tells() {
     damage(dir.path(), &last);
 
     let report = sweep(&backend, &cipher, &NOTES, &GcConfig::default()).await.unwrap();
-    assert_eq!(unreadable_keys(&report.unreadable), [&earlier, &last]);
+    assert_eq!(unreadable_keys(report.unreadable.kept()), [&earlier, &last]);
 }

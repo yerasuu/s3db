@@ -52,7 +52,7 @@ async fn no_deadline() {
     let expire = async |db: &Db| {
         let later = now + 2 * HOUR;
         let swept = expire_due(db.as_ref(), cipher(), &NOTES, later, &ExpiryConfig::default()).await?;
-        match swept.failures.first() {
+        match swept.failures.kept().first() {
             Some(failure) => Err(anyhow!(failure.error.clone())),
             None => Ok(()),
         }

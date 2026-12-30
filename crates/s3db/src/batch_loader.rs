@@ -6,9 +6,9 @@
 //! resolve, a batch API request) and a caller that wants every name in a
 //! collection get the same bound from the same code.
 
-use crate::backend::Backend;
+use crate::backend::{Backend, permanent};
 use crate::cipher::Cipher;
-use crate::payload::{MAX_OBJECT_BYTES, get_json, get_json_uncached};
+use crate::payload::{MAX_OBJECT_BYTES, get_json, get_listed_json};
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
@@ -20,8 +20,10 @@ use tokio::task::JoinSet;
 /// [`crate::payload::MAX_OBJECT_BYTES`]) run at once.
 ///
 /// This bounds the fetches in flight, not the memory a load takes: the results
-/// accumulate without limit until it returns. The size cap is also applied
-/// when this crate writes an object, not when it reads one.
+/// accumulate until it returns. [`BatchLoader::load_many`] and
+/// [`crate::Collection::get_many`] have no limit for them besides the keys they are
+/// given; what loads a whole listing stops at [`Backend::max_list_bytes`]. The size cap
+/// is also applied when this crate writes an object, not when it reads one.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
@@ -110,34 +112,65 @@ impl BatchLoader {
         out
     }
 
-    /// [`Self::load_many`] for keys that came from a listing: one value per
-    /// key, in their order, `None` for one deleted since. Anything else is an
-    /// error, because the caller's own caller couldn't tell a short answer from
-    /// a complete one.
+    /// The values at `keys`, which came from a listing, that `keep` says yes to, each with its
+    /// position in `keys` and in that order. One deleted since is left out. Anything else is an
+    /// error, because the caller's own caller couldn't tell a short answer from a complete one.
+    ///
+    /// # Errors
+    ///
+    /// Of the first that can't be read, with the rest unread, and [`crate::ErrorKind::Refused`] if
+    /// what is kept takes more than [`Backend::max_list_bytes`]: whoever fills the bucket decides
+    /// how much that is. What a value takes is measured by what it was decoded from.
     pub(crate) async fn load_listed<T>(
         &self,
         backend: &Arc<dyn Backend>,
         cipher: &Arc<Cipher>,
         keys: Vec<String>,
-    ) -> Result<Vec<Option<T>>>
+        mut keep: impl FnMut(&T) -> bool,
+    ) -> Result<Vec<(usize, T)>>
     where
         T: DeserializeOwned + Default + Send + 'static,
     {
-        let mut loaded = self.load_many::<T>(backend, cipher, keys.iter().cloned()).await;
-        let mut out = Vec::with_capacity(keys.len());
-        for key in keys {
-            // No result at all is a fetch task that panicked, not a missing key.
-            let result = loaded.remove(&key).context("its fetch died");
-            let value = match result.flatten() {
-                // A cache may still remember as absent a key created since, so
-                // only the store can say a listed one was deleted.
-                Ok(None) => get_json_uncached::<T>(backend.as_ref(), &key, cipher)
+        let limit = backend.max_list_bytes();
+        let mut taken: u64 = 0;
+        let mut keys = keys.into_iter().enumerate();
+        let fetch = |(at, key): (usize, String)| {
+            let backend = Arc::clone(backend);
+            let cipher = Arc::clone(cipher);
+            async move {
+                let found = get_listed_json::<T>(backend.as_ref(), &key, &cipher)
                     .await
-                    .map(|(value, etag)| etag.is_some().then_some(value)),
-                other => other,
-            };
-            out.push(value.with_context(|| format!("couldn't load {key}"))?);
+                    .with_context(|| format!("couldn't load {key}"))?;
+                Ok::<_, anyhow::Error>(found.map(|(value, size)| (at, value, size)))
+            }
+        };
+        let mut set = JoinSet::new();
+        for key in keys.by_ref().take(self.budget.max_concurrency()) {
+            set.spawn(fetch(key));
         }
+        let mut out = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            let Some((at, value, size)) = joined.context("the fetch of a listed entry died")?? else {
+                if let Some(key) = keys.next() {
+                    set.spawn(fetch(key));
+                }
+                continue;
+            };
+            if keep(&value) {
+                taken = taken.saturating_add((size_of::<(usize, T)>() + size) as u64);
+                if taken > limit {
+                    return Err(permanent(anyhow::anyhow!(
+                        "the listed entries take more than {limit} bytes, the most that is loaded into memory at \
+                         once: raise max_list_bytes, or list them by pages and load those one after another"
+                    )));
+                }
+                out.push((at, value));
+            }
+            if let Some(key) = keys.next() {
+                set.spawn(fetch(key));
+            }
+        }
+        out.sort_unstable_by_key(|(at, _)| *at);
         Ok(out)
     }
 }

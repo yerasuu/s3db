@@ -3,10 +3,11 @@
 
 use super::{
     DB_FILENAME, FILE_TIME_STEP, FLOOR_KEY, FilesBackend, REV_SUFFIX, clock_version, holds_object, in_one_step,
-    is_reserved, locks, read_counter, read_rev, relative_key, replace_file, visit_files, with_suffix,
+    is_reserved, locks, read_counter, read_rev, replace_file, visit_files, with_suffix,
 };
 use crate::blocking;
 use crate::error::is_corrupt;
+use crate::gathered::Gathered;
 use crate::local::MAX_VERSION;
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
@@ -61,10 +62,11 @@ enum Fault {
 }
 
 /// What one pass over the files finds, without a lock.
-#[derive(Default)]
 struct Found {
     /// Keys whose counter looked damaged or missing. A write under way looks like that too.
     suspects: BTreeSet<String>,
+    /// What limits `suspects`: a copy without its counters has every key there.
+    gathered: Gathered,
     /// The highest version that a counter or the name of an archived version has.
     highest: u64,
 }
@@ -93,7 +95,8 @@ impl FilesBackend {
     /// confirmed stays in doubt, see [`crate::GcReport::tombstones_in_doubt`].
     ///
     /// Goes through the whole bucket and on past a key that fails, which is then in
-    /// [`CounterReport::failures`]. An error means that no object got a number.
+    /// [`CounterReport::failures`]. An error means that no object got a number, as when the
+    /// keys to repair take more than [`max_list_bytes`](crate::LocalParams::max_list_bytes).
     pub async fn repair_counters(&self) -> Result<CounterReport> {
         self.go_over_counters(Mode::Repair).await
     }
@@ -101,7 +104,8 @@ impl FilesBackend {
     async fn go_over_counters(&self, mode: Mode) -> Result<CounterReport> {
         self.check_directory().await?;
         let root = self.root.clone();
-        let Found { suspects, highest } = blocking::run(move || find(&root))
+        let gathered = Gathered::up_to(self.max_list_bytes, "the keys without a good version counter");
+        let Found { suspects, highest, .. } = blocking::run(move || find(&root, gathered))
             .await
             .context("version counter scan panicked")??;
         let mut report = CounterReport {
@@ -162,19 +166,32 @@ impl FilesBackend {
     }
 }
 
-fn find(root: &Path) -> Result<Found> {
-    let mut found = Found::default();
+fn relative_key(path: &Path, root: &Path) -> String {
+    path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned()
+}
+
+fn find(root: &Path, gathered: Gathered) -> Result<Found> {
+    let mut found = Found {
+        suspects: BTreeSet::new(),
+        gathered,
+        highest: 0,
+    };
+    let mut looked = Ok(());
     let _ = visit_files(root, |path| {
         // No key has a name that isn't UTF-8.
         if path.to_str().is_some() {
-            look_at(&relative_key(path, root), path, &mut found);
+            looked = look_at(&relative_key(path, root), path, &mut found);
         }
-        ControlFlow::Continue(())
+        if looked.is_ok() {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
     })?;
-    Ok(found)
+    looked.map(|()| found)
 }
 
-fn look_at(key: &str, path: &Path, found: &mut Found) {
+fn look_at(key: &str, path: &Path, found: &mut Found) -> Result<()> {
     let has_counter = with_suffix(path, REV_SUFFIX).exists();
     // With a counter of its own it is an object that an older version stored under such a
     // name, and a number would take the place of its contents.
@@ -187,14 +204,12 @@ fn look_at(key: &str, path: &Path, found: &mut Found) {
             Some(version) => found.saw(version),
             // Not an object's: `floor` in the report tells of it.
             None if counted == FLOOR_KEY => {}
-            None => {
-                found.suspects.insert(counted.to_string());
-            }
+            None => found.suspect(counted)?,
         }
-        return;
+        return Ok(());
     }
     if !has_counter && key != DB_FILENAME && !key.rsplit('/').next().is_some_and(is_reserved) {
-        found.suspects.insert(key.to_string());
+        found.suspect(key)?;
     }
     // `<collection>/.history/<name>/<etag>.json`, the version it was stored under.
     let archived = key.rsplit_once('/').filter(|(dir, _)| dir.contains("/.history/"));
@@ -202,9 +217,16 @@ fn look_at(key: &str, path: &Path, found: &mut Found) {
     if let Some(version) = version {
         found.saw(version);
     }
+    Ok(())
 }
 
 impl Found {
+    fn suspect(&mut self, key: &str) -> Result<()> {
+        self.gathered.take(key)?;
+        self.suspects.insert(key.to_string());
+        Ok(())
+    }
+
     fn saw(&mut self, version: u64) {
         if version <= MAX_VERSION {
             self.highest = self.highest.max(version);

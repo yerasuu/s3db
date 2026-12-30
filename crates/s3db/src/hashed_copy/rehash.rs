@@ -4,6 +4,7 @@
 use super::clear::{Held, Layout};
 use super::{Copied, Shape, entry_may_nest, write_entry};
 use crate::backend::{Backend, ListPage};
+use crate::capped::Capped;
 use crate::cipher::Cipher;
 use crate::gathered::Gathered;
 use crate::index::{SecondaryIndex, Segment};
@@ -38,13 +39,13 @@ pub struct RehashReport {
     /// application has to claim those values in this index, with `reindex` or one
     /// by one. They stay in this list afterwards, because there is no telling
     /// which ones it claimed.
-    pub without_value: Vec<String>,
+    pub without_value: Capped<String>,
     /// Keys of entries whose value this index already has under the new secret
     /// with something else stored for it. Both are left as they are.
-    pub conflicts: Vec<String>,
+    pub conflicts: Capped<String>,
     /// Keys that aren't entries of this index, or don't open, or are where no lookup
     /// gets to.
-    pub skipped: Vec<String>,
+    pub skipped: Capped<String>,
 }
 
 impl RehashReport {

@@ -45,6 +45,7 @@ pub mod blob;
 mod blocking;
 pub mod bootstrap;
 pub mod cache;
+mod capped;
 pub mod cipher;
 mod clock;
 pub mod coalescer;
@@ -110,6 +111,7 @@ pub use backup::{BackupConsistency, BackupKind, BackupManifest, RestorePhase, Re
 pub use batch_loader::{BatchLoader, MemoryBudget};
 pub use blob::{Blob, BlobManifest, DEFAULT_MAX_BLOB_BYTES, DEFAULT_PART_BYTES, MIN_ORPHAN_PART_AGE};
 pub use cache::{CacheBacking, CacheConfig, CachedBackend, TypedCache, TypedRead};
+pub use capped::Capped;
 pub use cipher::{Cipher, CipherAlgorithm, CompressionStrategy, EncryptionMode};
 pub use coalescer::WriteCoalescer;
 pub use collection::{

@@ -59,7 +59,12 @@
 //! directory holds the place of `a/b`, and the transaction's lock that of `a`,
 //! which every writer looks at before making a directory: see
 //! [`FilesBackend::reserve`] and [`FilesBackend::create_parents`].
+//!
+//! A file whose name isn't UTF-8 is no object: this engine never makes one, and no key can
+//! name it. A copy that changed the encoding of the names leaves such files, though, and then
+//! it is data. So a listing that comes to one fails: see [`listing`].
 
+mod listing;
 mod locks;
 mod repair;
 
@@ -70,7 +75,7 @@ use crate::backend::{
 };
 use crate::blocking;
 use crate::bootstrap::ENCRYPTION_META_KEY;
-use crate::config::{LocalParams, MIN_MAX_GET_BYTES};
+use crate::config::{LocalParams, MIN_MAX_GET_BYTES, MIN_MAX_LIST_BYTES};
 #[cfg(feature = "streaming")]
 use crate::download::Download;
 use crate::durable_dir::{self, SyncingFileSystems};
@@ -82,9 +87,11 @@ use anyhow::{Context, Result};
 use locks::{KeyLock, Mode, Queues, Turn};
 use redb::DatabaseError;
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -276,6 +283,7 @@ pub struct FilesBackend {
     syncing: Arc<SyncingFileSystems>,
     queues: Queues,
     max_get_bytes: u64,
+    max_list_bytes: u64,
 }
 
 impl FilesBackend {
@@ -293,6 +301,7 @@ impl FilesBackend {
             syncing: Arc::default(),
             queues: Queues::default(),
             max_get_bytes: cfg.max_get_bytes.max(MIN_MAX_GET_BYTES),
+            max_list_bytes: cfg.max_list_bytes.max(MIN_MAX_LIST_BYTES),
         }
     }
 
@@ -370,30 +379,6 @@ impl FilesBackend {
         };
         drop(lock_file);
         Ok((bytes, Some(etag)))
-    }
-
-    /// The first `cap` objects under `prefix` that sort after `after`.
-    async fn scan(&self, prefix: &str, after: Option<&str>, cap: usize) -> Result<Vec<(String, u64)>> {
-        validate_key(prefix)?;
-        self.check_directory().await?;
-        // A prefix is a plain string on every other engine, so `work/1` also
-        // selects `work/10/...`: only what precedes its last `/` is a
-        // directory, the rest is a filter over what is in there.
-        let dir = prefix.rfind('/').map_or("", |end| &prefix[..end]);
-        // No key is listed with a `.` or empty directory in it, but the file system
-        // reads through both, and would hand a stored file back under that spelling.
-        if prefix.contains('/') && dir.split('/').any(|part| part == "." || part.is_empty()) {
-            return Ok(Vec::new());
-        }
-        let scan = Scan {
-            root: &self.root,
-            prefix,
-            after,
-            cap,
-        };
-        let mut out = Vec::new();
-        walk_dir(&self.root.join(dir), &scan, &mut out).await?;
-        Ok(out)
     }
 
     /// Whether anything of `key` is on disk, its lock file aside.
@@ -908,7 +893,15 @@ fn validate_key(key: &str) -> Result<()> {
 /// Whether a file or directory called `name` could be taken for, or take the
 /// place of, one of this engine's own.
 fn is_reserved(name: &str) -> bool {
-    name.ends_with(REV_SUFFIX) || name.ends_with(LOCK_SUFFIX) || name.starts_with(TMP_PREFIX)
+    is_reserved_name(OsStr::new(name))
+}
+
+/// [`is_reserved`] for a name that may not be UTF-8.
+fn is_reserved_name(name: &OsStr) -> bool {
+    let name = name.as_bytes();
+    name.ends_with(REV_SUFFIX.as_bytes())
+        || name.ends_with(LOCK_SUFFIX.as_bytes())
+        || name.starts_with(TMP_PREFIX.as_bytes())
 }
 
 /// Refuses a key whose object would overwrite this engine's own files or be
@@ -1128,11 +1121,11 @@ impl Backend for FilesBackend {
         self
     }
 
-    /// It refuses the second of them.
     fn max_list_bytes(&self) -> u64 {
-        u64::MAX
+        self.max_list_bytes
     }
 
+    /// It refuses the second of them.
     async fn hides_nested_keys(&self) -> Result<bool> {
         Ok(false)
     }
@@ -1303,14 +1296,12 @@ impl Backend for FilesBackend {
     }
 
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
-        self.scan(prefix, None, usize::MAX).await
+        self.list_all(prefix).await
     }
 
-    /// Stops at the page's end: see `walk_dir`.
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<ListPage> {
         // One key past the page proves that more remain.
-        let cap = if limit == 0 { 0 } else { limit.saturating_add(1) };
-        let mut entries = self.scan(prefix, after, cap).await?;
+        let mut entries = self.list_first(prefix, after, limit).await?;
         let more = entries.len() > limit;
         entries.truncate(limit);
         let next_after = entries.last().filter(|_| more).map(|(key, _)| key.clone());
@@ -1390,120 +1381,6 @@ impl Backend for FilesBackend {
             .await
             .with_context(|| format!("passing on the body of {key}"))
     }
-}
-
-fn relative_key(path: &Path, root: &Path) -> String {
-    path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned()
-}
-
-/// What one listing is after.
-struct Scan<'a> {
-    root: &'a Path,
-    prefix: &'a str,
-    /// Only keys sorting after this one.
-    after: Option<&'a str>,
-    /// How many keys are enough.
-    cap: usize,
-}
-
-impl Scan<'_> {
-    fn wants_key(&self, key: &str) -> bool {
-        key.starts_with(self.prefix) && self.after.is_none_or(|after| key > after)
-    }
-
-    /// Whether some key starting with `below`, a directory's path and its `/`,
-    /// could be wanted.
-    fn wants_dir(&self, below: &str) -> bool {
-        (below.starts_with(self.prefix) || self.prefix.starts_with(below))
-            && self.after.is_none_or(|after| below > after || after.starts_with(below))
-    }
-}
-
-/// Appends `(key, size)` for the objects under `dir` that `scan` wants, in key
-/// order, until there are enough: no directory beyond that point, or wholly
-/// behind the cursor, is read. Boxed because an async fn can't call itself
-/// directly (the resulting future would have unbounded size).
-fn walk_dir<'a>(
-    dir: &'a Path,
-    scan: &'a Scan<'a>,
-    out: &'a mut Vec<(String, u64)>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
-    use std::io::ErrorKind::{NotADirectory, NotFound};
-    Box::pin(async move {
-        if out.len() >= scan.cap {
-            return Ok(());
-        }
-        let entries = blocking::on_path(dir, |dir| {
-            let entries = match std::fs::read_dir(dir) {
-                // No key has this directory's path in front of it.
-                Err(e) if matches!(e.kind(), NotFound | NotADirectory) => return Ok(Vec::new()),
-                entries => entries?,
-            };
-            entries
-                .map(|entry| {
-                    let entry = entry?;
-                    Ok((entry.path(), entry.file_type()?))
-                })
-                .collect()
-        });
-        let entries = entries.await.with_context(|| format!("listing {}", dir.display()))?;
-        let mut counters = HashSet::new();
-        // A directory sorts by its path and a `/`, the start of every key in
-        // it: that puts `a.json` before what is in `a/`, as in a flat namespace.
-        let mut found = Vec::new();
-        for (path, file_type) in entries {
-            let key = relative_key(&path, scan.root);
-            if file_type.is_dir() {
-                let below = format!("{key}/");
-                if scan.wants_dir(&below) {
-                    found.push((below, true, path));
-                }
-                continue;
-            }
-            if let Some(counted) = key.strip_suffix(REV_SUFFIX) {
-                counters.insert(counted.to_string());
-            }
-            if scan.wants_key(&key) {
-                found.push((key, false, path));
-            }
-        }
-        found.sort_unstable_by(|(a, ..), (b, ..)| a.cmp(b));
-        let mut unsynced = false;
-        for (key, is_dir, path) in found {
-            if out.len() >= scan.cap {
-                break;
-            }
-            if is_dir {
-                walk_dir(&path, scan, out).await?;
-                continue;
-            }
-            // An object an older version stored under a reserved name has a
-            // counter, unlike a sidecar or a crashed write's temp file.
-            let reserved =
-                key == DB_FILENAME || path.file_name().and_then(|name| name.to_str()).is_some_and(is_reserved);
-            if reserved && !counters.contains(&key) {
-                continue;
-            }
-            // Together, since most of the time goes in getting to a thread that may block.
-            let (size, looks_unsynced) = blocking::run(move || {
-                let size = std::fs::symlink_metadata(&path).map_or(0, |found| found.len());
-                (size, locks::looks_unsynced(&with_suffix(&path, LOCK_SUFFIX)))
-            })
-            .await
-            .context("checking a listed file panicked")?;
-            unsynced |= looks_unsynced;
-            out.push((key, size));
-        }
-        if unsynced {
-            // After reading the directory, so that this covers every name found in it.
-            let dir = dir.to_path_buf();
-            in_one_step(move || {
-                durable_dir::sync_if_possible(&dir).with_context(|| format!("syncing {}", dir.display()))
-            })
-            .await?;
-        }
-        Ok(())
-    })
 }
 
 #[cfg(test)]

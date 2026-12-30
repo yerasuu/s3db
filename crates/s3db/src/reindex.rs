@@ -5,6 +5,7 @@
 //! a value an entry already has.
 
 use crate::backend::{Backend, ListPage};
+use crate::capped::Capped;
 use crate::cipher::Cipher;
 use crate::collection::Collection;
 use crate::error::{UnreadableObject, is_corrupt};
@@ -27,14 +28,14 @@ pub struct ReindexReport {
     pub indexed: u64,
     /// Unique values left as they were, because the index has them for something
     /// else. Always empty for a [`crate::MultiIndex`].
-    pub conflicts: Vec<ReindexConflict>,
+    pub conflicts: Capped<ReindexConflict>,
     /// Damaged objects that left an entry without its index entry: the entry itself, or
     /// what the index holds in its place. Such a place comes once for each entry that
     /// has it, and the error says which. Repair or delete them and run this again: until
     /// then somebody else can claim a value that one of those entries has.
     ///
     /// With a cipher of another passphrase that is every entry.
-    pub unreadable: Vec<UnreadableObject>,
+    pub unreadable: Capped<UnreadableObject>,
 }
 
 /// A unique value an entry has and the index gives to another: either two
@@ -76,7 +77,7 @@ pub(crate) struct Entities<'a> {
     /// The key that the next page begins after.
     after: Option<String>,
     listed_all: bool,
-    unreadable: Vec<UnreadableObject>,
+    unreadable: Capped<UnreadableObject>,
 }
 
 impl<'a> Entities<'a> {
@@ -88,7 +89,7 @@ impl<'a> Entities<'a> {
             names: Vec::new().into_iter(),
             after: None,
             listed_all: false,
-            unreadable: Vec::new(),
+            unreadable: Capped::default(),
         }
     }
 

@@ -107,7 +107,8 @@ pub struct S3Params {
     ///
     /// Raise it for a bucket with more objects than that. [`crate::Backend::list_page`] isn't
     /// limited, as it holds one page, but what this crate gathers from several is, such as the
-    /// members that [`crate::MultiIndex::members`] returns.
+    /// members that [`crate::MultiIndex::members`] returns, and also the values that
+    /// [`crate::Collection::list_all`] and [`crate::MultiIndex::members_with`] load.
     #[serde(default = "default_max_list_bytes")]
     pub max_list_bytes: u64,
 }
@@ -236,6 +237,11 @@ pub struct LocalParams {
     /// and for all that one [`range`](crate::RangeBackend::range) returns together.
     #[serde(default = "default_max_get_bytes")]
     pub max_get_bytes: u64,
+    /// See [`S3Params::max_list_bytes`]: 1 GiB if not set and 32 MiB at least.
+    /// [`crate::build_backend`] refuses less, and an engine that is made without it takes 32 MiB
+    /// then.
+    #[serde(default = "default_max_list_bytes")]
+    pub max_list_bytes: u64,
 }
 
 impl LocalParams {
@@ -248,6 +254,7 @@ impl LocalParams {
             engine,
             redb_cache_bytes: None,
             max_get_bytes: DEFAULT_MAX_GET_BYTES,
+            max_list_bytes: DEFAULT_MAX_LIST_BYTES,
         }
     }
 }

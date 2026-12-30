@@ -270,7 +270,7 @@ async fn a_blob_that_an_orphan_sweep_cannot_judge_is_a_warning() {
         .await
         .unwrap();
 
-    assert_eq!(report.unreadable.len(), 2, "{report:?}");
+    assert_eq!(report.unreadable.total(), 2, "{report:?}");
     let events = capture.0.lock().unwrap();
     let warnings: Vec<_> = events.iter().filter(|(level, _)| *level == Level::WARN).collect();
     let reported = |(_, line): &&&(Level, String)| line.contains("couldn't tell which parts of a blob are in use");

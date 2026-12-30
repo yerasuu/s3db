@@ -882,7 +882,7 @@ async fn entries_of_an_earlier_secret_are_not_counted_where_some_may_be_hidden()
         assert_eq!((first, report.deleted), (1, 0), "{index}: {report:?}");
         assert!(!report.is_complete(), "{index}: {report:?}");
         let listed = if hides { &old[..2] } else { &old[..] };
-        assert_eq!(report.missing, listed, "{index}: {report:?}");
+        assert_eq!(report.missing.kept(), listed, "{index}: {report:?}");
     }
 }
 
@@ -918,7 +918,7 @@ async fn a_text_hidden_while_an_index_is_looked_over_does_not_make_the_rest_type
         .unwrap();
     assert!(fake.mishaps.lock().unwrap().is_empty());
     assert_eq!(report.deleted, 0, "{report:?}");
-    assert_eq!(report.skipped.len(), 3, "{report:?}");
+    assert_eq!(report.skipped.total(), 3, "{report:?}");
     assert_eq!(old.resolve::<u32>(s3, cipher, "abcd").await.unwrap().0, Some(1));
 }
 
@@ -1005,7 +1005,7 @@ async fn a_member_that_would_not_be_listed_stops_a_rehash_before_it_copies() {
     let nested = hashed.entry_key("b", "a.json/b").unwrap();
     fake.store(&nested, b"forged");
     let report = rehashed.rehash(s3, cipher).await.unwrap();
-    assert_eq!((report.copied, report.skipped), (3, vec![nested]));
+    assert_eq!((report.copied, report.skipped.into_kept()), (3, vec![nested]));
 
     // Where nothing is hidden, it is copied like any other.
     let next = IndexHasher::begin_rehash(aws, cipher).await.unwrap();
@@ -1046,7 +1046,7 @@ async fn a_forged_nested_member_does_not_stop_a_copy() {
     fake.store(&forged, b"forged");
     let hashed = MultiIndex::new("idx", "file", Segment::Hashed(hasher));
     let report = hashed.copy_to_hashed(s3, cipher, Segment::Raw, "so.me").await.unwrap();
-    assert_eq!((report.copied, report.skipped), (1, vec![forged]));
+    assert_eq!((report.copied, report.skipped.into_kept()), (1, vec![forged]));
 }
 
 /// `lsm/par.json` is the key of an entry, and `users.json` at the root of the bucket isn't.

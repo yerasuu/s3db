@@ -16,6 +16,7 @@
 //! storage provider's logs and in the old versions of a versioned bucket.
 
 use crate::backend::{Backend, Cas, ListPage};
+use crate::capped::Capped;
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::MAX_UPDATE_ATTEMPTS;
 use crate::error::ErrorKind;
@@ -50,11 +51,11 @@ pub struct HashedCopyReport {
     /// Keys of old entries whose hashed name holds something else: the value
     /// was claimed in the hashed index while this one still had it. Both are
     /// left as they are.
-    pub conflicts: Vec<String>,
+    pub conflicts: Capped<String>,
     /// Keys under the index's prefix that aren't entries of the old layout as
     /// described, or don't open: not copied, and `clear_unhashed` leaves them
     /// too.
-    pub skipped: Vec<String>,
+    pub skipped: Capped<String>,
 }
 
 impl HashedCopyReport {

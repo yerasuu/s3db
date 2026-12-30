@@ -14,12 +14,20 @@ pub(crate) struct Gathered {
 impl Gathered {
     /// With the limit of [`Backend::list_prefix`], which would hold as much.
     pub(crate) fn new(backend: &dyn Backend, what: &'static str) -> Self {
-        let limit = backend.max_list_bytes();
+        Self::up_to(backend.max_list_bytes(), what)
+    }
+
+    pub(crate) fn up_to(limit: u64, what: &'static str) -> Self {
         Gathered {
             what,
             limit,
             left: limit,
         }
+    }
+
+    /// How much more there is room for.
+    pub(crate) fn left(&self) -> u64 {
+        self.left
     }
 
     /// Call it before keeping `name`, which counts as it does in a listing.
@@ -29,8 +37,7 @@ impl Gathered {
     /// [`crate::ErrorKind::Refused`] if there is no room for it. The caller must not give what it has so far for all
     /// there is.
     pub(crate) fn take(&mut self, name: &str) -> Result<()> {
-        let taken = (size_of::<(String, u64)>() + name.len()) as u64;
-        self.left = self.left.checked_sub(taken).ok_or_else(|| {
+        self.left = self.left.checked_sub(taken_by(name.as_bytes())).ok_or_else(|| {
             permanent(anyhow::anyhow!(
                 "{} take more than {} bytes, the most that a listing takes into memory: raise max_list_bytes",
                 self.what,
@@ -39,4 +46,9 @@ impl Gathered {
         })?;
         Ok(())
     }
+}
+
+/// What `name` takes in memory as an entry of a listing.
+pub(crate) fn taken_by(name: &[u8]) -> u64 {
+    (size_of::<(String, u64)>() + name.len()) as u64
 }

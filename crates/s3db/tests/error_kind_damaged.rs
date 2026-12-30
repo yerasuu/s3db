@@ -193,8 +193,8 @@ async fn a_pointer_a_reindex_cannot_open_is_reported_as_corrupt() {
         .reindex(&backend, &cipher, &NOTES, |_, _: &u32| [("a".to_string(), 1u32)])
         .await
         .unwrap();
-    assert_eq!(report.unreadable.len(), 1, "{report:?}");
-    assert_eq!(report.unreadable[0].kind, ErrorKind::Corrupt);
+    assert_eq!(report.unreadable.total(), 1, "{report:?}");
+    assert_eq!(report.unreadable.kept()[0].kind, ErrorKind::Corrupt);
 }
 
 /// A flushed SSTable taken apart: its blocks and footer in the clear.

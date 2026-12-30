@@ -357,6 +357,10 @@ impl MultiIndex {
     ///
     /// Fails like [`Self::members`], and also when a payload isn't a `T`. A
     /// membership removed between the listing and its read is left out.
+    ///
+    /// It is also [`crate::ErrorKind::Refused`] if the payloads take more memory than
+    /// [`Backend::max_list_bytes`], each what it was decoded from and the size of a `T`. For more, load
+    /// with [`Self::payload`] what is needed of [`Self::members`].
     pub async fn members_with<T>(
         &self,
         backend: &Arc<dyn Backend>,
@@ -368,13 +372,14 @@ impl MultiIndex {
         T: DeserializeOwned + Default + Send + 'static,
     {
         let prefix = self.members_prefix(raw)?;
-        let members = self.members_unverified(backend.as_ref(), raw).await?;
+        let mut members = self.members_unverified(backend.as_ref(), raw).await?;
         let keys: Vec<String> = members.iter().map(|member| format!("{prefix}{member}.json")).collect();
-        let loaded = BatchLoader::new(budget).load_listed::<T>(backend, cipher, keys).await?;
-        Ok(members
+        let loaded = BatchLoader::new(budget)
+            .load_listed::<T>(backend, cipher, keys, |_| true)
+            .await?;
+        Ok(loaded
             .into_iter()
-            .zip(loaded)
-            .filter_map(|(member, payload)| Some((member, payload?)))
+            .map(|(at, payload)| (std::mem::take(&mut members[at]), payload))
             .collect())
     }
 

@@ -334,10 +334,11 @@ async fn entries_without_their_value_are_reported_and_kept() {
 
         let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
         for copied in [3, 0] {
-            let mut report = index.rehash(&b, &next).await.unwrap();
-            report.without_value.sort();
+            let report = index.rehash(&b, &next).await.unwrap();
+            let mut without_value = report.without_value.kept().to_vec();
+            without_value.sort();
             assert_eq!((report.checked, report.copied), (5, copied), "{index:?}");
-            assert_eq!(report.without_value, without, "{index:?}");
+            assert_eq!(without_value, without, "{index:?}");
             assert!(report.conflicts.is_empty() && report.skipped.is_empty() && !report.is_complete());
         }
         index.assert_has_all(&b, &old, "in use").await;
@@ -354,7 +355,7 @@ async fn entries_without_their_value_are_reported_and_kept() {
         for deleted in [3, 0] {
             let report = index.clear(&b, &next).await.unwrap();
             assert_eq!(
-                (report.deleted, report.missing.len()),
+                (report.deleted, report.missing.total()),
                 (deleted, 2),
                 "{index:?}: {report:?}"
             );
@@ -423,9 +424,10 @@ async fn what_is_not_an_entry_is_reported_and_not_moved() {
     let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
     // The application gave one to somebody else already.
     assert!(emails(&next).claim_once(&b, &c, "joe", &8u32).await.unwrap());
-    let mut report = emails(&next).rehash(&b, &c).await.unwrap();
-    report.skipped.sort();
-    assert_eq!(report.skipped, expected);
+    let report = emails(&next).rehash(&b, &c).await.unwrap();
+    let mut skipped = report.skipped.kept().to_vec();
+    skipped.sort();
+    assert_eq!(skipped, expected);
     assert_eq!(report.conflicts, [index.key("joe").unwrap()]);
     assert_eq!((report.checked, report.copied), (9, 4));
     assert_eq!(emails(&next).resolve::<u32>(&b, &c, "joe").await.unwrap().0, Some(8));
@@ -525,7 +527,7 @@ async fn moves_whatever_happens(index: Index, event: Event, can_delete_cas: bool
                 for _ in 0..2 {
                     let report = index.clear(&b, &next).await.unwrap();
                     assert_eq!(report.is_complete(), moved, "{at}: {report:?}");
-                    if let [key] = &report.missing[..] {
+                    if let [key] = report.missing.kept() {
                         let plain = c.open(key, &b.get(key).await.unwrap().0).unwrap();
                         assert_eq!(HashedEntry::parse(&plain).unwrap().indexed, Some(&b"late"[..]), "{at}");
                         assert_eq!(index.find(&b, &old, "late").await, Some(9), "{at}");
@@ -558,7 +560,7 @@ async fn moves_whatever_happens(index: Index, event: Event, can_delete_cas: bool
                     assert!(index.clear(&b, &next).await.is_err(), "{at}");
                 } else {
                     let report = index.clear(&b, &next).await.unwrap();
-                    assert_eq!(report.deleted + report.missing.len() as u64, 5, "{at}: {report:?}");
+                    assert_eq!(report.deleted + report.missing.total() as u64, 5, "{at}: {report:?}");
                 }
                 for (value, id) in VALUES {
                     let found = index.find(&b, &next, value).await.or(index.find(&b, &old, value).await);
@@ -625,7 +627,7 @@ async fn a_rebalance_begun_while_a_sharded_index_is_cleared_loses_nothing() {
             b.after(calls, event, Index::Nicks);
             let result = Index::Nicks.clear(&b, &next).await;
             if !b.stop() {
-                assert_eq!(result.unwrap().missing.len(), 1, "{at}");
+                assert_eq!(result.unwrap().missing.total(), 1, "{at}");
                 assert!(calls > 10, "{at}");
                 break;
             }
@@ -633,7 +635,7 @@ async fn a_rebalance_begun_while_a_sharded_index_is_cleared_loses_nothing() {
             assert_eq!(Index::Nicks.find(&b, &first, "late").await, Some(9), "{at}");
             nicks(&next).complete_rebalance(&b, &c).await.unwrap();
             let report = Index::Nicks.clear(&b, &next).await.unwrap();
-            assert_eq!(report.missing.len(), 1, "{at}: {report:?}");
+            assert_eq!(report.missing.total(), 1, "{at}: {report:?}");
             Index::Nicks.assert_has_all(&b, &next, &at).await;
             assert_eq!(Index::Nicks.find(&b, &first, "late").await, Some(9), "{at}");
             assert_eq!(plain.resolve::<u32>(&b, &c, "ana").await.unwrap().0, None, "{at}");

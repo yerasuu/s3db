@@ -330,7 +330,7 @@ async fn apply_steps(store: &dyn Backend, backend: &dyn Backend, cipher: &Cipher
         match hash_indexes(store, cipher, options, args.indexes).await {
             Ok(hashed) => {
                 report.steps.extend(hashed.steps);
-                report.unmigrated.extend(hashed.unmigrated);
+                report.unmigrated.append(hashed.unmigrated);
             }
             // What the steps before it did still has to be printed.
             Err(error) => report
@@ -404,6 +404,9 @@ fn print_applied(report: &ApplyReport) -> Result<()> {
             printable(&left.key),
             in_flags(&left.reason)
         );
+    }
+    if report.unmigrated.omitted() > 0 {
+        println!("and {} more", report.unmigrated.omitted());
     }
     if !report.is_complete() {
         bail!("not everything was brought up to date: run `compat check`, then this again");

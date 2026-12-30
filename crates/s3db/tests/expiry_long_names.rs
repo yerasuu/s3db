@@ -78,7 +78,7 @@ async fn an_entry_with_a_long_name_expires() {
         set(&backend, &name, 5).await;
         assert_eq!(records(&backend).await.len(), 2, "the marker replaced goes");
         let report = expire(&backend).await;
-        assert_eq!((report.expired, report.failures.len()), (1, 0), "{report:?}");
+        assert_eq!((report.expired, report.failures.total()), (1, 0), "{report:?}");
         assert_eq!(value(&backend, &name).await, None);
         assert_eq!(records(&backend).await, Vec::<String>::new());
         REPOS.restore::<u32>(&backend, &cipher(), &name).await.unwrap();
@@ -194,7 +194,7 @@ async fn a_name_expires_next_to_the_same_one_with_json_after_it() {
                 assert_eq!(deadline(&backend, second).await, Some(at(5)));
 
                 let report = expire(&backend).await;
-                assert_eq!(report.failures.len(), 0, "{report:?}");
+                assert_eq!(report.failures.total(), 0, "{report:?}");
                 assert_eq!(report.expired, 1 + u64::from(same_deadline), "{report:?}");
                 assert_eq!(value(&backend, second).await, None);
                 assert_eq!(value(&backend, first).await, (!same_deadline).then_some(1));
@@ -259,6 +259,6 @@ async fn a_marker_that_names_another_entry_expires_none() {
     }
 
     let report = expire(&backend).await;
-    assert_eq!((report.expired, report.failures.len()), (0, 1), "{report:?}");
+    assert_eq!((report.expired, report.failures.total()), (0, 1), "{report:?}");
     assert_eq!(value(&backend, &other).await, Some(1));
 }

@@ -339,7 +339,7 @@ async fn a_reindex_gives_the_entries_their_value() {
         })
         .await
         .unwrap();
-    assert_eq!((report.indexed, report.conflicts.len()), (2, 0));
+    assert_eq!((report.indexed, report.conflicts.total()), (2, 0));
     let report = sharded
         .reindex(&b, &c, &USERS, |name: &str, _: &String| {
             Some((name.to_string(), name.to_string()))

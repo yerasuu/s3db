@@ -132,7 +132,7 @@ async fn an_unreadable_tombstone_does_not_stop_history_pruning() {
     assert!(!report.is_complete());
     assert_eq!(report.history_versions_pruned, 1);
     // Once, although both of its versions ask for it.
-    let [unreadable] = &report.unreadable[..] else {
+    let [unreadable] = report.unreadable.kept() else {
         panic!("{report:?}");
     };
     assert_eq!((&unreadable.key, unreadable.kind), (&tombstone, ErrorKind::Corrupt));

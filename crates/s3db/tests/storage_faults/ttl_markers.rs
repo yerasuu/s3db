@@ -500,6 +500,6 @@ async fn an_entry_whose_marker_is_damaged_expires() {
     }
 
     let report = sweep(&store, &cipher).await.unwrap();
-    assert_eq!((report.expired, report.failures.len()), (2, 0), "{report:?}");
+    assert_eq!((report.expired, report.failures.total()), (2, 0), "{report:?}");
     assert_eq!(markers(&store).await, Vec::<String>::new());
 }

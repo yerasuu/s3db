@@ -263,9 +263,9 @@ async fn a_damaged_entry_is_in_the_report_which_is_not_complete() {
     let report = reindex_slugs(&b).await.unwrap();
     assert!(!report.is_complete());
     assert_eq!((report.entities, report.indexed), (1, 1));
-    assert_eq!(report.unreadable.len(), 1, "{report:?}");
+    assert_eq!(report.unreadable.total(), 1, "{report:?}");
     assert_eq!(
-        (&report.unreadable[0].key, report.unreadable[0].kind),
+        (&report.unreadable.kept()[0].key, report.unreadable.kept()[0].kind),
         (&key, ErrorKind::Corrupt)
     );
 }

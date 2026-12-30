@@ -3,6 +3,7 @@
 use super::check::{CheckReport, Finding, Kind, WAL_PREFIX, check_records};
 use super::move_times::move_times;
 use crate::backend::Backend;
+use crate::capped::Capped;
 use crate::cipher::Cipher;
 use crate::collection::Collection;
 use crate::error::unreadable_record;
@@ -305,7 +306,7 @@ pub struct ApplyReport {
     pub steps: Vec<(Step, StepOutcome)>,
     /// What stopped the steps behind the preflight, if anything did.
     pub blocked_by: Vec<Finding>,
-    pub unmigrated: Vec<Unmigrated>,
+    pub unmigrated: Capped<Unmigrated>,
 }
 
 impl ApplyReport {
@@ -447,7 +448,7 @@ async fn run_rewriting(
     cipher: &Cipher,
     options: &ApplyOptions<'_>,
     step: Step,
-    unmigrated: &mut Vec<Unmigrated>,
+    unmigrated: &mut Capped<Unmigrated>,
 ) -> StepOutcome {
     match step {
         Step::SettleDeletes => settle_deletes(backend, cipher, &options.collections, unmigrated).await,
@@ -462,7 +463,7 @@ async fn run_rewriting(
         Step::ResealOlderFormats => match reseal_older_formats(backend, cipher, options.max_object_bytes).await {
             Ok(resealed) => {
                 let changed = resealed.rewritten + resealed.set_aside_rewritten;
-                unmigrated.extend(left_by_reseal(resealed));
+                left_by_reseal(resealed).for_each(|left| unmigrated.push(left));
                 StepOutcome::Done { changed }
             }
             Err(error) => failed(&error),
@@ -499,7 +500,7 @@ async fn settle_deletes(
     backend: &dyn Backend,
     cipher: &Cipher,
     collections: &[&Collection],
-    unmigrated: &mut Vec<Unmigrated>,
+    unmigrated: &mut Capped<Unmigrated>,
 ) -> StepOutcome {
     if collections.is_empty() {
         return StepOutcome::Refused {
@@ -535,11 +536,11 @@ async fn settle_deletes(
                         reason: format!("{left} deletes are still not confirmed"),
                     });
                 }
-                unmigrated.extend(swept.unreadable.into_iter().map(|left| Unmigrated {
+                unmigrated.add(swept.unreadable, |left| Unmigrated {
                     step: Step::SettleDeletes,
                     key: left.key,
                     reason: left.error,
-                }));
+                });
             }
             // A sweep also fails over a single tombstone that the store didn't give, which
             // is no reason to leave the other collections for later.
@@ -551,7 +552,7 @@ async fn settle_deletes(
     first_failure.map_or(StepOutcome::Done { changed }, |error| failed(&error))
 }
 
-async fn move_tombstones(backend: &dyn Backend, cipher: &Cipher, unmigrated: &mut Vec<Unmigrated>) -> Result<u64> {
+async fn move_tombstones(backend: &dyn Backend, cipher: &Cipher, unmigrated: &mut Capped<Unmigrated>) -> Result<u64> {
     warn_if_hidden(backend, "this step").await;
     let mut changed = 0;
     for key in crate::payload::list_all_keys(backend, "").await? {
@@ -584,7 +585,7 @@ async fn hash_indexes(
     backend: &dyn Backend,
     cipher: &Cipher,
     indexes: &[HashedIndex<'_>],
-    unmigrated: &mut Vec<Unmigrated>,
+    unmigrated: &mut Capped<Unmigrated>,
 ) -> StepOutcome {
     if indexes.is_empty() {
         return StepOutcome::Refused {
@@ -606,19 +607,16 @@ async fn hash_indexes(
             Err(error) => return failed(&error),
         };
         changed += copied.copied;
-        let conflicts = copied
-            .conflicts
-            .into_iter()
-            .map(|key| (key, "its hashed name holds another value"));
-        let skipped = copied
-            .skipped
-            .into_iter()
-            .map(|key| (key, "not an entry of the index as described, or it can't be read"));
-        unmigrated.extend(conflicts.chain(skipped).map(|(key, reason)| Unmigrated {
-            step: Step::HashIndexes,
-            key,
-            reason: reason.to_string(),
-        }));
+        let left = |reason: &'static str| {
+            move |key| Unmigrated {
+                step: Step::HashIndexes,
+                key,
+                reason: reason.to_string(),
+            }
+        };
+        unmigrated.add(copied.conflicts, left("its hashed name holds another value"));
+        let unreadable = "not an entry of the index as described, or it can't be read";
+        unmigrated.add(copied.skipped, left(unreadable));
     }
     StepOutcome::Done { changed }
 }
