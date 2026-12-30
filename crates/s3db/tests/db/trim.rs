@@ -275,6 +275,26 @@ async fn a_request_that_arrives_after_its_position_was_trimmed_writes_nothing() 
     }
 }
 
+/// Another call read it first, while this one was looking for what is behind it.
+#[tokio::test(start_paused = true)]
+async fn a_record_that_another_call_has_read_meanwhile_is_not_missing() {
+    let (_dir, backend, other) = with_table().await;
+    let (store, database) = behind(&backend).await;
+    put_row(&other, "k", "v").await;
+    assert_eq!(maintain(&other).await, 2);
+    let second = database.clone();
+    let meanwhile = async move {
+        put_row(&other, "k", "4").await;
+        put_row(&other, "k", "5").await;
+        assert_eq!(second.latest().await.unwrap().lsn(), 5);
+    };
+    store.next(Op::List, "app/main/log/", Fault::After(Box::pin(meanwhile)));
+    let snapshot = database.latest().await.unwrap();
+    assert!(!store.has_faults());
+    assert_eq!(snapshot.lsn(), 5);
+    assert_eq!(read(&snapshot, "t", "k").await.unwrap(), "5");
+}
+
 /// Only what is left of it tells that it was stored: saying otherwise would have it repeated.
 #[tokio::test(start_paused = true)]
 async fn an_own_record_that_was_trimmed_is_known_by_its_identifier() {
