@@ -13,7 +13,7 @@ use crate::error::{ErrorKind, check, fail};
 use anyhow::Result;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 
@@ -31,6 +31,72 @@ pub(super) struct Shared {
     /// holds for as long as anybody asks: the record has the digest of the one before it, so the state it is
     /// checked against is always the same one, and what is swept meanwhile was flushed before.
     checked: Mutex<Option<(Digest, Checked)>>,
+    sweeping: Mutex<Sweeping>,
+}
+
+/// Whether anybody is [sweeping](Shared::sweep). Each pass goes over all the rows, so two at once would
+/// only be in the way of each other, and of everybody else.
+#[derive(Default)]
+struct Sweeping {
+    is_running: bool,
+    /// There may be more to free since the last pass started.
+    is_asked_for: bool,
+}
+
+/// The only one that sweeps, until it is dropped.
+struct Pass {
+    state: Arc<Shared>,
+    /// Where to go on. `None` between one time over all the rows and the next.
+    next: Option<Sweep>,
+    is_over: bool,
+}
+
+impl Pass {
+    /// `None` if there is one already, which goes over the rows again.
+    fn start(state: &Arc<Shared>) -> Option<Self> {
+        let mut sweeping = state.sweeping();
+        sweeping.is_asked_for = true;
+        if std::mem::replace(&mut sweeping.is_running, true) {
+            return None;
+        }
+        Some(Pass {
+            state: Arc::clone(state),
+            next: None,
+            is_over: false,
+        })
+    }
+
+    /// Goes over some rows. `false` if there was nothing left to do.
+    fn step(&mut self) -> bool {
+        let start = match self.next.take() {
+            Some(next) => next,
+            None => {
+                let mut sweeping = self.state.sweeping();
+                if !std::mem::take(&mut sweeping.is_asked_for) {
+                    // Without unlocking it first, or whoever asks in between would count on this one.
+                    sweeping.is_running = false;
+                    self.is_over = true;
+                    return false;
+                }
+                Sweep::new()
+            }
+        };
+        self.next = self.state.sweep_some(start);
+        true
+    }
+
+    fn finish(mut self) {
+        while self.step() {}
+    }
+}
+
+impl Drop for Pass {
+    /// Its runtime was shut down, if it isn't over. The next one starts from the beginning.
+    fn drop(&mut self) {
+        if !self.is_over {
+            self.state.sweeping().is_running = false;
+        }
+    }
 }
 
 /// In the order of the check, so the greatest one is the furthest.
@@ -198,6 +264,7 @@ impl Shared {
             waited: AtomicU64::new(0),
             got_it: AtomicU64::new(0),
             checked: Mutex::new(None),
+            sweeping: Mutex::default(),
         }
     }
 
@@ -220,6 +287,10 @@ impl Shared {
         let state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         self.got_it.fetch_add(1, Ordering::Relaxed);
         state
+    }
+
+    fn sweeping(&self) -> MutexGuard<'_, Sweeping> {
+        self.sweeping.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Lets those who wait for the state have it. Unlocking it isn't enough: the lock isn't fair, and
@@ -339,20 +410,18 @@ impl Shared {
     /// Nobody waits for the end of it. Whoever dropped a snapshot can't, and one who left halfway would
     /// leave the rows there. If the runtime is shut down before it starts, the next flush frees them.
     fn sweep(self: &Arc<Self>) {
+        let Some(mut pass) = Pass::start(self) else { return };
         // Most of the time there are few, which isn't worth another thread.
-        let Some(mut next) = self.sweep_some(Sweep::new()) else {
-            return;
-        };
-        let state = Arc::clone(self);
-        let rest = move || {
-            while let Some(start) = state.sweep_some(next) {
-                next = start;
+        while pass.step() {
+            if pass.next.is_none() {
+                continue;
             }
-        };
-        match Handle::try_current() {
-            Ok(runtime) => drop(runtime.spawn_blocking(rest)),
-            // A snapshot may be dropped anywhere.
-            Err(_) => rest(),
+            match Handle::try_current() {
+                Ok(runtime) => drop(runtime.spawn_blocking(move || pass.finish())),
+                // A snapshot may be dropped anywhere.
+                Err(_) => pass.finish(),
+            }
+            return;
         }
     }
 
