@@ -166,6 +166,9 @@ let report = migrate_history(b, &cipher, &PEOPLE, 1, "split name", split).await?
 
 - **Stop writers while it runs.** A lost race leaves the entry in `report.conflicted` and the migration unfinished;
   run it again.
+- **Deliver what is [queued](cache-and-spool.md#write-spool) first.** With a write of one of the entries queued, by any
+  process that shares the spool directory, a migration fails with `ErrorKind::Conflict`: it would land in the old shape
+  afterwards. Call `recover_pending`, in the process that queued it if that is running, and run the migration again.
 - `baseline(.., version, note)` marks a collection as already at a version without rewriting. It refuses while a
   migration is unfinished. Progress is kept in a stored cursor.
   `abandon_migration` gives up an unfinished one, leaving the collection half rewritten.

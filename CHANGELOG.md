@@ -216,6 +216,13 @@
     `unconfirmed`, and `complete_rebalance` fails with `ErrorKind::Conflict`. Call `recover_pending` and then try again.
     Also those of another process that is running, which now notes in the `order` directory of the spool the key of each
     write it queues. There may be some that 0.8.x queued, which doesn't: that is logged as a warning.
+- **`migrate_entries` is no longer recorded as applied while an entry has a write queued.** One that `enqueue` had
+  accepted in the old shape landed after the migration, and nothing transformed it: read as the new type, its renamed
+  fields came back empty with no error. It is now refused with `ErrorKind::Conflict`, before anything is written if the
+  write was queued by then, whichever process that shares the spool directory queued it. Call `recover_pending` there and
+  run the migration again. If it was queued halfway, for an entry that the migration had gone past, store that entry again
+  in the new shape before going on: the error says so. **If you migrated with writes queued, look for entries in the old
+  shape** (`compat::check` reports `MixedEntryFields`).
 - **`clear_expiry` never waits for a `set_expiry` that was given up, nor is it refused over one.** That could take 31
   minutes, and the entry expired meanwhile. If the store may still apply what an earlier `set_expiry` or `clear_expiry` of
   the name sent, it now leaves a small object under `.expiry-at/` that says that there is no deadline, on any endpoint, as

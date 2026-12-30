@@ -11,10 +11,21 @@
 //! hides this from the spool under it.
 
 use crate::backend::{Backend, Cas, before_removing};
+use crate::spool::Wanted;
 use anyhow::Result;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
+
+/// The keys under `prefix` with a `wanted` write that any process has queued and that may still be delivered. For whoever
+/// goes by a listing, and has to know what is about to be there. Asked before that listing: what is delivered in between
+/// is in it then.
+pub(crate) async fn queued_under(backend: &dyn Backend, prefix: &str, wanted: Wanted) -> Result<BTreeSet<String>> {
+    match backend.as_spool() {
+        Some(spool) => spool.queued_under(prefix, wanted).await,
+        None => Ok(BTreeSet::new()),
+    }
+}
 
 /// What a spool is asked to tell of what it has queued for the keys that are read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

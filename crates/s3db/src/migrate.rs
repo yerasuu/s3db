@@ -50,6 +50,11 @@
 //! on, even if its rewrite had landed: replaced since by a value in the new
 //! shape, it goes through the transform again.
 //!
+//! **What is queued counts as a writer.** A write that [`crate::SpooledBackend::enqueue`]
+//! accepted in the old shape would land after the migration was recorded, and nothing
+//! would transform it. So [`migrate_entries`] refuses to begin, and to finish, while any
+//! process that shares the spool directory has one queued for an entry.
+//!
 //! **What was rewritten stays on record for a while.** A [`Collection::delete`]
 //! can fail right after recording that it is for a version already rewritten, and
 //! nothing else would tell a sweep that the entry is still the one to delete. Each
@@ -75,7 +80,9 @@ use crate::collection::{Collection, StoredTimes};
 use crate::db::refuse_databases_in;
 use crate::error::ErrorKind;
 use crate::payload::{encode, get_cached_record, put_json};
+use crate::queued_at::queued_under;
 use crate::record_format::RecordFormat;
+use crate::spool::Wanted;
 use crate::tombstones::{self, Filed};
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
@@ -494,6 +501,16 @@ pub async fn abandon_migration(
 /// at a directory within the collection. On such a store it logs a warning, and may be
 /// recorded as applied without them. Look for those with [`Collection::find_hidden`] first.
 ///
+/// [`ErrorKind::Conflict`] while a write of one of the entries is
+/// [queued](crate::SpooledBackend::enqueue), by any process that shares the spool directory, as it
+/// would land in the old shape afterwards. With nothing written if it was queued before this began:
+/// call [`crate::SpooledBackend::recover_pending`], in the process that queued it if that is running,
+/// and run this again. If it was queued meanwhile the migration stays unfinished, and the error names
+/// an entry. One that sorts after those already dealt with is migrated once it has been delivered.
+/// **An earlier one wouldn't be**: deliver it, store that entry again in the new shape, and only then
+/// run this. A write that 0.8.x left queued in a process that is
+/// running can't be seen: it is only logged that there may be some.
+///
 /// Also [`ErrorKind::Refused`], with nothing written, if the collection would take the objects of
 /// a database of [`crate::db`] for entries, or what is left of one. Only one whose suffix is
 /// empty, or could end such a key, as `.sst` could, with a database below its prefix.
@@ -558,6 +575,7 @@ where
         );
     }
     let progress = resumed.unwrap_or_else(|| InProgress::start(version, name));
+    refuse_queued(backend, collection, progress.last_name.as_deref()).await?;
     let mut record = Record {
         backend,
         cipher,
@@ -568,12 +586,50 @@ where
     };
     let (report, finished) = run_pass(&mut record, progress, collection, name, &transform).await?;
     if let Some(applied) = finished {
+        // Whoever queued one since goes by the version recorded, which is still the old one.
+        let progress = record.state.in_progress.as_ref();
+        refuse_queued(
+            backend,
+            collection,
+            progress.and_then(|progress| progress.last_name.as_deref()),
+        )
+        .await?;
         record.state.version = version;
         record.state.applied.push(applied);
         record.state.in_progress = None;
         record.save().await?;
     }
     Ok(report)
+}
+
+/// Fails if a write of an entry of `collection` is queued. Updates too: one of an entry that the transform keeps as it is
+/// finds the version that it expects. `last_name` is that of the last entry already dealt with.
+async fn refuse_queued(backend: &dyn Backend, collection: &Collection, last_name: Option<&str>) -> Result<()> {
+    let directory = format!("{}/", collection.prefix);
+    let mut queued = queued_under(backend, &directory, Wanted::All).await?;
+    queued.retain(|key| collection.name_from_key(key, &directory).is_some());
+    let Some(first) = queued.first() else {
+        return Ok(());
+    };
+    // Past the cursor, nothing would look at it again.
+    if let Some(last_name) = last_name
+        && *first <= collection.key(last_name)?
+    {
+        crate::error::fail!(
+            Conflict,
+            "migrate_entries: a write of {first} was queued after this migration had gone past that entry, and going on \
+             would not transform it. Deliver it with SpooledBackend::recover_pending, store the entry again in the new \
+             shape, and only then run this again"
+        );
+    }
+    crate::error::fail!(
+        Conflict,
+        "migrate_entries: {} entries of {} have writes queued ({first} for one), which would land in the old shape \
+         after the migration. Deliver them with SpooledBackend::recover_pending, each in the process that queued it if \
+         that is running, and run this again",
+        queued.len(),
+        collection.prefix
+    )
 }
 
 /// Rewrites every archived version of `collection` from `Old` to `New`, once,
