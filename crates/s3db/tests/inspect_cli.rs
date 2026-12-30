@@ -450,6 +450,43 @@ async fn verify_passes_a_bucket_with_tables_large_objects_and_leftovers() {
     }
 }
 
+/// What a check of the store couldn't delete is no damage, but only if it is that.
+#[tokio::test]
+async fn verify_passes_over_what_a_check_of_the_store_left_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    s3db::bootstrap::get_or_create_cipher(redb(dir.path()).as_ref(), PASSPHRASE)
+        .await
+        .unwrap();
+    let id = "0123456789abcdef0123456789abcdef";
+    let witness = format!("app/main/log/\u{10fffd}s3db-listing-witness-{id}");
+    let probes = [
+        (witness.clone(), "s3db listing witness"),
+        (format!(".conf/s3-delete-probe/{id}/below"), "s3db listing probe"),
+        (
+            format!(".conf/s3-delete-probe/{id}"),
+            "s3db conditional delete probe, writer 1 of round 0",
+        ),
+        (
+            format!(".conf/s3-delete-probe/put-{id}"),
+            "s3db conditional write probe",
+        ),
+    ];
+    for (key, body) in &probes {
+        store_new(dir.path(), key, body.as_bytes().to_vec()).await;
+    }
+    let out = run(dir.path(), Some(PASSPHRASE), &["verify", ""]);
+    assert!(out.success, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("4 skipped"), "{}", out.stdout);
+
+    for (key, _) in &probes {
+        store(dir.path(), key, b"something else".to_vec()).await;
+    }
+    store_new(dir.path(), "widgets/a", b"s3db listing witness".to_vec()).await;
+    let out = run(dir.path(), Some(PASSPHRASE), &["verify", ""]);
+    assert!(!out.success, "{}", out.stdout);
+    assert!(out.stdout.contains("5 failed"), "{}", out.stdout);
+}
+
 /// A length in a validly sealed index that reaches far past the object. On 32 bits, adding it to the block's offset
 /// overflows; on 64 bits it is only out of bounds.
 #[tokio::test]

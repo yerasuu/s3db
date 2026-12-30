@@ -295,6 +295,9 @@
 - **`scan_key_usage` and `forget_key` open what a trimmed record leaves** to tell which key it is under. They would have
   counted each as unreadable, and no key of a bucket with a trimmed database could have been forgotten, not even one that
   the database never used.
+- **`s3db-inspect verify` no longer takes what `s3db` left behind for damage**: the objects that it writes in the clear to
+  check the listings and the conditional requests of a store, when they couldn't be deleted, as after a `destroy` that
+  died. They are counted as skipped, and any other object with such a name is still reported.
 - **`s3db-inspect verify` checks the objects that `flush` stores**, block by block, instead of reporting each of them as
   damaged.
 - **`key_rotation::reencrypt` and `Step::ResealOlderFormats` of `compat::apply` refuse a bucket that holds such a
