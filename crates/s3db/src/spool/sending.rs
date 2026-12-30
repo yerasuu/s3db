@@ -69,6 +69,11 @@ impl Kind {
     fn has_no_condition(self) -> bool {
         matches!(self, Kind::Delete | Kind::Unconditional)
     }
+
+    /// Whether it may leave a value where there was none.
+    fn may_create(self) -> bool {
+        matches!(self, Kind::Create | Kind::Unconditional)
+    }
 }
 
 impl Change {
@@ -101,7 +106,7 @@ impl Change {
         match self.kind {
             Kind::TakeBack => true,
             Kind::Create | Kind::Replace => !cut_off.has_no_condition(),
-            Kind::Remove | Kind::Delete => !matches!(cut_off, Kind::Create | Kind::Unconditional),
+            Kind::Remove | Kind::Delete => !cut_off.may_create(),
             Kind::Unconditional => false,
         }
     }
@@ -149,6 +154,17 @@ impl CutOffs {
             Some((key.as_str(), left))
         });
         of_keys.max_by_key(|(_, left)| *left)
+    }
+
+    /// The key under `prefix` that one may still create for longest, and for how long.
+    fn creation_under(&self, prefix: &str) -> Option<(&str, Duration)> {
+        self.last.and_then(time_left)?;
+        let under = self.by_key.iter().filter(|(key, _)| key.starts_with(prefix));
+        let creations = under.filter_map(|(key, of_key)| {
+            let creating = of_key.iter().filter(|(kind, _)| kind.may_create());
+            Some((key.as_str(), creating.filter_map(|(_, at)| time_left(*at)).max()?))
+        });
+        creations.max_by_key(|(_, left)| *left)
     }
 }
 
@@ -322,6 +338,24 @@ impl WriteSpool {
         Ok(())
     }
 
+    /// Fails while the store may still apply a creation of a key under `prefix` that was cut off.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ErrorKind::Conflict`], as [`Self::ensure_lands_last`].
+    pub(super) fn ensure_no_creation_cut_off(&self, prefix: &str) -> Result<()> {
+        let cut_off = self.claims.cut_off.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((key, left)) = cut_off.creation_under(prefix) {
+            fail!(
+                Conflict,
+                "{prefix}: not all under it can be removed yet: a runtime was shut down with a write of {key} on its way \
+                 to the store, which may still apply it, after this. It can't any more in {} seconds: try again then",
+                left.as_secs() + 1
+            );
+        }
+        Ok(())
+    }
+
     /// Marks a write as on its way, for [`Self::writes_ended`].
     pub(super) fn mark_writing(&self) -> Result<Arc<Claim>> {
         self.claim(&format!("{WRITING}{}", random_op_id()?))
@@ -340,12 +374,28 @@ impl WriteSpool {
 
     /// Waits until there is none of [`Self::late_before`]. Fails if nobody goes on with one.
     pub(super) async fn late_ended(&self, change: &Change) -> Result<()> {
+        self.ended(|| self.late_before(change)).await
+    }
+
+    /// Waits until no creation of a key under `prefix` is left that was given up. Fails if nobody goes on with one.
+    pub(super) async fn late_creations_ended(&self, prefix: &str) -> Result<()> {
+        self.ended(|| {
+            let by_key = self.claims.late.lock().unwrap_or_else(PoisonError::into_inner);
+            let under = by_key.iter().filter(|(key, _)| key.starts_with(prefix));
+            let mut late = under.flat_map(|(_, of_key)| of_key);
+            late.find(|late| late.kind.may_create()).cloned()
+        })
+        .await
+    }
+
+    /// Waits until `next` finds no change that has to end first.
+    async fn ended(&self, next: impl Fn() -> Option<Arc<Late>>) -> Result<()> {
         let mut waiting = Waiting::new(&self.claims);
         loop {
             let released = waiting.released();
             tokio::pin!(released);
             released.as_mut().enable();
-            let Some(late) = self.late_before(change) else {
+            let Some(late) = next() else {
                 return Ok(());
             };
             waiting.for_a_while(&late.pulse, released).await?;

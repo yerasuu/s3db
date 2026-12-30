@@ -267,7 +267,7 @@ tokio::task_local! {
     static NEVER_DELETED: ();
     /// Set while [`marking_deleted`] is calling into the driver, to `true` once it asked.
     static MAY_MARK_DELETED: Cell<bool>;
-    /// Set while a key is read by [`before_removing`].
+    /// Set while a key is read, or a prefix listed, by [`before_removing`].
     static BEFORE_REMOVING: ();
     /// Set while [`taking_back`] is calling into the store.
     static TAKING_BACK: ();
@@ -409,6 +409,9 @@ pub(crate) fn may_mark_deleted() -> bool {
 ///   fail.
 ///
 /// It costs nothing if there are no such writes, or if there is something: the delete that follows sees to them then.
+///
+/// `read` can also be the listing that a removal goes by, for a caller that takes everything under a prefix for removed
+/// once it is listed as empty. The same is done before it for each creation of a key under that prefix, and for no other.
 ///
 /// Not a method of [`Backend`], as in [`before_creating`], and it takes [`Backend::get_uncached`], as a cache would
 /// answer by itself. A decorator from outside this crate that runs the call in another task hides this from what is

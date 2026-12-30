@@ -18,7 +18,7 @@ use super::log::Log;
 use super::patience::{MAX_TURNS, answered, gave_up, insist, is_definitive, pause};
 use super::record::{Fence, Opened, is_remnant};
 use super::state::Shared;
-use crate::backend::{Backend, Cas, never_deleted};
+use crate::backend::{Backend, Cas, before_removing, never_deleted};
 use crate::cipher::Cipher;
 use crate::error::{ErrorKind, check, fail, find, is_corrupt};
 use crate::nesting::{is_witness, list_whole};
@@ -471,7 +471,8 @@ impl Demolition {
     /// SSTables of an `s3db::lsm` table can be.
     async fn empty(&self, directory: &str) -> Result<()> {
         let root = self.log.root.as_str();
-        let mut keys = self.list(directory, None).await?;
+        // What lands after this would stay for good, as there is no database left to clean up after.
+        let mut keys = before_removing(self.list(directory, None)).await?;
         keys.retain(|key| root_of_data(key) == Some(root));
         for some in keys.chunks(PAGE_KEYS) {
             self.delete(some).await?;

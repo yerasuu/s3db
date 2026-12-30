@@ -2442,7 +2442,10 @@ impl Collection {
     ///
     /// When the store can't be listed, or doesn't tell whether one of those entries is there.
     pub async fn list_deleted_names(&self, backend: &dyn Backend) -> Result<Vec<String>> {
-        let unlisted = self.unlisted_names(backend, |object| !object.is_timestamp).await?;
+        let archived = list_all_keys(backend, &self.all_history_prefix()).await?;
+        let unlisted = self
+            .unlisted_names(backend, &archived, |object| !object.is_timestamp)
+            .await?;
         // Whatever the key: an object at the prefix itself hides even names without a `/`, and
         // so does the marker of a deleted one, which no listing shows.
         // Gathered first: borrowed lazily, the futures leave this one's not `Send`.
@@ -2460,14 +2463,18 @@ impl Collection {
             .await
     }
 
-    /// The names that have an object under `.history/` that `counts` and whose entry isn't
+    fn all_history_prefix(&self) -> String {
+        format!("{}/.history/", self.prefix)
+    }
+
+    /// The names that have an object among `archived`, the keys under `.history/`, that `counts` and whose entry isn't
     /// listed. It may be there all the same, so look for it before taking it for deleted.
     async fn unlisted_names(
         &self,
         backend: &dyn Backend,
+        archived: &[String],
         counts: impl Fn(&HistoryObject) -> bool,
     ) -> Result<BTreeSet<String>> {
-        let archived = list_all_keys(backend, &format!("{}/.history/", self.prefix)).await?;
         let mut names: BTreeSet<String> = archived
             .iter()
             .filter_map(|key| self.history_object(key))
@@ -2517,11 +2524,14 @@ impl Collection {
     /// # Errors
     ///
     /// When the store can't be listed, or doesn't confirm a delete: that version may still
-    /// be there, and so are the ones it hadn't got to. Call it again.
+    /// be there, and so are the ones it hadn't got to. Call it again. [`crate::ErrorKind::Conflict`] while a copy of
+    /// this collection that was cut off may still land, as with [`crate::delete_prefix`].
     pub async fn forget_deleted_history(&self, backend: &dyn Backend) -> Result<usize> {
         let mut forgotten = 0;
         // A time without its version too: no entry of that name is left to need it.
-        for name in self.unlisted_names(backend, |_| true).await? {
+        // A copy that lands after this would outlive it, and nothing else shows that it is on its way.
+        let archived = before_removing(list_all_keys(backend, &self.all_history_prefix())).await?;
+        for name in self.unlisted_names(backend, &archived, |_| true).await? {
             let history = self.list_history(backend, &name).await?;
             // In this order. Without an entry now, all the versions just listed are of a
             // deleted one, whereas one created since the names were listed may have had

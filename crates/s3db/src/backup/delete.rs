@@ -1,7 +1,7 @@
 #[cfg(doc)]
 use super::abandon_restore;
 use super::{MANIFEST_SUFFIX, id_prefix};
-use crate::backend::Backend;
+use crate::backend::{Backend, before_removing};
 use crate::payload::{list_all_keys, sweep_prefix};
 use anyhow::Result;
 
@@ -18,10 +18,11 @@ use anyhow::Result;
 /// # Errors
 ///
 /// `backup_id` isn't a valid id, nothing is stored under it, or the backend didn't
-/// confirm every delete.
+/// confirm every delete. [`crate::ErrorKind::Conflict`] while a write of the backup that was cut off may still land,
+/// as with [`crate::delete_prefix`].
 pub async fn delete_backup(backend: &dyn Backend, backup_id: &str) -> Result<()> {
     let prefix = id_prefix(backup_id)?;
-    let mut manifests = list_all_keys(backend, &prefix).await?;
+    let mut manifests = before_removing(list_all_keys(backend, &prefix)).await?;
     if manifests.is_empty() {
         crate::error::fail!(NotFound, "delete_backup: nothing is stored under backup id {backup_id}");
     }

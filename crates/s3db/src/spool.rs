@@ -15,7 +15,8 @@
 //!   `put_cas` doesn't wait for another one. A `put_stream` that was given up goes on reading its
 //!   file.
 //! - A delete, also a [`Backend::delete_cas`], waits for every write of its key that was given up: a creation that lands
-//!   after it would bring the key back. So does what finds nothing to remove, as [`crate::Collection::delete`] may.
+//!   after it would bring the key back. So does what finds nothing to remove, as [`crate::Collection::delete`] may, and
+//!   what removes all there is under a prefix, as [`crate::delete_prefix`], for the creations of keys under it.
 //! - Whoever has to wait for another call, [`crate::key_rotation::forget_key`] included, fails with
 //!   [`crate::ErrorKind::Conflict`] after some 5 seconds if nobody goes on with that one: its future
 //!   isn't polled any more, or its runtime isn't driven.
@@ -1442,6 +1443,16 @@ impl SpooledBackend {
         }
     }
 
+    /// See [`crate::backend::before_removing`], for a listing. Before it, as one that ends meanwhile may have stored a
+    /// value that it doesn't show.
+    async fn before_listing(&self, prefix: &str) -> Result<()> {
+        if !crate::backend::is_before_removing() {
+            return Ok(());
+        }
+        self.spool.late_creations_ended(prefix).await?;
+        self.spool.ensure_no_creation_cut_off(prefix)
+    }
+
     /// [`Self::change`] for a delete of `keys`.
     async fn delete_keys<T: Send + 'static>(
         &self,
@@ -1562,10 +1573,12 @@ impl Backend for SpooledBackend {
     }
 
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.before_listing(prefix).await?;
         self.inner.list_prefix(prefix).await
     }
 
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<ListPage> {
+        self.before_listing(prefix).await?;
         self.inner.list_page(prefix, after, limit).await
     }
 

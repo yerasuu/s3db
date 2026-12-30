@@ -3,13 +3,14 @@
 //! even for that.
 
 use anyhow::Result;
-use s3db::backup::abandon_restore;
+use s3db::backup::{abandon_restore, delete_backup};
+use s3db::db::{Database, NewDatabase, Options};
 use s3db::ttl::{clear_expiry, expire_due, set_expiry};
 use s3db::txn::{TxnOp, run};
 use s3db::{
     Backend, BatchOp, Blob, Cas, Cipher, Collection, ErrorKind, ExpiryConfig, MultiIndex, RestoreProgress,
-    SecondaryIndex, Segment, ShardedIndex, SpooledBackend, UpdateOp, UpdateState, delete_object_cas, put_json,
-    recover_stale_updates, run_update,
+    SecondaryIndex, Segment, ShardedIndex, SpooledBackend, UpdateOp, UpdateState, delete_object_cas, delete_prefix,
+    put_json, recover_stale_updates, run_update,
 };
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
@@ -25,6 +26,8 @@ static BY_TAG: MultiIndex = MultiIndex::new("idx", "tag", Segment::Raw);
 static SHARDED: LazyLock<ShardedIndex> = LazyLock::new(|| ShardedIndex::new("sharded", "email", Segment::Raw));
 
 const ENTRY: &str = "docs/a.json";
+/// Where the database `app` could have rows.
+const ROWS: &str = "app/sst/00000000000000000001-0123456789abcdef0123456789abcdef.sst";
 
 /// Something that can be created and removed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,4 +314,145 @@ fn a_transaction_is_rolled_back_though_a_write_was_cut_off_at_its_keys() {
         let refused = DOCS.delete(backend.as_ref(), &cipher, "a").await.unwrap_err();
         assert_eq!(ErrorKind::of(&refused), ErrorKind::Conflict, "{refused:#}");
     });
+}
+
+/// What removes all there is under a prefix, and goes by a listing for it.
+#[derive(Debug, Clone, Copy)]
+enum Sweep {
+    Prefix,
+    Members,
+    Backup,
+    History,
+}
+
+impl Sweep {
+    /// The key of something it removes, of the same next to that, and of something that it doesn't.
+    fn keys(self) -> [&'static str; 3] {
+        match self {
+            Sweep::Prefix => ["docs/a.json", "docs/b.json", "docs2/a.json"],
+            Sweep::Members => ["idx/tag/t/a.json", "idx/tag/t/b.json", "idx/tag/t2/a.json"],
+            Sweep::Backup => [
+                ".conf/backups/day/docs/a.json",
+                ".conf/backups/day/docs.manifest.json",
+                ".conf/backups/day2/docs/a.json",
+            ],
+            Sweep::History => [
+                "docs/.history/a/1.json",
+                "docs/.history/b/1.json",
+                "docs/.created/a.json",
+            ],
+        }
+    }
+
+    async fn run(self, backend: &dyn Backend) -> Result<()> {
+        let report = match self {
+            Sweep::Prefix => delete_prefix(backend, "docs/").await?,
+            Sweep::Members => BY_TAG.clear(backend, "t").await?,
+            Sweep::Backup => return delete_backup(backend, "day").await,
+            Sweep::History => return DOCS.forget_deleted_history(backend).await.map(drop),
+        };
+        assert!(report.is_complete(), "{self:?}: {report:?}");
+        Ok(())
+    }
+}
+
+const SWEEPS: [Sweep; 4] = [Sweep::Prefix, Sweep::Members, Sweep::Backup, Sweep::History];
+
+/// Creates `key`.
+fn creation(
+    backend: &Arc<SpooledBackend>,
+    key: &'static str,
+) -> impl Future<Output = Result<Cas>> + Send + 'static + use<> {
+    let backend = backend.clone();
+    async move { backend.put_cas(key, b"v".to_vec(), None).await }
+}
+
+/// Nothing that is listed tells of the one on its way, whether there is anything else or not.
+#[tokio::test]
+async fn nothing_lands_under_a_prefix_that_was_removed() {
+    for sweep in SWEEPS {
+        for has_more in [false, true] {
+            let [key, other, _] = sweep.keys();
+            let dir = tempfile::tempdir().unwrap();
+            let store = Slow::new(dir.path());
+            let backend = spooled(&store, dir.path());
+            if has_more {
+                assert_eq!(creation(&backend, other).await.unwrap(), Cas::Ok);
+            }
+            give_up(&store, key, creation(&backend, key)).await;
+
+            let mut removal = Box::pin(sweep.run(backend.as_ref()));
+            assert!(is_waiting(&mut removal).await, "{sweep:?}");
+            store.release.notify_one();
+            removal.await.unwrap();
+            for key in [key, other] {
+                assert_eq!(store.value(key).await, None, "{sweep:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_prefix_is_not_said_to_be_removed_while_a_creation_cut_off_by_a_shutdown_may_land() {
+    for sweep in SWEEPS {
+        let [key, other, _] = sweep.keys();
+        let driven = undriven();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Slow::new(dir.path());
+        let backend = spooled(&store, dir.path());
+        assert_eq!(driven.block_on(creation(&backend, other)).unwrap(), Cas::Ok);
+        shut_down_with(&store, key, true, creation(&backend, key));
+        driven.block_on(async {
+            cut_off(sweep.run(backend.as_ref())).await;
+            assert!(store.value(other).await.is_some(), "{sweep:?}");
+        });
+    }
+}
+
+/// Nor for a change under the same prefix that can't leave a value where there is none.
+#[test]
+fn a_prefix_is_removed_at_once_whatever_was_given_up_elsewhere() {
+    for sweep in SWEEPS {
+        let [key, other, elsewhere] = sweep.keys();
+        let driven = undriven();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Slow::new(dir.path());
+        let backend = spooled(&store, dir.path());
+        for key in [key, other] {
+            assert_eq!(driven.block_on(creation(&backend, key)).unwrap(), Cas::Ok);
+        }
+        let etag = driven.block_on(backend.get(key)).unwrap().1.unwrap();
+        let writer = backend.clone();
+        shut_down_with(&store, key, true, async move {
+            writer.put_cas(key, b"2".to_vec(), Some(&etag)).await
+        });
+        shut_down_with(&store, elsewhere, true, creation(&backend, elsewhere));
+        driven.block_on(async {
+            give_up(&store, elsewhere, creation(&backend, elsewhere)).await;
+            let removal = tokio::time::timeout(Duration::from_secs(20), sweep.run(backend.as_ref()));
+            removal.await.expect("it waits").unwrap();
+            for key in [key, other] {
+                assert_eq!(store.value(key).await, None, "{sweep:?}");
+            }
+        });
+    }
+}
+
+/// Its rows would stay there for good, with no database to clean up after.
+#[tokio::test]
+async fn no_rows_land_where_a_database_was_destroyed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Slow::new(dir.path());
+    let backend = spooled(&store, dir.path());
+    let cipher = Arc::new(Cipher::disabled());
+    let (new, options) = (NewDatabase::new(1), Options::default());
+    let database = Database::open_or_create(backend.clone(), cipher.clone(), "app", new, options);
+    let id = database.await.unwrap().id();
+    give_up(&store, ROWS, creation(&backend, ROWS)).await;
+
+    let mut removal = Box::pin(Database::destroy(backend.clone(), cipher, "app", id));
+    assert!(is_waiting(&mut removal).await);
+    store.release.notify_one();
+    removal.await.unwrap();
+    assert_eq!(store.value(ROWS).await, None);
 }

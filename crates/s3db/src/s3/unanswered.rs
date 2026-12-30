@@ -218,6 +218,29 @@ impl Unanswered {
         })
     }
 
+    /// The keys under `prefix` that a request without an answer may still store a value at where there is none.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Conflict`] if there was no room to note one: it could be of any key.
+    pub(super) fn created_under(&self, prefix: &str) -> Result<Vec<String>> {
+        let notes = self.lock();
+        if let Some(left) = notes.unnoted_creation.and_then(time_left) {
+            return Err(refused(
+                format_args!(
+                    "{prefix}: nothing was deleted: the store never answered some earlier writes, of too many keys to \
+                     know which, and may still carry them out, which would bring keys back"
+                ),
+                left,
+            ));
+        }
+        let may_create =
+            |(kind, at): &(Kind, Instant)| !matches!(kind, Kind::Delete | Kind::Replace) && time_left(*at).is_some();
+        let under = notes.by_key.iter().filter(|(key, _)| key.starts_with(prefix));
+        let created = under.filter(|(_, of_key)| of_key.iter().any(may_create));
+        Ok(created.map(|(key, _)| key.clone()).collect())
+    }
+
     /// The refusal of a delete of `key` that would have to leave nothing, by a driver that can't without a risk.
     pub(super) fn needs_marker_gone(&self, key: &str) -> anyhow::Error {
         let left = self.lock().left(key, Kind::CreateOverMarker).unwrap_or_default();

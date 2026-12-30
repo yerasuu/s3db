@@ -439,7 +439,8 @@ impl MultiIndex {
     /// # Errors
     ///
     /// [`crate::ErrorKind::Refused`] if there is a database of [`crate::db`] among them, as
-    /// [`crate::delete_prefix`] does.
+    /// [`crate::delete_prefix`] does, and [`crate::ErrorKind::Conflict`] as there, while a membership of `raw` may
+    /// still land.
     pub async fn clear(&self, backend: &dyn Backend, raw: &str) -> Result<SweepReport> {
         sweep_prefix(backend, &self.members_prefix(raw)?).await
     }

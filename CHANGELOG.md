@@ -168,6 +168,15 @@
   was over a marker and the endpoint has no conditional deletes, `delete_object_cas` and what uses it fail with
   `ErrorKind::Conflict` meanwhile. So do `Database::destroy_leaving_nothing` after a commit without an answer, and
   `forget_key` after any write without one, which could be sealed under the key.
+- **What is removed by prefix stays removed as well** (CWE-367): `delete_prefix`, `MultiIndex::clear`, `delete_backup`,
+  `Collection::forget_deleted_history` and the destruction of a database. They delete what a listing shows, and a creation
+  still on its way is in none: it could land after they had said that all was gone. Now they see to the creations of
+  keys under what they remove, and of no other:
+  - Through a `SpooledBackend` they wait for those that were given up. If a runtime that was shut down took one along,
+    they fail with `ErrorKind::Conflict` for up to 31 minutes, before deleting anything.
+  - With the `s3` and `r2` drivers nothing is refused for a creation without an answer: a marker keeps its key taken, and
+    one that waits for a marker finds none. Only an upload to an endpoint without conditional writes, and a commit of a
+    database that is being destroyed, are waited out with that error.
 - **`put_stream` of the `s3` and `r2` drivers uploads with a condition.** One without an answer could land over a later write
   or upload. It now takes a `HEAD` more, and the first one of a backend checks the endpoint as the first `put_cas` does (17
   requests, once, with write and delete access to `.conf/s3-delete-probe/`). It still replaces whatever is there. On an

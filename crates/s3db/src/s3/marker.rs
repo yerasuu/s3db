@@ -12,7 +12,7 @@
 //! created by then.
 
 use super::{Listed, Removal, S3Backend, content_md5, is_not_found, status_is_permanent, tag_if};
-use crate::backend::{Cas, delete_marking};
+use crate::backend::{Backend, Cas, delete_marking};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
@@ -149,6 +149,40 @@ impl S3Backend {
             _ => return Ok(true),
         };
         Ok(kept.with_context(|| format!("keeping {key} deleted"))? == Cas::Ok)
+    }
+
+    /// See [`crate::backend::before_removing`], for a listing: [`Self::keep_absent`] for every key under `prefix` that a
+    /// creation without an answer may still store a value at. Before the listing, which shows those that are there after
+    /// all, and what deletes them goes by the same notes.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`super::Unanswered::removal`], among others.
+    pub(super) async fn before_listing(&self, prefix: &str) -> Result<()> {
+        if !crate::backend::is_before_removing() {
+            return Ok(());
+        }
+        // Gathered first: borrowed lazily, the futures leave this one's not `Send`.
+        let created: Vec<_> = self
+            .unanswered
+            .created_under(prefix)?
+            .into_iter()
+            .map(|key| async move {
+                if self.unanswered.removal(&key)? != Removal::LeavingNothing {
+                    // Whatever has taken the key meanwhile, it is taken.
+                    let _ = self.keep_absent(&key, None).await?;
+                } else if self.marker_at(&key).await?.is_some() {
+                    // A plain delete, as everything under the prefix gets: one on condition is refused where it leaves a
+                    // marker, which is what that creation waits for.
+                    self.delete(&key).await?.ensure_complete()?;
+                }
+                anyhow::Ok(())
+            })
+            .collect();
+        futures::stream::iter(created)
+            .buffer_unordered(CONCURRENT_LOOKS)
+            .try_collect()
+            .await
     }
 
     /// Needs no note if it gets no answer: landing late, it only takes the place of the version that was to be deleted,
