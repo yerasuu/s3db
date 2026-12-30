@@ -151,7 +151,8 @@ impl Demolition {
             state: Arc::new(Shared::new(1, 1)),
             past: Past::default(),
             spare: ahead::spare(),
-            blocks: Blocks::default(),
+            // It never looks for a row.
+            blocks: Blocks::new(0),
         };
         Demolition {
             log,

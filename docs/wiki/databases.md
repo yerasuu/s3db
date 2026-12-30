@@ -105,6 +105,14 @@ them or not.
 A handle doesn't look for the commits of others by itself, but what it shows never goes back. The rows that are replaced
 or flushed while a snapshot exists stay in memory for it, so don't keep one for long.
 
+Rows that were flushed, or are of a batch over 64 KiB, are read from the store. A handle keeps in memory the blocks of
+them that it read last, up to 32 MiB, and doesn't ask for those again. Each handle has its own, so lower the limit if a
+process opens many databases, and raise it if it reads much of one:
+
+```rust
+let options = Options::default().with_max_block_cache_bytes(256 * 1024 * 1024); // 0 keeps nothing
+```
+
 ## Maintenance
 
 Nothing runs by itself. What isn't flushed stays in the memory of every process, opening the database reads all of it

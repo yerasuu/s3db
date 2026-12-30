@@ -1013,7 +1013,8 @@ lectura atrasada que conviene repetir. En F2 no se borra ningún objeto, así qu
 ### 7.4 Bloques en memoria
 
 Un manejador guarda en memoria los últimos bloques que leyó al buscar filas, para `get` y para las condiciones, hasta
-32 MiB entre todos los objetos. Al llenarse sale el que lleva más tiempo sin usarse. Se cuenta lo que ocupan ya
+32 MiB entre todos los objetos si `Options::with_max_block_cache_bytes` no dice otra cosa; con 0 no guarda ninguno. Es
+una opción del proceso, porque no cambia lo que se lee. Al llenarse sale el que lleva más tiempo sin usarse. Se cuenta lo que ocupan ya
 descodificados. Cada manejador tiene los suyos, y sus clones los comparten.
 
 - **Solo entra un bloque ya comprobado** (sección 4.7), y se busca por el nombre del objeto, el `digest` de su pie, la
@@ -1558,7 +1559,7 @@ S1 y S2 del [plan](s3db-f2-plan.md).
 | P14 | `flush` devuelve `bool`: `false` si no había nada que hacer o se adelantó otro. Sin filas, pero con otros registros que dejar listos para el recorte, es `true` | Un informe con filas y bytes sería otro tipo público |
 | P15 | `checkpoint` no lleva plazo y devuelve el LSN, 0 si no hay registros | Un `Option` distinguiría el 0; un plazo lo pone quien llama con `tokio::time::timeout`, sin dejar nada en duda |
 | P16 | `trim` no lleva plazo y devuelve cuántos registros recortó esta llamada | Devolver hasta dónde está recortado diría más, y no si hizo algo |
-| P17 | Los bloques leídos se guardan en memoria, hasta 32 MiB por manejador, sin opción para cambiarlo (sección 7.4) | La mitad de lo que admite la cola por defecto, y unos 500 bloques. Una opción en `Options` se puede añadir después; quien abra muchas bases en un proceso la querría menor |
+| P17 | Los bloques leídos se guardan en memoria, hasta 32 MiB por manejador (sección 7.4). **Decidido por el dueño: con una opción, `Options::with_max_block_cache_bytes`, y ese valor por defecto** | La mitad de lo que admite la cola por defecto, y unos 500 bloques. Quien abra muchas bases en un proceso lo querrá menor |
 | P18 | Borrar una base (sección 9.1): `Database::destroy` es una función sin manejador, pide el `id`, y deja siempre ocupado el registro. No dejar nada es otra función, `Database::destroy_leaving_nothing`. **Decidido por el dueño: lo más seguro, sin parámetro** | Elegir en cada llamada, como al principio, pone lo peligroso a la misma altura que lo seguro |
 | P19 | Al llegar al límite de filas sin vaciar, 256 MiB por defecto, `commit` espera y da `Overloaded`; nada se vacía solo (sección 5.8) | Que el manejador vacíe por su cuenta evitaría que una base sin mantener deje de escribir, a cambio de memoria y trabajo repetido en cada proceso. Se puede añadir con F4 |
 

@@ -166,6 +166,7 @@ pub struct Options {
     max_queued_bytes: usize,
     max_queued_commits: usize,
     max_unflushed_bytes: usize,
+    max_block_cache_bytes: usize,
 }
 
 impl Default for Options {
@@ -175,6 +176,7 @@ impl Default for Options {
             max_queued_bytes: 64 * 1024 * 1024,
             max_queued_commits: 10_000,
             max_unflushed_bytes: 256 * 1024 * 1024,
+            max_block_cache_bytes: 32 * 1024 * 1024,
         }
     }
 }
@@ -225,6 +227,18 @@ impl Options {
     #[must_use]
     pub fn with_max_unflushed_bytes(mut self, bytes: usize) -> Self {
         self.max_unflushed_bytes = bytes;
+        self
+    }
+
+    /// How much memory a handle and its clones may use to keep what they read last of the rows that were
+    /// [flushed](Database::flush), or are of a batch over 64 KiB, so as not to ask the store for it again. 32 MiB if
+    /// not set, and 0 to keep nothing.
+    ///
+    /// It goes by blocks of some 64 KiB, or as large as a row that has more. One that takes more than all of this
+    /// isn't kept. A read has the block that it needs in memory anyway, whatever the limit.
+    #[must_use]
+    pub fn with_max_block_cache_bytes(mut self, bytes: usize) -> Self {
+        self.max_block_cache_bytes = bytes;
         self
     }
 
@@ -338,7 +352,7 @@ impl Database {
             state: Arc::new(Shared::new(format.key_window, format.retention)),
             past: Past::default(),
             spare: ahead::spare(),
-            blocks: Blocks::default(),
+            blocks: Blocks::new(options.max_block_cache_bytes),
         });
         if creator != Creator::ThisCall {
             log.read_whole().await.map_err(|error| match creator {

@@ -6,11 +6,11 @@ use crate::commit::{WAIT, one, read};
 use crate::commit_faults::through_store;
 use crate::flush::{insert, overwrite, replace};
 use crate::large::{data, large};
-use crate::open::open;
+use crate::open::{open, open_with};
 use crate::outcomes::assert_not_stored;
 use crate::sst::{key as sst_key, named};
 use crate::store::Store;
-use s3db::db::{Batch, Database};
+use s3db::db::{Batch, Database, Options};
 use s3db::{Backend, ErrorKind};
 use std::sync::Arc;
 
@@ -139,6 +139,31 @@ async fn the_memory_for_blocks_has_a_limit() {
     }
     for number in 1..9 {
         assert_eq!(requests(number).await, 1, "{number}");
+    }
+}
+
+/// Whoever opens many databases needs less, and whoever reads much of one, more.
+#[tokio::test(start_paused = true)]
+async fn the_limit_can_be_changed() {
+    let (_dir, backend, store, database) = through_store().await;
+    let at = two_blocks(&backend, &database).await;
+    // What each read after the first of `a` asks for: the footer is kept in any case.
+    for (bytes, expected) in [
+        (0, [("a", 1), ("a", 1)]),
+        (32 * 1024, [("a", 1), ("a", 1)]),
+        // One of the two.
+        (64 * 1024, [("a", 0), ("b", 1)]),
+        (MIB, [("a", 0), ("b", 1)]),
+    ] {
+        let options = Options::default().with_max_block_cache_bytes(bytes);
+        let opened = open_with(store.clone(), options).await.unwrap();
+        assert_eq!(cost(&store, &opened, "a").await.1, 2, "{bytes}: {at}");
+        for (key, requests) in expected {
+            let value = some(&key.repeat(48 * 1024));
+            assert_eq!(cost(&store, &opened, key).await, (value, requests), "{bytes}: {key}");
+        }
+        let again = usize::from(bytes < MIB);
+        assert_eq!(cost(&store, &opened, "a").await.1, again, "{bytes}");
     }
 }
 
