@@ -15,7 +15,8 @@
 //!   `put_cas` doesn't wait for another one. A `put_stream` that was given up goes on reading its
 //!   file.
 //! - A delete, also a [`Backend::delete_cas`], waits for every write of its key that was given up: a creation that lands
-//!   after it would bring the key back. So does what finds nothing to remove, as [`crate::Collection::delete`] may.
+//!   after it would bring the key back. So does what finds nothing to remove, as [`crate::Collection::delete`] may, and
+//!   what removes all there is under a prefix, as [`crate::delete_prefix`], for the creations of keys under it.
 //! - Whoever has to wait for another call, [`crate::key_rotation::forget_key`] included, fails with
 //!   [`crate::ErrorKind::Conflict`] after some 5 seconds if nobody goes on with that one: its future
 //!   isn't polled any more, or its runtime isn't driven.
@@ -1414,12 +1415,14 @@ impl SpooledBackend {
         self.spool.send(change, mark, work)?.await
     }
 
-    /// Runs `read`, a read of `key`. See [`crate::backend::before_removing`] for what it does more if it comes from there.
+    /// Runs `read`, a read of `key`. See [`crate::backend::before_removing`] and [`crate::backend::noticing_late`] for
+    /// what it does more if it comes from there.
     async fn read<F>(&self, key: &str, read: impl Fn() -> F) -> Result<(Vec<u8>, Option<String>)>
     where
         F: Future<Output = Result<(Vec<u8>, Option<String>)>>,
     {
-        if !crate::backend::is_before_removing() {
+        let (is_removing, is_noticing) = (crate::backend::is_before_removing(), crate::backend::is_noticing_late());
+        if !is_removing && !is_noticing {
             return read().await;
         }
         let removal = Change {
@@ -1427,6 +1430,19 @@ impl SpooledBackend {
             len: 0,
             kind: Kind::Remove,
         };
+        if is_noticing {
+            // Before reading, as below.
+            let (has_late, has_creation) = (
+                self.spool.late_before(&removal).is_some(),
+                self.spool.has_late_creation(key),
+            );
+            let found = read().await?;
+            let is_waited_for = if found.1.is_some() { has_late } else { has_creation };
+            if is_waited_for || self.spool.ensure_lands_last(&removal).is_err() {
+                crate::backend::notice_late();
+            }
+            return Ok(found);
+        }
         loop {
             // Before reading: one that ends in between may have stored its value after that.
             let has_late = self.spool.late_before(&removal).is_some();
@@ -1440,6 +1456,16 @@ impl SpooledBackend {
             }
             self.spool.late_ended(&removal).await?;
         }
+    }
+
+    /// See [`crate::backend::before_removing`], for a listing. Before it, as one that ends meanwhile may have stored a
+    /// value that it doesn't show.
+    async fn before_listing(&self, prefix: &str) -> Result<()> {
+        if !crate::backend::is_before_removing() {
+            return Ok(());
+        }
+        self.spool.late_creations_ended(prefix).await?;
+        self.spool.ensure_no_creation_cut_off(prefix)
     }
 
     /// [`Self::change`] for a delete of `keys`.
@@ -1562,10 +1588,12 @@ impl Backend for SpooledBackend {
     }
 
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.before_listing(prefix).await?;
         self.inner.list_prefix(prefix).await
     }
 
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<ListPage> {
+        self.before_listing(prefix).await?;
         self.inner.list_page(prefix, after, limit).await
     }
 

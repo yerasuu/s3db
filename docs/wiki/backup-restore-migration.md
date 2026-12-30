@@ -139,7 +139,8 @@ restore_blobs(
 blobs that are there with the contents of the backup for restored, refusing any other. It looks for each blob of the
 backup by its key too (since 0.8.1), as `restore_collection` does.
 
-`delete_backup(backend, id)` deletes everything stored under a backup id.
+`delete_backup(backend, id)` deletes everything stored under a backup id. It waits for, or refuses over, a write of that
+backup that is still on its way, as [`delete_prefix`](blobs-and-streaming.md) does.
 
 ## Schema migrations
 

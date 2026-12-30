@@ -103,8 +103,11 @@ it for instance, does go on to its end in the background: it may land, and `forg
 file, for batches and for deletes. Those without a condition could land over a later change, so until one that you gave up
 on ends, other changes of its keys through the same backend wait for it. **Whatever removes a key waits too**, for any
 write of that key that you gave up on, or the entry would be back once it lands: `delete`, `delete_cas`,
-`Collection::delete`, `Blob::delete`, the releases of an index, `clear_expiry`, sweeps, also if they find nothing there yet.
-With no such write, nobody waits. Whoever waits fails with
+`Collection::delete`, `Blob::delete`, the releases of an index, sweeps, also if they find nothing there yet.
+`clear_expiry` doesn't wait: it leaves a record that keeps the deadline from landing.
+What removes by prefix (`delete_prefix`, `MultiIndex::clear`, `delete_backup`, `forget_deleted_history`,
+`Database::destroy`) waits for the creations of keys under that prefix, which no listing shows yet. With no such write,
+nobody waits. Whoever waits fails with
 `ErrorKind::Conflict` after some 5 seconds if nobody goes on with the call: its future isn't polled any more, or its
 runtime isn't driven, as one of a single thread once its `block_on` returns.
 
@@ -117,6 +120,8 @@ minutes. Until then these fail with `ErrorKind::Conflict` through that backend, 
   key ends without a value in any order. `recover_pending` leaves the queued writes of the key for later.
 - Whatever removes a key that a creation (a `put_cas` without an etag) was cut off at, as it would bring the key back. Other
   `put_cas` of it work. One that was replacing a version, or a `delete_cas`, keeps nothing from being removed.
+- What removes by prefix, if a creation, a `put_stream` or a batch that creates something was cut off at a key under it.
+  Those of other keys don't count.
 - A `put_stream` or a batch with a delete of a key that any write was cut off at.
 
 Transactions don't wait, and aren't refused, to take back their own locks and writes: one that lands late is found by the

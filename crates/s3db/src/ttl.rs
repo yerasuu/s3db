@@ -61,7 +61,7 @@ mod move_deadline;
 pub(crate) use move_deadline::move_deadline;
 use move_deadline::{give_up_original, replace_damaged_copy, what_counts};
 
-use crate::backend::{Backend, Cas, before_removing, delete_marking, is_permanent};
+use crate::backend::{Backend, Cas, before_removing, delete_marking, is_permanent, noticing_late};
 use crate::capped::Capped;
 use crate::cipher::Cipher;
 use crate::clock;
@@ -152,6 +152,8 @@ struct ReverseMarker {
     ///
     /// It may have read that there was nothing here, so from then on this is never
     /// deleted, only cleared, and every write keeps the flag.
+    ///
+    /// [`clear_expiry`] sets it too, over a write of a [`set_expiry`] that nobody waits for any more.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     fenced: bool,
     /// Only while [`move_deadline()`] is at it, or if it died there.
@@ -762,7 +764,8 @@ pub(crate) async fn restore_expiry(
 /// until the name is given a deadline again. Deleting it could take the deadline of
 /// a [`set_expiry`] running at the same time. On any backend it is the same for a name
 /// whose [`set_expiry`] or [`clear_expiry`] was once cut halfway, and whose marker a sweep
-/// had to clean up.
+/// had to clean up, or for which this was called while the store could still apply what one of them had sent. This
+/// doesn't wait for that, nor is it refused over it: with that object there, it does nothing when it lands.
 ///
 /// # Errors
 ///
@@ -772,16 +775,24 @@ pub(crate) async fn restore_expiry(
 pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &Collection, name: &str) -> Result<()> {
     let entry_key = collection.key(name)?;
     for _ in 0..MAX_UPDATE_ATTEMPTS {
+        let (found, has_late) = noticing_late(find_to_change(backend, cipher, collection, name)).await;
         let Found {
             at: reverse,
             sealed,
             etag,
-        } = before_removing(find_to_change(backend, cipher, collection, name)).await?;
+        } = found?;
         let (current, etag) = open_record::<ReverseMarker>(&reverse.key, (sealed, etag), cipher)?;
-        let Some(etag) = etag else { return Ok(()) };
+        let Some(etag) = etag else {
+            // The deadline may still land, and the entry expire while somebody waits to cancel it. It is a creation, so
+            // it does nothing once there is something.
+            if !has_late || create_cleared(backend, cipher, collection, name).await? == Cas::Ok {
+                return Ok(());
+            }
+            continue;
+        };
         if current.expires_at_ms == CLEARED_MS {
-            // Only where that is conditional, see `CLEARED_MS`.
-            if !current.fenced && current.twin.is_none() {
+            // Only where that is conditional, see `CLEARED_MS`, and nothing is to be kept from landing.
+            if !current.fenced && current.twin.is_none() && !has_late {
                 let _ = backend.delete_cas(&reverse.key, &etag).await;
             }
             return Ok(());
@@ -799,7 +810,8 @@ pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &C
         // Conditional, so that a sweep claiming the entry since that read is
         // noticed. Only this marker decides: without it, a due marker left
         // behind is stale and the sweep drops it.
-        if remove_reverse(backend, cipher, &reverse, &etag, (current.fenced, current.next_twin())).await? == Cas::Ok {
+        let kept = (current.fenced || has_late, current.next_twin());
+        if remove_reverse(backend, cipher, &reverse, &etag, kept).await? == Cas::Ok {
             drop_replaced_due(backend, collection, name, &current).await;
             return Ok(());
         }
@@ -850,6 +862,26 @@ async fn put_cleared(
         ..Default::default()
     };
     reverse.put(backend, cipher, &cleared, Some(etag)).await
+}
+
+/// Writes that `name` has no deadline where there is no record of one, so that none lands there later.
+async fn create_cleared(backend: &dyn Backend, cipher: &Cipher, collection: &Collection, name: &str) -> Result<Cas> {
+    let cleared = ReverseMarker {
+        format: RecordFormat::CURRENT,
+        expires_at_ms: CLEARED_MS,
+        fenced: true,
+        ..Default::default()
+    };
+    let prefix = expiry_at_prefix(collection);
+    let usual = RecordKey::new(&prefix, name, Layout::Usual);
+    match usual.put(backend, cipher, &cleared, None).await {
+        // The store refused the deadline there too, so it went to the other key.
+        Err(error) if needs_hashed(name, &error) => {
+            let hashed = RecordKey::new(&prefix, name, Layout::Hashed);
+            hashed.put(backend, cipher, &cleared, None).await
+        }
+        created => created,
+    }
 }
 
 /// Whether something is stored as `name`'s deadline that a restore has to leave

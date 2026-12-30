@@ -3,18 +3,20 @@
 
 use md5::{Digest, Md5};
 use s3db::backup::{
-    BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,
+    BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, delete_backup,
+    restore_collection,
 };
 use s3db::db::{Batch, Database, NewDatabase, Options};
 use s3db::key_rotation::{forget_key, get_or_create_keyring, reencrypt, rotate};
+use s3db::ttl::{clear_expiry, expiry_of, set_expiry};
 use s3db::{
     Backend, Blob, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, ErrorKind, MultiIndex, RetryBackend,
-    S3Backend, S3Params, SecondaryIndex, Segment, delete_object_cas, object_exists,
+    S3Backend, S3Params, SecondaryIndex, Segment, delete_object_cas, delete_prefix, object_exists,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -510,6 +512,103 @@ async fn removing_what_never_got_there_keeps_it_from_landing() {
         store.land();
         assert_eq!(s3.get(key).await.unwrap().1, None, "{key}");
         assert_eq!(store.stored(key).unwrap(), MARKER, "{key}");
+    }
+}
+
+/// The same, removed with all there is under a prefix: no listing shows what is still to land.
+#[tokio::test]
+async fn removing_a_prefix_keeps_what_never_got_there_from_landing() {
+    const DOCS: Collection = Collection::new("docs");
+    let all = [
+        ("docs/a.json", "docs/b.json", "docs2/a.json"),
+        (
+            "idx/genre/action/a.json",
+            "idx/genre/action/b.json",
+            "idx/genre/action2/a.json",
+        ),
+        (
+            ".conf/backups/day/docs/a.json",
+            ".conf/backups/day/docs.manifest.json",
+            ".conf/backups/day2/docs/a.json",
+        ),
+        (
+            "docs/.history/a/1.json",
+            "docs/.history/b/1.json",
+            "docs/.created/a.json",
+        ),
+    ];
+    for (key, other, elsewhere) in all {
+        let (store, s3) = Store::start(Endpoint::default()).await;
+        assert_eq!(s3.put_cas(other, b"v".to_vec(), None).await.unwrap(), Cas::Ok);
+        for key in [key, elsewhere] {
+            store.next(&format!("PUT {key}"), Mishap::Late);
+            assert!(s3.put_cas(key, b"v".to_vec(), None).await.is_err());
+        }
+        // Whoever only lists leaves nothing there.
+        assert_eq!(s3.list_prefix("").await.unwrap().len(), 1, "{key}");
+        assert_eq!(store.stored(key), None);
+        match key {
+            "docs/a.json" => assert!(delete_prefix(&s3, "docs/").await.unwrap().is_complete()),
+            "docs/.history/a/1.json" => assert_eq!(DOCS.forget_deleted_history(&s3).await.unwrap(), 1),
+            ".conf/backups/day/docs/a.json" => delete_backup(&s3, "day").await.unwrap(),
+            _ => assert!(BY_GENRE.clear(&s3, "action").await.unwrap().is_complete()),
+        }
+        store.land();
+        assert_eq!(store.stored(key).unwrap(), MARKER, "{key}");
+        assert_eq!(s3.get(other).await.unwrap().1, None, "{key}");
+        assert_eq!(store.stored(elsewhere).unwrap(), b"v", "{key}");
+    }
+}
+
+/// Nothing is refused for it, also where a conditional delete would leave another marker.
+#[tokio::test]
+async fn removing_a_prefix_takes_the_marker_away_that_a_creation_is_to_land_over() {
+    for ignores_delete_conditions in [false, true] {
+        let endpoint = Endpoint {
+            ignores_delete_conditions,
+            ..Endpoint::default()
+        };
+        let (store, s3) = Store::start(endpoint).await;
+        store.objects.lock().unwrap().insert("k/a".to_string(), MARKER.to_vec());
+        store.next("PUT k/a", Mishap::Fails(412));
+        store.next("PUT k/a", Mishap::Late);
+        assert!(s3.put_cas("k/a", b"v".to_vec(), None).await.is_err());
+        assert!(delete_prefix(&s3, "k/").await.unwrap().is_complete());
+        store.land();
+        assert_eq!(store.stored("k/a"), None);
+    }
+}
+
+/// Nor is it refused where the deadline is to land over a marker, which a conditional delete can only leave again.
+#[tokio::test]
+async fn a_deadline_without_an_answer_is_cancelled_at_once() {
+    static DOCS: Collection = Collection::new("docs");
+    const KEY: &str = "docs/.expiry-at/a.json";
+    for ignores_delete_conditions in [false, true] {
+        for has_marker in [false, true] {
+            for has_another in [false, true] {
+                let endpoint = Endpoint {
+                    ignores_delete_conditions,
+                    ..Endpoint::default()
+                };
+                let (store, s3) = Store::start(endpoint).await;
+                let cipher = cipher();
+                let set = || set_expiry(&s3, &cipher, &DOCS, "a", SystemTime::now());
+                if has_marker {
+                    store.objects.lock().unwrap().insert(KEY.to_string(), MARKER.to_vec());
+                    store.next(&format!("PUT {KEY}"), Mishap::Fails(412));
+                }
+                store.next(&format!("PUT {KEY}"), Mishap::Late);
+                assert!(set().await.is_err());
+                if has_another {
+                    set().await.unwrap();
+                }
+                clear_expiry(&s3, &cipher, &DOCS, "a").await.unwrap();
+                store.land();
+                let deadline = expiry_of(&s3, &cipher, &DOCS, "a").await.unwrap();
+                assert_eq!(deadline, None, "{ignores_delete_conditions} {has_marker} {has_another}");
+            }
+        }
     }
 }
 

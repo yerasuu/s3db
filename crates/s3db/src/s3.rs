@@ -749,6 +749,9 @@ impl Backend for S3Backend {
         if crate::backend::is_before_forgetting() {
             self.unanswered.ensure_nothing_to_store()?;
         }
+        if crate::backend::is_noticing_late() && !matches!(self.unanswered.removal(key), Ok(Removal::Any)) {
+            crate::backend::notice_late();
+        }
         let limit = crate::backend::get_limit(self.max_get_bytes);
         let mut looks = 0;
         loop {
@@ -1062,6 +1065,10 @@ impl Backend for S3Backend {
     /// carries, so neither this process nor the wire moves more than one
     /// page.
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<crate::backend::ListPage> {
+        // A later page is of a listing for which it was done.
+        if after.is_none() {
+            self.before_listing(prefix).await?;
+        }
         let mut listing = listing::Listing::new(&self.bucket, prefix, after);
         loop {
             let req = self
@@ -1113,6 +1120,7 @@ impl Backend for S3Backend {
     }
 
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.before_listing(prefix).await?;
         let mut objects = Vec::new();
         let mut listing = listing::Listing::new(&self.bucket, prefix, None);
         let mut left = self.max_list_bytes;

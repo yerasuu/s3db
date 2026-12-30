@@ -5,7 +5,8 @@
 //! the same, so nothing above this module noticed the switch.
 
 use crate::backend::{
-    Backend, Cas, DeleteOutcome, ListPage, before_creating, delete_marking, delete_or_mark, is_permanent, is_refused,
+    Backend, Cas, DeleteOutcome, ListPage, before_creating, before_removing, delete_marking, delete_or_mark,
+    is_permanent, is_refused,
 };
 use crate::capped::Capped;
 use crate::cipher::{Cipher, CompressionStrategy};
@@ -670,6 +671,10 @@ const CONF_PREFIX: &str = ".conf/";
 /// object named `FORMAT` directly under what could be the root of a database counts as one if
 /// it is encrypted, as there is no key here to tell. If it is an entry of the application,
 /// delete it with [`delete_object`] first.
+///
+/// [`ErrorKind::Conflict`] when the store may still apply a creation of a key under `prefix`, which would bring it back
+/// after this: for up to 31 minutes if a runtime was shut down with it on its way through a [`crate::SpooledBackend`].
+/// One that its caller only gave up on is waited for. Other keys don't count.
 pub async fn delete_prefix(backend: &dyn Backend, prefix: &str) -> Result<SweepReport> {
     if prefix.is_empty() {
         crate::error::fail!(
@@ -690,8 +695,11 @@ pub async fn delete_prefix(backend: &dyn Backend, prefix: &str) -> Result<SweepR
 /// A collection may live under `.conf/`, so its blobs and indexes can too; what
 /// keeps these calls off the encryption config is that every one names a
 /// directory at least one level below the caller's own root.
+///
+/// Once it is complete, nothing under `prefix` comes back with a write that was given up before, or that got no answer.
+/// [`sweep_matching`] doesn't see to that: it is for what the next sweep takes if it lands late.
 pub(crate) async fn sweep_prefix(backend: &dyn Backend, prefix: &str) -> Result<SweepReport> {
-    sweep_matching(backend, prefix, |_| true).await
+    before_removing(sweep_matching(backend, prefix, |_| true)).await
 }
 
 /// [`sweep_prefix`] for the keys that `matches` takes. The report is of those alone.

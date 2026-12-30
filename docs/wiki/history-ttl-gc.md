@@ -93,7 +93,9 @@ let report = ttl::expire_due(b, &cipher, &NOTES, SystemTime::now(), &ExpiryConfi
 - Expired entries take space until `GcConfig::history_max_age` prunes them, unless `soft` is `false`.
 - On an endpoint without conditional deletes (R2, MinIO), a name whose deadline was cancelled or carried out keeps a
   small object under `.expiry-at/`, until it is given a deadline again. On any endpoint, a name keeps one from then on
-  if a process died while setting or cancelling its deadline and a sweep had to clean up after it.
+  if a process died while setting or cancelling its deadline and a sweep had to clean up after it, or if
+  `clear_expiry` was called while an earlier call for the name, given up or without an answer, could still land.
+- `clear_expiry` works at once in that last case too, and nothing expires after its `Ok`.
 - `set_expiry`, `clear_expiry` or a restore can fail with "an expiry sweep may be deleting this entry".
   `compat apply --steps move-times` died halfway, and the original record of the deadline is damaged, so nothing tells
   whether a sweep had begun to delete the entry. Trying again doesn't help, and `expire_due` reports the entry in

@@ -3,13 +3,14 @@
 //! even for that.
 
 use anyhow::Result;
-use s3db::backup::abandon_restore;
-use s3db::ttl::{clear_expiry, expire_due, set_expiry};
+use s3db::backup::{abandon_restore, delete_backup};
+use s3db::db::{Database, NewDatabase, Options};
+use s3db::ttl::{clear_expiry, expire_due, expiry_of, set_expiry};
 use s3db::txn::{TxnOp, run};
 use s3db::{
     Backend, BatchOp, Blob, Cas, Cipher, Collection, ErrorKind, ExpiryConfig, MultiIndex, RestoreProgress,
-    SecondaryIndex, Segment, ShardedIndex, SpooledBackend, UpdateOp, UpdateState, delete_object_cas, put_json,
-    recover_stale_updates, run_update,
+    SecondaryIndex, Segment, ShardedIndex, SpooledBackend, UpdateOp, UpdateState, delete_object_cas, delete_prefix,
+    put_json, recover_stale_updates, run_update,
 };
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
@@ -25,6 +26,8 @@ static BY_TAG: MultiIndex = MultiIndex::new("idx", "tag", Segment::Raw);
 static SHARDED: LazyLock<ShardedIndex> = LazyLock::new(|| ShardedIndex::new("sharded", "email", Segment::Raw));
 
 const ENTRY: &str = "docs/a.json";
+/// Where the database `app` could have rows.
+const ROWS: &str = "app/sst/00000000000000000001-0123456789abcdef0123456789abcdef.sst";
 
 /// Something that can be created and removed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +39,6 @@ enum Thing {
     EntryForGood,
     /// An entry that a sweep removes once it is due.
     Expired,
-    Deadline,
     Blob,
     Claim,
     ClaimOfHolder,
@@ -47,14 +49,13 @@ enum Thing {
 
 use Thing::*;
 
-const ALL: [Thing; 13] = [
+const ALL: [Thing; 12] = [
     Object,
     ObjectByCas,
     InBatch,
     Entry,
     EntryForGood,
     Expired,
-    Deadline,
     Blob,
     Claim,
     ClaimOfHolder,
@@ -68,7 +69,6 @@ impl Thing {
     fn key(self) -> &'static str {
         match self {
             Object | ObjectByCas | InBatch | Entry | EntryForGood | Expired => ENTRY,
-            Deadline => "docs/.expiry-at/",
             Blob => "blobs/a.json",
             Claim | ClaimOfHolder => "idx/email/",
             ShardedClaim => "/a.json",
@@ -82,10 +82,6 @@ impl Thing {
         let created = match self {
             Object | ObjectByCas | InBatch | Entry | EntryForGood | Expired => {
                 DOCS.put(backend, cipher, "a", &1u32, None).await? == Cas::Ok
-            }
-            Deadline => {
-                set_expiry(backend, cipher, &DOCS, "a", SystemTime::now()).await?;
-                true
             }
             Blob => BLOBS.put(backend, cipher, "a", b"v", None).await? == Cas::Ok,
             Claim | ClaimOfHolder => BY_EMAIL.claim_once(backend, cipher, "a", &1u32).await?,
@@ -122,7 +118,6 @@ impl Thing {
                 let report = expire_due(backend, cipher, &DOCS, later, &ExpiryConfig::default()).await?;
                 anyhow::ensure!(report.failures.is_empty(), "{report:?}");
             }
-            Deadline => clear_expiry(backend, cipher, &DOCS, "a").await?,
             Blob => drop(BLOBS.delete(backend, cipher, "a").await?),
             Claim => BY_EMAIL.release(backend, "a").await?,
             ClaimOfHolder => assert!(BY_EMAIL.release_if_held_by(backend, cipher, "a", &1u32).await?),
@@ -311,4 +306,232 @@ fn a_transaction_is_rolled_back_though_a_write_was_cut_off_at_its_keys() {
         let refused = DOCS.delete(backend.as_ref(), &cipher, "a").await.unwrap_err();
         assert_eq!(ErrorKind::of(&refused), ErrorKind::Conflict, "{refused:#}");
     });
+}
+
+/// What removes all there is under a prefix, and goes by a listing for it.
+#[derive(Debug, Clone, Copy)]
+enum Sweep {
+    Prefix,
+    Members,
+    Backup,
+    History,
+}
+
+impl Sweep {
+    /// The key of something it removes, of the same next to that, and of something that it doesn't.
+    fn keys(self) -> [&'static str; 3] {
+        match self {
+            Sweep::Prefix => ["docs/a.json", "docs/b.json", "docs2/a.json"],
+            Sweep::Members => ["idx/tag/t/a.json", "idx/tag/t/b.json", "idx/tag/t2/a.json"],
+            Sweep::Backup => [
+                ".conf/backups/day/docs/a.json",
+                ".conf/backups/day/docs.manifest.json",
+                ".conf/backups/day2/docs/a.json",
+            ],
+            Sweep::History => [
+                "docs/.history/a/1.json",
+                "docs/.history/b/1.json",
+                "docs/.created/a.json",
+            ],
+        }
+    }
+
+    async fn run(self, backend: &dyn Backend) -> Result<()> {
+        let report = match self {
+            Sweep::Prefix => delete_prefix(backend, "docs/").await?,
+            Sweep::Members => BY_TAG.clear(backend, "t").await?,
+            Sweep::Backup => return delete_backup(backend, "day").await,
+            Sweep::History => return DOCS.forget_deleted_history(backend).await.map(drop),
+        };
+        assert!(report.is_complete(), "{self:?}: {report:?}");
+        Ok(())
+    }
+}
+
+const SWEEPS: [Sweep; 4] = [Sweep::Prefix, Sweep::Members, Sweep::Backup, Sweep::History];
+
+/// Creates `key`.
+fn creation(
+    backend: &Arc<SpooledBackend>,
+    key: &'static str,
+) -> impl Future<Output = Result<Cas>> + Send + 'static + use<> {
+    let backend = backend.clone();
+    async move { backend.put_cas(key, b"v".to_vec(), None).await }
+}
+
+/// Nothing that is listed tells of the one on its way, whether there is anything else or not.
+#[tokio::test]
+async fn nothing_lands_under_a_prefix_that_was_removed() {
+    for sweep in SWEEPS {
+        for has_more in [false, true] {
+            let [key, other, _] = sweep.keys();
+            let dir = tempfile::tempdir().unwrap();
+            let store = Slow::new(dir.path());
+            let backend = spooled(&store, dir.path());
+            if has_more {
+                assert_eq!(creation(&backend, other).await.unwrap(), Cas::Ok);
+            }
+            give_up(&store, key, creation(&backend, key)).await;
+
+            let mut removal = Box::pin(sweep.run(backend.as_ref()));
+            assert!(is_waiting(&mut removal).await, "{sweep:?}");
+            store.release.notify_one();
+            removal.await.unwrap();
+            for key in [key, other] {
+                assert_eq!(store.value(key).await, None, "{sweep:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_prefix_is_not_said_to_be_removed_while_a_creation_cut_off_by_a_shutdown_may_land() {
+    for sweep in SWEEPS {
+        let [key, other, _] = sweep.keys();
+        let driven = undriven();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Slow::new(dir.path());
+        let backend = spooled(&store, dir.path());
+        assert_eq!(driven.block_on(creation(&backend, other)).unwrap(), Cas::Ok);
+        shut_down_with(&store, key, true, creation(&backend, key));
+        driven.block_on(async {
+            cut_off(sweep.run(backend.as_ref())).await;
+            assert!(store.value(other).await.is_some(), "{sweep:?}");
+        });
+    }
+}
+
+/// Nor for a change under the same prefix that can't leave a value where there is none.
+#[test]
+fn a_prefix_is_removed_at_once_whatever_was_given_up_elsewhere() {
+    for sweep in SWEEPS {
+        let [key, other, elsewhere] = sweep.keys();
+        let driven = undriven();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Slow::new(dir.path());
+        let backend = spooled(&store, dir.path());
+        for key in [key, other] {
+            assert_eq!(driven.block_on(creation(&backend, key)).unwrap(), Cas::Ok);
+        }
+        let etag = driven.block_on(backend.get(key)).unwrap().1.unwrap();
+        let writer = backend.clone();
+        shut_down_with(&store, key, true, async move {
+            writer.put_cas(key, b"2".to_vec(), Some(&etag)).await
+        });
+        shut_down_with(&store, elsewhere, true, creation(&backend, elsewhere));
+        driven.block_on(async {
+            give_up(&store, elsewhere, creation(&backend, elsewhere)).await;
+            let removal = tokio::time::timeout(Duration::from_secs(20), sweep.run(backend.as_ref()));
+            removal.await.expect("it waits").unwrap();
+            for key in [key, other] {
+                assert_eq!(store.value(key).await, None, "{sweep:?}");
+            }
+        });
+    }
+}
+
+const DEADLINE: &str = "docs/.expiry-at/a.json";
+
+/// Gives `docs/a.json` a deadline that has passed.
+async fn set_deadline(backend: Arc<SpooledBackend>) -> Result<()> {
+    set_expiry(backend.as_ref(), &Cipher::disabled(), &DOCS, "a", SystemTime::now()).await
+}
+
+async fn clear_deadline(backend: &SpooledBackend) {
+    let cipher = Cipher::disabled();
+    let clearing = clear_expiry(backend, &cipher, &DOCS, "a");
+    let cleared = tokio::time::timeout(Duration::from_secs(20), clearing).await;
+    cleared.expect("it waits").unwrap();
+}
+
+/// The entry of [`set_deadline`] has none, as another process sees it, and no sweep takes it.
+async fn assert_never_expires(store: &Slow) {
+    let (backend, cipher) = (store.inner.as_ref(), &Cipher::disabled());
+    assert_eq!(expiry_of(backend, cipher, &DOCS, "a").await.unwrap(), None);
+    let later = SystemTime::now() + Duration::from_secs(60);
+    let report = expire_due(backend, cipher, &DOCS, later, &ExpiryConfig::default()).await;
+    let report = report.unwrap();
+    assert!(report.is_complete() && report.expired == 0, "{report:?}");
+    assert!(store.value(ENTRY).await.is_some());
+}
+
+/// While it waited, the entry could expire. The deadline lands after that, over none or over another one.
+#[tokio::test]
+async fn a_deadline_that_was_given_up_is_cancelled_at_once() {
+    for has_another in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Slow::new(dir.path());
+        let backend = spooled(&store, dir.path());
+        Entry.create(backend.clone()).await.unwrap();
+        give_up(&store, DEADLINE, set_deadline(backend.clone())).await;
+        if has_another {
+            set_deadline(backend.clone()).await.unwrap();
+        }
+        // The second time it finds what the first one left.
+        for _ in 0..2 {
+            clear_deadline(&backend).await;
+        }
+        store.release.notify_one();
+        // It deletes nothing, but waits for the one that was given up.
+        assert_eq!(backend.delete_cas(DEADLINE, "none").await.unwrap(), Cas::Conflict);
+        assert_never_expires(&store).await;
+    }
+}
+
+/// Another process, which knows nothing of that write, finds no record that it could remove either.
+#[test]
+fn a_deadline_cut_off_by_a_shutdown_is_cancelled_at_once() {
+    for has_another in [false, true] {
+        let driven = undriven();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Slow::new(dir.path());
+        let backend = spooled(&store, dir.path());
+        driven.block_on(Entry.create(backend.clone())).unwrap();
+        shut_down_with(&store, DEADLINE, true, set_deadline(backend.clone()));
+        driven.block_on(async {
+            if has_another {
+                set_deadline(backend.clone()).await.unwrap();
+            }
+            clear_deadline(&backend).await;
+            let other = SpooledBackend::new(store.inner.clone(), dir.path().join("other"));
+            clear_deadline(&other).await;
+            assert!(store.value(DEADLINE).await.is_some(), "nothing keeps it from landing");
+            assert_never_expires(&store).await;
+            // And the name can have one again.
+            set_deadline(backend.clone()).await.unwrap();
+            let deadline = expiry_of(store.inner.as_ref(), &Cipher::disabled(), &DOCS, "a").await;
+            assert!(deadline.unwrap().is_some());
+        });
+    }
+}
+
+/// Nothing is left where nothing can land.
+#[tokio::test]
+async fn a_deadline_that_nobody_gave_up_leaves_nothing_once_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Slow::new(dir.path());
+    let backend = spooled(&store, dir.path());
+    clear_deadline(&backend).await;
+    set_deadline(backend.clone()).await.unwrap();
+    clear_deadline(&backend).await;
+    assert_eq!(store.inner.list_prefix("").await.unwrap(), []);
+}
+
+/// Its rows would stay there for good, with no database to clean up after.
+#[tokio::test]
+async fn no_rows_land_where_a_database_was_destroyed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Slow::new(dir.path());
+    let backend = spooled(&store, dir.path());
+    let cipher = Arc::new(Cipher::disabled());
+    let (new, options) = (NewDatabase::new(1), Options::default());
+    let database = Database::open_or_create(backend.clone(), cipher.clone(), "app", new, options);
+    let id = database.await.unwrap().id();
+    give_up(&store, ROWS, creation(&backend, ROWS)).await;
+
+    let mut removal = Box::pin(Database::destroy(backend.clone(), cipher, "app", id));
+    assert!(is_waiting(&mut removal).await);
+    store.release.notify_one();
+    removal.await.unwrap();
+    assert_eq!(store.value(ROWS).await, None);
 }
