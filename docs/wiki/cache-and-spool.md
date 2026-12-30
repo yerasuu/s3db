@@ -172,8 +172,8 @@ What `enqueue` promises, and what it doesn't:
   directory can grow up to the highest, and the processes with a lower one are refused meanwhile.
 - It stores one object. The history, index claims and creation time that go with an entry of a `Collection` aren't
   written.
-- It refuses the keys this crate keeps its own state in (`.conf/encryption.json`, tombstones, deadlines and the like)
-  with `ErrorKind::InvalidInput`.
+- It refuses the keys this crate keeps its own state in (`.conf/encryption.json`, tombstones, deadlines, copies of
+  history, the rows and the log of a database and the like) with `ErrorKind::InvalidInput`.
 
 If the disk of the queue is full or fails:
 
@@ -193,6 +193,9 @@ More on the queue:
   replaced by others, may then be set aside instead of going over them, as it would be once the queues had been empty.
 - What is queued for a key is dropped when the key is deleted through any backend that shares the directory. If the
   delete fails, it stays queued.
+- So is what is queued for the keys under a prefix, once `delete_prefix` or `MultiIndex::clear` has removed all there is
+  under it: also in the queue of another process, or of one that is gone. If the spool can't record that (its disk fails, or
+  its counter is damaged) the removal fails with `ErrorKind::Unconfirmed`: call it again. What is queued later is delivered.
 - The report has `resolved`, `still_pending`, `set_aside` and `skipped_files` (files another process holds, or younger
   than a minute). Nothing is left only when `still_pending` and `skipped_files` are both zero.
 - A write the store can never hold (key too long) is set aside as well. Each file in `rejected` is JSON, with the key,

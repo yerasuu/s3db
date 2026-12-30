@@ -269,6 +269,8 @@ tokio::task_local! {
     static MAY_MARK_DELETED: Cell<bool>;
     /// Set while a key is read, or a prefix listed, by [`before_removing`].
     static BEFORE_REMOVING: ();
+    /// Set while a prefix is listed by [`removing_all`].
+    static REMOVING_ALL: ();
     /// Set while a key is read by [`noticing_late`], to `true` once something is noticed.
     static NOTICED_LATE: Cell<bool>;
     /// Set while [`taking_back`] is calling into the store.
@@ -425,6 +427,18 @@ pub(crate) async fn before_removing<F: Future>(read: F) -> F::Output {
 /// Whether the read being run comes from [`before_removing`].
 pub(crate) fn is_before_removing() -> bool {
     BEFORE_REMOVING.try_with(|()| ()).is_ok()
+}
+
+/// [`before_removing`] for a removal of all there is under a prefix, whatever it is, that ends once a listing of it from
+/// its start shows nothing. That listing also has [`crate::SpooledBackend`] drop what was queued before it for keys under
+/// the prefix: no listing shows those writes, so no delete of their keys does it.
+pub(crate) async fn removing_all<F: Future>(sweep: F) -> F::Output {
+    REMOVING_ALL.scope((), before_removing(sweep)).await
+}
+
+/// Whether the listing being run comes from [`removing_all`].
+pub(crate) fn is_removing_all() -> bool {
+    REMOVING_ALL.try_with(|()| ()).is_ok()
 }
 
 /// Runs `read`, the read of a key that its caller wants without a value, and also says whether the store may still apply

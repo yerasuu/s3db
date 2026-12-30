@@ -177,6 +177,15 @@
   - With the `s3` and `r2` drivers nothing is refused for a creation without an answer: a marker keeps its key taken, and
     one that waits for a marker finds none. Only an upload to an endpoint without conditional writes, and a commit of a
     database that is being destroyed, are waited out with that error.
+- **Nor does a queued write bring back what was removed by prefix** (CWE-367). No listing shows what `enqueue` accepted for
+  a key, so `delete_prefix` and `MultiIndex::clear` reported that all was gone and the next `recover_pending` created it.
+  Once they end, what was queued before for keys under the prefix is dropped, as a `delete` of each key did: also what
+  another process that shares the spool directory has queued, or one that is gone. If the removal fails, it stays queued.
+  - **They fail with `ErrorKind::Unconfirmed` if the disk of the spool fails, or `order/counter` is damaged, while something
+    is queued**, as it could still be delivered. Call them again once that is fixed. With nothing queued they don't touch it.
+  - **`enqueue` refuses the copies of history (`/.history/`) and the keys of the rows and the log of a database**, with
+    `ErrorKind::InvalidInput`: `forget_deleted_history` and the destruction of a database couldn't tell that they were
+    queued. Nothing in this crate queues them.
 - **`clear_expiry` never waits for a `set_expiry` that was given up, nor is it refused over one.** That could take 31
   minutes, and the entry expired meanwhile. If the store may still apply what an earlier `set_expiry` or `clear_expiry` of
   the name sent, it now leaves a small object under `.expiry-at/` that says that there is no deadline, on any endpoint, as

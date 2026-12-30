@@ -68,6 +68,7 @@ another object is only found, and left whole, once that object is gone. To delet
 A complete report means that nothing comes back either: a creation under the prefix that you gave up on, with a timeout
 for instance, is waited for. If a runtime was shut down with one on its way, `delete_prefix` fails with
 `ErrorKind::Conflict` until it can't land any more, 31 minutes at most, see [the write spool](cache-and-spool.md#write-spool).
+What was queued with `enqueue` for keys under the prefix is dropped, by whichever process that shares the spool.
 
 `put_json` takes any key, also one below another object's (`a.json/b.json` next to `a.json`), which MinIO stores and
 [leaves out of listings](configuration-and-backends.md#looking-for-hidden-entries). Don't create those.

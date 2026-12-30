@@ -11,6 +11,8 @@
 //! - `<SHA-256 of a key>.log`, only for keys with queued writes: one line for
 //!   each, with what it takes to recognise its value in the store. It is compacted as it grows, see [`compacted`]: it
 //!   can't wait for [`Order::forget`], which needs a directory that no other process has a queue in.
+//! - `swept.log`, only if all there was under some prefix was removed while something was queued: one line for each
+//!   prefix. The logs above don't tell their keys, so which of them were under it can't be told.
 
 use super::{Claim, PendingWrite, SpooledBackend, TABLE, WriteSpool};
 use crate::blocking;
@@ -19,7 +21,7 @@ use anyhow::{Context, Result, bail};
 use redb::{Database, ReadableTable};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -29,6 +31,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const ORDER_DIR: &str = "order";
 const COUNTER: &str = "counter";
 const EXTENSION: &str = "log";
+/// Without the extension. No key has a log of this name, as theirs are hashes.
+const SWEPT: &str = "swept";
 /// Of the log that takes the place of one that is being compacted.
 const COMPACTED_EXTENSION: &str = "compact";
 /// A log is compacted when it reaches this length, and again each time it doubles, so that going over it costs no
@@ -134,6 +138,21 @@ enum Line {
     Landed(String),
     /// The queued write with this op id is out of its queue, for good: nobody is going to send it.
     Cleared(String),
+    /// Only in the log of [`SWEPT`]. 0.8.x passes over it, and may deliver what it queued itself.
+    Swept(Swept),
+}
+
+/// The removal of all there was under `prefix`, which is as a [`Line::Settled`] with this number for each key there.
+#[derive(Debug, Serialize, Deserialize)]
+struct Swept {
+    prefix: String,
+    order: u64,
+}
+
+impl Swept {
+    fn is_past(&self, key: &str, order: u64) -> bool {
+        order < self.order && key.starts_with(&self.prefix)
+    }
 }
 
 /// What is known of the writes to one key.
@@ -240,17 +259,35 @@ impl Order {
     }
 
     fn log(&self, key: &str) -> PathBuf {
-        self.dir().join(format!("{}.{EXTENSION}", self.log_stem(key)))
+        self.log_at(&self.log_stem(key))
+    }
+
+    fn log_at(&self, stem: &str) -> PathBuf {
+        self.dir().join(format!("{stem}.{EXTENSION}"))
     }
 
     /// Hashed, as a key may not fit in the name of a file. Stores that share the directory
     /// have the same keys.
     fn log_stem(&self, key: &str) -> String {
-        let hash = hex(&Sha256::digest(key));
+        self.owned(&hex(&Sha256::digest(key)))
+    }
+
+    fn owned(&self, name: &str) -> String {
         match &self.owner {
-            Some(owner) => format!("{owner}-{hash}"),
-            None => hash,
+            Some(owner) => format!("{owner}-{name}"),
+            None => name.to_string(),
         }
+    }
+
+    /// The prefixes that were emptied.
+    fn swept(&self) -> Result<Vec<Swept>> {
+        let mut all = Vec::new();
+        for_each_line(&self.log_at(&self.owned(SWEPT)), |line| {
+            if let Line::Swept(swept) = line {
+                all.push(swept);
+            }
+        })?;
+        Ok(all)
     }
 
     /// The counter, for this process alone until it is dropped. That is also what keeps two
@@ -293,6 +330,10 @@ impl Order {
         for key in keys {
             recorded = recorded.max(highest_in(&self.log(key))?);
         }
+        // Or a write queued now would count as removed with a prefix.
+        let swept = self.swept()?.into_iter();
+        let over_keys = swept.filter(|swept| keys.iter().any(|key| key.starts_with(&swept.prefix)));
+        recorded = over_keys.map(|swept| swept.order).fold(recorded, u64::max);
         counter.next(&self.dir(), recorded)
     }
 
@@ -305,6 +346,50 @@ impl Order {
             }
         }
         Ok(None)
+    }
+
+    /// A number for the removal of all there is under a prefix, if any write may be queued that it could make too old:
+    /// `has_own`, or one of another process, of which only the logs tell.
+    pub(super) fn next_if_any_left(&self, has_own: bool) -> Result<Option<u64>> {
+        if !has_own && !self.has_any_left()? {
+            return Ok(None);
+        }
+        let mut counter = self.lock()?;
+        // Which keys it is for can't be told, so above those of all of them.
+        let recorded = highest_recorded(&self.dir())?;
+        counter.next(&self.dir(), recorded).map(Some)
+    }
+
+    /// Whether any write is recorded that may still be in its queue.
+    pub(super) fn has_any_left(&self) -> Result<bool> {
+        for (_, log) in self.logs()? {
+            let mut left = HashSet::new();
+            for_each_line(&log, |line| match line {
+                Line::Left(write) => {
+                    left.insert(write.op_id);
+                }
+                // Always after the others of that write.
+                Line::Cleared(op_id) => {
+                    left.remove(&op_id);
+                }
+                Line::Settled(_) | Line::Landed(_) | Line::Swept(_) => {}
+            })?;
+            if !left.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Records that nothing was left under `prefix`, and that the writes queued before `order` for keys there are older
+    /// than that.
+    pub(super) fn sweep(&self, prefix: &str, order: u64) -> Result<()> {
+        let _lock = self.lock()?;
+        let swept = Swept {
+            prefix: prefix.to_string(),
+            order,
+        };
+        self.append(&self.log_at(&self.owned(SWEPT)), [Line::Swept(swept)])
     }
 
     fn has_left(&self, key: &str) -> Result<bool> {
@@ -326,17 +411,22 @@ impl Order {
                 Line::Landed(op_id) => {
                     past.landed.insert(op_id);
                 }
-                Line::Cleared(_) => {}
+                Line::Cleared(_) | Line::Swept(_) => {}
             }
             at += 1;
         })?;
+        // Before all the lines of the key: which of them were there by then isn't known. So one that 0.8.x queued, whose
+        // number says little, is set aside instead of dropped.
+        let swept = self.swept()?.into_iter();
+        let over_key = swept.filter(|swept| key.starts_with(&swept.prefix));
+        past.settled.extend(over_key.map(|swept| (0, swept.order)));
         Ok(past)
     }
 
     /// Records writes to `key` that stay queued.
     pub(super) fn leave(&self, key: &str, left: impl IntoIterator<Item = Left>) -> Result<()> {
         let _lock = self.lock()?;
-        self.append(key, left.into_iter().map(Line::Left))
+        self.append(&self.log(key), left.into_iter().map(Line::Left))
     }
 
     /// Those of `left` that aren't recorded yet.
@@ -374,12 +464,11 @@ impl Order {
         if !self.has_left(key)? {
             return Ok(());
         }
-        self.append(key, lines)
+        self.append(&self.log(key), lines)
     }
 
     /// With the lock held, or a sweep could be removing the file.
-    fn append(&self, key: &str, lines: impl IntoIterator<Item = Line>) -> Result<()> {
-        let path = self.log(key);
+    fn append(&self, path: &Path, lines: impl IntoIterator<Item = Line>) -> Result<()> {
         // Each line has its own end before it too: the last one may be cut short.
         let mut text = Vec::new();
         for line in lines {
@@ -391,7 +480,7 @@ impl Order {
         let len = owner_only()
             .append(true)
             .create(true)
-            .open(&path)
+            .open(path)
             .and_then(|mut file| {
                 file.write_all(&text)?;
                 file.sync_data()?;
@@ -404,7 +493,7 @@ impl Order {
         let doublings = |len: u64| (len / COMPACTED_FROM).checked_ilog2();
         // The lines are written: what fails here leaves the log longer than it has to be, and nothing else.
         if doublings(len) > doublings(len.saturating_sub(text.len() as u64))
-            && let Err(e) = self.compact(&path)
+            && let Err(e) = self.compact(path)
         {
             tracing::warn!(target: "s3db::spool", path = %path.display(), cause = %crate::redact::cause(e.as_ref()), "couldn't compact the order of queued writes");
         }
@@ -434,8 +523,8 @@ impl Order {
         durable_dir::sync_dir(&self.dir()).with_context(context)
     }
 
-    /// Removes the logs of keys with nothing queued. Only once there is no queue but
-    /// `own`, this process's: what is in another's can't be told.
+    /// Removes the logs of keys with nothing queued, and that of the prefixes if it makes nothing queued too old. Only
+    /// once there is no queue but `own`, this process's: what is in another's can't be told.
     pub(super) fn forget(&self, own: Option<(&Path, &Database)>, spool: impl Fn(&Path) -> bool) -> Result<()> {
         let logs = self.logs()?;
         if logs.is_empty() {
@@ -445,12 +534,14 @@ impl Order {
         // Until it ends no other can be queued here.
         let own_txn = own.map(|(_, db)| db.begin_write()).transpose()?;
         let mut queued = HashSet::new();
+        let mut writes = Vec::new();
         if let Some(txn) = &own_txn {
             let table = txn.open_table(TABLE).context("opening spool table")?;
             for entry in table.iter().context("scanning spool")? {
                 let (_, write) = entry.context("reading spool entry")?;
                 if let Ok(write) = crate::msgpack::from_slice::<PendingWrite>(write.value()) {
                     queued.insert(self.log_stem(&write.key));
+                    writes.push((write.key, write.order));
                 }
             }
         }
@@ -461,6 +552,13 @@ impl Order {
             if spool(&path) && own.is_none_or(|(own, _)| own != path) {
                 return Ok(());
             }
+        }
+        let swept = self.swept()?;
+        if writes
+            .iter()
+            .any(|(key, order)| swept.iter().any(|swept| swept.is_past(key, *order)))
+        {
+            queued.insert(self.owned(SWEPT));
         }
         for (stem, path) in logs {
             if !queued.contains(&stem) {
@@ -538,6 +636,8 @@ fn chain_down_to<'a>(
 /// queued ones expect. One queued later that expects a version from further back is set aside, as it is once
 /// [`Order::forget`] has removed the log.
 ///
+/// Of the prefixes that were emptied, those go that are under another one, or the same, emptied later.
+///
 /// Of the numbers of changes that weren't queued only those count that no later one reaches. Numbers of queued writes
 /// only count by the highest.
 fn compacted(log: &[u8]) -> Vec<u8> {
@@ -550,6 +650,7 @@ fn compacted(log: &[u8]) -> Vec<u8> {
     let mut lefts: BTreeMap<&str, (&[u8], &Left)> = BTreeMap::new();
     let (mut landed, mut cleared) = (HashSet::new(), HashSet::new());
     let mut top_settled: Option<(u64, usize)> = None;
+    let mut top_swept: HashMap<&str, u64> = HashMap::new();
     for (at, (raw, line)) in lines.iter().enumerate() {
         match line {
             Some(Line::Left(left)) => {
@@ -561,6 +662,10 @@ fn compacted(log: &[u8]) -> Vec<u8> {
             }
             Some(Line::Cleared(op_id)) => {
                 cleared.insert(op_id.as_str());
+            }
+            Some(Line::Swept(swept)) => {
+                let top = top_swept.entry(&swept.prefix).or_default();
+                *top = swept.order.max(*top);
             }
             None => {}
         }
@@ -616,6 +721,16 @@ fn compacted(log: &[u8]) -> Vec<u8> {
             }
             Some(Line::Cleared(op_id)) => {
                 (kept.contains(op_id.as_str()) && told.insert((2, op_id.as_str()))).then_some(*raw)
+            }
+            Some(Line::Swept(swept)) => {
+                let ends = swept
+                    .prefix
+                    .char_indices()
+                    .map(|(at, _)| at)
+                    .chain([swept.prefix.len()]);
+                let mut above = ends.filter_map(|end| top_swept.get(&swept.prefix[..end]));
+                let is_covered = above.any(|order| *order > swept.order);
+                (!is_covered).then_some(*raw)
             }
             // Cut short, or of a newer version.
             None => Some(*raw),
@@ -718,7 +833,7 @@ fn highest_in(path: &Path) -> Result<u64> {
     for_each_line(path, |line| {
         let number = match line {
             Line::Left(left) => left.order,
-            Line::Settled(order) => order,
+            Line::Settled(order) | Line::Swept(Swept { order, .. }) => order,
             Line::Landed(_) | Line::Cleared(_) => 0,
         };
         highest = highest.max(number);
