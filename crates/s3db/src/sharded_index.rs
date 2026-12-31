@@ -33,7 +33,10 @@
 //! - **A claim only counts once the epoch, read again after the write, still
 //!   names the key it wrote.** That is what makes the cached epoch safe to
 //!   start from: a claim that landed on an abandoned layout is withdrawn and
-//!   retried rather than acknowledged where nobody will look for it.
+//!   retried rather than acknowledged where nobody will look for it. If its
+//!   claimant died first, it is a stray: a layout never comes back, so nothing
+//!   finds it, and the end of a rebalance and [`ShardedIndex::maybe_rebalance`]
+//!   delete those they see.
 //! - **A copy names the write it was made from** until its old key is deleted,
 //!   which is how a claimant that withdrew that write learns that it is held
 //!   all the same.
@@ -58,7 +61,7 @@
 //! reason about and CAS correctly than a family of them, and a rebalance is
 //! expected to be rare and short-lived, not a steady-state operation.
 
-use crate::backend::{Backend, Cas, before_removing, creations_ended, delete_marking};
+use crate::backend::{Backend, Cas, before_removing, creations_ended, delete_marking, is_permanent, is_unsent};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS};
 use crate::error::is_corrupt;
@@ -68,7 +71,7 @@ use crate::hashed_copy::{RehashReport, UnhashedClearReport};
 use crate::index::Segment;
 use crate::index_hash::{HashedEntry, MARK};
 use crate::metrics::{MetricsRecorder, escape_label_value};
-use crate::nesting::{ensure_index_listed, index_may_nest, is_witness, may_create, visit_whole};
+use crate::nesting::{PAGE_KEYS, ensure_index_listed, index_may_nest, is_witness, may_create, visit_whole};
 use crate::payload::{
     decode, delete_unchanged, encode, get_cached_record, get_record_or_default, list_all_keys, put_json,
 };
@@ -579,7 +582,23 @@ impl ShardedIndex {
             // from another claimant's identical value.
             let sealed = cipher.seal(&key, &plain, CompressionStrategy::None)?;
             // Before the epoch, which then confirms that nothing had moved yet.
-            let claimed = claim_key(backend, cipher, &key, &sealed, &own).await?;
+            let claimed = match claim_key(backend, cipher, &key, &sealed, &own).await {
+                Ok(claimed) => claimed,
+                Err(err) => {
+                    // It may be there all the same. In the layout in use that is what the caller is
+                    // told, but in an abandoned one nobody would look for it.
+                    let may_have_landed = !is_permanent(&err) && !is_unsent(&err);
+                    if may_have_landed
+                        && let Ok(now) = self
+                            .fetch_epoch(backend, cipher, Read::Uncached, Asker::Claim(raw))
+                            .await
+                        && self.key_for(raw, now.prefix_bits)? != key
+                    {
+                        let _ = withdraw(backend, &key, &sealed).await;
+                    }
+                    return Err(err);
+                }
+            };
             let now = match self
                 .fetch_epoch(backend, cipher, Read::Uncached, Asker::Claim(raw))
                 .await
@@ -1052,6 +1071,11 @@ impl ShardedIndex {
     /// changing after several passes, it stays in flight, with every entry
     /// reachable, for a later call to finish.
     ///
+    /// Once it is over it lists the whole index again, for the claims that were left in earlier
+    /// layouts by callers that died before they could withdraw them, and deletes them. That it
+    /// couldn't is only logged: nothing finds them. One written after that goes with the next
+    /// rebalance, or with [`Self::maybe_rebalance`].
+    ///
     /// Needs [`Backend::delete_cas`]: a plain delete could discard a release
     /// that landed since the entry was read. On a backend from outside
     /// this crate without it this fails and the rebalance stays in flight, with every entry reachable.
@@ -1144,6 +1168,7 @@ impl ShardedIndex {
         match put_json(backend, &self.epoch_key(), &done, etag.as_deref(), cipher).await? {
             Cas::Ok => {
                 *self.epoch_cache.lock().unwrap() = None;
+                self.remove_all_strays(backend, cipher, done).await;
                 Ok(())
             }
             // Someone else already completed (or started another) rebalance
@@ -1171,11 +1196,86 @@ impl ShardedIndex {
         if self.key_for_listed(segment_encoded, prev_bits)? != old_key {
             // Not where the old layout keeps this segment, so
             // nothing resolves it: a write stranded by an earlier
-            // rebalance. Moving it could displace the real entry.
-            tracing::warn!(target: "s3db::sharded_index", key = %crate::redact::key(old_key), "skipping a misplaced index entry");
+            // rebalance. Moving it could displace the real entry. It
+            // goes with the strays once this one is over.
             return Ok(None);
         }
         Ok(Some(new_key))
+    }
+
+    /// If only a layout from before `epoch` keeps the segment that `key` names there, where it is
+    /// now. The shard of a segment and the length of its name never shrink with more bits, so no
+    /// later layout has it at `key` again.
+    fn place_of_stray(&self, key: &str, root: &str, epoch: ShardEpoch) -> Option<String> {
+        let (_shard, encoded) = key.strip_prefix(root)?.split_once('/')?;
+        let name = encoded.strip_suffix(".json")?;
+        let is_at = |index: &ShardedIndex, bits| index.key_for_listed(name, bits).is_ok_and(|at| at == key);
+        let is_in_use = |index: &ShardedIndex| {
+            is_at(index, epoch.prefix_bits) || epoch.prev_prefix_bits.is_some_and(|prev| is_at(index, prev))
+        };
+        if is_in_use(self) || !(0..epoch.prefix_bits).any(|bits| is_at(self, bits)) {
+            return None;
+        }
+        // The segment decides the shard and isn't recorded: opened with the wrong one, an index would
+        // take good claims for strays.
+        let other = match self.segment {
+            Segment::Raw => Some(Segment::Base64),
+            Segment::Base64 => Some(Segment::Raw),
+            Segment::Hashed(_) => None,
+        };
+        if other.is_some_and(|other| is_in_use(&ShardedIndex::new(self.root.as_str(), self.kind.as_str(), other))) {
+            return None;
+        }
+        self.key_for_listed(name, epoch.prefix_bits).ok()
+    }
+
+    /// Deletes those of `keys` that are strays by `epoch`, which was the record a moment ago. None of
+    /// them was ever acknowledged: their claimants read the record after writing, and it had another
+    /// layout by then. One that is still about to withdraw its write copes with finding it gone, as
+    /// when a rebalance drops it.
+    ///
+    /// Best-effort, as nothing but the space they take depends on it.
+    async fn remove_strays(&self, backend: &dyn Backend, cipher: &Cipher, epoch: ShardEpoch, keys: &[String]) {
+        let root = self.directory();
+        let strays = keys
+            .iter()
+            .filter_map(|key| Some((key, self.place_of_stray(key, &root, epoch)?)));
+        let strays: Vec<_> = strays.collect();
+        if strays.is_empty() {
+            return;
+        }
+        // An index that was emptied starts over with the first layout.
+        match self.read_epoch(backend, cipher, Read::Uncached).await {
+            Ok((now, Some(_))) if now == epoch => {}
+            _ => return,
+        }
+        for (key, in_use) in strays {
+            if let Err(error) = remove_stray(backend, cipher, key, &in_use).await {
+                tracing::warn!(target: "s3db::sharded_index", key = %crate::redact::key(key), cause = %crate::redact::cause(error.as_ref()), "couldn't delete a claim that was left in an earlier layout of its index, where nothing looks for it");
+            }
+        }
+    }
+
+    /// [`Self::remove_strays`] of the whole index: the directories of the earliest layouts have
+    /// shorter names, so no later one lists them.
+    async fn remove_all_strays(&self, backend: &dyn Backend, cipher: &Cipher, epoch: ShardEpoch) {
+        let root = self.directory();
+        let mut after: Option<String> = None;
+        loop {
+            let page = match backend.list_page(&root, after.as_deref(), PAGE_KEYS).await {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::warn!(target: "s3db::sharded_index", cause = %crate::redact::cause(error.as_ref()), "couldn't look for claims that were left in earlier layouts of an index");
+                    return;
+                }
+            };
+            let keys: Vec<String> = page.entries.into_iter().map(|(key, _size)| key).collect();
+            self.remove_strays(backend, cipher, epoch, &keys).await;
+            match page.next_after {
+                Some(next) => after = Some(next),
+                None => return,
+            }
+        }
     }
 
     /// Whether the old layout, in which a whole pass has just found nothing to move, is
@@ -1238,12 +1338,25 @@ impl ShardedIndex {
         metrics: &dyn MetricsRecorder,
     ) -> Result<Vec<usize>> {
         let epoch = self.current_epoch(backend, cipher, Read::Cached, Asker::Count).await?;
+        self.count_shards(backend, metrics, epoch, async |_| {}).await
+    }
+
+    /// [`Self::occupancy`] in the layout of `epoch`, with the keys of each shard given to `visit`.
+    async fn count_shards(
+        &self,
+        backend: &dyn Backend,
+        metrics: &dyn MetricsRecorder,
+        epoch: ShardEpoch,
+        visit: impl AsyncFn(&[String]),
+    ) -> Result<Vec<usize>> {
         let shard_count = 1u32 << epoch.prefix_bits;
         let mut counts = Vec::with_capacity(shard_count as usize);
         let kind = escape_label_value(&self.kind);
         for shard in 0..shard_count {
             let prefix = self.shard_prefix(shard, epoch.prefix_bits);
-            let count = list_all_keys(backend, &prefix).await?.len();
+            let keys = list_all_keys(backend, &prefix).await?;
+            visit(&keys).await;
+            let count = keys.len();
             metrics.gauge(
                 &format!("s3db_shard_occupancy{{kind=\"{kind}\",shard=\"{shard}\"}}"),
                 count as f64,
@@ -1260,6 +1373,9 @@ impl ShardedIndex {
     /// cost note), and pick `threshold` well above the expected average
     /// (2x is the doc's own suggestion) so noise in an approximate count
     /// doesn't trigger a rebalance nobody needed.
+    ///
+    /// It also deletes, of what it lists, the claims that were left in an earlier layout by a caller
+    /// that died before it could withdraw them. They count for nothing.
     ///
     /// # Errors
     ///
@@ -1280,7 +1396,8 @@ impl ShardedIndex {
         if epoch.prefix_bits >= MAX_PREFIX_BITS {
             return Ok(false); // already at the shard ceiling, nothing more to do
         }
-        let counts = self.occupancy(backend, cipher, metrics).await?;
+        let visit = async |keys: &[String]| self.remove_strays(backend, cipher, epoch, keys).await;
+        let counts = self.count_shards(backend, metrics, epoch, visit).await?;
         if counts.into_iter().any(|c| c > threshold) {
             self.begin_rebalance(backend, cipher).await?;
             return Ok(true);
@@ -1522,6 +1639,31 @@ async fn withdraw(backend: &dyn Backend, key: &str, sealed: &[u8]) -> Result<boo
         Some((stored, etag)) if stored == sealed => Ok(delete_marking(backend, key, &etag).await? == Cas::Ok),
         _ => Ok(false),
     }
+}
+
+/// Deletes the claim, or what is left of moving one, at `key`, unless it changes meanwhile. The layout
+/// in use has its segment at `in_use`.
+///
+/// # Errors
+///
+/// Also if it is neither, as something of another application would be.
+async fn remove_stray(backend: &dyn Backend, cipher: &Cipher, key: &str, in_use: &str) -> Result<()> {
+    let Some((sealed, etag)) = read_uncached(backend, key).await? else {
+        return Ok(());
+    };
+    if matches!(open_entry(cipher, key, &sealed)?, Stored::Claim(_)) && read_uncached(backend, in_use).await?.is_none()
+    {
+        // Up to v0.8.x a rebalance could end without the claims that such a store didn't list. Those
+        // were good ones, and this may be all that is left of it.
+        crate::error::check!(
+            Refused,
+            !backend.hides_nested_keys().await?,
+            "{key} may be a claim that an earlier version left behind, and nobody has its value now: see to it with \
+             reindex, or delete it"
+        );
+    }
+    let _ = delete_marking(backend, key, &etag).await?;
+    Ok(())
 }
 
 /// Moves one entry between layouts, see this module's doc for the order.

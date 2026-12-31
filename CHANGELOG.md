@@ -252,6 +252,14 @@
     `unconfirmed`, and `complete_rebalance` fails with `ErrorKind::Conflict`. Call `recover_pending` and then try again.
     Also those of another process that is running, which now notes in the `order` directory of the spool the key of each
     write it queues. There may be some that 0.8.x queued, which doesn't: that is logged as a warning.
+- **A claim that a `ShardedIndex` never acknowledged doesn't stay in an earlier layout for good.** A caller that wrote it
+  where a rebalance had just ended, and died before it could take it back, left an object there that nothing looks for.
+  Now `complete_rebalance` lists the whole index once more when it is over and deletes those, and `maybe_rebalance`
+  deletes the ones it comes across. `claim_once` also takes back one whose write failed without telling whether it
+  landed, if the layout has changed.
+  - They could also be claims that 0.8.x and earlier lost by ending a rebalance halfway, which nothing finds either. **On
+    stores that hide keys, as MinIO**, where that did happen, one whose value nobody has claimed since is left, and a
+    warning is logged: run `reindex`, and then delete it. If you suspect some elsewhere, run `reindex` first too.
 - **`migrate_entries` is no longer recorded as applied while an entry has a write queued.** One that `enqueue` had
   accepted in the old shape landed after the migration, and nothing transformed it: read as the new type, its renamed
   fields came back empty with no error. It is now refused with `ErrorKind::Conflict`, before anything is written if the

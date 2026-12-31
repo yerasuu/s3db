@@ -289,6 +289,15 @@ async fn an_index_is_not_moved_where_its_entries_may_be_hidden() {
 /// An index of twelve claims, `v00` to `v11`, in the shards `0` and `1`, or on its way there from
 /// `0` alone if `in_flight`. Made where nothing is hidden, and copied to where it is.
 async fn two_shards(
+    index: (&str, &str),
+    in_flight: bool,
+    cipher: &Cipher,
+) -> (Arc<Fake>, Arc<dyn Backend>, Vec<String>) {
+    two_shards_on(Endpoint::HidesNested, index, in_flight, cipher).await
+}
+
+async fn two_shards_on(
+    endpoint: Endpoint,
     (root, kind): (&str, &str),
     in_flight: bool,
     cipher: &Cipher,
@@ -304,7 +313,7 @@ async fn two_shards(
     if !in_flight {
         index.complete_rebalance(aws, cipher).await.unwrap();
     }
-    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let (fake, s3) = Fake::start(endpoint).await;
     for (key, (body, _)) in made.objects.lock().unwrap().iter() {
         fake.store(key, body);
     }
@@ -361,6 +370,32 @@ async fn a_rebalance_is_not_over_while_an_old_shard_is_hidden() {
         }
         // Over at last: another one can begin.
         index.begin_rebalance(s3, cipher).await.unwrap();
+    }
+}
+
+/// Earlier versions left good claims in an old layout there. One whose value nobody has may be all that tells of it.
+#[tokio::test]
+async fn a_claim_left_behind_goes_only_if_its_value_is_claimed_where_a_store_hides_some() {
+    let cipher = &cipher();
+    for endpoint in [Endpoint::HidesNested, Endpoint::Aws] {
+        let (fake, s3, values) = two_shards_on(endpoint, ("users.index", "email"), false, cipher).await;
+        let s3 = s3.as_ref();
+        let index = ShardedIndex::new("users.index", "email", Segment::Raw);
+        let is_moved = |value: &&String| fake.keys().contains(&format!("users.index/email/1/{value}.json"));
+        let moved: Vec<&String> = values.iter().filter(is_moved).take(2).collect();
+        index.release(s3, cipher, moved[1]).await.unwrap();
+        for value in &moved {
+            let key = format!("users.index/email/0/{value}.json");
+            assert_eq!(put_json(s3, &key, &2u32, None, cipher).await.unwrap(), Cas::Ok);
+        }
+        assert!(!index.maybe_rebalance(s3, cipher, &NoopMetrics, 1000).await.unwrap());
+        let left = async |value: &str| {
+            let key = format!("users.index/email/0/{value}.json");
+            s3.get(&key).await.unwrap().1.is_some()
+        };
+        assert!(!left(moved[0]).await);
+        assert_eq!(left(moved[1]).await, endpoint == Endpoint::HidesNested);
+        assert_eq!(index.resolve::<u32>(s3, cipher, moved[0]).await.unwrap().0, Some(1));
     }
 }
 

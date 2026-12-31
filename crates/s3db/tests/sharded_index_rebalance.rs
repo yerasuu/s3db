@@ -752,3 +752,133 @@ async fn an_impossible_shard_layout_is_an_error() {
         }
     }
 }
+
+fn stray(shard: &str, name: &str) -> String {
+    format!("ns/name/{shard}/{name}.json")
+}
+
+async fn is_stored(backend: &dyn Backend, key: &str) -> bool {
+    backend.get(key).await.unwrap().1.is_some()
+}
+
+/// Its claimant wrote it after the last pass over the old layout, and died.
+#[tokio::test]
+async fn a_claim_left_in_the_old_layout_goes_with_the_end_of_the_rebalance() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = local(dir.path());
+    let backend = Hooked::new(inner.clone());
+    let names = moving_names(2).await;
+    assert!(claim(&backend, &names[0], "first").await);
+    index().begin_rebalance(&backend, &cipher()).await.unwrap();
+    let late = names.clone();
+    backend.once(At::BeforePut, EPOCH, async move {
+        for name in &late {
+            late_claim_on_the_old_key(inner.as_ref(), name).await;
+        }
+        Ok(())
+    });
+    index().complete_rebalance(&backend, &cipher()).await.unwrap();
+
+    backend.assert_hook_ran();
+    assert!(backend.list_prefix("ns/name/0/").await.unwrap().is_empty());
+    assert_eq!(resolve(&backend, &names[0]).await, Some(owner("first")));
+    assert_eq!(resolve(&backend, &names[1]).await, None);
+}
+
+#[tokio::test]
+async fn a_claim_left_after_the_rebalance_goes_with_the_next_maintenance() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = local(dir.path());
+    let backend = backend.as_ref();
+    let names = moving_names(2).await;
+    let staying = "another".to_string();
+    for name in names.iter().chain([&staying]) {
+        assert!(claim(backend, name, "first").await);
+    }
+    rebalance(backend).await.unwrap();
+    late_claim_on_the_old_key(backend, &names[0]).await;
+    // Not a claim: it isn't this index's to delete.
+    let foreign = stray("0", &names[1]);
+    assert_eq!(
+        backend.put_cas(&foreign, b"mine".to_vec(), None).await.unwrap(),
+        Cas::Ok
+    );
+
+    index().occupancy(backend, &cipher(), &NoopMetrics).await.unwrap();
+    assert!(
+        is_stored(backend, &stray("0", &names[0])).await,
+        "counting deletes nothing"
+    );
+    let began = index().maybe_rebalance(backend, &cipher(), &NoopMetrics, 1000).await;
+    assert!(!began.unwrap());
+    assert!(!is_stored(backend, &stray("0", &names[0])).await);
+    assert!(is_stored(backend, &foreign).await);
+    for name in names.iter().chain([&staying]) {
+        assert_eq!(resolve(backend, name).await, Some(owner("first")), "{name}");
+    }
+}
+
+/// The names of the shards get longer with the fifth bit, and no rebalance lists the old ones after that.
+#[tokio::test]
+async fn a_claim_left_in_a_much_earlier_layout_goes_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = local(dir.path());
+    let backend = backend.as_ref();
+    let names: Vec<String> = (0..64).map(|i| format!("user-{i}")).collect();
+    for name in &names {
+        assert!(claim(backend, name, "first").await);
+    }
+    for _ in 0..5 {
+        rebalance(backend).await.unwrap();
+    }
+    for name in &names {
+        late_claim_on_the_old_key(backend, name).await;
+    }
+    rebalance(backend).await.unwrap();
+    assert!(backend.list_prefix("ns/name/0/").await.unwrap().is_empty());
+    let left = backend.list_prefix("ns/name/").await.unwrap();
+    assert_eq!(left.len(), names.len() + 1, "{left:?}");
+    for name in &names {
+        assert_eq!(resolve(backend, name).await, Some(owner("first")), "{name}");
+    }
+}
+
+/// Its reply was lost, and by then the layout was another one.
+#[tokio::test]
+async fn a_claim_without_an_answer_is_withdrawn_from_an_abandoned_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = local(dir.path());
+    let backend = Hooked::new(inner.clone());
+    let name = moving_names(1).await.remove(0);
+    let old_key = stray("0", &name);
+    backend.once(At::BeforePut, &old_key, async move { rebalance(inner.as_ref()).await });
+    backend.once(At::AfterPut, &old_key, async { bail!("injected") });
+    let claimed = index().claim_once(&backend, &cipher(), &name, &owner("first")).await;
+
+    assert!(claimed.is_err());
+    backend.assert_hook_ran();
+    assert!(!is_stored(&backend, &old_key).await);
+    assert_eq!(resolve(&backend, &name).await, None);
+}
+
+/// The shard comes from the value, so another segment puts the same names elsewhere.
+#[tokio::test]
+async fn an_index_opened_with_another_segment_deletes_none_of_its_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = local(dir.path());
+    let backend = backend.as_ref();
+    let encoded = || ShardedIndex::new("ns", "name", Segment::Base64);
+    let names: Vec<String> = (0..40).map(|i| format!("user-{i}")).collect();
+    for name in &names {
+        let claimed = encoded().claim_once(backend, &cipher(), name, &owner("first")).await;
+        assert!(claimed.unwrap());
+    }
+    encoded().begin_rebalance(backend, &cipher()).await.unwrap();
+    encoded().complete_rebalance(backend, &cipher()).await.unwrap();
+    let began = index().maybe_rebalance(backend, &cipher(), &NoopMetrics, 1000).await;
+    assert!(!began.unwrap());
+    for name in &names {
+        let found = encoded().resolve::<String>(backend, &cipher(), name).await.unwrap().0;
+        assert_eq!(found, Some(owner("first")), "{name}");
+    }
+}
