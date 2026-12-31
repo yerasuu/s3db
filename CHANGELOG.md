@@ -348,8 +348,14 @@
   requests, once, with write and delete access to `.conf/s3-delete-probe/`). It still replaces whatever is there. On an
   endpoint without conditional writes it goes without one, and if it gets no answer, every change of the key is refused
   for up to 31 minutes.
-- Other processes, other backend objects and restarts don't know of requests without an answer. The wiki has
-  [the whole table](docs/wiki/configuration-and-backends.md#requests-without-an-answer).
+- **Requests without an answer are known after a restart, and to the other processes that share the spool directory**
+  (`local_dir`). For those the same table holds, for up to 32 minutes: a write can fail with `ErrorKind::Conflict` because
+  another process, or an earlier run, never got the answer to a `delete` of that key. The keys are noted in
+  `<local_dir>/spool/unanswered`, which is only there while there are any. Nothing is written while requests get their
+  answers. **Requests of a process that was killed while they were on their way aren't known, nor those of other machines
+  or of a backend without a spool.** The wiki has
+  [the whole table](docs/wiki/configuration-and-backends.md#requests-without-an-answer) and
+  [what nobody knows of](docs/wiki/configuration-and-backends.md#requests-of-other-processes).
 - **New: `Collection::put_op(name, &value, expected_etag)`**, a write of an entry for a `run_update` batch, and `Entity::put_op`.
   It keeps history as `put` does: the value replaced is archived before the transaction commits, and creations have their
   time recorded, also if `recover_stale_updates` finishes it. Snapshots see the past of those entries, and a `put` or
@@ -525,8 +531,8 @@
   bring back a key that was deleted since. For those 31 minutes the changes that it could undo now fail with
   `ErrorKind::Conflict` through the same `SpooledBackend`, with nothing sent, and `recover_pending` leaves the queued
   writes of the key for later. Repeating a `delete` that was cut off works, and so do conditional writes after another one.
-  Other processes, and other backends for the same bucket, aren't kept from writing: **let writes end before shutting
-  their runtime down.**
+  Backends that share the spool directory do the same, also after a restart. Those with another one, and other machines,
+  aren't kept from writing: **let writes end before shutting their runtime down.**
 
 ### New engine, under construction
 

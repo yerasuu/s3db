@@ -68,8 +68,12 @@
 //! told. A conditional write does no harm then, and an upload is one: it goes with the version that a `HEAD` has just
 //! seen. For the rest this driver remembers the keys, and what such a request could undo isn't sent: after a plain delete,
 //! a write of the key fails with [`ErrorKind::Conflict`] until then. After a creation nothing is refused, but a delete
-//! leaves a [marker](#markers), on any endpoint, which keeps the key taken. Neither other processes nor other
-//! [`S3Backend`]s know of any of that.
+//! leaves a [marker](#markers), on any endpoint, which keeps the key taken.
+//!
+//! Other [`S3Backend`]s of this machine, in other processes or made after a restart, only know of that if they are under
+//! a [`crate::SpooledBackend`] with the same directory, as in [`crate::build_resilient_backend`]: the keys are noted in
+//! its `unanswered` directory, and what they keep from being done is then for up to 32 minutes. Nobody else knows, and nor
+//! does anybody of a request that was on its way when its process was killed.
 //!
 //! # Markers
 //!
@@ -575,6 +579,7 @@ impl S3Backend {
         kind: Kind,
     ) -> Result<Cas> {
         // This late, as the check of the endpoint takes a while.
+        self.unanswered.look().await;
         self.unanswered.ensure_would_stay(key)?;
         let flight = self.unanswered.begin(Arc::new([key.to_string()]), kind, || true)?;
         self.send_put(key, body, md5, expected_etag, Some(&flight)).await
@@ -794,7 +799,11 @@ impl Backend for S3Backend {
     }
 
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
-        if crate::backend::is_before_forgetting() {
+        let is_forgetting = crate::backend::is_before_forgetting();
+        if is_forgetting || crate::backend::is_noticing_late() || crate::backend::is_before_removing() {
+            self.unanswered.look().await;
+        }
+        if is_forgetting {
             self.unanswered.ensure_nothing_to_store()?;
         }
         if crate::backend::is_noticing_late() && !matches!(self.unanswered.removal(key), Ok(Removal::Any)) {
@@ -911,6 +920,7 @@ impl Backend for S3Backend {
             // Only a new key: one stored before this was checked stays writable.
             None => ensure_listable(key)?,
         }
+        self.unanswered.look().await;
         self.unanswered.ensure_would_stay(key)?;
         self.ensure_conditional_put()
             .await
@@ -940,6 +950,7 @@ impl Backend for S3Backend {
     }
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        self.unanswered.look().await;
         if self.unanswered.removal(key)? == Removal::LeavingMarker {
             return Ok(self.delete_leaving_marker(key).await);
         }
@@ -976,6 +987,7 @@ impl Backend for S3Backend {
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
         let may_mark = crate::backend::may_mark_deleted();
         expected_etag::ensure_one_version(key, expected_etag)?;
+        self.unanswered.look().await;
         let removal = self.unanswered.removal(key)?;
         // Before asking for a verdict, which would have no say in it.
         if removal == Removal::LeavingMarker {
@@ -1024,6 +1036,7 @@ impl Backend for S3Backend {
         // The batch request names its keys in XML; one XML can't carry would
         // get the whole batch rejected, so it goes on its own, in the URL.
         // So does one that needs a marker in its place. If any can't be deleted now, none is.
+        self.unanswered.look().await;
         let mut batched = Vec::with_capacity(keys.len());
         let mut single = Vec::new();
         for key in keys {
@@ -1141,6 +1154,9 @@ impl Backend for S3Backend {
 
     fn max_list_bytes(&self) -> u64 {
         self.clock.tell();
+        if let Some(root) = crate::landing::take() {
+            self.unanswered.share(&root, &self.spool_owner);
+        }
         self.max_list_bytes
     }
 
@@ -1215,6 +1231,7 @@ impl Backend for S3Backend {
         // Whether an attempt before the last one may have stored the file, without telling.
         let mut may_have_landed = false;
         let mut attempts_left = MAX_RETRY_ATTEMPTS;
+        self.unanswered.look().await;
         self.unanswered.ensure_would_stay(key)?;
         // Also if it can't be told: the upload goes on as it can, and is noted if it gets no answer.
         let honours_conditions = self.ensure_conditional_put().await.is_ok();

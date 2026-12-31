@@ -30,8 +30,11 @@
 //!   their keys, as with those that were given up. These go on: a `put_cas` after others or after a
 //!   `delete_cas`, and a delete after anything but a creation, a `put_stream` or a batch that creates or deletes something,
 //!   as only those can bring the key back. Sweeps leave the queued writes that it could undo for later.
-//!   **Another process, or another backend for the same bucket, one made later included, doesn't know of it** and isn't
-//!   kept from writing: let the changes end before shutting a runtime down.
+//!   Other backends that share the directory, one made after a restart included, learn of it from its `unanswered`
+//!   directory, and fail likewise for up to 32 minutes. With the `s3` and `r2` drivers they go by what those say, see
+//!   [`crate::S3Backend`], which keeps them from less.
+//!   **Who doesn't share the directory doesn't know of it, and nobody knows of what was on its way when a process was
+//!   killed**: let the changes end before shutting a runtime down.
 //! - [`SpooledBackend::enqueue`] returns once the write is in a local `redb` file, `fsync`ed.
 //!   It is then *accepted*, not *confirmed*: it reaches the store when
 //!   [`SpooledBackend::recover_pending`] delivers it, and is lost if that disk is.
@@ -247,6 +250,7 @@ use crate::bootstrap::ENCRYPTION_META_KEY;
 use crate::collection::Collection;
 use crate::error::{ErrorKind, check};
 use crate::index_hash::INDEX_HASH_KEY;
+use crate::landing::Shared;
 use crate::redb_file;
 use anyhow::{Context, Result};
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
@@ -276,7 +280,7 @@ use order::{Left, Order};
 use pulse::{Pulse, Waiting, watched};
 pub(crate) use queued::{Counts, Queued};
 pub(crate) use rejected::Rejected;
-use sending::{Change, CutOffs, Kind, LateByKey};
+use sending::{CUT_OFF, Change, CutOffs, Kind, LateByKey, NotedCutOffs};
 use turns::{DeliveryTurn, Doomed, Turns};
 
 const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_writes");
@@ -346,7 +350,7 @@ const MAX_REDO_ATTEMPTS: u32 = 5;
 /// Digits of [`random_op_id`].
 const OP_ID_LEN: usize = 32;
 
-fn random_op_id() -> Result<String> {
+pub(crate) fn random_op_id() -> Result<String> {
     let mut bytes = [0u8; OP_ID_LEN / 2];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("generating spool op id: {e}"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
@@ -385,6 +389,7 @@ struct Claims {
     /// Those changes.
     late: Mutex<LateByKey>,
     cut_off: Mutex<CutOffs>,
+    noted_cut_offs: NotedCutOffs,
     turns: Mutex<Turns>,
 }
 
@@ -420,8 +425,7 @@ impl Drop for Claim {
 }
 
 impl WriteSpool {
-    fn new(root: impl Into<PathBuf>, owner: Option<String>) -> Self {
-        let root = root.into();
+    fn new(root: PathBuf, owner: Option<String>, noted_cut_offs: NotedCutOffs) -> Self {
         // From the start: what an earlier process left there is waiting to be sent.
         blocking::keep_out(&root, Reach::Below);
         WriteSpool {
@@ -430,7 +434,10 @@ impl WriteSpool {
             owner,
             own: Arc::default(),
             creating: Arc::default(),
-            claims: Arc::default(),
+            claims: Arc::new(Claims {
+                noted_cut_offs,
+                ..Claims::default()
+            }),
         }
     }
 
@@ -480,6 +487,7 @@ impl WriteSpool {
             self.claim_waiting(&id).await?;
         }
         // After waiting: it could have happened to one of them.
+        self.learn_cut_offs().await;
         self.ensure_none_cut_off()
     }
 
@@ -929,9 +937,14 @@ impl SpooledBackend {
     /// [`Self::new`] for an `inner` that wraps the driver, which then can't be
     /// asked for the owner.
     pub(crate) fn with_owner(inner: Arc<dyn Backend>, spool_root: impl Into<PathBuf>, owner: Option<String>) -> Self {
+        let root = spool_root.into();
+        let noted_cut_offs = match crate::landing::offer(&root, inner.as_ref()) {
+            true => None,
+            false => Some(Arc::new(Shared::new(&root, CUT_OFF))),
+        };
         SpooledBackend {
             inner,
-            spool: Arc::new(WriteSpool::new(spool_root, owner)),
+            spool: Arc::new(WriteSpool::new(root, owner, noted_cut_offs)),
             max_queued_bytes: DEFAULT_MAX_QUEUED_BYTES,
         }
     }
@@ -1268,6 +1281,7 @@ impl SpooledBackend {
             self.spool.late_before(&delivery).is_none(),
             "{key}: a change that its caller gave up on hasn't ended yet"
         );
+        self.spool.learn_cut_offs().await;
         self.spool.ensure_lands_last(&delivery)?;
         let creates = pending.expected_etag.is_none();
         let mut has_conflicted = false;
@@ -1468,6 +1482,7 @@ impl SpooledBackend {
                 held.push(self.spool.claim_waiting(&op_id).await?);
             }
         }
+        self.spool.learn_cut_offs().await;
         let number = self.number(&change.keys).await;
         let (spool, keys) = (Arc::clone(&self.spool), Arc::clone(&change.keys));
         // Before it is sent: if this process dies then, or nobody is told what became of it, what is queued for the key
@@ -1534,6 +1549,7 @@ impl SpooledBackend {
         if !is_removing && !is_noticing {
             return read().await;
         }
+        self.spool.learn_cut_offs().await;
         let removal = Change {
             keys: Arc::new([key.to_string()]),
             len: 0,
@@ -1577,6 +1593,7 @@ impl SpooledBackend {
         }
         self.spool.creations_delivered(prefix).await?;
         self.spool.late_creations_ended(prefix).await?;
+        self.spool.learn_cut_offs().await;
         self.spool.ensure_no_creation_cut_off(prefix)
     }
 
@@ -1589,6 +1606,7 @@ impl SpooledBackend {
         is_empty: impl FnOnce(&T) -> bool,
     ) -> Result<T> {
         if crate::backend::is_noticing_creations() {
+            self.spool.learn_cut_offs().await;
             crate::backend::notice_creations(self.spool.creations_on_their_way(prefix));
         }
         if crate::backend::is_removing_all() {

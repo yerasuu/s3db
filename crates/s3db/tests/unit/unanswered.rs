@@ -57,3 +57,23 @@ fn without_room_what_could_do_harm_is_not_sent_and_creations_go_on() {
     assert_eq!(ErrorKind::of(&error), ErrorKind::Conflict, "{error:#}");
     assert!(unanswered.ensure_would_stay("other").is_ok());
 }
+
+/// Whoever sent them had room for them, but there may be many of those.
+#[test]
+fn notes_of_others_that_there_is_no_room_for_count_for_any_key() {
+    let learned = |kind| {
+        let unanswered = Unanswered::default();
+        unanswered.lock().bytes = MAX_BYTES;
+        let key = Some("k".to_string());
+        let at = Instant::now();
+        unanswered.lock().learn(Note { key, kind, at });
+        unanswered
+    };
+    let deleted = learned(Kind::Delete);
+    assert!(deleted.ensure_would_stay("other").is_err());
+    assert!(deleted.removal("other").is_err());
+    let created = learned(Kind::Create);
+    assert!(created.ensure_would_stay("other").is_ok());
+    assert!(created.removal("other").is_err());
+    assert!(created.created_under("docs/").is_err());
+}

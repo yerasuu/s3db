@@ -368,7 +368,11 @@ impl S3Backend {
     ///
     /// Those of [`super::Unanswered::removal`], among others.
     pub(super) async fn before_listing(&self, prefix: &str) -> Result<()> {
-        if crate::backend::is_noticing_creations() {
+        let is_noticing = crate::backend::is_noticing_creations();
+        if is_noticing || crate::backend::is_before_removing() {
+            self.unanswered.look().await;
+        }
+        if is_noticing {
             crate::backend::notice_creations(self.unanswered.created_under(prefix)?);
         }
         if !crate::backend::is_before_removing() {

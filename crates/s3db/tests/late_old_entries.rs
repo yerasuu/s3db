@@ -320,6 +320,10 @@ async fn a_rebalance_is_not_over_while_a_claim_of_the_old_layout_is_queued() {
         }
         if is_restarted {
             drop(backend);
+            backend = spooled(&store, dir.path());
+            // Nobody looks into its queue for a minute, but what it noted is there.
+            let refused = sharded().complete_rebalance(backend.as_ref(), &cipher()).await;
+            assert_eq!(ErrorKind::of(&refused.unwrap_err()), ErrorKind::Conflict);
             for entry in std::fs::read_dir(dir.path().join("spool")).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_file() {
@@ -328,7 +332,6 @@ async fn a_rebalance_is_not_over_while_a_claim_of_the_old_layout_is_queued() {
                     file.set_modified(old).unwrap();
                 }
             }
-            backend = spooled(&store, dir.path());
         }
         let refused = sharded().complete_rebalance(backend.as_ref(), &cipher()).await;
         let refused = refused.unwrap_err();

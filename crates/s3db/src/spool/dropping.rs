@@ -204,6 +204,7 @@ impl SpooledBackend {
             kind: Kind::Remove,
         };
         self.spool.late_ended(&removal).await?;
+        self.spool.learn_cut_offs().await;
         let number = match which {
             // Before reading, so that what is queued from here on isn't older.
             Which::All => {

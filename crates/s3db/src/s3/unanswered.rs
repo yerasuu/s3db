@@ -13,13 +13,14 @@
 //! | a creation over a marker | goes on | has to remove the object: a marker is what it waits for |
 //! | a replacement | goes on | goes on |
 //!
-//! Only what this driver object sent is known: neither other processes nor what was sent before a restart are.
+//! What other driver objects of this machine sent, in other processes or before a restart, is known if they are told of
+//! the same spool directory, see [`crate::landing::Shared`]. Nothing is without one, nor of what other machines sent.
 //!
 //! [`MAY_STILL_LAND`]: crate::landing::MAY_STILL_LAND
 
 use crate::backend::permanent;
 use crate::error::ErrorKind;
-use crate::landing::time_left;
+use crate::landing::{Note, REPEATED_AFTER, Shared, time_left};
 use anyhow::Result;
 use aws_sdk_s3::config::ConfigBag;
 use aws_smithy_runtime_api::box_error::BoxError;
@@ -29,7 +30,9 @@ use aws_smithy_runtime_api::client::interceptors::context::{
 use aws_smithy_runtime_api::client::interceptors::{Intercept, dyn_dispatch_hint};
 use aws_smithy_runtime_api::client::orchestrator::OrchestratorError;
 use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -42,8 +45,8 @@ const NOTE_BYTES: usize = 256;
 /// How often those that can't land any more are looked for while there is room.
 const TIDY_EVERY: Duration = Duration::from_secs(60);
 
-/// What a request may do if it lands late.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a request may do if it lands late. The names are in the files of [`crate::landing::Shared`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Kind {
     /// It deletes whatever is there.
     Delete,
@@ -73,22 +76,48 @@ pub(super) enum Removal {
     LeavingNothing,
 }
 
+/// The last one of a kind.
+struct Noted {
+    kind: Kind,
+    at: Instant,
+    /// When it was last written for others to see.
+    shared: Option<Instant>,
+}
+
 #[derive(Default)]
 struct Notes {
-    /// When the last one of each kind was, for each key.
-    by_key: HashMap<String, Vec<(Kind, Instant)>>,
+    /// The last one of each kind, for each key.
+    by_key: HashMap<String, Vec<Noted>>,
     /// What `by_key` takes, and what the requests under way may add to it.
     bytes: usize,
     tidied: Option<Instant>,
     /// When the last creation was for which there was no room.
     unnoted_creation: Option<Instant>,
+    /// When the last one of another process was that does harm to what is written, and for which there was no room.
+    unnoted_change: Option<Instant>,
     /// When the last request was that stores a value, of any kind.
     last_store: Option<Instant>,
+    /// When each was last written for others to see.
+    shared_creation: Option<Instant>,
+    shared_store: Option<Instant>,
 }
 
 /// Those of a driver.
 #[derive(Clone, Default)]
-pub(super) struct Unanswered(Arc<Mutex<Notes>>);
+pub(super) struct Unanswered {
+    notes: Arc<Mutex<Notes>>,
+    /// One for each spool directory that the driver is under.
+    shared: Arc<Mutex<Vec<Arc<Shared<Kind>>>>>,
+}
+
+/// Whether to write what was last written at `shared` again, and says so there.
+fn is_due(shared: &mut Option<Instant>, now: Instant) -> bool {
+    let is_due = shared.is_none_or(|last| now.saturating_duration_since(last) >= REPEATED_AFTER);
+    if is_due {
+        *shared = Some(now);
+    }
+    is_due
+}
 
 fn cost(key: &str) -> usize {
     key.len() + NOTE_BYTES
@@ -99,7 +128,7 @@ impl Notes {
     fn tidy(&mut self) {
         let mut freed = 0;
         self.by_key.retain(|key, of_key| {
-            of_key.retain(|(_, at)| time_left(*at).is_some());
+            of_key.retain(|noted| time_left(noted.at).is_some());
             let is_kept = !of_key.is_empty();
             freed += if is_kept { 0 } else { cost(key) };
             is_kept
@@ -111,8 +140,7 @@ impl Notes {
     /// For how long one of `kind` may still land at `key`.
     fn left(&self, key: &str, kind: Kind) -> Option<Duration> {
         let of_key = self.by_key.get(key)?;
-        let (_, at) = of_key.iter().find(|(noted, _)| *noted == kind)?;
-        time_left(*at)
+        time_left(of_key.iter().find(|noted| noted.kind == kind)?.at)
     }
 
     /// Makes room for `bytes`, or fails with how much was there.
@@ -128,28 +156,99 @@ impl Notes {
         Ok(())
     }
 
-    /// Notes that a request got no answer. It has `reserved` for all of `keys`, or nothing.
-    fn note(&mut self, keys: &[String], kind: Kind, reserved: usize, at: Instant) {
+    /// Notes that a request got no answer. It has `reserved` for all of `keys`, or nothing. Returns what others don't
+    /// know of yet.
+    fn note(&mut self, keys: &[String], kind: Kind, reserved: usize, at: Instant) -> Vec<Note<Kind>> {
+        let now = Instant::now();
+        // What is known from another process may count for longer.
         if kind != Kind::Delete {
-            self.last_store = Some(at);
+            self.last_store = self.last_store.max(Some(at));
+        }
+        let of_any = |is_due: bool| is_due.then_some(Note { key: None, kind, at }).into_iter().collect();
+        if kind == Kind::Replace {
+            return of_any(is_due(&mut self.shared_store, now));
+        }
+        if reserved == 0 {
+            self.unnoted_creation = self.unnoted_creation.max(Some(at));
+            return of_any(is_due(&mut self.shared_creation, now));
+        }
+        let mut unshared = Vec::new();
+        for key in keys {
+            // Twice if a request names it twice, which `reserved` counts.
+            let noted = self.noted(key, kind, at);
+            noted.at = noted.at.max(at);
+            if is_due(&mut noted.shared, now) {
+                let key = Some(key.clone());
+                unshared.push(Note { key, kind, at });
+            }
+        }
+        unshared
+    }
+
+    /// The last one of `kind` at `key`, now with that `at` if there was none.
+    fn noted(&mut self, key: &str, kind: Kind, at: Instant) -> &mut Noted {
+        if !self.by_key.contains_key(key) {
+            self.bytes += cost(key);
+        }
+        let of_key = self.by_key.entry(key.to_string()).or_default();
+        let found = of_key.iter().position(|noted| noted.kind == kind);
+        let found = found.unwrap_or_else(|| {
+            of_key.push(Noted { kind, at, shared: None });
+            of_key.len() - 1
+        });
+        &mut of_key[found]
+    }
+
+    /// Takes one of another process in.
+    fn learn(&mut self, Note { key, kind, at }: Note<Kind>) {
+        if kind != Kind::Delete {
+            self.last_store = self.last_store.max(Some(at));
         }
         if kind == Kind::Replace {
             return;
         }
-        if reserved == 0 {
-            self.unnoted_creation = Some(at);
-            return;
-        }
-        for key in keys {
-            // Twice if a request names it twice, which `reserved` counts.
-            if let Some(of_key) = self.by_key.get_mut(key) {
-                of_key.retain(|(noted, _)| *noted != kind);
-                of_key.push((kind, at));
-            } else {
-                self.bytes += cost(key);
-                self.by_key.insert(key.clone(), vec![(kind, at)]);
+        if let Some(key) = key {
+            let has_room = self.by_key.contains_key(&key) || self.reserve(cost(&key)).is_ok();
+            if has_room {
+                if !self.by_key.contains_key(&key) {
+                    // Counted once more by what follows.
+                    self.bytes = self.bytes.saturating_sub(cost(&key));
+                }
+                let noted = self.noted(&key, kind, at);
+                noted.at = noted.at.max(at);
+                return;
             }
         }
+        let unnoted = match kind {
+            Kind::Delete | Kind::Store => &mut self.unnoted_change,
+            _ => &mut self.unnoted_creation,
+        };
+        *unnoted = (*unnoted).max(Some(at));
+    }
+
+    /// All that may still land.
+    fn all(&self) -> Vec<Note<Kind>> {
+        let of_any = [
+            (Kind::Replace, self.last_store),
+            (Kind::Create, self.unnoted_creation),
+            (Kind::Store, self.unnoted_change),
+        ];
+        let of_any = of_any.into_iter().filter_map(|(kind, at)| {
+            Some(Note {
+                key: None,
+                kind,
+                at: at?,
+            })
+        });
+        let of_keys = self.by_key.iter().flat_map(|(key, of_key)| {
+            of_key.iter().map(|noted| Note {
+                key: Some(key.clone()),
+                kind: noted.kind,
+                at: noted.at,
+            })
+        });
+        let all = of_any.chain(of_keys);
+        all.filter(|note| time_left(note.at).is_some()).collect()
     }
 }
 
@@ -163,7 +262,32 @@ fn refused(what: std::fmt::Arguments<'_>, left: Duration) -> anyhow::Error {
 
 impl Unanswered {
     fn lock(&self) -> MutexGuard<'_, Notes> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.notes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn shared(&self) -> Vec<Arc<Shared<Kind>>> {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Has these known to the others that are told of the spool directory `root` for the store `owner`, and the other
+    /// way round.
+    pub(super) fn share(&self, root: &Path, owner: &str) {
+        let mut all = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        if all.iter().any(|shared| shared.is_at(root)) {
+            return;
+        }
+        let shared = Shared::new(root, owner);
+        // Usually none, as this is called before the driver is used.
+        shared.write(&self.lock().all());
+        all.push(Arc::new(shared));
+    }
+
+    /// Learns what others have noted by now. Call it once before going by what is here for any number of keys.
+    pub(super) async fn look(&self) {
+        for shared in self.shared() {
+            let unanswered = self.clone();
+            shared.read_new(move |note| unanswered.lock().learn(note)).await;
+        }
     }
 
     /// Call it before storing anything at `key`.
@@ -175,7 +299,9 @@ impl Unanswered {
         let notes = self.lock();
         let harmful = [(Kind::Delete, "delete"), (Kind::Store, "upload")];
         let harmful = harmful.map(|(kind, what)| Some((notes.left(key, kind)?, what)));
-        match harmful.into_iter().flatten().max() {
+        let unnoted = notes.unnoted_change.and_then(time_left);
+        let unnoted = unnoted.map(|left| (left, "change (one of too many to know which)"));
+        match harmful.into_iter().flatten().chain(unnoted).max() {
             None => Ok(()),
             Some((left, what)) => Err(refused(
                 format_args!(
@@ -195,7 +321,7 @@ impl Unanswered {
     pub(super) fn removal(&self, key: &str) -> Result<Removal> {
         let notes = self.lock();
         let left = |kind| notes.left(key, kind);
-        let unnoted = notes.unnoted_creation.and_then(time_left);
+        let unnoted = notes.unnoted_creation.max(notes.unnoted_change).and_then(time_left);
         // Whatever is done, one of these brings the key back.
         let stored = [left(Kind::Store), left(Kind::CreateForGood), unnoted];
         let (created, over_marker) = (left(Kind::Create), left(Kind::CreateOverMarker));
@@ -225,7 +351,7 @@ impl Unanswered {
     /// [`ErrorKind::Conflict`] if there was no room to note one: it could be of any key.
     pub(super) fn created_under(&self, prefix: &str) -> Result<Vec<String>> {
         let notes = self.lock();
-        if let Some(left) = notes.unnoted_creation.and_then(time_left) {
+        if let Some(left) = notes.unnoted_creation.max(notes.unnoted_change).and_then(time_left) {
             return Err(refused(
                 format_args!(
                     "{prefix}: nothing was deleted: the store never answered some earlier writes, of too many keys to \
@@ -235,7 +361,7 @@ impl Unanswered {
             ));
         }
         let may_create =
-            |(kind, at): &(Kind, Instant)| !matches!(kind, Kind::Delete | Kind::Replace) && time_left(*at).is_some();
+            |noted: &Noted| !matches!(noted.kind, Kind::Delete | Kind::Replace) && time_left(noted.at).is_some();
         let under = notes.by_key.iter().filter(|(key, _)| key.starts_with(prefix));
         let created = under.filter(|(_, of_key)| of_key.iter().any(may_create));
         Ok(created.map(|(key, _)| key.clone()).collect())
@@ -326,8 +452,11 @@ impl Sent {
         if !(self.is_whole)() {
             return;
         }
-        let notes = &mut self.unanswered.lock();
-        notes.note(&self.keys, self.kind, self.reserved, Instant::now());
+        let at = Instant::now();
+        let unshared = self.unanswered.lock().note(&self.keys, self.kind, self.reserved, at);
+        for shared in self.unanswered.shared() {
+            shared.write(&unshared);
+        }
         tracing::debug!(
             target: "s3db::s3",
             kind = ?self.kind,

@@ -10,13 +10,15 @@
 //!
 //! It can't go on once its runtime is shut down, and the store may apply it all the same. That is noted, see
 //! [`CutOffs`], and what was held is let go of. There is no end to wait for then, only the time after which it can't
-//! land any more, so what it could undo is refused until that has passed.
+//! land any more, so what it could undo is refused until that has passed. Others that share the directory are told, see
+//! [`NotedCutOffs`].
 
 use super::pulse::{self, Pulse, Waiting};
 use super::{Claim, Claims, PendingWrite, WRITING, WriteSpool, random_op_id};
 use crate::error::{check, fail};
-use crate::landing::time_left;
+use crate::landing::{Note, Shared, time_left};
 use anyhow::{Context as _, Result};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
@@ -39,8 +41,9 @@ pub(super) struct Change {
     pub(super) kind: Kind,
 }
 
-/// What a change may do to others of its keys, if it lands after them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a change may do to others of its keys, if it lands after them. The names are in the files of
+/// [`crate::landing::Shared`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Kind {
     /// It stores a value if there is nothing. So it undoes no other write, but it does undo a delete.
     Create,
@@ -112,6 +115,14 @@ impl Change {
     }
 }
 
+/// Where the changes that were cut off are noted for others that share the directory. `None` if the driver does that
+/// itself, as `s3` and `r2`: it knows which of them were sent at all, and what can be done in spite of them, so whoever
+/// goes by what it says is kept from less.
+pub(super) type NotedCutOffs = Option<Arc<Shared<Kind>>>;
+
+/// What the names of its files start with. Such a directory is of one store alone.
+pub(super) const CUT_OFF: &str = "cut-off";
+
 /// The changes that were cut off by the end of their runtime, which leaves nobody to be told how they ended.
 #[derive(Default)]
 pub(super) struct CutOffs {
@@ -133,11 +144,14 @@ impl CutOffs {
             });
             self.tidied = Some(Instant::now());
         }
-        self.last = Some(at);
+        // That of another process may be earlier than what is known here.
+        self.last = self.last.max(Some(at));
         for key in keys {
             let of_key = self.by_key.entry(key.clone()).or_default();
-            of_key.retain(|(other, _)| *other != kind);
-            of_key.push((kind, at));
+            match of_key.iter_mut().find(|(other, _)| *other == kind) {
+                Some((_, last)) => *last = at.max(*last),
+                None => of_key.push((kind, at)),
+            }
         }
     }
 
@@ -297,13 +311,35 @@ struct Sent<H> {
 impl<H> Drop for Sent<H> {
     fn drop(&mut self) {
         if !self.has_ended {
+            let at = Instant::now();
             let mut cut_off = self.claims.cut_off.lock().unwrap_or_else(PoisonError::into_inner);
-            cut_off.note(&self.keys, self.kind, Instant::now());
+            cut_off.note(&self.keys, self.kind, at);
+            drop(cut_off);
+            if let Some(noted) = &self.claims.noted_cut_offs {
+                let notes = self.keys.iter().map(|key| Note {
+                    key: Some(key.clone()),
+                    kind: self.kind,
+                    at,
+                });
+                noted.write(&notes.collect::<Vec<_>>());
+            }
         }
     }
 }
 
 impl WriteSpool {
+    /// Learns which changes of others were cut off by now. Call it before going by those that are known.
+    pub(super) async fn learn_cut_offs(&self) {
+        if let Some(noted) = &self.claims.noted_cut_offs {
+            let claims = Arc::clone(&self.claims);
+            let learn = move |Note { key, kind, at }| {
+                let mut cut_off = claims.cut_off.lock().unwrap_or_else(PoisonError::into_inner);
+                cut_off.note(key.as_slice(), kind, at);
+            };
+            noted.read_new(learn).await;
+        }
+    }
+
     /// Fails while the store may still apply a change that was cut off.
     pub(super) fn ensure_none_cut_off(&self) -> Result<()> {
         let last = self.claims.cut_off.lock().unwrap_or_else(PoisonError::into_inner).last;

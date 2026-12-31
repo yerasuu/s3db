@@ -296,6 +296,29 @@ fn a_change_cut_off_by_a_shutdown_undoes_nothing_later() {
     }
 }
 
+/// A process that is restarted has the end of a runtime behind it.
+#[test]
+fn a_change_cut_off_by_a_shutdown_is_known_after_a_restart() {
+    let driven = undriven();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Slow::new(dir.path());
+    let running = spooled(&store, dir.path());
+    let backend = spooled(&store, dir.path());
+    let deleter = backend.clone();
+    shut_down_with(&store, "", false, async move { deleter.delete(KEY).await });
+    shut_down_with(&store, "", false, async move {
+        backend.put_cas("created", b"v".to_vec(), None).await
+    });
+    for backend in [running, spooled(&store, dir.path())] {
+        driven.block_on(async {
+            cut_off(backend.put_cas(KEY, b"later".to_vec(), None)).await;
+            cut_off(backend.delete("created")).await;
+            assert_eq!(backend.put_cas("other", b"v".to_vec(), None).await.unwrap(), Cas::Ok);
+            backend.delete("other").await.unwrap().ensure_complete().unwrap();
+        });
+    }
+}
+
 #[test]
 fn a_value_cut_off_by_a_shutdown_comes_back_after_no_delete() {
     for &write in WRITES {

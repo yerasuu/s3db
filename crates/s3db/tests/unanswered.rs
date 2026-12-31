@@ -22,6 +22,8 @@ use tokio::net::{TcpListener, TcpStream};
 
 #[path = "unanswered/old_markers.rs"]
 mod old_markers;
+#[path = "unanswered/others.rs"]
+mod others;
 
 const MARKER: &[u8] = b"s3db deleted object\n";
 

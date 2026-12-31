@@ -134,9 +134,11 @@ next `recover_stale` or `recover_stale_updates`.
 The `s3` and `r2` drivers do much the same, with or without this stack, for requests that got no answer because the network
 failed: see [Requests without an answer](configuration-and-backends.md#requests-without-an-answer).
 
-Reads and other keys go on as always. Another process, or another backend object for the same bucket (one made after a
-restart too), doesn't know of them and isn't kept from writing. So wait for the writes to end before shutting down, or
-for those 31 minutes before you change the same keys or forget a key from there.
+Reads and other keys go on as always. Backends that share the spool directory know of those writes too, in other
+processes and after a restart: they are noted in its `unanswered` directory, see
+[Requests of other processes](configuration-and-backends.md#requests-of-other-processes). Other machines, other directories
+and whoever comes after a process that was killed don't, and aren't kept from writing. So wait for the writes to end
+before shutting down, or for those 31 minutes before you change the same keys or forget a key from there.
 
 For a write that is better late than refused there is a separate call, `enqueue`, with a weaker promise:
 

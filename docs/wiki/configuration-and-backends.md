@@ -473,7 +473,7 @@ later, over whatever the key has by then. That is so even if the call returned `
 answered. A conditional write does no harm like that. For the rest, the `s3`/`r2` drivers remember the keys and keep
 what comes next from being undone:
 
-| Got no answer | Until it can't land any more, through the same backend |
+| Got no answer | Until it can't land any more, through the same backend or [one that shares its spool directory](#requests-of-other-processes) |
 |---|---|
 | `delete`, `delete_many` | **Writes of those keys are refused**: `put_cas`, `put_stream` and all that uses them. Deleting them again works |
 | `put_cas` that creates a key | Nothing is refused. A delete of the key leaves [a marker](#conditional-deletes), on any endpoint, so that the creation finds it taken. So does removing an entry, a blob or a claim that isn't there yet (`clear_expiry` leaves a record that says that there is no deadline), and removing all that is under a prefix, as `delete_prefix` and `delete_backup` do, and emptying the old layout of an index (`clear_unhashed`, `complete_rebalance`) |
@@ -498,10 +498,35 @@ what comes next from being undone:
 - A call dropped before its answer counts as one without.
 - The keys take 64 MiB of memory at most, over a hundred thousand of them. With no room, `delete`, `delete_many` and a
   `put_stream` without a condition fail with `ErrorKind::Overloaded` before they are sent. No key is ever forgotten.
-- **Other processes, other backend objects for the bucket and a process that was restarted don't know of those requests.**
-  After a network failure, wait 31 minutes before writing from there the keys that were being deleted.
 - A condition goes by the etag. Where that is a hash of the body, as on S3, the very same bytes written again are the
   same version, and a late replacement or conditional delete can still take them. Sealed objects never repeat.
+
+### Requests of other processes
+
+Processes on one machine know of each other's requests without an answer, and a restarted process of those from before,
+if they share the directory of the [spool](cache-and-spool.md#write-spool): the same `local_dir` in
+`build_resilient_backend`, or the same directory in `SpooledBackend::new`. There is nothing to turn on.
+
+- The keys are noted in `<local_dir>/spool/unanswered`, in files that only their owner can read. The directory is only
+  there while there are any: while requests get their answers nothing is written, and a write or a delete only takes a
+  look that finds no directory. Once nothing noted in it can land any more, the next write or delete removes it.
+- For other processes a key is kept for up to 32 minutes instead of 31. A clock that is set forward doesn't end that
+  early while the machine is running.
+- If the directory can't be written, there is a warning and only that backend object knows, as without a spool.
+- Don't delete it by hand unless you know that none of those requests can land any more.
+
+**What nobody knows of:**
+
+- Requests of a process that was killed (`SIGKILL`, out of memory, `std::process::exit`, or a `SIGTERM` that nothing
+  handles) while they were on their way. When its runtime is shut down, those that it cuts off are noted. So handle the
+  signal and return from `main`.
+- Requests of other machines, of containers that don't share the directory, and of a backend without a spool or with
+  another directory. Also those under a decorator of your own that doesn't forward `max_list_bytes`: of these, only the
+  ones cut off by a shutdown are known.
+- What was noted in the instant before a power cut, or by a process of another user, whose files can't be read.
+
+In those cases, after a network failure or a crash, wait 31 minutes before writing from there the keys that were being
+deleted, or deleting those that were being created.
 
 ## Conditional deletes
 

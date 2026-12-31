@@ -19,7 +19,8 @@
 //! reaches the store or fails, and only [`crate::spool::SpooledBackend::enqueue`] leaves
 //! one for later. It is there for any `inner` that isn't already a
 //! [`crate::local::LocalBackend`], whose store is the same disk the queue
-//! would be on. Until something is queued it writes nothing to disk.
+//! would be on. Until something is queued, or a request gets no answer, it writes
+//! nothing to disk.
 //!
 //! Reads, writes and listings travel independent lanes through the throttle
 //! (see `Lane`): each has its own concurrency budget *and* its own circuit
