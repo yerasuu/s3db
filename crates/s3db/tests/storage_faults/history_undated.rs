@@ -418,7 +418,7 @@ async fn bring_back(backup: &dyn Backend, dest: &dyn Backend, cipher: &Cipher) {
 /// The restore finds the time still there and counts on it.
 #[tokio::test]
 async fn a_version_restored_while_it_is_pruned_keeps_its_time() {
-    for (by_sweep, conditional) in [(true, false), (false, false), (true, true), (false, true)] {
+    for (by_sweep, conditional) in [(true, false), (true, true), (false, true)] {
         let case = format!("by a sweep: {by_sweep}, conditional deletes: {conditional}");
         let dir = tempfile::tempdir().unwrap();
         let (inner, cipher) = Faulty::new(&dir.path().join("live"));

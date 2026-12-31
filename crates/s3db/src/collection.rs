@@ -1515,8 +1515,8 @@ impl Collection {
     /// When the entry can't be read, can't be decrypted or can't be archived,
     /// or when the tombstone can't be written: nothing was deleted then. Also
     /// when other writers keep winning the race, or when the backend refuses
-    /// the delete in a way no retry fixes -- one from outside this crate
-    /// without [`Backend::delete_cas`] among them. Such a refusal leaves the entry as it was and its tombstone `Pending`, so
+    /// the delete in a way no retry fixes -- one whose
+    /// [`Backend::delete_cas`] always refuses among them. Such a refusal leaves the entry as it was and its tombstone `Pending`, so
     /// [`crate::key_rotation::reencrypt`] skips the entry until the delete is
     /// settled: by [`Self::restore`], by writing a new value, or by
     /// [`crate::gc::sweep`] once the backend can delete.
@@ -2223,10 +2223,8 @@ impl Collection {
     /// If restoring a backup brings that version back meanwhile, it keeps its time.
     /// For that, on an endpoint without conditional deletes (R2, MinIO) the time record is
     /// replaced by a marker, which reads and listings take for nothing and which stays: see
-    /// [`crate::delete_object_cas`]. A [`Backend`] from outside this crate without
-    /// [`Backend::delete_cas`] gets a plain delete. What is written there while that one is
-    /// on its way is lost, and if the version came back too, its time is the one it had
-    /// before.
+    /// [`crate::delete_object_cas`]. A [`Backend`] whose [`Backend::delete_cas`] refuses keeps
+    /// the record.
     ///
     /// Failing to remove the time record is no error: it holds nothing of the
     /// value, and calling this again removes it, as does [`crate::gc::sweep`] with

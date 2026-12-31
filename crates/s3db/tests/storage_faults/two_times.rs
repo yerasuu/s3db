@@ -1,7 +1,7 @@
 //! A version with a time under both keys one can have, of which the usual one can't
 //! be read.
 
-use crate::faulty::{Fault, Faulty, Op, Unconditional};
+use crate::faulty::{Fault, Faulty, Marking, Op};
 use crate::history_undated::{
     HOUR, UNREADABLE, WIDGETS, back_up, exists, overwrite, overwritten, put, remove, seen, sweep_older_than, tick,
     time_key, time_of, unreadable, value_key,
@@ -75,7 +75,7 @@ async fn both_times_go_when_their_version_is_gone_already() {
             let young = sweep_older_than(backend.as_ref(), &cipher, HOUR).await;
             assert_eq!(young, s3db::GcReport::default(), "{what}");
             assert!(exists(backend.as_ref(), &time_key(&version)).await, "{what}");
-            let store = Unconditional(backend.clone());
+            let store = Marking::new(&backend, ".meta.json");
             let store: &dyn Backend = if conditional { backend.as_ref() } else { &store };
             assert!(sweep_older_than(store, &cipher, Duration::ZERO).await.is_complete());
 

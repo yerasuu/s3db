@@ -284,6 +284,14 @@ impl Backend for Store {
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         self.delete_many(&[key.to_string()]).await
     }
+    async fn delete_cas(&self, key: &str, etag: &str) -> Result<Cas> {
+        let mut objects = self.objects.lock().unwrap();
+        if objects.get(key).is_none_or(|(version, _)| version.to_string() != etag) {
+            return Ok(Cas::Conflict);
+        }
+        objects.remove(key);
+        Ok(Cas::Ok)
+    }
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         let mut objects = self.objects.lock().unwrap();
         keys.iter().for_each(|key| drop(objects.remove(key)));

@@ -170,9 +170,7 @@ impl SecondaryIndex {
     ///
     /// An old entry written again meanwhile, by a writer that hasn't left the
     /// old layout, is compared again or kept, never deleted unseen. A
-    /// [`Backend`] from outside this crate without [`Backend::delete_cas`] can't promise
-    /// that: there the entry is looked at right before a plain delete, and what is written in
-    /// between is lost. A value claimed only in the old layout after this has
+    /// value claimed only in the old layout after this has
     /// listed its place stays there, and is found by the next run.
     ///
     /// # Errors

@@ -72,9 +72,7 @@ use crate::index::Segment;
 use crate::index_hash::{HashedEntry, MARK};
 use crate::metrics::{MetricsRecorder, escape_label_value};
 use crate::nesting::{PAGE_KEYS, ensure_index_listed, index_may_nest, is_witness, may_create, visit_whole};
-use crate::payload::{
-    decode, delete_unchanged, encode, get_cached_record, get_record_or_default, list_all_keys, put_json,
-};
+use crate::payload::{decode, encode, get_cached_record, get_record_or_default, list_all_keys, put_json};
 use crate::queued_at::{Look, QueuedAt, before_removing_key};
 use crate::record_format::RecordFormat;
 use crate::reindex::{Entities, ReindexReport};
@@ -1004,8 +1002,8 @@ impl ShardedIndex {
     ///
     /// # Errors
     ///
-    /// [`crate::ErrorKind::Refused`] on a [`Backend`] from outside this crate without
-    /// [`Backend::delete_cas`]: [`Self::complete_rebalance`] could never finish there. The
+    /// [`crate::ErrorKind::Refused`] on a [`Backend`] whose [`Backend::delete_cas`]
+    /// always refuses: [`Self::complete_rebalance`] could never finish there. The
     /// index goes on working with the shards it has. The same where the store may leave its
     /// claims out of its listings, or does so now, see [`Self::claim_once`]; there a rebalance
     /// begun by an earlier version stays in flight too, with every claim reachable.
@@ -1077,8 +1075,8 @@ impl ShardedIndex {
     /// rebalance, or with [`Self::maybe_rebalance`].
     ///
     /// Needs [`Backend::delete_cas`]: a plain delete could discard a release
-    /// that landed since the entry was read. On a backend from outside
-    /// this crate without it this fails and the rebalance stays in flight, with every entry reachable.
+    /// that landed since the entry was read. On a backend that
+    /// always refuses it this fails and the rebalance stays in flight, with every entry reachable.
     /// [`Self::begin_rebalance`] refuses to start one there; up to v0.7.1 it did.
     ///
     /// Where [`Backend::hides_nested_keys`], as on MinIO, it writes a small object in each old
@@ -1380,7 +1378,7 @@ impl ShardedIndex {
     /// # Errors
     ///
     /// Among others those of [`Self::begin_rebalance`], once a shard is over
-    /// `threshold`. On a backend from outside this crate without [`Backend::delete_cas`]
+    /// `threshold`. On a backend whose [`Backend::delete_cas`] always refuses
     /// that is every call from then on: don't call this there.
     pub async fn maybe_rebalance(
         &self,
@@ -1622,9 +1620,7 @@ async fn release_entry(backend: &dyn Backend, cipher: &Cipher, key: &str, releas
         if open_lenient(cipher, key, sealed).is_some_and(|claim| claim.value != releasing) {
             return Ok(());
         }
-        // Also where there is no conditional delete: refusing would leave every claim
-        // on such a backend unreleasable.
-        if delete_unchanged(backend, key, &etag).await? == Cas::Ok {
+        if delete_marking(backend, key, &etag).await? == Cas::Ok {
             return Ok(());
         }
     }

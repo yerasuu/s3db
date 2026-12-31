@@ -92,36 +92,6 @@ impl Backend for Racing {
     }
 }
 
-/// The same on a store that can't delete on a condition, as R2: it has the
-/// provided `delete_cas`, which refuses.
-#[derive(Debug)]
-struct Unconditional(Racing);
-
-#[async_trait::async_trait]
-impl Backend for Unconditional {
-    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
-        self.0.get(key).await
-    }
-    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
-        self.0.put_cas(key, body, expected_etag).await
-    }
-    async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
-        self.0.delete(key).await
-    }
-    async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
-        self.0.delete_many(keys).await
-    }
-    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
-        self.0.list_prefix(prefix).await
-    }
-    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
-        self.0.get_range(key, offset, len).await
-    }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
 fn local(root: &Path) -> LocalBackend {
     LocalBackend::new(&LocalParams::new(
         root.to_string_lossy().into_owned(),
@@ -187,11 +157,11 @@ impl Index {
 }
 
 /// With the rehash before each of the calls a clear makes, one after another.
-async fn no_moment_is_too_late(index: Index, rehash: Rehash, conditional: bool) {
+async fn no_moment_is_too_late(index: Index, rehash: Rehash) {
     let c = cipher();
     let mut finished = 0;
     for calls in 0.. {
-        let at = format!("{index:?}, {rehash:?}, conditional: {conditional}, call {calls}");
+        let at = format!("{index:?}, {rehash:?}, call {calls}");
         let dir = tempfile::tempdir().unwrap();
         let racing = Racing::new(dir.path(), rehash);
         let current = IndexHasher::get_or_create(&racing, &c).await.unwrap();
@@ -203,16 +173,8 @@ async fn no_moment_is_too_late(index: Index, rehash: Rehash, conditional: bool) 
         IndexHasher::abandon_rehash(&racing, &c, &abandoned).await.unwrap();
 
         racing.calls_before.store(calls, Ordering::SeqCst);
-        let store: Box<dyn Backend> = if conditional {
-            Box::new(racing)
-        } else {
-            Box::new(Unconditional(racing))
-        };
-        let result = index.clear(store.as_ref(), &current).await;
-        let racing = match store.as_any().downcast_ref::<Unconditional>() {
-            Some(unconditional) => &unconditional.0,
-            None => store.as_any().downcast_ref::<Racing>().unwrap(),
-        };
+        let racing = &racing;
+        let result = index.clear(racing, &current).await;
         if !racing.rehashed.load(Ordering::SeqCst) {
             assert!(result.unwrap().is_complete(), "{at}");
             assert!(finished > 0, "{at}: the rehash never came after the first check");
@@ -254,9 +216,7 @@ async fn no_moment_is_too_late(index: Index, rehash: Rehash, conditional: bool) 
 
 async fn no_rehash_is_cleared(index: Index) {
     for rehash in [Rehash::Begun, Rehash::BegunInPart, Rehash::Completed] {
-        for conditional in [true, false] {
-            no_moment_is_too_late(index, rehash, conditional).await;
-        }
+        no_moment_is_too_late(index, rehash).await;
     }
 }
 

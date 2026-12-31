@@ -258,6 +258,10 @@ impl Backend for Store {
         self.run(Op::Delete, key, self.inner.delete(key)).await
     }
 
+    async fn delete_cas(&self, key: &str, etag: &str) -> Result<Cas> {
+        self.run(Op::Delete, key, self.inner.delete_cas(key, etag)).await
+    }
+
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         let first = keys.first().map_or("", String::as_str);
         self.run(Op::Delete, first, self.inner.delete_many(keys)).await

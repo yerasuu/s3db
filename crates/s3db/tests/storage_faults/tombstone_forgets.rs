@@ -1,7 +1,7 @@
 //! Several calls forgetting a tombstone of v0.7.1 while it is being moved: for a while
 //! there are two of the same delete, and still only one call may say that it forgot it.
 
-use crate::faulty::{Fault, Faulty, Op, Unconditional};
+use crate::faulty::{Fault, Faulty, Marking, Op};
 use crate::tombstone_races::{
     HOUR, OWN, SHARED, USERS, deleted_by_v0_7_1, dies, keys, move_tombstones, sweep_with, write,
 };
@@ -15,7 +15,7 @@ pub fn store(backend: Arc<Faulty>, conditional: bool) -> Arc<dyn Backend> {
     if conditional {
         backend
     } else {
-        Arc::new(Unconditional(backend))
+        Arc::new(Marking::new(&backend, "/.restore.json"))
     }
 }
 

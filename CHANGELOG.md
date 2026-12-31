@@ -4,6 +4,17 @@
 
 ### Breaking changes
 
+- **`Backend::delete_cas` is a required method.** It had a body that always failed, and on a `Backend` of your own without
+  it several deletes read the key again and then deleted it with no condition: **a write that landed in between was
+  deleted, also one already reported as done.** That went for the release of index claims, `clear_unhashed`, undoing a
+  `txn::run`, the locks of `run_update`, `abandon_restore` and the end of a restore, and the times of archived versions that a
+  sweep made up or can't read. None of those does it now. The drivers and decorators of this crate already have the
+  method. **To upgrade:**
+  - A decorator forwards it: `self.inner.delete_cas(key, expected_etag).await`, in the same task. From another one, those
+    deletes fail on R2, MinIO and other endpoints without conditional deletes, where they were made without a condition.
+  - A driver compares the etag and deletes in one step. If its store can't, return an error made with
+    `s3db::backend::permanent`: those calls then fail and delete nothing. [More in the
+    wiki](docs/wiki/configuration-and-backends.md#writing-your-own-backend).
 - **The first write to a `redb` bucket of an older release reads the whole database once, and from then on 0.7.x and 0.8.x
   can't write to it.** It records the length of every object in a table of its own (see [Memory](#memory)), and they would
   leave the wrong one for what they replace. They fail with an error about the type of `s3db_etag_floor`, and can still

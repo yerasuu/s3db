@@ -218,6 +218,9 @@ async fn a_conflict_that_cannot_be_read_back_is_no_refusal() {
         async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
             self.0.delete(key).await
         }
+        async fn delete_cas(&self, key: &str, etag: &str) -> Result<Cas> {
+            self.0.delete_cas(key, etag).await
+        }
         async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
             self.0.delete_many(keys).await
         }

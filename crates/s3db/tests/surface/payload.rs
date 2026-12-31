@@ -151,6 +151,9 @@ impl Backend for NeverDeletesBackend {
     async fn delete(&self, _key: &str) -> Result<s3db::backend::DeleteOutcome> {
         Ok(s3db::backend::DeleteOutcome::new(1, 0))
     }
+    async fn delete_cas(&self, _key: &str, _etag: &str) -> Result<s3db::backend::Cas> {
+        anyhow::bail!("simulated delete failure")
+    }
     async fn delete_many(&self, keys: &[String]) -> Result<s3db::backend::DeleteOutcome> {
         self.passes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(s3db::backend::DeleteOutcome::new(keys.len(), 0))
@@ -318,6 +321,9 @@ impl Backend for PageWatchBackend {
     }
     async fn delete(&self, key: &str) -> Result<s3db::backend::DeleteOutcome> {
         self.inner.delete(key).await
+    }
+    async fn delete_cas(&self, key: &str, etag: &str) -> Result<s3db::backend::Cas> {
+        self.inner.delete_cas(key, etag).await
     }
     async fn delete_many(&self, keys: &[String]) -> Result<s3db::backend::DeleteOutcome> {
         self.inner.delete_many(keys).await

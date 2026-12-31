@@ -106,8 +106,7 @@ impl Backend for Bucket {
     }
 }
 
-/// The same on a store that can't delete on a condition, as R2: it has the
-/// provided `delete_cas`, which refuses.
+/// The same on a store that can't delete on a condition and refuses it.
 #[derive(Debug)]
 struct Unconditional(Bucket);
 
@@ -121,6 +120,11 @@ impl Backend for Unconditional {
     }
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         self.0.delete(key).await
+    }
+    async fn delete_cas(&self, key: &str, _: &str) -> Result<Cas> {
+        Err(s3db::backend::permanent(anyhow::anyhow!(
+            "{key}: this backend has no conditional delete"
+        )))
     }
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         self.0.delete_many(keys).await
@@ -1092,34 +1096,25 @@ async fn an_old_entry_sealed_again_while_it_is_cleared_is_deleted() {
     assert!(b.late_write.lock().unwrap().is_none());
 }
 
-/// There only what is written in the instant between the last look at an entry and
-/// its delete is lost, not what is written while others are cleared.
+/// Each was looked at once more and then deleted with no condition, and what was written in between went with it.
 #[tokio::test]
-async fn each_old_entry_is_compared_right_before_its_delete_where_that_has_no_condition() {
+async fn no_old_entry_is_deleted_without_conditional_deletes() {
     let dir = tempfile::tempdir().unwrap();
-    let elsewhere = tempfile::tempdir().unwrap();
     let c = cipher();
     let b = Unconditional(bucket(dir.path()));
-    let other = bucket(elsewhere.path());
     let old = emails(Segment::Raw);
     let new = emails(Segment::Hashed(hasher(&b).await));
-    for value in ["ana", "eve", "joe"] {
+    for value in ["ana", "eve"] {
         assert!(old.claim_once(&b, &c, value, &1u32).await.unwrap());
         assert!(new.claim_once(&b, &c, value, &1u32).await.unwrap());
     }
-    assert!(old.claim_once(&other, &c, "joe", &7u32).await.unwrap());
-    let key = old.key("joe").unwrap();
-    // While an earlier one of the same page is deleted.
-    *b.0.late_write.lock().unwrap() = Some(LateWrite {
-        before_deleting: old.key("ana").unwrap(),
-        key: key.clone(),
-        body: other.get(&key).await.unwrap().0,
-    });
-    *b.0.undeletable.lock().unwrap() = vec![old.key("eve").unwrap()];
+
     let report = new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
-    assert_eq!((report.deleted, report.unconfirmed), (1, 1), "{report:?}");
-    assert_eq!(report.conflicts, [key]);
-    assert_eq!(old.resolve::<u32>(&b, &c, "joe").await.unwrap().0, Some(7));
+
+    assert_eq!((report.deleted, report.unconfirmed), (0, 2), "{report:?}");
+    for value in ["ana", "eve"] {
+        assert_eq!(old.resolve::<u32>(&b, &c, value).await.unwrap().0, Some(1));
+    }
 }
 
 /// The next run compares it again: by its value, or without one, not knowing

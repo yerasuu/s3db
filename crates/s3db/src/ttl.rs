@@ -971,7 +971,7 @@ pub(crate) async fn has_expiry_record(
 /// "Never expires" as v0.7.1 stored it is stored anew the first time a sweep sees it, and
 /// the due marker it had is dropped.
 ///
-/// On a backend from outside this crate without [`Backend::delete_cas`] no entry can be
+/// On a backend whose [`Backend::delete_cas`] always refuses, no entry can be
 /// deleted: they are in [`ExpiryReport::failures`].
 ///
 /// There, and on R2 and MinIO, the record of the deadline of an expired name is

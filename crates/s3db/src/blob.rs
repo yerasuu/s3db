@@ -791,7 +791,7 @@ impl Blob {
     ///
     /// When the manifest's removal isn't confirmed. No part was deleted then,
     /// and calling this again picks up from there. On a backend
-    /// from outside this crate without [`Backend::delete_cas`] that is always.
+    /// whose [`Backend::delete_cas`] always refuses that is every time.
     pub async fn delete(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<SweepReport> {
         let manifest_key = self.manifest_key(name)?;
         // Of every manifest this call found and that is no longer there. A

@@ -66,6 +66,11 @@ impl Backend for Elsewhere {
         self.run(async move |inner| inner.delete(&key).await).await
     }
 
+    async fn delete_cas(&self, key: &str, etag: &str) -> Result<Cas> {
+        let (key, etag) = (key.to_string(), etag.to_string());
+        self.run(async move |inner| inner.delete_cas(&key, &etag).await).await
+    }
+
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         let keys = keys.to_vec();
         self.run(async move |inner| inner.delete_many(&keys).await).await

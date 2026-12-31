@@ -28,6 +28,9 @@ impl Backend for Minimal {
     async fn delete(&self, _key: &str) -> Result<DeleteOutcome> {
         Ok(DeleteOutcome::default())
     }
+    async fn delete_cas(&self, _key: &str, _etag: &str) -> Result<Cas> {
+        Ok(Cas::Conflict)
+    }
     async fn delete_many(&self, _keys: &[String]) -> Result<DeleteOutcome> {
         Ok(DeleteOutcome::default())
     }
@@ -71,12 +74,6 @@ async fn a_backend_without_streaming_says_so() {
         }
     }
     assert!(!file.exists());
-}
-
-#[tokio::test]
-async fn a_backend_without_conditional_delete_refuses_it() {
-    let error = Minimal.delete_cas("k", "etag").await.unwrap_err();
-    assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
 }
 
 /// Nothing is wrong with the store, so the breaker must stay closed.

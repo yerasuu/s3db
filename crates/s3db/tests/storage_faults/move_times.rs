@@ -1,7 +1,7 @@
 //! [`Step::MoveTimes`] cut off at each of its writes, and with other calls in between.
 #![allow(deprecated)]
 
-use crate::faulty::{Fault, Faulty, Op, Unconditional};
+use crate::faulty::{Fault, Faulty, Marking, Op};
 use crate::history_undated::{UNREADABLE, overwrite, unreadable};
 use anyhow::{Result, bail};
 use s3db::backup::{
@@ -130,7 +130,11 @@ impl Backend for Dying {
     }
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
         // Not a write where the store doesn't have it.
-        match self.inner.delete_cas("no-such-key", expected_etag).await {
+        match self
+            .inner
+            .delete_cas(&format!("{key}.no-such-key"), expected_etag)
+            .await
+        {
             Ok(_) => self.write(self.inner.delete_cas(key, expected_etag)).await,
             unsupported => unsupported,
         }
@@ -161,7 +165,7 @@ fn on_store(faulty: &Faulty, is_conditional: bool) -> Arc<dyn Backend> {
     if is_conditional {
         sibling
     } else {
-        Arc::new(Unconditional(sibling))
+        Arc::new(Marking::new(&sibling, "/.by-hash/"))
     }
 }
 

@@ -99,6 +99,10 @@ impl Backend for Store {
         self.enter(key).await?;
         Ok(DeleteOutcome::default())
     }
+    async fn delete_cas(&self, key: &str, _etag: &str) -> Result<Cas> {
+        self.enter(key).await?;
+        Ok(Cas::Conflict)
+    }
     async fn delete_many(&self, _keys: &[String]) -> Result<DeleteOutcome> {
         Ok(DeleteOutcome::default())
     }

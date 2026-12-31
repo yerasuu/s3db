@@ -47,6 +47,11 @@ impl Backend for Moody {
     async fn delete(&self, _key: &str) -> Result<DeleteOutcome> {
         self.answer(DeleteOutcome::default()).await
     }
+    async fn delete_cas(&self, key: &str, _etag: &str) -> Result<Cas> {
+        Err(s3db::backend::permanent(anyhow::anyhow!(
+            "{key}: no conditional delete"
+        )))
+    }
     async fn delete_many(&self, _keys: &[String]) -> Result<DeleteOutcome> {
         self.answer(DeleteOutcome::default()).await
     }
@@ -111,8 +116,7 @@ async fn a_cancelled_trial_does_not_leave_the_breaker_open_for_good() {
         .expect("the successful trial closed the breaker");
 }
 
-/// `Moody` doesn't implement `delete_cas`, whose default body fails with the
-/// error drivers use for a request that can never succeed. Those say nothing
+/// `Moody` has no `delete_cas`, and fails with the error drivers use for a request that can never succeed. Those say nothing
 /// about the backend's health, so other callers' writes must keep flowing.
 #[tokio::test]
 async fn requests_that_can_never_succeed_do_not_open_the_breaker() {

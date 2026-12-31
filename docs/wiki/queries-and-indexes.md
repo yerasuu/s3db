@@ -124,7 +124,7 @@ store that hides keys, as MinIO, one whose value isn't claimed in the layout in 
 up to 0.8.x could leave good claims behind there: run `reindex` and delete it with `Backend::delete`. An object that isn't a
 claim of the index stays anywhere, with a warning too.
 
-Rebalancing works on every built-in driver; a `Backend` of your own needs `delete_cas` for it. Behind a cache, `resolve`
+Rebalancing works on every built-in driver; a `Backend` of your own needs a `delete_cas` that doesn't refuse. Behind a cache, `resolve`
 can lag another process by up to the cache TTL; claims and releases read past the cache.
 
 ## Range queries

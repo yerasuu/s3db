@@ -35,6 +35,9 @@ impl Backend for AlwaysFailsBackend {
     async fn delete(&self, _key: &str) -> anyhow::Result<s3db::backend::DeleteOutcome> {
         unreachable!()
     }
+    async fn delete_cas(&self, _key: &str, _etag: &str) -> anyhow::Result<s3db::backend::Cas> {
+        unreachable!()
+    }
     async fn delete_many(&self, _keys: &[String]) -> anyhow::Result<s3db::backend::DeleteOutcome> {
         unreachable!()
     }

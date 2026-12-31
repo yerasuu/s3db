@@ -110,6 +110,16 @@ impl Backend for Memory {
         self.delete_many(&[key.to_string()]).await
     }
 
+    async fn delete_cas(&self, key: &str, etag: &str) -> Result<Cas> {
+        let mut objects = self.0.lock().unwrap();
+        let version = objects.stored.get(key).map(|(_, version)| version.to_string());
+        if version.as_deref() != Some(etag) {
+            return Ok(Cas::Conflict);
+        }
+        objects.stored.remove(key);
+        Ok(Cas::Ok)
+    }
+
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         let mut objects = self.0.lock().unwrap();
         for key in keys {
@@ -255,6 +265,11 @@ impl Backend for Witness {
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         self.delete_many(&[key.to_string()]).await
+    }
+
+    async fn delete_cas(&self, key: &str, etag: &str) -> Result<Cas> {
+        self.accuse(format!("{key} was deleted"));
+        self.inner.delete_cas(key, etag).await
     }
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
@@ -433,6 +448,14 @@ impl Backend for Link {
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         self.delete_many(&[key.to_string()]).await
+    }
+
+    async fn delete_cas(&self, key: &str, etag: &str) -> Result<Cas> {
+        self.run(Op::Delete, |inner| {
+            let (key, etag) = (key.to_string(), etag.to_string());
+            async move { inner.delete_cas(&key, &etag).await }
+        })
+        .await
     }
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {

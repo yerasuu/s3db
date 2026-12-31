@@ -68,6 +68,9 @@ impl Backend for Refusing {
     async fn delete(&self, _: &str) -> Result<DeleteOutcome> {
         unimplemented!("not used")
     }
+    async fn delete_cas(&self, _: &str, _: &str) -> Result<Cas> {
+        unimplemented!("not used")
+    }
     async fn delete_many(&self, _: &[String]) -> Result<DeleteOutcome> {
         unimplemented!("not used")
     }

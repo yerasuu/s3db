@@ -18,11 +18,10 @@ use super::log::Log;
 use super::patience::{MAX_TURNS, answered, gave_up, insist, is_definitive, pause};
 use super::record::{Fence, Opened, is_remnant};
 use super::state::Shared;
-use crate::backend::{Backend, Cas, before_removing, never_deleted};
+use crate::backend::{Backend, Cas, before_removing, delete_marking, never_deleted};
 use crate::cipher::Cipher;
 use crate::error::{ErrorKind, check, fail, find, is_corrupt};
 use crate::nesting::{is_witness, list_whole};
-use crate::payload::delete_unchanged;
 use anyhow::{Context, Result};
 use futures::future::try_join_all;
 use std::collections::BTreeSet;
@@ -615,7 +614,7 @@ impl Demolition {
         let mut turn = 0;
         loop {
             let etag = self.marked().await?;
-            let error = match delete_unchanged(self.log.backend.as_ref(), &key, &etag).await {
+            let error = match delete_marking(self.log.backend.as_ref(), &key, &etag).await {
                 Ok(Cas::Ok) => return Ok(()),
                 Ok(Cas::Conflict) => anyhow::anyhow!("the store says that {key} changed, and it is the same"),
                 Err(error) if is_definitive(&error) => return Err(error),

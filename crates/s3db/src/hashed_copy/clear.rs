@@ -2,7 +2,7 @@
 //! entry at a time and only what the hashed index is seen to have too.
 
 use super::{HashedCopy, PAGE_KEYS, Shape, indexed_value, other_segment};
-use crate::backend::{Backend, Cas, creations_ended};
+use crate::backend::{Backend, Cas, creations_ended, delete_marking};
 use crate::capped::Capped;
 use crate::cipher::Cipher;
 use crate::collection::MAX_UPDATE_ATTEMPTS;
@@ -10,7 +10,7 @@ use crate::gathered::Gathered;
 use crate::index::Segment;
 use crate::index_hash::{HashedEntry, IndexHasher, generation_of};
 use crate::nesting::{hidden_from_page, is_empty, is_witness, warn_if_hidden};
-use crate::payload::{StoredObject, delete_unchanged, read_object};
+use crate::payload::{StoredObject, read_object};
 use crate::sharded_index::{ShardedIndex, open_claim, shard_directories};
 use crate::spool::Wanted;
 use anyhow::Result;
@@ -77,7 +77,7 @@ impl UnhashedClearReport {
     /// Deletes `key` as it was when `etag` was read. One whose delete fails is
     /// counted and doesn't stop the rest.
     async fn delete(&mut self, backend: &dyn Backend, key: &str, etag: &str) -> Deletion {
-        match delete_unchanged(backend, key, etag).await {
+        match delete_marking(backend, key, etag).await {
             Ok(Cas::Ok) => {
                 self.deleted += 1;
                 Deletion::Confirmed

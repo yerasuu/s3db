@@ -166,8 +166,8 @@
 
 use crate::atomic::{BatchOp, BatchOutcome, as_atomic};
 use crate::backend::{
-    Backend, Cas, before_committing, before_creating, finishing, is_clash, is_permanent, is_refused, is_unwritable,
-    taking_back,
+    Backend, Cas, before_committing, before_creating, delete_marking, finishing, is_clash, is_permanent, is_refused,
+    is_unwritable, taking_back,
 };
 use crate::capped::Capped;
 use crate::cipher::{Cipher, CompressionStrategy};
@@ -178,8 +178,7 @@ use crate::index::Segment;
 use crate::naming::validate_segment;
 use crate::nesting::{key_may_nest, may_create};
 use crate::payload::{
-    decode_record, delete_best_effort, delete_unchanged, encode, ensure_storable, get_record_or_default, list_all_keys,
-    put_json,
+    decode_record, delete_best_effort, encode, ensure_storable, get_record_or_default, list_all_keys, put_json,
 };
 use crate::record_format::RecordFormat;
 use crate::txn::warn_skipped;
@@ -1064,15 +1063,10 @@ async fn release(backend: &dyn Backend, cipher: &Cipher, txn_id: &str, ops: &[Up
 }
 
 /// Deletes the lock at `key` as it was when `etag` was read.
-///
-/// On a backend from outside this crate without [`Backend::delete_cas`], a lock released and taken again
-/// within the window of [`delete_unchanged`] is still deleted, and its owner loses
-/// its exclusion. Not deleting at all isn't an option: a lock that is never
-/// released blocks its key for good.
 async fn delete_lock(backend: &dyn Backend, key: &str, etag: &str) -> Result<()> {
     // `taking_back`: a lock still on its way that lands after this is freed by its record, or by `free_orphan_lock`.
     // Waiting for it, or refusing this over one that a shutdown cut off, would only keep the key locked for longer.
-    let _ = taking_back(delete_unchanged(backend, key, etag)).await?;
+    let _ = taking_back(delete_marking(backend, key, etag)).await?;
     Ok(())
 }
 

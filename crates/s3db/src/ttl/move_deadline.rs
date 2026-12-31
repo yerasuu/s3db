@@ -27,10 +27,10 @@ use super::{
     CLAIMED_FOR_PURGE_MS, CLEARED_MS, Claim, NEVER_MS, ReverseMarker, Twin, create_due, drop_replaced_due, due_key,
     expiry_at_prefix, put_cleared,
 };
-use crate::backend::{Backend, Cas, is_clash};
+use crate::backend::{Backend, Cas, delete_marking, is_clash};
 use crate::cipher::Cipher;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS};
-use crate::payload::{delete_best_effort, delete_unchanged, get_record};
+use crate::payload::{delete_best_effort, get_record};
 use crate::record_format::open_readable;
 use crate::record_keys::{Layout, RecordKey};
 use anyhow::Result;
@@ -86,7 +86,7 @@ pub(crate) async fn move_deadline(
                     continue;
                 }
             }
-            if delete_unchanged(backend, &hashed.key, &etag).await? == Cas::Ok {
+            if delete_marking(backend, &hashed.key, &etag).await? == Cas::Ok {
                 return Ok(());
             }
             continue;

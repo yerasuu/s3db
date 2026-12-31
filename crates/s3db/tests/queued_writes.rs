@@ -115,6 +115,10 @@ impl Backend for Fixed {
         anyhow::bail!("nothing is deleted")
     }
 
+    async fn delete_cas(&self, _key: &str, _etag: &str) -> anyhow::Result<Cas> {
+        anyhow::bail!("nothing is deleted")
+    }
+
     async fn delete_many(&self, _keys: &[String]) -> anyhow::Result<DeleteOutcome> {
         anyhow::bail!("nothing is deleted")
     }
