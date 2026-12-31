@@ -86,13 +86,15 @@
 //! drivers replace the object with a marker of 20 bytes instead, `s3db deleted object`
 //! and a newline, which they take for no object from then on.
 //!
-//! On a [`Backend`] from outside this crate whose [`Backend::delete_cas`] always refuses,
-//! nothing is undone: a batch that fails halfway is an error there, and what it wrote stays,
-//! with its record.
+//! On a [`Backend`] from outside this crate whose [`Backend::delete_cas`] always refuses, also as a
+//! decorator that forwards it to one of those drivers from another task, nothing could be undone. So
+//! [`run`] fails there with [`crate::ErrorKind::Refused`] and writes nothing. It finds out as
+//! [`crate::run_update`] does, see [`crate::txn_update`], with `.conf/txn/.delete-check.json`.
 
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome, as_atomic};
 use crate::backend::{Backend, Cas, delete_marking, is_permanent, is_refused, taking_back};
 use crate::cipher::{Cipher, CompressionStrategy};
+use crate::conditional_deletes::ensure_conditional_deletes;
 use crate::nesting::{key_may_nest, may_create};
 use crate::payload::{delete_best_effort, ensure_storable, get_record_or_default, list_all_keys, put_json};
 use crate::record_format::RecordFormat;
@@ -488,6 +490,12 @@ async fn run_atomic(
 /// Each value has the limits of [`crate::put_json`],
 /// [`crate::MAX_OBJECT_BYTES`] among them. Without a native transaction the
 /// batch as a whole has them too, since it is recorded in one object.
+///
+/// # Errors
+///
+/// [`crate::ErrorKind::Refused`], with nothing written, on a [`Backend`] from outside this crate whose
+/// [`Backend::delete_cas`] always refuses, unless it has a native transaction. After any other, what it wrote is
+/// left for [`recover_stale`] to undo.
 pub async fn run(backend: &dyn Backend, cipher: &Cipher, ops: Vec<TxnOp>) -> Result<Cas> {
     run_with_publisher(backend, cipher, ops, &NoopChangePublisher).await
 }
@@ -526,6 +534,9 @@ pub async fn run_with_publisher(
     if let Some(atomic) = as_atomic(backend) {
         return run_atomic(atomic, cipher, ops, publisher).await;
     }
+
+    let refusal = "txn::run needs conditional deletes to undo a batch that fails, so nothing was written";
+    ensure_conditional_deletes(backend, TXN_PREFIX, refusal).await?;
 
     // Sorting first means any two transactions racing over an overlapping
     // key set always hit their first shared key in the same order -- one of

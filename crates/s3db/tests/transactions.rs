@@ -351,9 +351,9 @@ async fn a_key_created_long_after_the_attempt_was_given_up_is_rolled_back() {
     assert_eq!(value(&backend, "data/b").await, Some(2), "not the dead attempt's");
 }
 
-/// It used to read each key again and delete it with no condition.
+/// It used to create `data/a`, find `data/b` taken and leave the batch like that.
 #[tokio::test]
-async fn without_conditional_deletes_a_batch_that_loses_is_not_undone() {
+async fn without_conditional_deletes_a_batch_does_not_start() {
     let dir = tempfile::tempdir().unwrap();
     let backend = Faulty::without_delete_cas(dir.path());
     put(&backend, "data/b", 7).await;
@@ -361,10 +361,8 @@ async fn without_conditional_deletes_a_batch_that_loses_is_not_undone() {
     let refused = txn::run(&*backend, &cipher(), batch()).await.unwrap_err();
 
     assert_eq!(ErrorKind::of(&refused), ErrorKind::Refused, "{refused:#}");
-    assert_eq!(value(&backend, "data/a").await, Some(1));
+    assert_eq!(keys(&backend, "").await, ["data/b"]);
     assert_eq!(value(&backend, "data/b").await, Some(7));
-    // Where the batch can still be found.
-    assert_eq!(keys(&backend, ".conf/txn/").await.len(), 1);
 }
 
 /// `data/b` holds the value the batch would write there, so only its bytes tell

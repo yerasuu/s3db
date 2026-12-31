@@ -51,6 +51,7 @@ mod clock;
 pub mod coalescer;
 pub mod collection;
 pub mod compat;
+mod conditional_deletes;
 pub mod config;
 mod creation_times;
 pub mod db;

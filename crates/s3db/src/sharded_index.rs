@@ -64,6 +64,7 @@
 use crate::backend::{Backend, Cas, before_removing, creations_ended, delete_marking, is_permanent, is_unsent};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS};
+use crate::conditional_deletes::NO_ETAG;
 use crate::error::is_corrupt;
 use crate::hashed_copy::clear::{Clear, Layout};
 use crate::hashed_copy::rehash::{Rehash, To, hasher_of};
@@ -101,9 +102,6 @@ const MAX_EPOCH_CHANGES: u32 = 8;
 
 /// A key directly under the index's prefix, where no layout keeps a claim.
 const DELETE_CHECK: &str = ".delete-check.json";
-
-/// In the form of those of S3, which may turn down anything else as malformed.
-const NO_ETAG: &str = "\"00000000000000000000000000000000\"";
 
 /// How many keys past shard `0` are looked at for signs of a lost epoch record:
 /// one request's worth, enough to get past the odd object that isn't a claim.

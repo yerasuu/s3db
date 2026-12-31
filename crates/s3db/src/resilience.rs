@@ -304,7 +304,7 @@ pub(crate) fn in_doubt(what: &str, err: &anyhow::Error) -> anyhow::Error {
 /// what it counts already reflects every retry/throttle decision below it,
 /// not raw per-attempt noise.
 pub struct MeteredBackend {
-    inner: Arc<dyn Backend>,
+    pub(crate) inner: Arc<dyn Backend>,
     metrics: SharedMetrics,
 }
 
@@ -482,7 +482,7 @@ pub(crate) fn full_jitter_backoff(base: Duration, attempt: u32) -> Duration {
 /// [`crate::ErrorKind::Unconfirmed`], as it is for the plain deletes. So an error of
 /// those two that [`crate::backend::is_permanent`] accepts means that nothing was done.
 pub struct RetryBackend {
-    inner: Arc<dyn Backend>,
+    pub(crate) inner: Arc<dyn Backend>,
     max_retries: u32,
     base_backoff: Duration,
 }
@@ -1124,7 +1124,7 @@ impl Lane {
 /// whenever the read breaker isn't closed, the object is copied through a
 /// temporary file, so that the permit is released at the driver's pace.
 pub struct ThrottledBackend {
-    inner: Arc<dyn Backend>,
+    pub(crate) inner: Arc<dyn Backend>,
     reads: Lane,
     writes: Lane,
     lists: Lane,

@@ -32,7 +32,7 @@ type CachedGet = (Vec<u8>, Option<String>);
 /// life.
 #[derive(Debug)]
 pub struct RequestCache {
-    inner: Arc<dyn Backend>,
+    pub(crate) inner: Arc<dyn Backend>,
     reads: Mutex<Reads>,
     /// Bumped under the `reads` lock by [`Backend::evict`] and by every write,
     /// so that a read begun before either isn't remembered. Not per key: the

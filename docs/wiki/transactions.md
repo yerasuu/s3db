@@ -161,8 +161,15 @@ and `list_all` or an index lookup followed by its entry are several reads.
 
 On R2 or MinIO, undoing a `txn::run` or freeing a lock never takes what somebody else has just written there: the
 object is replaced on condition that it hasn't changed, by a [marker](configuration-and-backends.md#conditional-deletes)
-that counts as no object. A `Backend` of your own gives that guarantee with its `delete_cas`. If that one always
-refuses, a failed `txn::run` isn't undone and the keys of a `run_update` stay locked: don't use them there.
+that counts as no object. A `Backend` of your own gives that guarantee with its `delete_cas`.
+
+If that one always refuses, a failed `txn::run` couldn't be undone and the keys of a `run_update` would stay locked. So
+both fail with `ErrorKind::Refused` and write nothing. That goes too for a decorator of your own that forwards `delete_cas`
+to the `s3` or `r2` driver from another task, on an endpoint without conditional deletes. To find out, they ask for an
+object that isn't there to be deleted, `.conf/txn/.delete-check.json` or `.conf/txn-update/.delete-check.json`: one request
+the first time that each `Backend` object of your own is used, and none with the drivers and decorators of this crate.
+A decorator that is made anew for each request pays for it each time: keep one. A `Backend` with a
+[native transaction](#one-native-transaction-redb) isn't asked, since it needs none of this.
 
 ## One native transaction (`redb`)
 

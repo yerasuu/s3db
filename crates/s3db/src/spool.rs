@@ -905,7 +905,7 @@ impl RecoveryReport {
 /// A backend with a durable local queue beside it, for [`Self::enqueue`]. Every call of
 /// [`Backend`] goes to `inner` and is never applied later: see this module's doc comment.
 pub struct SpooledBackend {
-    inner: Arc<dyn Backend>,
+    pub(crate) inner: Arc<dyn Backend>,
     /// Shared with the changes that go on after their caller gives up on them.
     spool: Arc<WriteSpool>,
     max_queued_bytes: NonZeroU64,

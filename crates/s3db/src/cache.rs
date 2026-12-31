@@ -856,7 +856,7 @@ impl Drop for PendingWrite<'_> {
 /// this caches raw bytes rather than a decrypted, deserialized value -- see
 /// [`TypedCache`] for the opt-in trade the other way.
 pub struct CachedBackend {
-    inner: Arc<dyn Backend>,
+    pub(crate) inner: Arc<dyn Backend>,
     config: CacheConfig,
     store: Store,
 }

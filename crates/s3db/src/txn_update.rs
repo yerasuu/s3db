@@ -130,6 +130,12 @@
 //! failure can still land later (a request already on its way), after the record
 //! that would have led to it is gone.
 //!
+//! **It takes conditional deletes**, or a lock could never be released: [`run_update`] checks for them
+//! before it writes anything. The drivers of this crate always have them for this. A
+//! [`Backend`] from outside of it is asked to delete an object that isn't there,
+//! `.conf/txn-update/.delete-check.json`. An answer other than an error is remembered, for as long as
+//! it is the same object in memory, for this and for [`crate::txn::run`].
+//!
 //! **Rolling forward stops where the locks do.** A record can outlive its
 //! transaction (its final delete is best-effort), and by then its keys may hold
 //! newer data. A key's lock is only released once its write has landed, so a
@@ -180,6 +186,7 @@ use crate::backend::{
 use crate::capped::Capped;
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::Collection;
+use crate::conditional_deletes::ensure_conditional_deletes;
 use crate::error::ErrorKind;
 use crate::index::Segment;
 use crate::naming::validate_segment;
@@ -577,6 +584,8 @@ async fn held_lock(backend: &dyn Backend, cipher: &Cipher, data_key: &str) -> Re
 /// If a value that an op of [`Collection::put_op`] replaces can't be archived, that is an
 /// error too, and nothing was written. So is an [`UpdateOp::update`] on the key of an entry,
 /// [`crate::ErrorKind::InvalidInput`], see the module doc.
+/// On a [`Backend`] from outside this crate whose [`Backend::delete_cas`] always refuses it is
+/// [`crate::ErrorKind::Refused`] every time, unless there is a native transaction: the locks could never be released.
 /// Once it is known to be committed, a failure is reported as
 /// [`UpdateState::Unfinished`], not as an error.
 pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<UpdateOp>) -> Result<UpdateReport> {
@@ -630,6 +639,9 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
             "run_update: {duplicate:?} appears twice in one batch, which has no single outcome"
         );
     }
+
+    let refusal = "run_update needs conditional deletes to release the locks of its keys, so nothing was written";
+    ensure_conditional_deletes(backend, TXN_PREFIX, refusal).await?;
 
     let txn_id = random_txn_id()?;
     let record = UpdateRecord {
