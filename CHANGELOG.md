@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Known limits
+
+- **A transaction can be seen half done**, except on `redb`: no read looks at its records or locks, so `get`, listings,
+  lookups, snapshots and backups can see some keys of a batch without the others, and, with `txn::run`, values that are
+  undone later. Keep values that must be read together in one entry. See
+  [What readers see meanwhile](docs/wiki/transactions.md#what-readers-see-meanwhile).
+
 ### Breaking changes
 
 - **`run_update` refuses an `UpdateOp::update` on the key of a collection's entry**, with `ErrorKind::InvalidInput` and
