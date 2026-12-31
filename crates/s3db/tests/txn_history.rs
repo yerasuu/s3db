@@ -295,17 +295,34 @@ async fn a_plain_write_that_it_overwrites_is_archived_besides_its_copy() {
 
 /// `key` is public.
 #[tokio::test]
-async fn an_op_moved_to_another_key_touches_no_history() {
+async fn an_op_moved_to_the_key_of_another_entry_is_refused() {
     let b = Bucket::new();
     let etag = b.put("b", 1).await;
-    let before = b.list("notes/.").await;
+    let before = b.list("").await;
+    for collection in [&NOTES, &PLAIN] {
+        let mut op = collection.put_op("a", &2u32, Some(&etag)).unwrap();
+        op.key = B.to_string();
+
+        let refused = b.run(vec![op]).await.unwrap_err();
+
+        assert_eq!(ErrorKind::of(&refused), ErrorKind::InvalidInput);
+        assert_eq!(b.get("b").await, Some(1));
+        assert_eq!(b.list("").await, before);
+    }
+}
+
+/// Nothing tells that this one is of an entry, and it isn't of the one that the op was made for.
+#[tokio::test]
+async fn one_moved_to_any_other_key_touches_no_history() {
+    let b = Bucket::new();
+    let etag = put(&*b.backend, &b.cipher, &PLAIN, "b", 1).await;
     let mut op = NOTES.put_op("a", &2u32, Some(&etag)).unwrap();
     op.key = B.to_string();
 
     assert!(b.run(vec![op]).await.unwrap().is_committed());
 
     assert_eq!(b.get("b").await, Some(2));
-    assert_eq!(b.list("notes/.").await, before);
+    assert_eq!(b.list("").await, [B]);
 }
 
 /// As somebody could store it in a bucket without encryption, or the names that a later release may write.

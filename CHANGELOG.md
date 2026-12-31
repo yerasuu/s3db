@@ -4,6 +4,23 @@
 
 ### Breaking changes
 
+- **`run_update` refuses an `UpdateOp::update` on the key of a collection's entry**, with `ErrorKind::InvalidInput` and
+  nothing of the batch written. It kept no history, so a `put` or `update` without an answer whose value it had replaced
+  couldn't find out that it had been stored, and **its change was made twice**. **To upgrade**, build the op with the
+  collection: `USERS.put_op(name, &value, Some(&etag))` instead of `UpdateOp::update(USERS.key(name)?, &value, &etag)`. With
+  `without_history()` on the collection it writes the same as before.
+  - What tells is the record of when the entry was created, so an `UpdateOp::update` with a key that ends in `.json` takes a
+    read more per `/` in the key. Other ops make the same requests as before.
+  - **It can't tell every entry**: not those of a collection with a hash prefix or another suffix, nor those created without
+    that record. There it goes ahead as before: look for `UpdateOp::update` in your code. [The
+    list](docs/wiki/transactions.md#history).
+- **`txn::run` and `run_update` refuse a `Backend` of your own whose `delete_cas` always refuses**, with
+  `ErrorKind::Refused` and nothing written. `run_update` **returned success and left its keys locked for good**, and a `txn::run`
+  that failed stayed half applied. A decorator that forwards `delete_cas` to `s3` or `r2` from another task is one of those
+  on R2, MinIO and other endpoints without conditional deletes: **forward it in the same task.** Each `Backend` object
+  of your own gets one `delete_cas` more, of a key that isn't there, the first time; the drivers and decorators of this
+  crate make the same requests as before. Keys that were left locked are freed by `recover_stale_updates` once `delete_cas`
+  works. [More in the wiki](docs/wiki/transactions.md#stores-without-conditional-deletes).
 - **`Backend::delete_cas` is a required method.** It had a body that always failed, and on a `Backend` of your own without
   it several deletes read the key again and then deleted it with no condition: **a write that landed in between was
   deleted, also one already reported as done.** That went for the release of index claims, `clear_unhashed`, undoing a
@@ -337,7 +354,7 @@
   It keeps history as `put` does: the value replaced is archived before the transaction commits, and creations have their
   time recorded, also if `recover_stale_updates` finishes it. Snapshots see the past of those entries, and a `put` or
   `update` without an answer isn't made twice when a transaction replaces its value. **Use it instead of
-  `UpdateOp::update(collection.key(name)?, ..)`**, which still works and keeps nothing. It costs what history does in `put`;
+  `UpdateOp::update(collection.key(name)?, ..)`**, which is now refused. It costs what history does in `put`;
   other ops, and those of a collection `without_history`, make the same requests as before. See
   [History](docs/wiki/transactions.md#history).
 - **`run_update` no longer loses the value of a plain write that it overwrites.** A `put` that landed on a key of a committed

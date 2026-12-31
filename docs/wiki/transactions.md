@@ -60,7 +60,7 @@ writes still to be made by recovery. Don't run an `Unfinished` batch again.
 |---|---|
 | `Collection::put_op`, `Entity::put_op` | An entry, with its history |
 | `SecondaryIndex::put_op`, `MultiIndex::put_op` | The entry of an index. No op of an entry writes its indexes |
-| `UpdateOp::create`, `UpdateOp::update` | Any other key, such as that of a `Singleton` |
+| `UpdateOp::create`, `UpdateOp::update` | Any other key, such as that of a `Singleton`. `update` [refuses that of an entry](#history) |
 
 What to know:
 
@@ -83,10 +83,20 @@ transaction read it and replaced it before the retry. A recovery keeps the same 
 - It archives with the locks held and before committing. If a value can't be archived, `run_update` fails and nothing is
   written. Readers see the batch half written for no longer than without it. A snapshot opened while the transaction
   runs can read the old value first and the new one later.
-- **`UpdateOp::create` and `UpdateOp::update` on the key of an entry keep none**: replaced values are gone, a
-  [snapshot](history-ttl-gc.md#point-in-time-reads) opened earlier sees the new ones, and
-  [a write without an answer](entities-and-collections.md#create-read-compare-and-swap) can be made twice. Nor does
-  `txn::run`, which replaces nothing, record when it creates. `op.key` changed afterwards has the same effect.
+- **`UpdateOp::update` on the key of an entry is refused** with `ErrorKind::InvalidInput`, and nothing of the batch is
+  written: it would keep none, and [a write without an answer](entities-and-collections.md#create-read-compare-and-swap)
+  could be made twice. `op.key` changed afterwards has the same effect. The record of when the entry was created
+  (`<prefix>/.created/`) is what tells, so each `UpdateOp::update` with a key that ends in `.json` takes a read more
+  per `/` in the key. No other op does.
+- **Some entries can't be told from other objects, and there it still goes ahead and keeps nothing**: those of a
+  collection with a hash prefix or another suffix than `.json`, and those without that record (created
+  `without_history()`, by `txn::run` or `UpdateOp::create`, or by `put` or `update` before 0.8.0). Use `put_op` for
+  them too.
+- If a collection with a hash prefix or another suffix has created an entry `x`, a key `<prefix>/x.json` of your own is
+  refused as well: write it with `Collection::new("<prefix>").without_history().put_op("x", ..)`, or use another key.
+- An op of a collection `without_history()` that was serialized and read back is judged by its key too. Build it
+  where you run it if other handles of the collection keep history.
+- `UpdateOp::create` and `txn::run`, which replace nothing, don't record when they create an entry.
 - **Build the ops with a collection as the rest of the application has it**, `without_history()` or not.
 - A release before 0.9 that finishes the transaction of a process that died keeps the values, archived by then, but
   records no creation.
@@ -151,8 +161,15 @@ and `list_all` or an index lookup followed by its entry are several reads.
 
 On R2 or MinIO, undoing a `txn::run` or freeing a lock never takes what somebody else has just written there: the
 object is replaced on condition that it hasn't changed, by a [marker](configuration-and-backends.md#conditional-deletes)
-that counts as no object. A `Backend` of your own gives that guarantee with its `delete_cas`. If that one always
-refuses, a failed `txn::run` isn't undone and the keys of a `run_update` stay locked: don't use them there.
+that counts as no object. A `Backend` of your own gives that guarantee with its `delete_cas`.
+
+If that one always refuses, a failed `txn::run` couldn't be undone and the keys of a `run_update` would stay locked. So
+both fail with `ErrorKind::Refused` and write nothing. That goes too for a decorator of your own that forwards `delete_cas`
+to the `s3` or `r2` driver from another task, on an endpoint without conditional deletes. To find out, they ask for an
+object that isn't there to be deleted, `.conf/txn/.delete-check.json` or `.conf/txn-update/.delete-check.json`: one request
+the first time that each `Backend` object of your own is used, and none with the drivers and decorators of this crate.
+A decorator that is made anew for each request pays for it each time: keep one. A `Backend` with a
+[native transaction](#one-native-transaction-redb) isn't asked, since it needs none of this.
 
 ## One native transaction (`redb`)
 

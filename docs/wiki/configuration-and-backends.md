@@ -676,9 +676,9 @@ Tag errors no retry can fix with `s3db::backend::permanent`.
 
 `delete_cas` deletes a key only while it has the etag it is given, in one step: never as a read followed by a `delete`,
 which would take what somebody writes in between. A decorator forwards it, in the same task. If your store can't do it,
-return a `permanent` error. Nothing is deleted without a check in its place, so these don't work there: deleting and
-expiring entries, releasing index claims, undoing a `txn::run`, freeing the locks of `run_update` (its keys stay locked)
-and ending or abandoning a restore.
+return a `permanent` error, also for a key that isn't there. Nothing is deleted without a check in its place, so these
+don't work there: deleting and expiring entries, releasing index claims, `txn::run` and `run_update`
+([both refuse](transactions.md#stores-without-conditional-deletes) before writing anything) and ending or abandoning a restore.
 
 A decorator should also forward `evict`, `get_uncached`,
 `as_atomic`, `as_range`, `max_list_bytes` and above all `as_spool`, or [key rotation](encryption-and-key-rotation.md) will

@@ -266,3 +266,108 @@ async fn an_unfinished_restore_is_abandoned_and_a_finished_one_leaves_no_cursor(
         assert_eq!(USERS.get::<u32>(&*s3, &cipher, "a").await.unwrap().0, Some(1));
     }
 }
+
+/// Of the application, and makes its requests from another task: the driver can't tell a delete of this crate then.
+#[derive(Debug)]
+struct Elsewhere(Arc<dyn Backend>);
+
+#[async_trait::async_trait]
+impl Backend for Elsewhere {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    async fn hides_nested_keys(&self) -> anyhow::Result<bool> {
+        self.0.hides_nested_keys().await
+    }
+    async fn get(&self, key: &str) -> anyhow::Result<(Vec<u8>, Option<String>)> {
+        self.0.get(key).await
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> anyhow::Result<Cas> {
+        self.0.put_cas(key, body, expected_etag).await
+    }
+    async fn delete(&self, key: &str) -> anyhow::Result<s3db::DeleteOutcome> {
+        self.0.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> anyhow::Result<s3db::DeleteOutcome> {
+        self.0.delete_many(keys).await
+    }
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> anyhow::Result<Cas> {
+        let (inner, key, etag) = (Arc::clone(&self.0), key.to_string(), expected_etag.to_string());
+        tokio::spawn(async move { inner.delete_cas(&key, &etag).await }).await?
+    }
+    async fn list_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, u64)>> {
+        self.0.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> anyhow::Result<Vec<u8>> {
+        self.0.get_range(key, offset, len).await
+    }
+}
+
+fn checks(fake: &Fake) -> usize {
+    fake.seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|seen| seen.contains("/.delete-check.json"))
+        .count()
+}
+
+async fn both_transactions(backend: &dyn Backend, round: u32) -> [anyhow::Result<bool>; 2] {
+    let create = vec![TxnOp::create(format!("data/created-{round}"), &round).unwrap()];
+    let update = vec![UpdateOp::create(format!("data/updated-{round}"), &round).unwrap()];
+    [
+        txn::run(backend, &cipher(), create).await.map(|cas| cas == Cas::Ok),
+        run_update(backend, &cipher(), update)
+            .await
+            .map(|report| report.is_committed()),
+    ]
+}
+
+#[tokio::test]
+async fn transactions_do_not_start_where_a_decorator_hides_who_deletes() {
+    for endpoint in UNCONDITIONAL {
+        let (fake, s3) = Fake::start(endpoint).await;
+        let backend = Elsewhere(s3);
+        // Again, since it isn't remembered.
+        for round in 0..2 {
+            for refused in both_transactions(&backend, round).await {
+                let refused = refused.unwrap_err();
+                assert_eq!(ErrorKind::of(&refused), ErrorKind::Refused, "{refused:#}");
+            }
+            let left = fake.keys();
+            assert!(left.iter().all(|key| key.starts_with(PROBE)), "{left:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_decorator_is_asked_once_where_the_etag_is_checked() {
+    let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    let backend: Arc<dyn Backend> = Arc::new(Elsewhere(s3));
+    for round in 0..3 {
+        // As an application that has one of these for each request it serves.
+        let backend = s3db::RequestCache::new(Arc::clone(&backend));
+        for committed in both_transactions(&backend, round).await {
+            assert!(committed.unwrap());
+        }
+    }
+    assert_eq!(checks(&fake), 1);
+}
+
+#[tokio::test]
+async fn the_drivers_and_decorators_of_the_crate_are_not_asked() {
+    for endpoint in [Endpoint::Aws, Endpoint::DeletesAnyway] {
+        let (fake, s3) = Fake::start(endpoint).await;
+        let spool = tempfile::tempdir().unwrap();
+        let config = s3db::ResilienceConfig::default();
+        let mut backend: Arc<dyn Backend> = Arc::new(s3db::MeteredBackend::new(s3, Arc::new(s3db::NoopMetrics)));
+        backend = Arc::new(s3db::RetryBackend::new(backend, 1, Duration::from_millis(1)));
+        backend = Arc::new(s3db::ThrottledBackend::new(backend, &config));
+        backend = Arc::new(s3db::SpooledBackend::new(backend, spool.path()));
+        backend = Arc::new(s3db::CachedBackend::new(backend, s3db::CacheConfig::default()));
+        for committed in both_transactions(&*backend, 0).await {
+            assert!(committed.unwrap());
+        }
+        assert_eq!(checks(&fake), 0);
+    }
+}

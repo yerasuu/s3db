@@ -813,8 +813,9 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// - A decorator forwards it, in the same task: on an endpoint without conditional deletes, the `s3` and `r2`
     ///   drivers refuse this crate's own deletes as well if they come from another one.
     /// - A driver whose store can't do it fails with a [`permanent`] error and deletes nothing. What needs it
-    ///   isn't done there: no entry is deleted or expires, no index claim is released, a [`crate::txn::run`] that
-    ///   fails isn't undone, the keys of a [`crate::run_update`] stay locked, and a restore ends in an error.
+    ///   isn't done there: no entry is deleted or expires, no index claim is released, [`crate::txn::run`] and
+    ///   [`crate::run_update`] refuse to start, and a restore ends in an error. The error has to come for a key
+    ///   that isn't there too, since those two ask for one to be deleted to find out.
     ///
     /// Per driver: `local` (both engines) checks and removes under the same
     /// lock/transaction as [`Self::put_cas`]. `s3`/`r2` send `DeleteObject`

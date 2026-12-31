@@ -731,8 +731,9 @@ impl Collection {
     /// SSE-KMS or SSE-C, or if the entry is gone and no copy of this value was kept. A
     /// [`crate::run_update`] that overwrites this value as it lands keeps a copy that tells
     /// too, everywhere. One that had read it, and replaces it as the version it expects, archives
-    /// it if its op is from [`Self::put_op`]. **An [`UpdateOp::update`] doesn't**, and leaves no
-    /// trace: this can then end as a `Conflict`.
+    /// it if its op is from [`Self::put_op`]. An [`UpdateOp::update`] doesn't, and is refused for that
+    /// reason, but for the entries that [`crate::txn_update`] lists: **there it leaves no trace**, and
+    /// this can end as a `Conflict`.
     pub async fn put<T: Serialize>(
         &self,
         backend: &dyn Backend,
@@ -765,7 +766,7 @@ impl Collection {
 
     /// [`Self::put`] as one of the writes of a [`crate::run_update`] batch.
     ///
-    /// Unlike an [`UpdateOp::update`] of the same key, it keeps history as `put` does. The value it
+    /// Unlike an [`UpdateOp::update`] of the same key, which is refused, it keeps history as `put` does. The value it
     /// replaces is archived before the transaction commits, and a creation has its time recorded, at
     /// the same cost, unless the collection is [`Self::without_history`]. A `put` that got no answer
     /// so finds that its value was stored, also if this has replaced it since.
