@@ -203,8 +203,10 @@
     `ExpiryReport::expired` counts it.
   - **They fail with `ErrorKind::Unconfirmed` if the key has nothing but a queued write, and the disk of the spool fails or
     `order/counter` is damaged.** Call them again once that is fixed.
-  - `release_if_held_by` and `release_if_unused` only drop the claims of that holder. Whose claim another running process
-    has queued can't be told, so it stays, with a warning in the log; `SecondaryIndex::release` drops it.
+  - `release_if_held_by` and `release_if_unused` only drop the claims of that holder, also those that another running
+    process has queued: the `order` directory of the spool now has the body of each queued creation of up to 4 KiB, as
+    sealed as it was given. If there is one that nothing tells the holder of (a longer one, or of 0.8.x), they fail with
+    `ErrorKind::Conflict`. `SecondaryIndex::release` drops it.
   - What is queued goes too when the answer to a delete is lost and `Blob::delete`, or a `RetryBackend` over a
     `SpooledBackend`, finds the key gone.
 - **`clear_unhashed` and `ShardedIndex::complete_rebalance` see to the creations on their way to the old layout** (CWE-367).
@@ -214,7 +216,39 @@
   names in use keeps nobody waiting.
   - Queued ones aren't dropped, as the new layout may not have what they claim: `clear_unhashed` counts them in
     `unconfirmed`, and `complete_rebalance` fails with `ErrorKind::Conflict`. Call `recover_pending` and then try again.
-    Those of another process that is running can't be seen: `clear_unhashed` and `complete_rebalance` log a warning.
+    Also those of another process that is running, which now notes in the `order` directory of the spool the key of each
+    write it queues. There may be some that 0.8.x queued, which doesn't: that is logged as a warning.
+- **`migrate_entries` is no longer recorded as applied while an entry has a write queued.** One that `enqueue` had
+  accepted in the old shape landed after the migration, and nothing transformed it: read as the new type, its renamed
+  fields came back empty with no error. It is now refused with `ErrorKind::Conflict`, before anything is written if the
+  write was queued by then, whichever process that shares the spool directory queued it. Call `recover_pending` there and
+  run the migration again. If it was queued halfway, for an entry that the migration had gone past, store that entry again
+  in the new shape before going on: the error says so. **If you migrated with writes queued, look for entries in the old
+  shape** (`compat::check` reports `MixedEntryFields`).
+- **`Collection::forget_deleted_history` keeps the versions of an entry that is queued to be created.** It took the name for
+  a deleted one and removed the history of its earlier life, and with it the copy by which `recover_pending` tells that a
+  creation had already landed: one that had got no answer was then stored again after its entry had been deleted. Now they
+  stay, with a warning in the log, whichever process that shares the spool directory queued it. **To leave no copy of a
+  secret, delete the entry first**, which drops what is queued, as before.
+- **`Blob::sweep_orphan_parts` and `sweep_all_orphan_parts` leave the parts of a blob whose manifest is queued.** They were
+  removed as nobody's, and once the manifest was delivered the blob had no contents. Nothing in this crate queues a
+  manifest, only an application that copies raw objects with `enqueue`. The first sweep after the delivery removes those
+  that aren't in use.
+- **A delete that got no answer is no longer undone by a queued write once somebody else finishes it** (CWE-367).
+  `Collection::retry_pending_purge` and `gc::sweep` found the entry gone and settled its tombstone, and a creation queued
+  before the delete was then delivered. `delete_cas` through a `SpooledBackend` now notes that it is about to delete the
+  version that the key has, and without an answer a creation queued earlier is **set aside in `rejected`** if the key has
+  nothing when its turn comes. The same holds if the process dies during the delete. Only for a key with something queued,
+  this takes one read more.
+- **`expire_due` also removes what was queued when a sweep that died began with an entry** (CWE-367). If that one had
+  claimed the deadline and not got further, the next one dropped the deadline and left what was queued, or had been
+  delivered since, without any. What was queued or stored after the first sweep began stays, as before.
+- **A restore into an empty place sees what is queued to be created there.** `restore_collection` and `restore_blobs`
+  without `OnExisting::Overwrite` took it for empty, and the queued entries turned up among the restored ones, or were
+  set aside because the backup had them too. They now fail with `ErrorKind::Conflict` and write nothing, whichever
+  process of the spool directory queued them: call `recover_pending`, delete them, or pass `OnExisting::Overwrite`.
+  Backups, `reindex`, `ReadSnapshot` and reads still go by what is stored, and the documentation says so: call
+  `recover_pending` before a backup or a `reindex` that has to include what is queued.
 - **`clear_expiry` never waits for a `set_expiry` that was given up, nor is it refused over one.** That could take 31
   minutes, and the entry expired meanwhile. If the store may still apply what an earlier `set_expiry` or `clear_expiry` of
   the name sent, it now leaves a small object under `.expiry-at/` that says that there is no deadline, on any endpoint, as

@@ -12,6 +12,8 @@ use crate::clock::now_ms;
 use crate::index::Segment;
 use crate::nesting::{ENTRY_SUFFIX, may_create, may_nest, warn_if_hidden};
 use crate::payload::{get_record, put_json};
+use crate::queued_at::queued_under;
+use crate::spool::Wanted;
 use anyhow::{Context, Result};
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -73,7 +75,8 @@ async fn back_up_blob(view: &Blob, dest: (&dyn Backend, &Cipher), name: String, 
 
 /// [`backup_collection`] for every blob under `blobs`, parts included. One
 /// blob at a time is held in memory. The manifest counts blobs in
-/// `entity_count`; a blob has no tombstones.
+/// `entity_count`; a blob has no tombstones. One whose manifest is still
+/// [queued](crate::SpooledBackend::enqueue) isn't there to copy.
 ///
 /// # Errors
 ///
@@ -149,7 +152,9 @@ pub async fn backup_blobs(
 /// blobs as its manifest says, when one of those it has under the hash of their name (see
 /// [`crate::backup`]) can't be read whole or isn't the one its key says, and with
 /// [`OnExisting::Refuse`] when `blobs` holds one that the backup doesn't have, or has with
-/// other contents. Where [`Backend::hides_nested_keys`], `blobs` may hold some that aren't
+/// other contents, or when the manifest of one is
+/// [queued to be created](crate::SpooledBackend::enqueue).
+/// Where [`Backend::hides_nested_keys`], `blobs` may hold some that aren't
 /// listed: so each blob of the backup that isn't is also looked for by its key, on any store,
 /// which takes one more read for each, and is treated as a listed one if it is there. One that
 /// the backup doesn't have isn't noticed, nor written over. Also when any other blob can't be
@@ -197,6 +202,19 @@ pub async fn restore_blobs(
             }
         }
         OnExisting::Refuse => {
+            let directory = format!("{}/", blobs.prefix());
+            // Before listing: one that is delivered in between is listed.
+            let mut queued = queued_under(backend, &directory, Wanted::Creations).await?;
+            queued.retain(|key| key.ends_with(ENTRY_SUFFIX) && !key[directory.len()..].starts_with(".parts/"));
+            if let Some(key) = queued.first() {
+                crate::error::fail!(
+                    Conflict,
+                    "restore: {} has blobs queued to be created ({key} among them); nothing of backup {backup_id} was \
+                     written. Deliver them with SpooledBackend::recover_pending, or delete them, or pass \
+                     OnExisting::Overwrite to have them beside those of the backup",
+                    blobs.prefix()
+                );
+            }
             let mut there = blobs.list_names(backend).await?;
             // Not listed isn't absent, see `crate::nesting`: its create would fail after others
             // had been written.

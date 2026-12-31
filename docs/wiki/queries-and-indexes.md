@@ -251,7 +251,8 @@ old names stay in the provider's logs and in the old versions of a versioned buc
 ## Rebuilding indexes
 
 Backups don't contain indexes. After a restore, call `reindex` on each index (`reindex_<field>` for derived ones)
-until `report.is_complete()`, **before letting writers in**.
+until `report.is_complete()`, **before letting writers in**. An entry that is
+[queued](cache-and-spool.md#write-spool) isn't indexed, nor is it when it is delivered: call `recover_pending` first.
 
 ```rust
 let report = BY_EMAIL

@@ -12,6 +12,7 @@ use crate::index_hash::{HashedEntry, IndexHasher, generation_of};
 use crate::nesting::{hidden_from_page, is_empty, is_witness, warn_if_hidden};
 use crate::payload::{StoredObject, delete_unchanged, read_object};
 use crate::sharded_index::{ShardedIndex, open_claim, shard_directories};
+use crate::spool::Wanted;
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -349,7 +350,7 @@ impl<'a> Clear<'a> {
         };
         // In this order: one that is delivered in between is there for the listing.
         if let Some(spool) = self.backend.as_spool() {
-            let mut queued = spool.queued_creations(&all).await?;
+            let mut queued = spool.queued_under(&all, Wanted::Creations).await?;
             queued.retain(|key| is_cleared(key));
             if !queued.is_empty() {
                 tracing::warn!(target: "s3db::hashed_copy", queued = queued.len(), "there are queued writes that would create old index entries: deliver them with recover_pending and run this again");

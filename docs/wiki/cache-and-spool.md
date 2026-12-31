@@ -172,7 +172,11 @@ What `enqueue` promises, and what it doesn't:
   **Use the same value in every process that shares the directory.** Each goes by its own: with different ones the
   directory can grow up to the highest, and the processes with a lower one are refused meanwhile.
 - It stores one object. The history, index claims and creation time that go with an entry of a `Collection` aren't
-  written.
+  written, not on delivery either.
+- **Until it is delivered, whatever reads the store doesn't see it:** `get`, `exists`, listings and queries, a
+  `ReadSnapshot`, `backup_collection`, `backup_blobs` and `reindex`. Call `recover_pending` before a backup or a `reindex`
+  that has to include it. `migrate_entries` fails with `ErrorKind::Conflict` while an entry has something queued, and so do
+  `restore_collection` and `restore_blobs` without `OnExisting::Overwrite` if one is queued to be created there.
 - It refuses the keys this crate keeps its own state in (`.conf/encryption.json`, tombstones, deadlines, copies of
   history, the rows and the log of a database and the like) with `ErrorKind::InvalidInput`.
 
@@ -190,7 +194,7 @@ More on the queue:
 - Of several updates queued for one key, the last one accepted stays, also between processes that share the directory
   and after a restart. Of several creations, the first one delivered stays and the rest are set aside. The `order`
   directory in the spool keeps track: don't delete it while anything is queued. It has a log for each key with queued
-  writes, which is compacted as it grows. A write queued with the etag of a version that no queued write expected, long
+  writes, with that key in it and the sealed body of each creation of up to 4 KiB, which is compacted as it grows. A write queued with the etag of a version that no queued write expected, long
   replaced by others, may then be set aside instead of going over them, as it would be once the queues had been empty.
 - What is queued for a key is dropped when the key is deleted through any backend that shares the directory, also if it
   was only queued and there was nothing to delete yet: `Collection::delete` (with no copy kept, so `restore` can't bring
@@ -198,8 +202,12 @@ More on the queue:
   - If nothing is at the key, and the spool can't drop what is queued (its disk fails, or its counter is damaged), the
     removal fails with `ErrorKind::Unconfirmed`: call it again.
   - `delete_cas` and `delete_object_cas` drop nothing if they delete nothing. `release_if_held_by`, `release_if_unused` and
-    `release_<field>` drop the claims of that holder, and leave those of others. They can't tell whose claim another
-    running process has queued: it stays, with a warning in the log. `release` drops it.
+    `release_<field>` drop the claims of that holder, whichever process queued them, and leave those of others. If they
+    can't tell whose claim another running process has queued (over 4 KiB, or of 0.8.x), they fail with
+    `ErrorKind::Conflict`: call `recover_pending` there, or `release`, which drops them all.
+  - If a `Collection::delete`, or another delete of the version a key has, gets no answer or its process dies, a creation
+    queued before it is set aside in `rejected` once the key has nothing: it could undo the delete, which
+    `retry_pending_purge` or `gc::sweep` may have finished by then.
 - Whatever removes a key, or all under a prefix, waits for a `recover_pending` of the same backend that is delivering a
   write to it at that moment, also one that a process that is gone had queued. The other way round, `recover_pending`
   doesn't wait: it leaves the writes of a key that is being removed for the next sweep, and counts them in `still_pending`.
@@ -209,7 +217,8 @@ More on the queue:
   its counter is damaged) the removal fails with `ErrorKind::Unconfirmed`: call it again. What is queued later is delivered.
 - `clear_unhashed` and `ShardedIndex::complete_rebalance` don't drop what is queued for the old layout of an index: the
   first counts it in `unconfirmed`, and the second fails with `ErrorKind::Conflict`. Call `recover_pending` and then those
-  again. They can't see what other running processes have queued, and log a warning if there may be any.
+  again, the first in the process that queued it if that is running. They only miss what a running 0.8.x has queued, and
+  log a warning if there may be any.
 - The report has `resolved`, `still_pending`, `set_aside` and `skipped_files` (files another process holds, or younger
   than a minute). Nothing is left only when `still_pending` and `skipped_files` are both zero.
 - A write the store can never hold (key too long) is set aside as well. Each file in `rejected` is JSON, with the key,

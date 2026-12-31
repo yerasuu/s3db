@@ -192,6 +192,7 @@ pub(super) async fn give_up_original(
                     entry_etag,
                     takeovers: 0,
                     deadline_ms,
+                    queued: Vec::new(),
                 }),
                 twin: Some(Twin::CopyOf(noted)),
                 ..copy

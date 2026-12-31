@@ -51,7 +51,7 @@
 //!   shares the spool directory: the write is older than that, and is dropped. So it is if the removal found nothing at
 //!   the key, as [`crate::Collection::delete`] of an entry that is only queued. One of a single version, as
 //!   [`Backend::delete_cas`], deletes nothing then and drops nothing, and
-//!   [`crate::SecondaryIndex::release_if_held_by`] drops the claims of that holder alone, of those that can be looked into.
+//!   [`crate::SecondaryIndex::release_if_held_by`] drops the claims of that holder alone.
 //! - The store fails: it stays queued for the next sweep, also if retrying alone won't fix
 //!   it (a `403`, say), which is logged as a warning: credentials or a clock can be put
 //!   right, and the write is still owed then.
@@ -111,8 +111,8 @@
 //!
 //! - Every queued write gets a number from a counter in the `order` directory of the spool,
 //!   which all the processes that share it take turns to raise. No clock has a say while it is there.
-//! - It also leaves a line in that directory, in a file for its key: its number, the etag it
-//!   expects and the SHA-256 of its body, as nobody can look into the queue of a running
+//! - It also leaves a line in that directory, in a file for its key: the key, its number, the etag it
+//!   expects, the SHA-256 of its body, and the body itself if it is a creation of up to 4 KiB, as an index claim is, as nobody can look into the queue of a running
 //!   process. A sweep goes by it to tell what an earlier write left from what anybody else
 //!   stored, over which nothing queued ever goes. The files of keys with nothing queued go
 //!   with the first sweep that finds no other queue in the directory. Until then each is compacted as it grows: what is
@@ -123,6 +123,9 @@
 //!   directory, is recorded there too, and what was queued for the key before it is too old
 //!   from then on. One that returns an error changes nothing: what is queued is still owed.
 //!   Nor does it stop what a sweep of another process is sending at that very moment.
+//! - A [`Backend::delete_cas`] of a version that the key has just before is noted there before it is sent, if something
+//!   was queued. Without an answer nobody knows whether it was done, and whoever finds the key gone later may take it for
+//!   that. So a creation queued before it is set aside if the key has nothing when its turn comes.
 //! - So is, in one line for the whole prefix, the removal of all there is under one: nobody can tell which keys another
 //!   process has queued. It is only recorded while something is queued.
 //! - So is the delivery of a queued write. If its record then stays in the queue, as after a
@@ -269,6 +272,7 @@ mod sending;
 mod turns;
 
 use file::SpoolFile;
+pub(crate) use order::Wanted;
 use order::{Left, Order};
 use pulse::{Pulse, Waiting, watched};
 pub(crate) use queued::{Counts, Queued};
@@ -973,7 +977,11 @@ impl SpooledBackend {
     ///   another spool directory. See the [module documentation](self).
     ///
     /// The body is stored as given, so seal it first, under this same key. Nothing that goes
-    /// with an entry (its history, its index claims) is written.
+    /// with an entry (its history, its creation time, its index claims) is written, not even on delivery.
+    ///
+    /// Until it is delivered, reads, listings, [`crate::ReadSnapshot`], backups and `reindex` go by what the store has, and
+    /// don't see it. What would lose it, or be undone by it, does: removals drop it, and
+    /// [`crate::migrate::migrate_entries`] and a restore into an empty collection fail until it is delivered.
     ///
     /// ```
     /// use s3db::{Cipher, CompressionStrategy, SpooledBackend};
@@ -1274,6 +1282,9 @@ impl SpooledBackend {
                 tracing::info!(target: "s3db::spool", key = %crate::redact::key(key), "cleared a queued write that had been delivered already");
                 return Ok(Redone::Settled);
             }
+            if past.was_dropped(op_id) {
+                return Ok(Self::outdated(key));
+            }
             let is_behind = past.is_behind(pending);
             // Uncached, or its etag could be of a version that is no longer there.
             let stored = match self.inner.get_uncached(key).await {
@@ -1308,6 +1319,12 @@ impl SpooledBackend {
             if creates && self.is_archived(key, &pending.body).await? {
                 tracing::info!(target: "s3db::spool", key = %crate::redact::key(key), "a pending creation had landed and its value was replaced or deleted since: dropped");
                 return Ok(Redone::Settled);
+            }
+            // With something there it is set aside as well, below.
+            if creates && stored.is_none() && past.may_be_removed(pending) {
+                return Ok(Redone::SetAside(
+                    "its key had another value that somebody was deleting, with no answer from the store, and has none now",
+                ));
             }
             // Its caller was told that it failed, or died without an answer, and may have acted
             // on that since: only a person can tell whether it is still wanted.
@@ -1413,12 +1430,25 @@ impl SpooledBackend {
         work: impl Future<Output = Result<T>> + Send + 'static,
         is_done: impl FnOnce(&T) -> bool + Send + 'static,
     ) -> Result<T> {
-        watched(self.number_and_send(change, doomed, work, is_done)).await
+        watched(self.number_and_send((change, None), doomed, work, is_done)).await
     }
 
+    /// Whether each of `keys` has that `version` now. Only then is a creation that was queued before of no use, whatever
+    /// becomes of the delete: its caller may have got to know the version long ago, and the key been free since.
+    async fn has_version(&self, keys: &[String], version: &str) -> bool {
+        for key in keys {
+            let read = self.inner.get_uncached(key).await;
+            if !read.is_ok_and(|(_, etag)| etag.as_deref() == Some(version)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `removed` is the version that a [`Kind::Remove`] is to delete.
     async fn number_and_send<T: Send + 'static>(
         &self,
-        change: Change,
+        (change, removed): (Change, Option<&str>),
         doomed: HashSet<String>,
         work: impl Future<Output = Result<T>> + Send + 'static,
         is_done: impl FnOnce(&T) -> bool + Send + 'static,
@@ -1442,9 +1472,26 @@ impl SpooledBackend {
         }
         let number = self.number(&change.keys).await;
         let (spool, keys) = (Arc::clone(&self.spool), Arc::clone(&change.keys));
+        // Before it is sent: if this process dies then, or nobody is told what became of it, what is queued for the key
+        // would otherwise be delivered after a delete that others may find done.
+        let removal = match removed {
+            Some(version) if number.is_some() && self.has_version(&keys, version).await => number,
+            _ => None,
+        };
+        if let Some(number) = removal {
+            spool.order.note_removals(&keys, number, false).await;
+        }
         let work = async move {
-            let outcome = work.await?;
-            if !is_done(&outcome) {
+            let outcome = work.await;
+            let has_failed = match &outcome {
+                Ok(outcome) => !is_done(outcome),
+                Err(e) => crate::backend::is_permanent(e),
+            };
+            if let Some(number) = removal.filter(|_| has_failed) {
+                spool.order.note_removals(&keys, number, true).await;
+            }
+            let outcome = outcome?;
+            if has_failed {
                 return Ok(outcome);
             }
             if let Some(number) = number {
@@ -1604,11 +1651,10 @@ impl SpooledBackend {
         Ok(listed)
     }
 
-    /// [`Self::change`] for a delete of `keys`.
+    /// [`Self::change`] for a delete of `keys`, whatever they have.
     async fn delete_keys<T: Send + 'static>(
         &self,
         keys: Vec<String>,
-        kind: Kind,
         delete: impl Future<Output = Result<T>> + Send + 'static,
         is_gone: impl FnOnce(&T) -> bool + Send + 'static,
     ) -> Result<T> {
@@ -1616,7 +1662,7 @@ impl SpooledBackend {
         let change = Change {
             keys: keys.into(),
             len: 0,
-            kind,
+            kind: Kind::Delete,
         };
         self.change(change, doomed, delete, is_gone).await
     }
@@ -1699,28 +1745,33 @@ impl Backend for SpooledBackend {
         let (inner, key) = (Arc::clone(&self.inner), key.to_string());
         let keys = vec![key.clone()];
         let delete = async move { inner.delete(&key).await };
-        self.delete_keys(keys, Kind::Delete, delete, DeleteOutcome::all_confirmed)
-            .await
+        self.delete_keys(keys, delete, DeleteOutcome::all_confirmed).await
     }
 
     /// As [`Self::delete`], if all of them are: which ones are gone isn't told otherwise.
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         let (inner, owned) = (Arc::clone(&self.inner), keys.to_vec());
         let delete = async move { inner.delete_many(&owned).await };
-        self.delete_keys(keys.to_vec(), Kind::Delete, delete, DeleteOutcome::all_confirmed)
+        self.delete_keys(keys.to_vec(), delete, DeleteOutcome::all_confirmed)
             .await
     }
 
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
         let (inner, key, etag) = (Arc::clone(&self.inner), key.to_string(), expected_etag.to_string());
-        let keys = vec![key.clone()];
+        let owned = key.clone();
         let delete = async move { inner.delete_cas(&key, &etag).await };
         let kind = match crate::backend::is_taking_back() {
             true => Kind::TakeBack,
             false => Kind::Remove,
         };
-        self.delete_keys(keys, kind, delete, |outcome| *outcome == Cas::Ok)
-            .await
+        let change = Change {
+            keys: Arc::new([owned.clone()]),
+            len: 0,
+            kind,
+        };
+        let removed = (kind == Kind::Remove).then_some(expected_etag);
+        let doomed = HashSet::from([owned]);
+        watched(self.number_and_send((change, removed), doomed, delete, |outcome| *outcome == Cas::Ok)).await
     }
 
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {

@@ -16,8 +16,10 @@ use crate::collection::Collection;
 #[cfg(test)]
 use crate::collection::Tombstone;
 use crate::payload::{delete_confirmed, delete_unchanged, get_cached_record, get_record, list_all_keys, put_json};
+use crate::queued_at::queued_under;
 use crate::record_format::RecordFormat;
 use crate::record_keys::hashed_prefix;
+use crate::spool::Wanted;
 use crate::ttl;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -196,9 +198,22 @@ async fn restore_keys(
     }
 }
 
-/// Fails if `collection` lists any entry. Of those that no listing shows, `check_backup`
-/// looks for the ones in the backup.
+/// Fails if `collection` lists any entry, or has one queued to be created. Of those that no
+/// listing shows, `check_backup` looks for the ones in the backup.
 async fn refuse_entries(backend: &dyn Backend, collection: &Collection, backup_id: &str) -> Result<()> {
+    let directory = format!("{}/", collection.prefix);
+    // Before listing: one that is delivered in between is listed.
+    let queued = queued_under(backend, &directory, Wanted::Creations).await?;
+    let queued = queued.iter().find_map(|key| collection.name_from_key(key, &directory));
+    if let Some(name) = queued {
+        crate::error::fail!(
+            Conflict,
+            "restore: {} has entries queued to be created ({name} among them); nothing of backup {backup_id} was \
+             written. Deliver them with SpooledBackend::recover_pending, or delete them, or pass OnExisting::Overwrite to \
+             have them beside those of the backup",
+            collection.prefix
+        );
+    }
     let (names, _) = collection.list_names_page(backend, None, 1).await?;
     if let Some(name) = names.first() {
         crate::error::fail!(
@@ -239,7 +254,9 @@ async fn refuse_entries(backend: &dyn Backend, collection: &Collection, backup_i
 /// [`OnExisting::Overwrite`]. Tombstones and archived versions alone don't count: a
 /// collection whose every entry was deleted can be restored without it. Nor does a
 /// restore of this backup left unfinished, which goes on whatever the options, as it
-/// was let in when it began.
+/// was let in when it began. An entry that is [queued](crate::SpooledBackend::enqueue) to be
+/// created, by any process that shares the spool directory of `destination`, does count: it is
+/// about to be there.
 ///
 /// Where [`Backend::hides_nested_keys`], the collection may hold entries that aren't listed.
 /// So each entry of the backup is also looked for by its key, on any store, which takes one
@@ -248,7 +265,8 @@ async fn refuse_entries(backend: &dyn Backend, collection: &Collection, backup_i
 ///
 /// With [`OnExisting::Overwrite`], entries the backup doesn't have are left
 /// alone: one created again after the delete the backup recorded stays, and
-/// doesn't get that tombstone. Archived versions are added to those already
+/// doesn't get that tombstone. A queued write of an entry of the backup doesn't go over
+/// what is restored: its delivery sets it aside. One of any other is delivered. Archived versions are added to those already
 /// there; if one is under the same etag with another value, the backup's becomes
 /// `<etag>.2`, or the next free number. An entry deleted after the backup comes
 /// back and the tombstone of that delete goes; the value it deleted is still an

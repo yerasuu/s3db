@@ -443,13 +443,15 @@ impl SecondaryIndex {
     /// On a [`Backend`] from outside this crate without [`Backend::delete_cas`] the pointer
     /// is checked just before a plain delete: a claim made between those two requests is lost.
     ///
-    /// A claim of `holder` still queued with [`crate::SpooledBackend::enqueue`] is dropped, and
-    /// those of others stay queued. Whose one is that another running process has queued can't
-    /// be told: it stays too, with a warning in the log. [`Self::release`] drops them all.
+    /// A claim of `holder` still queued with [`crate::SpooledBackend::enqueue`], by any process that
+    /// shares the spool directory, is dropped, and those of others stay queued. [`Self::release`]
+    /// drops them all.
     ///
     /// # Errors
     ///
     /// Same as [`Self::release`], and when the pointer can't be read as a `T`.
+    /// [`ErrorKind::Conflict`] if nobody has the value, and another process that is running has queued
+    /// a claim of it that nothing tells the holder of: one over 4 KiB, or that 0.8.x queued.
     pub async fn release_if_held_by<T>(
         &self,
         backend: &dyn Backend,
@@ -656,7 +658,9 @@ impl SecondaryIndex {
     /// same value, the one listed first gets it.
     ///
     /// Nothing else may write to the collection meanwhile: a value that an entry
-    /// gives up between being read and being claimed here stays claimed.
+    /// gives up between being read and being claimed here stays claimed. An entry that is
+    /// [queued](crate::SpooledBackend::enqueue) isn't read, and its delivery claims nothing:
+    /// run this after [`crate::SpooledBackend::recover_pending`].
     ///
     /// An index filled through [`Self::claim_once_typed`] can't be made this way.
     ///

@@ -227,6 +227,10 @@ async fn write_twin(
 /// its source key and re-sealed under its destination key, never copied as
 /// raw ciphertext (which would carry the wrong AAD for its new location).
 ///
+/// What is [queued](crate::SpooledBackend::enqueue) isn't in the collection yet, nor in
+/// the backup: call [`crate::SpooledBackend::recover_pending`] first, in each process that has
+/// something queued, for those writes to be in it.
+///
 /// # Errors
 ///
 /// When `backup_id` already names a finished backup of this collection, which

@@ -2,11 +2,13 @@
 //! delivered. See the notes of [`super`].
 
 use super::file::SpoolFile;
+use super::order::Wanted;
 use super::pulse::watched;
 use super::{Claim, PendingWrite, SpooledBackend, file_claim, left_by_key, pending_one, restore_modified, scan};
 use crate::blocking;
 use crate::capped::Capped;
 use anyhow::Result;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -87,17 +89,19 @@ impl SpooledBackend {
         Ok(queued)
     }
 
-    /// The keys under `prefix` that a queued write is to create, for whoever goes by a listing that doesn't show them.
-    /// What is in a file that nobody can look into, as that of another process that is running, is left out with a
-    /// warning: waiting for all of them to have nothing queued at once could take for ever.
-    pub(crate) async fn queued_creations(&self, prefix: &str) -> Result<Vec<String>> {
-        watched(self.look_for_creations(prefix)).await
+    /// The keys under `prefix` with a `wanted` write queued that a sweep may still send, whichever process queued it, for
+    /// whoever goes by a listing that doesn't show them.
+    ///
+    /// What another process that is running has queued is known by what it noted in the `order` directory. If there is
+    /// something that can't be known, as what 0.8.x queued there, it is left out with a warning.
+    pub(crate) async fn queued_under(&self, prefix: &str, wanted: Wanted) -> Result<BTreeSet<String>> {
+        watched(self.look_under(prefix, wanted)).await
     }
 
-    async fn look_for_creations(&self, prefix: &str) -> Result<Vec<String>> {
+    async fn look_under(&self, prefix: &str, wanted: Wanted) -> Result<BTreeSet<String>> {
         let mut keys = match self.spool.own.get() {
-            Some(own) => creations_in(own, prefix).await?,
-            None => Vec::new(),
+            Some(own) => self.owed_in(own, prefix, wanted).await?,
+            None => BTreeSet::new(),
         };
         let _sweeps_ended = self.claim_siblings().await?;
         let mut young = Vec::new();
@@ -110,7 +114,7 @@ impl SpooledBackend {
                     continue;
                 }
                 Ok(Some(file)) => {
-                    let found = creations_in(&file, prefix).await;
+                    let found = self.owed_in(&file, prefix, wanted).await;
                     file.close().await.and(found)
                 }
                 Err(e) => Err(e),
@@ -124,10 +128,29 @@ impl SpooledBackend {
                 }
             }
         }
-        if unseen > 0 && self.spool.ordering(|order| order.has_any_left()).await? {
-            tracing::warn!(target: "s3db::spool", prefix = %crate::redact::key(prefix), files = unseen, "there are spool files that can't be looked into, whose queued writes could still create keys here");
+        // Only then: with every file seen, what is noted of any other write is of one that is no longer anywhere.
+        if unseen > 0 {
+            let under = prefix.to_string();
+            let owed = self.spool.ordering(move |order| order.owed_under(&under, wanted));
+            let (noted, has_unnamed) = owed.await?;
+            keys.extend(noted);
+            if has_unnamed {
+                tracing::warn!(target: "s3db::spool", prefix = %crate::redact::key(prefix), files = unseen, "there are spool files that can't be looked into, with writes of 0.8.x that could still change keys here");
+            }
         }
         Ok(keys)
+    }
+
+    async fn owed_in(&self, file: &SpoolFile, prefix: &str, wanted: Wanted) -> Result<BTreeSet<String>> {
+        let under = prefix.to_string();
+        let counts =
+            move |write: &PendingWrite| wanted.has(write.expected_etag.as_deref()) && write.key.starts_with(&under);
+        let op_ids = scan(file, counts).await?.op_ids;
+        if op_ids.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let queued = left_by_key(file, op_ids).await?;
+        self.spool.ordering(move |order| order.still_owed(queued)).await
     }
 
     /// Waits for the sweeps of this backend that have a sibling file open, and keeps
@@ -164,13 +187,6 @@ impl SpooledBackend {
         }
         Ok(Ok(left))
     }
-}
-
-async fn creations_in(file: &SpoolFile, prefix: &str) -> Result<Vec<String>> {
-    let under = prefix.to_string();
-    let creates = move |write: &PendingWrite| write.expected_etag.is_none() && write.key.starts_with(&under);
-    let scan = scan(file, creates).await?;
-    Ok(left_by_key(file, scan.op_ids).await?.into_keys().collect())
 }
 
 async fn left_in_orphan(file: SpoolFile, counts: &Counts) -> Result<usize> {

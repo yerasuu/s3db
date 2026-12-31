@@ -1,13 +1,15 @@
 //! Dropping what is queued for a key that a removal found nothing at, see [`crate::queued_at`].
 
 use super::file::SpoolFile;
+use super::pulse::watched;
 use super::sending::{Change, Kind};
 use super::turns::Doomed;
 use super::{SpooledBackend, pending_one, restore_modified, scan};
-use crate::error::ErrorKind;
+use crate::error::{ErrorKind, check};
+use crate::migrate::digest;
 use crate::queued_at::{Look, QueuedWrite, Which};
-use anyhow::{Result, ensure};
-use std::collections::HashSet;
+use anyhow::Result;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -19,11 +21,11 @@ fn may_remain(key: &str) -> impl Fn(anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// The op ids of what is queued for a key.
-pub(super) struct QueuedIds {
+/// What is queued for a key.
+struct QueuedIds {
     own: Vec<String>,
-    /// Of others, but maybe also of this instance.
-    owed: HashSet<String>,
+    /// Of others, but maybe also of this instance: the digest of each by its op id.
+    owed: HashMap<String, String>,
 }
 
 impl SpooledBackend {
@@ -48,15 +50,24 @@ impl SpooledBackend {
             let Some(queued) = queued.map_err(may_remain(key))? else {
                 return Ok(found);
             };
-            let writes = match look {
-                Look::ForAny => Some(Vec::new()),
-                Look::AtValues => self.queued_writes(key, queued).await?,
+            let noticed = match look {
+                Look::ForAny => Some((Vec::new(), HashMap::new())),
+                Look::AtValues => self
+                    .queued_writes(key, queued)
+                    .await?
+                    .map(|writes| (writes, HashMap::new())),
+                Look::AtDigests => self.digests(queued).await?.map(|digests| (Vec::new(), digests)),
             };
-            if let Some(writes) = writes {
-                crate::queued_at::notice_queued(key, writes);
+            if let Some((writes, digests)) = noticed {
+                crate::queued_at::notice_queued(key, writes, digests);
                 return Ok(found);
             }
         }
+    }
+
+    /// Whether any process has a write of `key` queued.
+    pub(crate) async fn is_queued(&self, key: &str) -> Result<bool> {
+        Ok(watched(self.queued_ids(key, Look::ForAny)).await?.is_some())
     }
 
     /// `None` if nothing is queued for `key`. Not always all of them if the writes aren't looked for.
@@ -71,8 +82,29 @@ impl SpooledBackend {
         Ok((!is_none).then_some(QueuedIds { own, owed }))
     }
 
-    /// The writes that `queued` names, of those that can be looked into. `None` if one has left its queue since: it may
-    /// have been delivered.
+    /// The digests of the writes that `queued` names, by their op ids. `None` if one has left its queue since.
+    async fn digests(&self, queued: QueuedIds) -> Result<Option<HashMap<String, String>>> {
+        let QueuedIds { mut own, owed } = queued;
+        own.retain(|op_id| !owed.contains_key(op_id));
+        // What couldn't be recorded in the log.
+        let mut unnoted = Vec::new();
+        if let Some(file) = self.spool.own.get() {
+            take_bodies(file, &own, &mut unnoted).await?;
+        }
+        if unnoted.len() < own.len() {
+            return Ok(None);
+        }
+        let mut digests = owed;
+        let of_own = unnoted.into_iter().map(|write| (write.op_id, digest(&write.body)));
+        digests.extend(of_own);
+        Ok(Some(digests))
+    }
+
+    /// The writes that `queued` names. `None` if one has left its queue since: it may have been delivered.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Conflict`] if another process that is running has one whose body it didn't note.
     async fn queued_writes(&self, key: &str, queued: QueuedIds) -> Result<Option<Vec<QueuedWrite>>> {
         let mut writes = Vec::new();
         let QueuedIds { own, owed } = queued;
@@ -82,14 +114,27 @@ impl SpooledBackend {
         if writes.len() < own.len() {
             return Ok(None);
         }
-        let mut others = owed;
-        others.retain(|op_id| !own.contains(op_id));
+        let mut others: HashSet<String> = owed.into_keys().filter(|op_id| !own.contains(op_id)).collect();
+        if others.is_empty() {
+            return Ok(Some(writes));
+        }
+        let owned = key.to_string();
+        let noted = self.spool.ordering(move |order| order.noted_bodies(&owned)).await;
+        for (op_id, body) in noted.map_err(may_remain(key))? {
+            if others.remove(&op_id) {
+                writes.push(QueuedWrite { op_id, body });
+            }
+        }
         if others.is_empty() {
             return Ok(Some(writes));
         }
         let _sweeps_ended = self.claim_siblings().await?;
-        for (path, modified) in self.spool.orphan_candidates(&mut Vec::new()).await? {
+        let mut young = Vec::new();
+        let candidates = self.spool.orphan_candidates(&mut young).await?;
+        let mut unseen = young.len();
+        for (path, modified) in candidates {
             let Some(file) = open_orphan(&path, modified).await else {
+                unseen += 1;
                 continue;
             };
             let op_ids: Vec<String> = others.iter().cloned().collect();
@@ -105,10 +150,16 @@ impl SpooledBackend {
             return Ok(Some(writes));
         }
         let owed = self.owed(key).await.map_err(may_remain(key))?;
-        if !others.is_subset(&owed) {
+        if !others.iter().all(|op_id| owed.contains_key(op_id)) {
             return Ok(None);
         }
-        tracing::warn!(target: "s3db::spool", key = %crate::redact::key(key), writes = others.len(), "another process has writes queued for a key that is being released, and nobody else can tell whose they are: they could still create it");
+        // With every file seen, what is noted is of writes that are no longer anywhere.
+        check!(
+            Conflict,
+            unseen == 0,
+            "{key}: another process has a write queued for it, and nothing tells whose it is. Call \
+             SpooledBackend::recover_pending there, or here if it is gone, and try again"
+        );
         Ok(Some(writes))
     }
 
@@ -121,8 +172,8 @@ impl SpooledBackend {
         Ok(scan(own, move |pending| pending.key == key).await?.op_ids)
     }
 
-    /// The op ids of what the logs say that some process has queued for `key`.
-    async fn owed(&self, key: &str) -> Result<HashSet<String>> {
+    /// What the logs say that some process has queued for `key`: the digest of each by its op id.
+    async fn owed(&self, key: &str) -> Result<HashMap<String, String>> {
         let key = key.to_string();
         self.spool.ordering(move |order| order.owed(&key)).await
     }
@@ -181,42 +232,15 @@ impl SpooledBackend {
         }
         if let Which::These(these) = which {
             let others: Vec<String> = these.iter().filter(|op_id| !op_ids.contains(op_id)).cloned().collect();
-            self.drop_adoptable(key, others).await.map_err(may_remain(key))?;
+            if !others.is_empty() {
+                // Every sweep passes over them. A number in the order wouldn't do, as it would count for the other writes of
+                // their key too.
+                let owned = key.to_string();
+                let dropped = self.spool.ordering(move |order| order.drop_queued(&owned, others));
+                dropped.await.map_err(may_remain(key))?;
+            }
         }
         Ok(found)
-    }
-
-    /// Takes the writes `op_ids` out of the files of processes that are gone. A number in the order can't tell a sweep to pass
-    /// over them, as it would count for the other writes of their key too.
-    async fn drop_adoptable(&self, key: &str, op_ids: Vec<String>) -> Result<()> {
-        if op_ids.is_empty() {
-            return Ok(());
-        }
-        let _sweeps_ended = self.claim_siblings().await?;
-        for (path, modified) in self.spool.orphan_candidates(&mut Vec::new()).await? {
-            let Some(file) = open_orphan(&path, modified).await else {
-                continue;
-            };
-            let cleared = async {
-                for op_id in &op_ids {
-                    if pending_one(&file, op_id.clone()).await?.is_some() {
-                        let claim = self.spool.claim_waiting(op_id).await?;
-                        self.spool.clear_intent(&file, &claim).await?;
-                    }
-                }
-                anyhow::Ok(())
-            };
-            let cleared = cleared.await;
-            let closed = file.close().await;
-            restore_modified(&path, modified).await;
-            closed.and(cleared)?;
-        }
-        let owed = self.owed(key).await?;
-        ensure!(
-            !op_ids.iter().any(|op_id| owed.contains(op_id)),
-            "another process has taken over the file that a queued write is in"
-        );
-        Ok(())
     }
 }
 

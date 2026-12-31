@@ -11,18 +11,40 @@
 //! hides this from the spool under it.
 
 use crate::backend::{Backend, Cas, before_removing};
+use crate::spool::Wanted;
 use anyhow::Result;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+
+/// The keys under `prefix` with a `wanted` write that any process has queued and that may still be delivered. For whoever
+/// goes by a listing, and has to know what is about to be there. Asked before that listing: what is delivered in between
+/// is in it then.
+pub(crate) async fn queued_under(backend: &dyn Backend, prefix: &str, wanted: Wanted) -> Result<BTreeSet<String>> {
+    match backend.as_spool() {
+        Some(spool) => spool.queued_under(prefix, wanted).await,
+        None => Ok(BTreeSet::new()),
+    }
+}
+
+/// Whether any process has a write of `key` queued that may still be delivered, whatever is at the key now. Asked before
+/// reading it, as [`queued_under`].
+pub(crate) async fn is_queued(backend: &dyn Backend, key: &str) -> Result<bool> {
+    match backend.as_spool() {
+        Some(spool) => spool.is_queued(key).await,
+        None => Ok(false),
+    }
+}
 
 /// What a spool is asked to tell of what it has queued for the keys that are read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Look {
     /// Only whether there is any, of any process.
     ForAny,
-    /// The writes themselves, for a removal that depends on the value. Those of other running processes can't be seen.
+    /// The writes themselves, for a removal that depends on the value.
     AtValues,
+    /// The SHA-256 of the body of each, to know them again later.
+    AtDigests,
 }
 
 /// A queued write.
@@ -34,7 +56,7 @@ pub(crate) struct QueuedWrite {
 /// Which of the queued writes of a key to drop.
 #[derive(Debug, Clone)]
 pub(crate) enum Which {
-    /// All that were queued before, also those that nobody here can look into.
+    /// All that were queued before.
     All,
     /// Those with these op ids.
     These(Arc<HashSet<String>>),
@@ -54,6 +76,8 @@ pub(crate) struct QueuedAt {
     keys: Vec<String>,
     /// Only with [`Look::AtValues`].
     writes: Vec<QueuedWrite>,
+    /// Only with [`Look::AtDigests`], by op id.
+    digests: HashMap<String, String>,
 }
 
 impl QueuedAt {
@@ -61,7 +85,18 @@ impl QueuedAt {
         self.keys.is_empty()
     }
 
-    /// The writes that could be looked into, for whoever asked for them.
+    /// The digests, for whoever asked for them.
+    pub(crate) fn digests(&self) -> Vec<String> {
+        self.digests.values().cloned().collect()
+    }
+
+    /// The op ids of the writes with one of `digests`.
+    pub(crate) fn with_digests(&self, digests: &[String]) -> HashSet<String> {
+        let found = self.digests.iter().filter(|(_, digest)| digests.contains(digest));
+        found.map(|(op_id, _)| op_id.clone()).collect()
+    }
+
+    /// The writes, for whoever asked for them.
     pub(crate) fn writes(&self) -> &[QueuedWrite] {
         &self.writes
     }
@@ -118,7 +153,7 @@ pub(crate) fn looks_for_queued() -> Option<Look> {
 }
 
 /// Tells [`noticing_queued`] that `key` has nothing in the store but something queued.
-pub(crate) fn notice_queued(key: &str, writes: Vec<QueuedWrite>) {
+pub(crate) fn notice_queued(key: &str, writes: Vec<QueuedWrite>, digests: HashMap<String, String>) {
     // Nobody is listening for any other read.
     let _ = NOTICED.try_with(|(_, noticed)| {
         let mut noticed = noticed.borrow_mut();
@@ -126,6 +161,7 @@ pub(crate) fn notice_queued(key: &str, writes: Vec<QueuedWrite>) {
         if !noticed.keys.iter().any(|other| other == key) {
             noticed.keys.push(key.to_string());
         }
+        noticed.digests.extend(digests);
         let known: HashSet<String> = noticed.writes.iter().map(|write| write.op_id.clone()).collect();
         noticed
             .writes
