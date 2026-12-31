@@ -639,8 +639,8 @@ async fn is_over(backend: &dyn Backend, entry_key: &str, claim: Option<&Claim>) 
 
 /// [`set_expiry`] for a deadline `ttl` from now. With [`Duration::MAX`], one that never comes.
 ///
-/// "Now" is by the clock of the store with the `s3` and `r2` drivers, if this machine's is more than five minutes
-/// off.
+/// With the `s3` and `r2` drivers "now" is the right time if this machine's clock is more than five minutes off, or the later
+/// one if nothing tells which clock is right, see [`crate::clock_skew`].
 pub async fn set_ttl(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -1001,7 +1001,7 @@ pub(crate) async fn has_expiry_record(
 /// replaced as [`clear_expiry`] does it: a small object stays for each until the name is given
 /// a deadline again.
 ///
-/// If this machine's clock is more than five minutes ahead of the store's, as in [`crate::gc::sweep`], `now` is taken
+/// If this machine's clock is more than five minutes ahead of the time that [`crate::gc::sweep`] goes by, `now` is taken
 /// back by as much, whatever it is: it usually comes from that clock. It is never moved forward, so with a clock that is
 /// behind entries expire later. If the store doesn't say its time, nothing expires.
 ///

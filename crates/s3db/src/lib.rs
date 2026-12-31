@@ -48,6 +48,7 @@ pub mod cache;
 mod capped;
 pub mod cipher;
 mod clock;
+pub mod clock_skew;
 pub mod coalescer;
 pub mod collection;
 pub mod compat;
@@ -117,6 +118,7 @@ pub use blob::{Blob, BlobManifest, DEFAULT_MAX_BLOB_BYTES, DEFAULT_PART_BYTES, M
 pub use cache::{CacheBacking, CacheConfig, CachedBackend, TypedCache, TypedRead};
 pub use capped::Capped;
 pub use cipher::{Cipher, CipherAlgorithm, CompressionStrategy, EncryptionMode};
+pub use clock_skew::{ClockStatus, ClockVerdict};
 pub use coalescer::WriteCoalescer;
 pub use collection::{
     Collection, KeyEntropy, MAX_UPDATE_ATTEMPTS, PurgeState, Singleton, Tombstone, Update, cas_backoff,

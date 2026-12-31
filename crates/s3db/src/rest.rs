@@ -38,6 +38,7 @@
 
 use crate::backend::Backend;
 use crate::cipher::Cipher;
+use crate::clock_skew;
 use crate::collection::Collection;
 use crate::db::is_database_key;
 use crate::error::ErrorKind;
@@ -127,10 +128,21 @@ impl IntoResponse for ApiError {
 /// racing a real socket.
 fn router(state: AppState) -> Router {
     Router::new()
+        .route("/clock", get(clock))
         .route("/collections", get(list_collections))
         .route("/collections/{name}", get(list_entries))
         .route("/collections/{name}/{item}", get(get_entry))
         .with_state(state)
+}
+
+/// Whether the clocks are right, see [`clock_skew::status`]. Always a 200: the server works with a wrong one too.
+async fn clock(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let status = clock_skew::status(state.backend.as_ref());
+    Json(serde_json::json!({
+        "is_skewed": status.is_skewed(),
+        "message": status.to_string(),
+        "status": status,
+    }))
 }
 
 /// Serves the REST API on `addr` until the listener fails or the returned

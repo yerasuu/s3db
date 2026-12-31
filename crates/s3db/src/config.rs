@@ -111,6 +111,15 @@ pub struct S3Params {
     /// [`crate::Collection::list_all`] and [`crate::MultiIndex::members_with`] load.
     #[serde(default = "default_max_list_bytes")]
     pub max_list_bytes: u64,
+    /// Time servers (SNTP, over UDP), each as `host` or `host:port`, 123 if not said. Without any none is ever asked, and
+    /// there is no default.
+    ///
+    /// They tell which clock is wrong when that of this machine and that of the store differ, see [`crate::clock_skew`]. For
+    /// a server of your own, as MinIO, have one here, or two if it runs on the same machine as the application, which then
+    /// has the same clock. They are asked once an hour, when the time is needed. **Give all the machines that use the
+    /// bucket the same ones.**
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub time_servers: Vec<String>,
 }
 
 impl S3Params {
@@ -127,6 +136,7 @@ impl S3Params {
             allow_insecure_http: false,
             max_get_bytes: DEFAULT_MAX_GET_BYTES,
             max_list_bytes: DEFAULT_MAX_LIST_BYTES,
+            time_servers: Vec::new(),
         }
     }
 }
@@ -143,6 +153,7 @@ impl std::fmt::Debug for S3Params {
             .field("allow_insecure_http", &self.allow_insecure_http)
             .field("max_get_bytes", &self.max_get_bytes)
             .field("max_list_bytes", &self.max_list_bytes)
+            .field("time_servers", &self.time_servers)
             .finish()
     }
 }
@@ -168,6 +179,9 @@ pub struct R2Params {
     /// See [`S3Params::max_list_bytes`].
     #[serde(default = "default_max_list_bytes")]
     pub max_list_bytes: u64,
+    /// See [`S3Params::time_servers`]. R2's own clock is believed without any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub time_servers: Vec<String>,
 }
 
 impl R2Params {
@@ -184,6 +198,7 @@ impl R2Params {
             secret_access_key,
             max_get_bytes: DEFAULT_MAX_GET_BYTES,
             max_list_bytes: DEFAULT_MAX_LIST_BYTES,
+            time_servers: Vec::new(),
         }
     }
 }
@@ -197,6 +212,7 @@ impl std::fmt::Debug for R2Params {
             .field("secret_access_key", &"REDACTED")
             .field("max_get_bytes", &self.max_get_bytes)
             .field("max_list_bytes", &self.max_list_bytes)
+            .field("time_servers", &self.time_servers)
             .finish()
     }
 }

@@ -1,5 +1,5 @@
 //! A machine whose clock isn't the store's: what it writes and what it deletes goes by the store's. The clock of a test
-//! can't be moved, so here it is the store that is ahead or behind.
+//! can't be moved, so here it is the store that is ahead or behind, and a time server says that it is the one that is right.
 
 use super::*;
 use aws_sdk_s3::primitives::{DateTime, DateTimeFormat};
@@ -10,14 +10,12 @@ use s3db::{
 };
 use std::collections::VecDeque;
 use std::time::UNIX_EPOCH;
-use tracing::span::{Attributes, Id, Record};
-use tracing::{Event, Metadata, Subscriber};
 
-const WIDGETS: Collection = Collection::new("widgets");
+pub(super) const WIDGETS: Collection = Collection::new("widgets");
 const PAGES: Blob = Blob::new("pages");
-const MINUTE: i64 = 60;
-const HOUR: i64 = 60 * MINUTE;
-const HALF_AN_HOUR: Duration = Duration::from_secs(30 * 60);
+pub(super) const MINUTE: i64 = 60;
+pub(super) const HOUR: i64 = 60 * MINUTE;
+pub(super) const HALF_AN_HOUR: Duration = Duration::from_secs(30 * 60);
 /// Between one reading of the clock and another, on a busy machine.
 const SLACK_MS: u64 = 60 * 1000;
 
@@ -36,7 +34,7 @@ pub(super) struct Clock {
     others: &'static str,
 }
 
-fn moved(time: SystemTime, seconds: i64) -> SystemTime {
+pub(super) fn moved(time: SystemTime, seconds: i64) -> SystemTime {
     let by = Duration::from_secs(seconds.unsigned_abs());
     if seconds < 0 { time - by } else { time + by }
 }
@@ -46,7 +44,7 @@ fn http_date(time: SystemTime) -> String {
 }
 
 impl Clock {
-    fn now(&self) -> SystemTime {
+    pub(super) fn now(&self) -> SystemTime {
         moved(SystemTime::now(), self.offset)
     }
 
@@ -61,6 +59,10 @@ impl Clock {
         self.is_strict && !(written(from)..=written(to)).contains(signed)
     }
 
+    pub(super) fn always_silent(&mut self) {
+        self.always = Some(None);
+    }
+
     pub(super) fn headers(&mut self) -> String {
         let date = match (self.next.pop_front(), self.always) {
             (Some(date), _) => date,
@@ -73,8 +75,19 @@ impl Clock {
 }
 
 impl Fake {
-    /// A store that is this many seconds later than this machine, and another machine for it.
-    async fn start_at(offset: i64, is_strict: bool) -> (Arc<Fake>, Arc<dyn Backend>) {
+    /// A store that is this many seconds later than this machine, and another machine for it, with a time server that says
+    /// the same as the store.
+    pub(super) async fn start_at(offset: i64, is_strict: bool) -> (Arc<Fake>, Arc<dyn Backend>) {
+        let (fake, _) = Fake::start_alone_at(offset, is_strict).await;
+        let of_store = Arc::clone(&fake);
+        let server = clock_verdict::time_server(move || of_store.clock.lock().unwrap().now()).await;
+        fake.time_servers.lock().unwrap().push(server);
+        let s3 = fake.connect();
+        (fake, s3)
+    }
+
+    /// The same without a time server, so that nothing says which of the two is right.
+    pub(super) async fn start_alone_at(offset: i64, is_strict: bool) -> (Arc<Fake>, Arc<dyn Backend>) {
         let (fake, s3) = Fake::start(Endpoint::Aws).await;
         let mut clock = fake.clock.lock().unwrap();
         (clock.offset, clock.is_strict) = (offset, is_strict);
@@ -82,47 +95,47 @@ impl Fake {
         (fake, s3)
     }
 
-    fn set_offset(&self, offset: i64) {
+    pub(super) fn set_offset(&self, offset: i64) {
         self.clock.lock().unwrap().offset = offset;
     }
 
-    fn now_ms(&self) -> u64 {
+    pub(super) fn now_ms(&self) -> u64 {
         to_ms(self.clock.lock().unwrap().now())
     }
 
-    fn has(&self, key: &str) -> bool {
+    pub(super) fn has(&self, key: &str) -> bool {
         self.objects.lock().unwrap().contains_key(key)
     }
 }
 
-fn to_ms(time: SystemTime) -> u64 {
+pub(super) fn to_ms(time: SystemTime) -> u64 {
     u64::try_from(time.duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap()
 }
 
 #[track_caller]
-fn assert_near(at_ms: u64, expected_ms: u64) {
+pub(super) fn assert_near(at_ms: u64, expected_ms: u64) {
     let apart = at_ms.abs_diff(expected_ms);
     assert!(apart < SLACK_MS, "{at_ms} is {apart} ms from {expected_ms}");
 }
 
-fn hard() -> ExpiryConfig {
+pub(super) fn hard() -> ExpiryConfig {
     ExpiryConfig::default().with_soft(false)
 }
 
-async fn put(s3: &dyn Backend, name: &str, value: u32) {
+pub(super) async fn put(s3: &dyn Backend, name: &str, value: u32) {
     let (_, etag) = s3.get(&format!("widgets/{name}.json")).await.unwrap();
     let put = WIDGETS.put(s3, &cipher(), name, &value, etag.as_deref()).await;
     assert_eq!(put.unwrap(), Cas::Ok);
 }
 
-async fn expired(s3: &dyn Backend, now: SystemTime) -> u64 {
+pub(super) async fn expired(s3: &dyn Backend, now: SystemTime) -> u64 {
     let swept = expire_due(s3, &cipher(), &WIDGETS, now, &hard()).await.unwrap();
     assert!(swept.is_complete(), "{swept:?}");
     swept.expired
 }
 
 /// As it is stored: [`expiry_of`] gives it by the clock of this machine.
-async fn deadline_ms(s3: &dyn Backend, name: &str) -> u64 {
+pub(super) async fn deadline_ms(s3: &dyn Backend, name: &str) -> u64 {
     let key = format!("widgets/.expiry-at/{name}.json");
     let (record, _) = get_json::<BTreeMap<String, serde_json::Value>>(s3, &key, &cipher())
         .await
@@ -516,6 +529,9 @@ async fn nothing_is_old_to_a_store_that_does_not_say_its_time() {
         Some("yesterday"),
         Some("Fri, 31 Dec 9999 23:59:59 GMT"),
         Some("Thu, 01 Jan 1970 00:00:00 GMT"),
+        // HTTP has no other zone, and one that is said anyway isn't guessed.
+        Some("Fri, 01 Jan 2027 04:00:00 PST"),
+        Some("Fri, 01 Jan 2027 12:00:00 +0100"),
     ] {
         let (fake, s3) = Fake::start_at(0, false).await;
         fake.clock.lock().unwrap().always = Some(date);
@@ -570,7 +586,7 @@ async fn an_answer_from_a_cache_does_not_say_the_time() {
 #[tokio::test]
 async fn of_two_times_it_deletes_by_the_earlier_and_writes_the_later() {
     for (first, then) in [(0, HOUR), (HOUR, 0)] {
-        let (fake, s3) = Fake::start_at(first, false).await;
+        let (fake, s3) = Fake::start_alone_at(first, false).await;
         put(&*s3, "a", 1).await;
         put(&*s3, "a", 2).await;
         fake.set_offset(then);
@@ -587,43 +603,5 @@ async fn of_two_times_it_deletes_by_the_earlier_and_writes_the_later() {
         let scanner = MaintenanceScanner::new(GcConfig::default()).with_expiry_config(hard());
         let reports = scanner.run(&*s3, &cipher(), &[&WIDGETS]).await.unwrap();
         assert_eq!(reports[0].expiry.expired, 0, "{first} {then}");
-    }
-}
-
-/// Counts what is logged about the clock.
-#[derive(Clone, Default)]
-struct OfTheClock(Arc<AtomicUsize>);
-
-impl Subscriber for OfTheClock {
-    fn enabled(&self, _: &Metadata<'_>) -> bool {
-        true
-    }
-    fn new_span(&self, _: &Attributes<'_>) -> Id {
-        Id::from_u64(1)
-    }
-    fn record(&self, _: &Id, _: &Record<'_>) {}
-    fn record_follows_from(&self, _: &Id, _: &Id) {}
-    fn event(&self, event: &Event<'_>) {
-        let is_of_it = event.metadata().target() == "s3db::clock";
-        self.0.fetch_add(usize::from(is_of_it), Ordering::Relaxed);
-    }
-    fn enter(&self, _: &Id) {}
-    fn exit(&self, _: &Id) {}
-}
-
-#[tokio::test]
-async fn it_is_logged_once() {
-    for (offset, always) in [(HOUR, None), (-HOUR, None), (0, Some(None))] {
-        let logged = OfTheClock::default();
-        let _guard = log_capture::set_default(logged.clone());
-        let (fake, s3) = Fake::start_at(offset, true).await;
-        fake.clock.lock().unwrap().always = always;
-        for value in 0..3 {
-            put(&*s3, "a", value).await;
-            let _ = gc::sweep(&*s3, &cipher(), &WIDGETS, &GcConfig::default())
-                .await
-                .unwrap();
-        }
-        assert_eq!(logged.0.load(Ordering::Relaxed), 1, "{offset}");
     }
 }

@@ -24,6 +24,8 @@ use tokio::net::{TcpListener, TcpStream};
 
 #[path = "s3_semantics/batch_deletes.rs"]
 mod batch_deletes;
+#[path = "s3_semantics/clock_verdict.rs"]
+mod clock_verdict;
 #[path = "s3_semantics/conditional_delete.rs"]
 mod conditional_delete;
 #[path = "s3_semantics/conditional_put.rs"]
@@ -194,6 +196,8 @@ struct Fake {
     writing: Mutex<HashSet<String>>,
     /// What time it is here.
     clock: Mutex<wrong_clock::Clock>,
+    /// The `time_servers` of whoever connects.
+    time_servers: Mutex<Vec<String>>,
     /// `METHOD key` of every request, in order.
     seen: Mutex<Vec<String>>,
 }
@@ -219,6 +223,7 @@ impl Fake {
             writes: AtomicUsize::new(1),
             writing: Mutex::default(),
             clock: Mutex::default(),
+            time_servers: Mutex::default(),
             seen: Mutex::default(),
         });
         let accepting = Arc::clone(&fake);
@@ -235,7 +240,9 @@ impl Fake {
         let addr = self.addr;
         let config: BackendConfig = toml::from_str(&format!(
             "driver = 's3'\nbucket = 'b'\naccess_key_id = 'AKIDEXAMPLE'\nsecret_access_key = 'secret'\n\
-             endpoint_url = 'http://{addr}'\npath_style = true\nallow_insecure_http = true"
+             endpoint_url = 'http://{addr}'\npath_style = true\nallow_insecure_http = true\n\
+             time_servers = {servers:?}",
+            servers = self.time_servers.lock().unwrap(),
         ))
         .unwrap();
         build_backend(&config).unwrap()

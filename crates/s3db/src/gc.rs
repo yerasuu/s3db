@@ -296,7 +296,8 @@ impl Unreadable {
 /// `Collection` itself already exposes, just driven periodically instead of
 /// only at the moment of the original `delete`/`put` call.
 ///
-/// Ages go by the clock of the store if this machine's is more than five minutes off, with the `s3` and `r2` drivers. If
+/// With the `s3` and `r2` drivers ages go by the right time if this machine's clock is more than five minutes off, or by the
+/// earlier one if nothing tells which clock is right, see [`crate::clock_skew`]. If
 /// their store doesn't say its time, or never twice the same, nothing is deleted for its age, and a warning is logged.
 /// With a `local` engine there is no other clock, and a backend from outside this crate has no way to say its time: the
 /// machine's is trusted there.

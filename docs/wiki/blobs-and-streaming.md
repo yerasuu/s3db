@@ -28,7 +28,7 @@ PAGES.delete(b, &cipher, "home").await?;
 - A write that dies halfway leaves parts nothing names. **Only `sweep_orphan_parts` / `sweep_all_orphan_parts`
   remove them**; the minimum age may not be below 60 s. Give it more than your slowest upload takes.
   They leave a blob whose manifest is [queued](cache-and-spool.md#write-spool) as it is until that has been delivered.
-- A sweep goes by [the clock of the store](history-ttl-gc.md#a-wrong-clock) if the machine's is wrong. One that comes too
+- A sweep goes by [the right time](history-ttl-gc.md#a-wrong-clock) if the machine's clock is wrong. One that comes too
   early all the same loses no data: the `put` uploads its parts again, up to three times, and then fails with `ErrorKind::Conflict`. The blob that was there stays
   whole.
 - Parts of a `put` cut off just as it replaced a blob stay until that blob is next written or deleted, and the next

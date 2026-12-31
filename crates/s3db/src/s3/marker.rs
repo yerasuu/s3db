@@ -199,6 +199,8 @@ impl S3Backend {
 
     /// Tells the markers of a page, which the store sent at `now`, from the rest.
     pub(super) async fn look_over(&self, listed: Vec<Listed>, now: Option<DateTime>) -> Result<Seen> {
+        // The age of a marker is by that clock, and if it has been set since, it looks older than it is.
+        let now = now.filter(|_| !self.clock.is_store_doubted());
         let looks = listed.into_iter().map(|listed| async move {
             let found = match has_size(Some(listed.size)) {
                 false => None,

@@ -47,6 +47,8 @@ tokio = { version = "1.54.2", features = [
     "io-util",
     "sync",
     "macros",
+    # Only for the time servers of `store_clock`, which speak UDP. The AWS SDK turns it on too.
+    "net",
     "rt-multi-thread",
     "time",
 ] }

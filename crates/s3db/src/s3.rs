@@ -193,7 +193,7 @@ use crate::config::{
     MIN_MAX_GET_BYTES, MIN_MAX_LIST_BYTES, R2Params, S3Params, ensure_max_get_bytes, ensure_max_list_bytes,
 };
 use crate::error::ErrorKind;
-use crate::store_clock::{Readings, StoreClock};
+use crate::store_clock::{Readings, StoreClock, TimeServer};
 use anyhow::{Context, Result};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::client::customize::CustomizableOperation;
@@ -327,7 +327,8 @@ impl S3Backend {
             cfg.path_style,
             cfg.allow_insecure_http,
         )?
-        .limit_reads(cfg.max_get_bytes, cfg.max_list_bytes)
+        .limit_reads(cfg.max_get_bytes, cfg.max_list_bytes)?
+        .with_time_servers(&cfg.time_servers)
     }
 
     /// R2's own S3-compatible endpoint is derived from the account id
@@ -365,7 +366,8 @@ impl S3Backend {
             true,
             false,
         )?
-        .limit_reads(cfg.max_get_bytes, cfg.max_list_bytes)?;
+        .limit_reads(cfg.max_get_bytes, cfg.max_list_bytes)?
+        .with_time_servers(&cfg.time_servers)?;
         Ok(S3Backend {
             uses_md5: true,
             ..backend
@@ -491,7 +493,7 @@ impl S3Backend {
             .retry_config(RetryConfig::standard().with_max_attempts(MAX_RETRY_ATTEMPTS))
             .timeout_config(call_timeouts(0, MAX_RETRY_ATTEMPTS))
             .interceptor(answer_limit::AnswerLimit);
-        let readings = Arc::<Readings>::default();
+        let readings = Arc::new(Readings::new(is_clock_kept(endpoint_url)));
         builder = builder.interceptor(store_time::StoreTime(Arc::clone(&readings)));
 
         if let Some(endpoint) = endpoint_url {
@@ -511,6 +513,17 @@ impl S3Backend {
             max_list_bytes: MIN_MAX_LIST_BYTES,
             uses_md5: false,
             unanswered: Unanswered::default(),
+        })
+    }
+
+    fn with_time_servers(self, servers: &[String]) -> Result<Self> {
+        let servers = servers
+            .iter()
+            .map(|server| server.parse())
+            .collect::<Result<Vec<TimeServer>>>()?;
+        Ok(S3Backend {
+            clock: self.clock.with_time_servers(servers),
+            ..self
         })
     }
 
@@ -1446,6 +1459,22 @@ async fn copy_body(
     dest.flush().await.with_context(|| format!("writing {dest_name}"))?;
     let is_damaged = md5.is_some_and(|(expected, digest)| !expected.is_of(digest));
     Ok(if is_damaged { Copied::Damaged } else { Copied::AsStored })
+}
+
+/// Whether the store is AWS or R2, which keep their clocks, and says so over TLS: see [`crate::store_clock`].
+fn is_clock_kept(endpoint_url: Option<&str>) -> bool {
+    const KEPT: [&str; 3] = [".amazonaws.com", ".amazonaws.com.cn", ".r2.cloudflarestorage.com"];
+    let Some(url) = endpoint_url else { return true };
+    let Some(rest) = url
+        .split_at_checked(8)
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.1.split(['/', '?', '#']).next().unwrap_or_default();
+    // With a user or a port it is none of them.
+    let host = authority.strip_suffix(":443").unwrap_or(authority).to_ascii_lowercase();
+    !host.contains('@') && KEPT.iter().any(|kept| host.ends_with(kept))
 }
 
 struct Listed {

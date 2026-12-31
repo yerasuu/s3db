@@ -14,11 +14,23 @@
 //! store that has confirmed that time; with one that takes any, it takes two answers in a row that say the same. One bad
 //! answer changes nothing either way.
 //!
-//! **If two that count contradict each other**, both are gone by for [`REMEMBERED`]: what is deleted for its age goes by
-//! the earlier, and what is written gets the later. Both delete less.
+//! **If two that count contradict each other**, both are remembered for [`REMEMBERED`], and unless something else says the
+//! time, what is deleted for its age goes by the earlier, and what is written gets the later. Both delete less.
+//!
+//! The store may be the one that is wrong, so its time isn't used for differing from the machine's alone: [`verdict`] says
+//! what for. For as long as any clock is wrong an error is logged, every [`LOG_EVERY`] at most.
+//!
+//! Every time here counts from the Unix epoch, and those that come from outside are in UTC by their format (`Date` is GMT,
+//! and one that says another zone isn't read), so no zone of this machine changes anything.
 //!
 //! A difference of up to [`TOLERATED`] is left alone: clocks that are kept in time differ by far less, and the ages
 //! that sweeps go by are far longer.
+
+mod time_server;
+mod verdict;
+
+pub(crate) use time_server::TimeServer;
+pub use verdict::{ClockStatus, ClockVerdict};
 
 use crate::backend::Backend;
 use crate::clock;
@@ -28,6 +40,7 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use verdict::{Heard, Judged};
 
 const TOLERATED: Duration = Duration::from_secs(5 * 60);
 /// How much earlier than it is an answer may say it is: a `Date` has whole seconds, and is as old as the answer took. So
@@ -36,6 +49,11 @@ const TOLERATED: Duration = Duration::from_secs(5 * 60);
 const INACCURACY: Duration = Duration::from_secs(60);
 /// Long enough for one server of several, with a clock of its own, to answer again meanwhile.
 const REMEMBERED: Duration = Duration::from_secs(3600);
+/// How often the time servers are asked, and how soon again if none answers.
+const ASK_SERVERS_EVERY: Duration = REMEMBERED;
+const ASK_SILENT_SERVERS_EVERY: Duration = Duration::from_secs(60);
+/// How often the same is said in the log.
+const LOG_EVERY: Duration = Duration::from_secs(60);
 /// Requests made only to learn the time. The second is for a store that takes any signature, see the module.
 const MAX_ASKED: u32 = 2;
 /// 2026-01-01. No store that this version talks to is earlier than the version.
@@ -54,6 +72,9 @@ pub(crate) struct StoreClock {
     readings: Arc<Readings>,
     /// Makes the cheapest request there is that ends in [`Readings::answered`].
     ask: Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
+    servers: Arc<[TimeServer]>,
+    /// Held while they are asked, so that the others that need the time wait for the answer.
+    asking_servers: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl StoreClock {
@@ -64,6 +85,16 @@ impl StoreClock {
         StoreClock {
             readings,
             ask: Arc::new(ask),
+            servers: Arc::default(),
+            asking_servers: Arc::default(),
+        }
+    }
+
+    pub(crate) fn with_time_servers(self, servers: Vec<TimeServer>) -> Self {
+        self.readings.lock().waits_for_servers = !servers.is_empty();
+        StoreClock {
+            servers: servers.into(),
+            ..self
         }
     }
 
@@ -91,21 +122,74 @@ impl StoreClock {
             (self.ask)().await;
             self.readings.lock().asked += 1;
         }
+        if self.servers.is_empty() || !self.readings.has_to_ask_servers() {
+            return;
+        }
+        let _asking = self.asking_servers.lock().await;
+        if !self.readings.has_to_ask_servers() {
+            return;
+        }
+        let answers = futures::future::join_all(self.servers.iter().map(TimeServer::ask)).await;
+        let offsets_ms = answers.into_iter().zip(self.servers.iter()).filter_map(|(answer, server)| {
+            answer
+                .inspect_err(|error| {
+                    tracing::warn!(target: "s3db::clock", ?server, cause = %format!("{error:#}"), "a time server doesn't say what time it is");
+                })
+                .ok()
+        });
+        self.readings.servers_answered(offsets_ms.collect());
+    }
+
+    /// What there is to go by, once everything that can tell has been asked.
+    async fn judged(&self) -> Judged {
+        self.learn().await;
+        self.readings.judged()
+    }
+
+    /// Whether what the store says of its time can't be used to tell how old something is.
+    pub(crate) fn is_store_doubted(&self) -> bool {
+        matches!(
+            self.readings.judged().verdict,
+            ClockVerdict::StoreWrong | ClockVerdict::BothWrong | ClockVerdict::Undecided
+        )
     }
 }
 
 /// What the answers of a store have said of its clock.
 #[derive(Debug, Default)]
-pub(crate) struct Readings(Mutex<State>);
+pub(crate) struct Readings {
+    state: Mutex<State>,
+    /// See [`verdict`].
+    is_store_kept: bool,
+}
 
 #[derive(Debug, Default)]
 struct State {
     known: Option<Known>,
+    /// What the time servers have said, each as how much later it is than this machine.
+    servers_ms: Vec<i64>,
+    servers_asked_at: Option<Instant>,
+    /// There are some, and they haven't been asked.
+    waits_for_servers: bool,
+    alarm: Option<Alarm>,
     /// The last answer that should have said the time didn't, or not one that is possible.
     is_silent: bool,
     asked: u32,
-    has_warned_of_machine: bool,
     has_warned_of_store: bool,
+}
+
+/// That the clocks differ.
+#[derive(Debug, Clone, Copy)]
+struct Alarm {
+    since: Instant,
+    /// What was logged last, and when.
+    logged: Option<(ClockVerdict, Instant)>,
+}
+
+/// What [`State::take_due`] says to log.
+enum Said {
+    Skewed(ClockStatus),
+    Over(ClockStatus),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -137,8 +221,71 @@ impl State {
                 .is_none_or(|expected| offset_ms(expected, wall) != 0)
         });
         if was_set {
-            *self = State::default();
+            *self = State {
+                waits_for_servers: self.waits_for_servers || self.servers_asked_at.is_some(),
+                // Whether it is over is for the next answers to say.
+                alarm: self.alarm,
+                ..State::default()
+            };
         }
+    }
+
+    fn judged(&self, wall: SystemTime, is_store_kept: bool) -> Judged {
+        Heard {
+            machine: wall,
+            store: self
+                .known
+                .map(|known| (known.earliest.offset_ms, known.latest.offset_ms)),
+            is_store_kept,
+            servers: &self.servers_ms,
+        }
+        .judge()
+    }
+
+    fn status(&self, judged: Judged, at: Instant) -> ClockStatus {
+        let furthest = |offsets_ms: &mut dyn Iterator<Item = i64>| {
+            let furthest_ms = offsets_ms.max_by_key(|offset_ms| offset_ms.unsigned_abs());
+            furthest_ms.map(|offset_ms| offset_ms / 1000)
+        };
+        let of_store = |known: Known| [known.earliest.offset_ms, known.latest.offset_ms];
+        ClockStatus {
+            verdict: judged.verdict,
+            store_ahead_secs: furthest(&mut self.known.into_iter().flat_map(of_store)),
+            time_server_ahead_secs: furthest(&mut self.servers_ms.iter().copied()),
+            lasting: self.alarm.map(|alarm| at.saturating_duration_since(alarm.since)),
+        }
+    }
+
+    /// Takes note of whether the clocks differ, and says what to log of it, if it is time to.
+    fn take_due(&mut self, judged: Judged, at: Instant) -> Option<Said> {
+        let is_skewed = match judged.verdict {
+            ClockVerdict::Unknown => return None,
+            ClockVerdict::Right => false,
+            _ => true,
+        };
+        if !is_skewed {
+            let alarm = self.alarm.take()?;
+            alarm.logged?;
+            let lasting = Some(at.saturating_duration_since(alarm.since));
+            let status = self.status(judged, at);
+            return Some(Said::Over(ClockStatus { lasting, ..status }));
+        }
+        let alarm = self.alarm.get_or_insert(Alarm {
+            since: at,
+            logged: None,
+        });
+        let is_due = match alarm.logged {
+            Some((verdict, logged_at)) => {
+                verdict != judged.verdict || at.saturating_duration_since(logged_at) >= LOG_EVERY
+            }
+            // They may tell which one is wrong, but only something that needs the time asks them.
+            None => !self.waits_for_servers || at.saturating_duration_since(alarm.since) >= LOG_EVERY,
+        };
+        if !is_due {
+            return None;
+        }
+        alarm.logged = Some((judged.verdict, at));
+        Some(Said::Skewed(self.status(judged, at)))
     }
 }
 
@@ -167,9 +314,72 @@ impl Known {
 }
 
 impl Readings {
+    pub(crate) fn new(is_store_kept: bool) -> Self {
+        Readings {
+            is_store_kept,
+            ..Readings::default()
+        }
+    }
+
+    fn judged(&self) -> Judged {
+        let wall = SystemTime::now();
+        let mut state = self.lock();
+        state.forget_if_clock_was_set(wall, Instant::now());
+        state.judged(wall, self.is_store_kept)
+    }
+
+    fn status(&self) -> ClockStatus {
+        let judged = self.judged();
+        self.lock().status(judged, Instant::now())
+    }
+
+    fn has_to_ask_servers(&self) -> bool {
+        let state = self.lock();
+        let every = match state.servers_ms.is_empty() {
+            true => ASK_SILENT_SERVERS_EVERY,
+            false => ASK_SERVERS_EVERY,
+        };
+        state.servers_asked_at.is_none_or(|at| at.elapsed() >= every)
+    }
+
+    /// Takes note of what the time servers say, all those that do. If none does, what they said before still goes: it is
+    /// from this machine's clock, and that hasn't been set.
+    fn servers_answered(&self, offsets_ms: Vec<i64>) {
+        let mut state = self.lock();
+        state.servers_asked_at = Some(Instant::now());
+        state.waits_for_servers = false;
+        if !offsets_ms.is_empty() {
+            state.servers_ms = offsets_ms;
+        }
+        self.log(state);
+    }
+
+    fn log(&self, mut state: MutexGuard<'_, State>) {
+        let judged = state.judged(SystemTime::now(), self.is_store_kept);
+        let said = state.take_due(judged, Instant::now());
+        // Whoever takes what is logged may ask for the time.
+        drop(state);
+        match said {
+            Some(Said::Skewed(status)) => tracing::error!(
+                target: "s3db::clock",
+                verdict = ?status.verdict,
+                store_ahead_secs = status.store_ahead_secs,
+                time_server_ahead_secs = status.time_server_ahead_secs,
+                lasting_secs = status.lasting.map(|lasting| lasting.as_secs()),
+                "{status}"
+            ),
+            Some(Said::Over(status)) => tracing::warn!(
+                target: "s3db::clock",
+                lasted_secs = status.lasting.map(|lasting| lasting.as_secs()),
+                "the clocks agree again: none is wrong any more"
+            ),
+            None => {}
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         // Nothing panics halfway through a change, and any state is one to go on from.
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn known(&self) -> Option<Known> {
@@ -204,16 +414,7 @@ impl Readings {
             at,
         };
         state.known = Some(Known::with(state.known, read, wall));
-        let warns = read.offset_ms != 0 && !std::mem::replace(&mut state.has_warned_of_machine, true);
-        drop(state);
-        if warns {
-            tracing::warn!(
-                target: "s3db::clock",
-                seconds = read.offset_ms.unsigned_abs() / 1000,
-                is_ahead = read.offset_ms < 0,
-                "the clock of this machine is wrong by that of the store, which is used instead: set it"
-            );
-        }
+        self.log(state);
     }
 }
 
@@ -239,8 +440,8 @@ fn shifted(time: SystemTime, offset_ms: i64) -> SystemTime {
     shifted.unwrap_or(time)
 }
 
-/// The time to write in what `backend` stores. If the store hasn't said it and doesn't when asked, that of this machine:
-/// there is no other.
+/// The time to write in what `backend` stores: the right one, or the latest if nothing tells which that is. If the store
+/// hasn't said its own and doesn't when asked, that of this machine: there is no other.
 ///
 /// Not to be compared with a reading of [`clock::now_ms`], nor with one of its own from before to tell how long something
 /// takes in this process: the store may have been heard for the first time in between.
@@ -251,11 +452,29 @@ pub(crate) async fn now(backend: &dyn Backend) -> SystemTime {
 
 /// How much later than this machine's clock what is written is.
 async fn offset_to_write_ms(backend: &dyn Backend) -> i64 {
-    let Some(clock) = StoreClock::of(backend) else {
-        return 0;
-    };
-    clock.learn().await;
-    clock.readings.known().map_or(0, |known| known.latest.offset_ms)
+    match StoreClock::of(backend) {
+        Some(clock) => clock.judged().await.to_write_ms,
+        None => 0,
+    }
+}
+
+/// See [`crate::clock_skew::status`].
+pub(crate) fn status(backend: &dyn Backend) -> ClockStatus {
+    StoreClock::of(backend).map_or(ClockStatus::UNKNOWN, |clock| clock.readings.status())
+}
+
+/// See [`crate::clock_skew::learn`].
+pub(crate) async fn learn(backend: &dyn Backend) -> ClockStatus {
+    if let Some(clock) = StoreClock::of(backend) {
+        clock.learn().await;
+    }
+    status(backend)
+}
+
+/// The right time, if two that don't depend on each other say it.
+pub(crate) async fn proven_now(backend: &dyn Backend) -> Option<SystemTime> {
+    let offset_ms = StoreClock::of(backend)?.judged().await.proven_ms?;
+    Some(shifted(SystemTime::now(), offset_ms))
 }
 
 /// `time`, which an application has given by this machine's clock, by that of [`now`].
@@ -274,13 +493,10 @@ pub(crate) async fn now_ms(backend: &dyn Backend) -> u64 {
 }
 
 /// The time to tell by whether something that isn't deleted for its age is over: a lease, or a transaction that nobody
-/// finishes. As [`now_ms`], but the earlier one if the store contradicts itself.
+/// finishes. As [`now_ms`], but the earliest if the clocks don't agree on which is wrong.
 pub(crate) async fn now_to_compare_ms(backend: &dyn Backend) -> u64 {
     let offset_ms = match StoreClock::of(backend) {
-        Some(clock) => {
-            clock.learn().await;
-            clock.readings.known().map_or(0, |known| known.earliest.offset_ms)
-        }
+        Some(clock) => clock.judged().await.to_delete_ms,
         None => 0,
     };
     clock::to_ms(shifted(SystemTime::now(), offset_ms))
@@ -308,8 +524,8 @@ pub(crate) async fn listed<T>(
     let Some(clock) = StoreClock::of(backend).or(told) else {
         return Ok((listed, SweepTime { offset_ms: Some(0) }));
     };
-    clock.learn().await;
-    let offset_ms = clock.readings.known().map(|known| known.earliest.offset_ms);
+    let judged = clock.judged().await;
+    let offset_ms = clock.readings.known().map(|_| judged.to_delete_ms);
     if offset_ms.is_none() && !std::mem::replace(&mut clock.readings.lock().has_warned_of_store, true) {
         tracing::warn!(
             target: "s3db::clock",
