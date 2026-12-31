@@ -12,16 +12,14 @@
 //! ([`crate::range::RangeBackend`]) underneath, which today only
 //! [`crate::local::RedbBackend`] gives.
 
-use crate::backend::{Backend, Cas, permanent};
+use crate::backend::{Backend, Cas, delete_marking, permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, cas_backoff};
 use crate::error::ErrorKind;
 use crate::index_hash::{HashedEntry, IndexHasher};
 use crate::naming::validate_segment;
 use crate::nesting::{index_may_nest, may_create};
-use crate::payload::{
-    Unconditional, decode, delete_unchanged, delete_whatever_is_there, encode, get_json, get_json_uncached,
-};
+use crate::payload::{Unconditional, decode, delete_whatever_is_there, encode, get_json, get_json_uncached};
 use crate::queued_at::{Look, QueuedAt, before_removing_key};
 use crate::range::{as_range, taken_by};
 use crate::reindex::{Entities, ReindexReport};
@@ -440,9 +438,6 @@ impl SecondaryIndex {
     /// which is left alone; `true` once `holder` doesn't have it, also when
     /// nobody had claimed it.
     ///
-    /// On a [`Backend`] from outside this crate without [`Backend::delete_cas`] the pointer
-    /// is checked just before a plain delete: a claim made between those two requests is lost.
-    ///
     /// A claim of `holder` still queued with [`crate::SpooledBackend::enqueue`], by any process that
     /// shares the spool directory, is dropped, and those of others stay queued. [`Self::release`]
     /// drops them all.
@@ -543,10 +538,9 @@ impl SecondaryIndex {
             if held != *holder || is_used().await? {
                 return Ok(false);
             }
-            // Refusing where there is no conditional delete would leave every claim on
-            // such a backend unreleasable. A conflict: released, confirmed, or rewritten
+            // A conflict: released, confirmed, or rewritten
             // by `reencrypt` with the same pointer.
-            if delete_unchanged(backend, &key, &etag).await? == Cas::Ok {
+            if delete_marking(backend, &key, &etag).await? == Cas::Ok {
                 return Ok(true);
             }
         }
@@ -616,9 +610,6 @@ impl SecondaryIndex {
     ///     Ok(false)
     /// }
     /// ```
-    ///
-    /// On a [`Backend`] from outside this crate without [`Backend::delete_cas`] a release checks the claim just before a
-    /// plain delete, and one that this confirms between those two requests is lost.
     ///
     /// # Errors
     ///

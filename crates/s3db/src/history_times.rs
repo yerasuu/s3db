@@ -24,7 +24,7 @@
 //!
 //! Without conditional deletes, whatever is written between the last look at a time and its
 //! delete goes with it. So a time that somebody may write another over is replaced by a
-//! marker instead, see [`delete_or_mark`]: one that a sweep made up or that can't be read,
+//! marker instead, see [`delete_marking`]: one that a sweep made up or that can't be read,
 //! which gives way to a backup's, or one that nobody has opened to tell. The marker stays.
 //!
 //! Any other goes with a plain delete, or each version ever pruned would leave a marker,
@@ -33,7 +33,7 @@
 //! put back as it was read. What a later release had written there in between is lost, as
 //! is the time itself if the process dies before it is back.
 
-use crate::backend::{Backend, Cas, delete_marking, delete_or_mark, is_permanent, is_refused};
+use crate::backend::{Backend, Cas, delete_marking, is_permanent, is_refused};
 use crate::cipher::Cipher;
 use crate::collection::{Collection, HistoryTimestamp, StoredTimes};
 use crate::error::{is_corrupt, unreadable_record};
@@ -531,10 +531,10 @@ impl Collection {
     /// without looking at what it says.
     ///
     /// One that [`TimeRecord::gives_way`] is replaced by a marker where there is no
-    /// conditional delete. Where a plain delete has to do, for any other or on a backend
-    /// that has no markers either, the value is looked for before it too, and the time left
-    /// alone if it is back, or if it isn't any more as it was `found`. Only what is written
-    /// between that last look and the delete can be lost.
+    /// conditional delete, and stays, with an error, on a backend that has no markers either.
+    /// Any other goes with a plain delete there: the value is looked for before it too, and the
+    /// time left alone if it is back, or if it isn't any more as it was `found`. Only what is
+    /// written between that last look and the delete can be lost.
     async fn forget_time(&self, backend: &dyn Backend, name: &str, version: &str, found: TimeRecord) -> Result<Cas> {
         let TimeRecord {
             key,
@@ -557,7 +557,7 @@ impl Collection {
             };
         };
         let deleted = if gives_way {
-            delete_or_mark(backend, &key, &etag).await
+            delete_marking(backend, &key, &etag).await.map(Some)
         } else {
             match backend.delete_cas(&key, &etag).await {
                 Err(error) if is_permanent(&error) => Ok(None),

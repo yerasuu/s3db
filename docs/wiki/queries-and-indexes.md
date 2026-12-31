@@ -117,8 +117,8 @@ hot.release(b, &cipher, "evt-1").await?;
 still land there, or one is [queued](cache-and-spool.md#write-spool), it fails with `ErrorKind::Conflict` and the
 rebalance stays in flight, with every claim reachable: call `recover_pending`, or wait, and call it again.
 
-Rebalancing works on every built-in driver; a `Backend` of your own needs `delete_cas` for it. Behind a cache, `resolve`
-can lag another process by up to the cache TTL; claims and releases read past the cache.
+Rebalancing works on every built-in driver; a `Backend` of your own needs a `delete_cas` that doesn't refuse. Behind a
+cache, `resolve` can lag another process by up to the cache TTL; claims and releases read past the cache.
 
 ## Range queries
 

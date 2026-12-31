@@ -245,7 +245,7 @@ async fn an_index_never_rebalanced_works_next_to_other_objects() {
 }
 
 /// Has no conditional delete, so its `delete_cas` is the permanent error a
-/// driver would raise, which nothing outside the crate can build.
+/// driver would raise.
 #[derive(Debug)]
 struct Unsupported;
 
@@ -262,6 +262,11 @@ impl Backend for Unsupported {
     }
     async fn delete(&self, _: &str) -> anyhow::Result<DeleteOutcome> {
         unimplemented!()
+    }
+    async fn delete_cas(&self, key: &str, _: &str) -> anyhow::Result<Cas> {
+        Err(s3db::backend::permanent(anyhow::anyhow!(
+            "{key}: this backend has no conditional delete"
+        )))
     }
     async fn delete_many(&self, _: &[String]) -> anyhow::Result<DeleteOutcome> {
         unimplemented!()
@@ -335,8 +340,8 @@ impl Backend for ConflictThenPermanentRead {
     }
 }
 
-/// `release` falls back to an unconditional delete on a permanent error from
-/// `delete_cas`. One from the confirming read must not look like that.
+/// `release` fell back to an unconditional delete on a permanent error from
+/// `delete_cas`, and took one from the confirming read for that.
 #[tokio::test]
 async fn an_unconfirmed_release_does_not_delete_unconditionally() {
     let dir = tempfile::tempdir().unwrap();

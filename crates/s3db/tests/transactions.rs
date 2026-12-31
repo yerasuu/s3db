@@ -27,8 +27,6 @@ enum Call {
 enum Fault {
     /// Errors without reaching the store.
     Fail,
-    /// Fails for good, as on a backend that lacks the operation.
-    Unsupported,
     /// Signals `reached`, then waits for `resume` before going through.
     Stall {
         reached: Arc<Semaphore>,
@@ -40,7 +38,7 @@ struct Faulty {
     inner: LocalBackend,
     /// Each fires once, on the first matching call.
     faults: Mutex<Vec<(Call, String, Fault)>>,
-    /// Refuses every `delete_cas`, as the S3 driver does on MinIO and R2.
+    /// Refuses every `delete_cas`, as a backend of the application whose store can't do it.
     no_delete_cas: bool,
 }
 
@@ -96,19 +94,12 @@ impl Faulty {
         match fault {
             None => {}
             Some(Fault::Fail) => bail!("injected failure on {key}"),
-            Some(Fault::Unsupported) => self.refuse().await?,
             Some(Fault::Stall { reached, resume }) => {
                 reached.add_permits(1);
                 resume.acquire().await?.forget();
             }
         }
         Ok(())
-    }
-
-    /// Only the crate can mark an error as permanent, which is what the driver
-    /// does with a key it can never accept.
-    async fn refuse(&self) -> Result<()> {
-        self.inner.delete_cas("../outside", "1").await.map(drop)
     }
 }
 
@@ -140,7 +131,9 @@ impl Backend for Faulty {
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
         self.hit(Call::DeleteCas, key).await?;
         if self.no_delete_cas {
-            self.refuse().await?;
+            return Err(s3db::backend::permanent(anyhow::anyhow!(
+                "{key}: no conditional delete"
+            )));
         }
         self.inner.delete_cas(key, expected_etag).await
     }
@@ -358,12 +351,28 @@ async fn a_key_created_long_after_the_attempt_was_given_up_is_rolled_back() {
     assert_eq!(value(&backend, "data/b").await, Some(2), "not the dead attempt's");
 }
 
+/// It used to read each key again and delete it with no condition.
+#[tokio::test]
+async fn without_conditional_deletes_a_batch_that_loses_is_not_undone() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::without_delete_cas(dir.path());
+    put(&backend, "data/b", 7).await;
+
+    let refused = txn::run(&*backend, &cipher(), batch()).await.unwrap_err();
+
+    assert_eq!(ErrorKind::of(&refused), ErrorKind::Refused, "{refused:#}");
+    assert_eq!(value(&backend, "data/a").await, Some(1));
+    assert_eq!(value(&backend, "data/b").await, Some(7));
+    // Where the batch can still be found.
+    assert_eq!(keys(&backend, ".conf/txn/").await.len(), 1);
+}
+
 /// `data/b` holds the value the batch would write there, so only its bytes tell
 /// that it is somebody else's.
 #[tokio::test]
-async fn without_conditional_deletes_a_batch_that_loses_leaves_nothing() {
+async fn a_batch_that_loses_leaves_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let backend = Faulty::without_delete_cas(dir.path());
+    let backend = Faulty::new(dir.path());
     put(&backend, "data/b", 2).await;
 
     assert_eq!(txn::run(&*backend, &cipher(), batch()).await.unwrap(), Cas::Conflict);
@@ -372,15 +381,15 @@ async fn without_conditional_deletes_a_batch_that_loses_leaves_nothing() {
     assert_eq!(value(&backend, "data/b").await, Some(2));
 }
 
-/// The failed delete leaves what v0.7.1 did on such a backend: a record claimed
+/// The failed delete leaves what v0.7.1 did without conditional deletes: a record claimed
 /// by a sweep that couldn't undo it.
 #[tokio::test]
-async fn without_conditional_deletes_a_stuck_record_is_resolved_by_a_later_sweep() {
+async fn a_stuck_record_is_resolved_by_a_later_sweep() {
     let dir = tempfile::tempdir().unwrap();
-    let backend = Faulty::without_delete_cas(dir.path());
+    let backend = Faulty::new(dir.path());
     backend.inject(Call::Put, "data/b", Fault::Fail);
     assert!(txn::run(&*backend, &cipher(), batch()).await.is_err());
-    backend.inject(Call::Delete, "data/a", Fault::Fail);
+    backend.inject(Call::DeleteCas, "data/a", Fault::Fail);
     tokio::time::sleep(Duration::from_millis(5)).await;
     let failed = txn::recover_stale(&*backend, &cipher(), Duration::from_millis(1)).await;
     assert!(failed.is_err(), "the key is still there");
@@ -392,24 +401,12 @@ async fn without_conditional_deletes_a_stuck_record_is_resolved_by_a_later_sweep
     assert_eq!(keys(&backend, "").await, Vec::<String>::new());
 }
 
-#[tokio::test]
-async fn without_conditional_deletes_a_key_created_after_the_sweeps_is_rolled_back() {
-    let dir = tempfile::tempdir().unwrap();
-    let backend = Faulty::without_delete_cas(dir.path());
-    let stalled = stalled_past_two_sweeps(&backend, cipher()).await;
-    dies_after_its_write(&backend, stalled).await;
-
-    sweep(&backend).await;
-
-    assert_eq!(keys(&backend, "data/").await, Vec::<String>::new());
-}
-
 /// The sweep has recognized `data/a` as the failed attempt's when a retry takes
 /// it over and commits the same value.
 #[tokio::test]
-async fn without_conditional_deletes_a_slow_sweep_keeps_what_a_retry_committed() {
+async fn a_slow_sweep_keeps_what_a_retry_committed() {
     let dir = tempfile::tempdir().unwrap();
-    let backend = Faulty::without_delete_cas(dir.path());
+    let backend = Faulty::new(dir.path());
     backend.inject(Call::Put, "data/b", Fault::Fail);
     assert!(txn::run(&*backend, &cipher(), batch()).await.is_err());
     let (reached, resume) = backend.stall(Call::DeleteCas, "data/a");
@@ -690,14 +687,12 @@ async fn an_update_swept_before_it_read_its_record_does_not_commit() {
     }
 }
 
-/// On a backend without conditional deletes, a lock whose plain delete fails
-/// must not lose its record too: nothing else could ever release it.
+/// A lock whose delete fails must not lose its record too: nothing else could ever release it.
 #[tokio::test]
 async fn a_lock_that_could_not_be_released_is_released_by_the_sweep() {
     let dir = tempfile::tempdir().unwrap();
     let backend = Faulty::new(dir.path());
-    backend.inject(Call::DeleteCas, ".locks/", Fault::Unsupported);
-    backend.inject(Call::Delete, ".locks/", Fault::Fail);
+    backend.inject(Call::DeleteCas, ".locks/", Fault::Fail);
     let op = UpdateOp::create("data/a".into(), &1i64).unwrap();
     assert!(run_update(&*backend, &cipher(), vec![op]).await.unwrap().is_committed());
     assert_eq!(keys(&backend, ".conf/txn-update/.locks/").await.len(), 1);
@@ -724,8 +719,7 @@ async fn a_long_key_can_be_locked() {
     assert!(keys(&backend, ".conf/txn-update/.locks/").await.is_empty());
 }
 
-/// Two sweeps find the same orphan lock. The slower one, on a backend without
-/// conditional deletes, must not delete the lock taken once the other freed it.
+/// Two sweeps find the same orphan lock. The slower one must not delete the lock taken once the other freed it.
 #[tokio::test]
 async fn a_slow_sweep_keeps_the_lock_of_a_new_owner() {
     let dir = tempfile::tempdir().unwrap();
@@ -736,7 +730,6 @@ async fn a_slow_sweep_keeps_the_lock_of_a_new_owner() {
         put_json(&*backend, &lock, &orphan, None, &cipher()).await.unwrap(),
         Cas::Ok
     );
-    backend.inject(Call::DeleteCas, ".locks/", Fault::Unsupported);
     let (reached, resume) = backend.stall(Call::Get, "gone.json");
     let slow = tokio::spawn({
         let backend = Arc::clone(&backend);

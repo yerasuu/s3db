@@ -650,9 +650,17 @@ pool are 16 pieces of work or more that can't go on by themselves, such as files
 
 ## Writing your own backend
 
-`s3db::Backend` is an async trait (use `async_trait`): `get`, `put_cas`, `delete`, `delete_many`, `list_prefix`,
-`get_range` and `as_any` are required. `delete_cas` and streaming have provided bodies that return a permanent error.
-Tag errors no retry can fix with `s3db::backend::permanent`. A decorator should forward `evict`, `get_uncached`,
+`s3db::Backend` is an async trait (use `async_trait`): `get`, `put_cas`, `delete`, `delete_many`, `delete_cas`,
+`list_prefix`, `get_range` and `as_any` are required. Streaming has provided bodies that return a permanent error.
+Tag errors no retry can fix with `s3db::backend::permanent`.
+
+`delete_cas` deletes a key only while it has the etag it is given, in one step: never as a read followed by a `delete`,
+which would take what somebody writes in between. A decorator forwards it, in the same task. If your store can't do it,
+return a `permanent` error. Nothing is deleted without a check in its place, so these don't work there: deleting and
+expiring entries, releasing index claims, undoing a `txn::run`, freeing the locks of `run_update` (its keys stay locked)
+and ending or abandoning a restore.
+
+A decorator should also forward `evict`, `get_uncached`,
 `as_atomic`, `as_range`, `max_list_bytes` and above all `as_spool`, or [key rotation](encryption-and-key-rotation.md) will
 not see the spool underneath. `list_prefix` and `list_page` must give no key that doesn't start with the prefix, whatever
 the store answers, since s3db deletes what is listed. A backend can't say what time its store has, so sweeps don't

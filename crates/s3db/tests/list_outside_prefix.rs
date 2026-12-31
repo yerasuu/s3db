@@ -106,6 +106,10 @@ impl Backend for IgnoresPrefix {
     async fn delete(&self, key: &str) -> anyhow::Result<DeleteOutcome> {
         self.delete_many(&[key.to_string()]).await
     }
+    async fn delete_cas(&self, key: &str, _etag: &str) -> anyhow::Result<Cas> {
+        self.0.lock().unwrap().push(key.to_string());
+        Ok(Cas::Ok)
+    }
     async fn delete_many(&self, keys: &[String]) -> anyhow::Result<DeleteOutcome> {
         self.0.lock().unwrap().extend_from_slice(keys);
         Ok(DeleteOutcome::new(keys.len(), keys.len()))

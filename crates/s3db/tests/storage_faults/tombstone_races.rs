@@ -1,6 +1,6 @@
 //! Tombstones that two calls are at, or that a call left behind when it died.
 
-use crate::faulty::{Fault, Faulty, Op, Unconditional};
+use crate::faulty::{Fault, Faulty, Marking, Op, Unconditional};
 use futures::future::BoxFuture;
 use s3db::backup::{
     BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,
@@ -203,7 +203,7 @@ async fn a_delete_undone_while_its_tombstone_is_moved_leaves_none() {
             if conditional {
                 move_tombstones(backend.as_ref(), &cipher).await;
             } else {
-                move_tombstones(&Unconditional(backend.clone()), &cipher).await;
+                move_tombstones(&Marking::new(&backend, "/.deleted/.by-hash/"), &cipher).await;
             }
             assert!(!backend.has_faults());
             assert_eq!(

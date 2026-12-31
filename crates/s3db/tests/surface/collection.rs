@@ -220,6 +220,9 @@ impl Backend for GetAlwaysFailsBackend {
     async fn delete(&self, key: &str) -> Result<s3db::backend::DeleteOutcome> {
         self.inner.delete(key).await
     }
+    async fn delete_cas(&self, key: &str, etag: &str) -> Result<s3db::backend::Cas> {
+        self.inner.delete_cas(key, etag).await
+    }
     async fn delete_many(&self, keys: &[String]) -> Result<s3db::backend::DeleteOutcome> {
         self.inner.delete_many(keys).await
     }
@@ -746,6 +749,9 @@ impl Backend for ConcurrencyProbeBackend {
     }
     async fn delete(&self, key: &str) -> Result<s3db::backend::DeleteOutcome> {
         self.inner.delete(key).await
+    }
+    async fn delete_cas(&self, key: &str, etag: &str) -> Result<s3db::backend::Cas> {
+        self.inner.delete_cas(key, etag).await
     }
     async fn delete_many(&self, keys: &[String]) -> Result<s3db::backend::DeleteOutcome> {
         self.inner.delete_many(keys).await

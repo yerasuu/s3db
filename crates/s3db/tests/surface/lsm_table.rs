@@ -82,6 +82,9 @@ impl Backend for FaultyPutCas {
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         self.inner.delete(key).await
     }
+    async fn delete_cas(&self, key: &str, etag: &str) -> Result<Cas> {
+        self.inner.delete_cas(key, etag).await
+    }
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         self.inner.delete_many(keys).await
     }

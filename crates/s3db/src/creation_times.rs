@@ -1,11 +1,11 @@
 //! The object that says when an entry of a [`Collection`] was created, under
 //! `<prefix>/.created/` as [`crate::record_keys`] says.
 
-use crate::backend::{Backend, Cas};
+use crate::backend::{Backend, Cas, delete_marking};
 use crate::cipher::Cipher;
 use crate::collection::{Collection, CreatedAt, MAX_UPDATE_ATTEMPTS};
 use crate::naming::validate_path;
-use crate::payload::{delete_unchanged, get_record};
+use crate::payload::get_record;
 use crate::record_keys::{self, Found, Layout, Read, RecordKey, may_lack_room, needs_hashed};
 use anyhow::Result;
 
@@ -75,7 +75,7 @@ impl Collection {
                 }
             }
             // Changed by a call that had found it before the other one was there.
-            if delete_unchanged(backend, &hashed.key, &etag).await? == Cas::Ok {
+            if delete_marking(backend, &hashed.key, &etag).await? == Cas::Ok {
                 return Ok(());
             }
         }

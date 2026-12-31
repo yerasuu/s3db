@@ -11,14 +11,15 @@ use super::verify::{
     refuse_databases,
 };
 use super::{BackupManifest, Destination, OnExisting, RestoreOptions, Source, find_backup};
-use crate::backend::{Backend, Cas, before_removing, is_permanent};
+use crate::backend::{Backend, Cas, before_removing, delete_marking, is_permanent};
 use crate::capped::Capped;
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::Collection;
 #[cfg(test)]
 use crate::collection::Tombstone;
-use crate::payload::{delete_confirmed, delete_unchanged, get_cached_record, get_record, list_all_keys, put_json};
+use crate::error::ErrorKind;
+use crate::payload::{delete_confirmed, get_cached_record, get_record, list_all_keys, put_json};
 use crate::queued_at::queued_under;
 use crate::record_format::RecordFormat;
 use crate::record_keys::hashed_prefix;
@@ -199,7 +200,7 @@ async fn checkpoint_restore(
 /// another runner.
 async fn forget_progress(backend: &dyn Backend, key: &str, etag: Option<&str>) -> Result<()> {
     let deleted = match etag {
-        Some(etag) => delete_unchanged(backend, key, etag).await,
+        Some(etag) => delete_marking(backend, key, etag).await,
         None => Ok(Cas::Conflict),
     };
     if matches!(deleted, Ok(Cas::Ok)) {
@@ -212,9 +213,14 @@ async fn forget_progress(backend: &dyn Backend, key: &str, etag: Option<&str>) -
         now => now,
     };
     match deleted {
-        // Refused for good, as by the `r2` driver where a marker would not be safe either. A plain delete still goes,
-        // and the version is checked just before it.
-        Err(error) if is_permanent(&error) && now.is_ok_and(|(_, found)| found.as_deref() == etag) => {
+        // Refused by the `r2` driver only for now, over an earlier write that waits for a marker. A plain delete leaves
+        // none, and takes no more than a cursor: another runner has its next checkpoint refused. Not where there is no
+        // conditional delete at all, as nothing then tells of the runner.
+        Err(error)
+            if is_permanent(&error)
+                && ErrorKind::of(&error) == ErrorKind::Conflict
+                && now.is_ok_and(|(_, found)| found.as_deref() == etag) =>
+        {
             delete_confirmed(backend, key).await
         }
         Err(error) => Err(error.context(format!("deleting {key}"))),
@@ -399,7 +405,7 @@ pub async fn restore_collection(
     let (manifest, prefix) = find_backup(backup_backend, backup_cipher, backup_id, &collection.prefix)
         .await?
         .ok_or_else(|| {
-            crate::error::ErrorKind::NotFound.tag(anyhow::anyhow!(
+            ErrorKind::NotFound.tag(anyhow::anyhow!(
                 "no backup {backup_id} found for collection {}",
                 collection.prefix
             ))
@@ -613,10 +619,6 @@ pub async fn restore_collection(
 /// with [`OnExisting::Overwrite`], which starts from its first entry. A restore still running fails at its next
 /// checkpoint.
 ///
-/// On a [`Backend`] from outside this crate without [`Backend::delete_cas`] the record is checked just before a
-/// plain delete. If a restore begins or goes on between those two requests, it is
-/// given up as well.
-///
 /// # Errors
 ///
 /// No restore of `collection` is unfinished, its record can't be read, or it
@@ -631,16 +633,12 @@ pub async fn abandon_restore(
     let (abandoned, etag) = before_removing(get_record::<RestoreProgress>(dest_backend, &key, dest_cipher))
         .await?
         .ok_or_else(|| {
-            crate::error::ErrorKind::NotFound.tag(anyhow::anyhow!(
+            ErrorKind::NotFound.tag(anyhow::anyhow!(
                 "abandon_restore: {} has no unfinished restore",
                 collection.prefix
             ))
         })?;
-    // A checked plain delete, which is what such a backend gets, will do where there is no conditional one, because a
-    // newer cursor is all it can take, never an entry. Checkpoints are conditional
-    // writes, so the restore it was of fails at its next one, as if abandoned a moment
-    // later, or had none left to write and is complete.
-    if delete_unchanged(dest_backend, &key, &etag).await? == Cas::Conflict {
+    if delete_marking(dest_backend, &key, &etag).await? == Cas::Conflict {
         crate::error::fail!(
             Conflict,
             "abandon_restore: {key} changed underneath this call, nothing was abandoned"

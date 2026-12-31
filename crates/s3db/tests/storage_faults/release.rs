@@ -260,15 +260,15 @@ async fn a_restore_leaves_a_cursor_that_another_runner_wrote() {
 
 const CURSOR: &str = "users/.restore.json";
 
-/// A store without conditional deletes whose restore of the backup `daily`, of
+/// A store whose restore of the backup `daily`, of
 /// `a` and `b`, stopped before `b`.
-async fn half_restored(root: &Path) -> (Arc<Faulty>, Unconditional, Arc<Cipher>) {
+async fn half_restored(root: &Path) -> (Arc<Faulty>, Arc<Cipher>) {
     let (faulty, cipher) = Faulty::new(root);
-    let backend = Unconditional(faulty.clone());
+    let backend = faulty.as_ref();
     for name in ["a", "b"] {
-        assert_eq!(USERS.put(&backend, &cipher, name, &1u32, None).await.unwrap(), Cas::Ok);
+        assert_eq!(USERS.put(backend, &cipher, name, &1u32, None).await.unwrap(), Cas::Ok);
     }
-    let (source, destination) = (Source::new(&backend, &cipher), Destination::new(&backend, &cipher));
+    let (source, destination) = (Source::new(backend, &cipher), Destination::new(backend, &cipher));
     backup_collection(source, destination, &USERS, "daily", BackupOptions::default())
         .await
         .unwrap();
@@ -277,11 +277,11 @@ async fn half_restored(root: &Path) -> (Arc<Faulty>, Unconditional, Arc<Cipher>)
             *value = 2;
             Ok(s3db::Update::Write)
         };
-        USERS.update(&backend, &cipher, name, replace).await.unwrap();
+        USERS.update(backend, &cipher, name, replace).await.unwrap();
     }
     faulty.next(Op::Put, "users/b.json", Fault::Fail);
-    assert!(restore_daily(&backend, &cipher).await.is_err());
-    (faulty, backend, cipher)
+    assert!(restore_daily(backend, &cipher).await.is_err());
+    (faulty, cipher)
 }
 
 async fn restore_daily(backend: &dyn Backend, cipher: &Cipher) -> anyhow::Result<()> {
@@ -291,63 +291,83 @@ async fn restore_daily(backend: &dyn Backend, cipher: &Cipher) -> anyhow::Result
     Ok(())
 }
 
-/// It is the only way out once the backup is gone, so a store without conditional
-/// deletes must not close it.
+/// It is the only way out once the backup is gone.
 #[tokio::test]
-async fn a_restore_is_abandoned_without_conditional_deletes() {
+async fn an_unfinished_restore_is_abandoned() {
     let dir = tempfile::tempdir().unwrap();
-    let (_, backend, cipher) = half_restored(dir.path()).await;
+    let (faulty, cipher) = half_restored(dir.path()).await;
+    let backend = faulty.as_ref();
 
-    let abandoned = abandon_restore(&backend, &cipher, &USERS).await.unwrap();
+    let abandoned = abandon_restore(backend, &cipher, &USERS).await.unwrap();
 
     assert_eq!(abandoned.backup_id, "daily");
     assert_eq!(backend.get(CURSOR).await.unwrap().1, None);
-    let none = abandon_restore(&backend, &cipher, &USERS).await.unwrap_err();
+    let none = abandon_restore(backend, &cipher, &USERS).await.unwrap_err();
     assert!(none.to_string().contains("no unfinished restore"), "{none:#}");
-    restore_daily(&backend, &cipher).await.unwrap();
+    restore_daily(backend, &cipher).await.unwrap();
+    let (restored, _) = USERS.get::<u32>(backend, &cipher, "b").await.unwrap();
+    assert_eq!(restored, Some(1));
+}
+
+/// A checkpoint that landed after the last look at the cursor used to go with it, and so did the cursor of another
+/// restore once this one was done.
+#[tokio::test]
+async fn no_cursor_is_deleted_without_conditional_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (faulty, cipher) = half_restored(dir.path()).await;
+    let backend = Unconditional(faulty.clone());
+    let left = backend.get(CURSOR).await.unwrap();
+
+    let refused = abandon_restore(&backend, &cipher, &USERS).await.unwrap_err();
+
+    assert_eq!(ErrorKind::of(&refused), ErrorKind::Refused, "{refused:#}");
+    assert_eq!(backend.get(CURSOR).await.unwrap(), left);
+
+    let refused = restore_daily(&backend, &cipher).await.unwrap_err();
+
+    assert_eq!(ErrorKind::of(&refused), ErrorKind::Refused, "{refused:#}");
+    assert!(backend.get(CURSOR).await.unwrap().1.is_some());
     let (restored, _) = USERS.get::<u32>(&backend, &cipher, "b").await.unwrap();
     assert_eq!(restored, Some(1));
 }
 
 #[tokio::test]
-async fn a_restore_that_went_on_is_not_abandoned_without_conditional_deletes() {
+async fn a_restore_that_went_on_is_not_abandoned() {
     let dir = tempfile::tempdir().unwrap();
-    let (faulty, backend, cipher) = half_restored(dir.path()).await;
+    let (faulty, cipher) = half_restored(dir.path()).await;
+    let backend = faulty.as_ref();
     let other = faulty.sibling();
     let checkpoint = async move {
         let (body, etag) = other.get(CURSOR).await.unwrap();
         let written = other.put_cas(CURSOR, body, etag.as_deref()).await.unwrap();
         assert_eq!(written, Cas::Ok);
     };
-    // The first read is the one that finds the restore, the second the check.
-    faulty.next(Op::Get, CURSOR, Fault::After(Box::pin(async {})));
-    faulty.next(Op::Get, CURSOR, Fault::After(Box::pin(checkpoint)));
+    faulty.next(Op::DeleteCas, CURSOR, Fault::After(Box::pin(checkpoint)));
 
-    let refused = abandon_restore(&backend, &cipher, &USERS).await.unwrap_err();
+    let refused = abandon_restore(backend, &cipher, &USERS).await.unwrap_err();
 
     assert_eq!(ErrorKind::of(&refused), ErrorKind::Conflict, "{refused:#}");
     assert!(!faulty.has_faults());
     assert!(backend.get(CURSOR).await.unwrap().1.is_some());
 
-    faulty.next(Op::Delete, CURSOR, Fault::Fail);
-    assert!(abandon_restore(&backend, &cipher, &USERS).await.is_err());
-    abandon_restore(&backend, &cipher, &USERS).await.unwrap();
+    faulty.next(Op::DeleteCas, CURSOR, Fault::Fail);
+    assert!(abandon_restore(backend, &cipher, &USERS).await.is_err());
+    abandon_restore(backend, &cipher, &USERS).await.unwrap();
 }
 
-/// What a checkpoint landing between the check and the plain delete costs: the
-/// restore is given up all the same, and finds out.
+/// The restore that was given up finds out at its next checkpoint.
 #[tokio::test]
-async fn a_running_restore_stops_once_abandoned_without_conditional_deletes() {
+async fn a_running_restore_stops_once_abandoned() {
     let dir = tempfile::tempdir().unwrap();
-    let (faulty, backend, cipher) = half_restored(dir.path()).await;
-    let (other, other_cipher) = (Unconditional(faulty.sibling()), cipher.clone());
+    let (faulty, cipher) = half_restored(dir.path()).await;
+    let (other, other_cipher) = (faulty.sibling(), cipher.clone());
     let abandon = async move {
-        abandon_restore(&other, &other_cipher, &USERS).await.unwrap();
+        abandon_restore(other.as_ref(), &other_cipher, &USERS).await.unwrap();
     };
     faulty.next(Op::Put, "users/b.json", Fault::After(Box::pin(abandon)));
 
-    let stopped = restore_daily(&backend, &cipher).await.unwrap_err();
+    let stopped = restore_daily(faulty.as_ref(), &cipher).await.unwrap_err();
 
     assert_eq!(ErrorKind::of(&stopped), ErrorKind::Conflict, "{stopped:#}");
-    assert_eq!(backend.get(CURSOR).await.unwrap().1, None);
+    assert_eq!(faulty.get(CURSOR).await.unwrap().1, None);
 }

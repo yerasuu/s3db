@@ -5,8 +5,7 @@
 //! the same, so nothing above this module noticed the switch.
 
 use crate::backend::{
-    Backend, Cas, DeleteOutcome, ListPage, before_creating, delete_marking, delete_or_mark, is_permanent, is_refused,
-    removing_all,
+    Backend, Cas, DeleteOutcome, ListPage, before_creating, delete_marking, is_permanent, is_refused, removing_all,
 };
 use crate::capped::Capped;
 use crate::cipher::{Cipher, CompressionStrategy};
@@ -420,9 +419,8 @@ pub async fn delete_object(backend: &dyn Backend, key: &str) -> Result<DeleteOut
 ///
 /// # Backends from outside this crate
 ///
-/// This calls [`Backend::delete_cas`], so a driver has to implement that and a decorator to
-/// forward it. A decorator that forwards it from another task gets the error that
-/// `delete_cas` gives by itself on those endpoints.
+/// This calls [`Backend::delete_cas`]. A decorator that forwards it from another task gets the
+/// error that `delete_cas` gives by itself on those endpoints.
 ///
 /// # Errors
 ///
@@ -448,25 +446,6 @@ pub(crate) async fn delete_confirmed(backend: &dyn Backend, key: &str) -> Result
         .await
         .and_then(DeleteOutcome::ensure_complete)
         .with_context(|| format!("deleting {key}"))
-}
-
-/// Deletes `key` as it was when `etag` was read. [`Cas::Conflict`] if it has changed
-/// or gone since, and then it is left alone. The `s3` and `r2` drivers keep to that
-/// without conditional deletes too, see [`delete_or_mark`].
-///
-/// On a [`Backend`] from outside this crate that doesn't implement
-/// [`Backend::delete_cas`] it is only checked just before a plain delete, so what is
-/// written between those two requests is deleted instead: only for a caller that is
-/// worse off leaving the key there.
-pub(crate) async fn delete_unchanged(backend: &dyn Backend, key: &str, etag: &str) -> Result<Cas> {
-    if let Some(outcome) = delete_or_mark(backend, key, etag).await? {
-        return Ok(outcome);
-    }
-    if backend.get_uncached(key).await?.1.as_deref() != Some(etag) {
-        return Ok(Cas::Conflict);
-    }
-    delete_confirmed(backend, key).await?;
-    Ok(Cas::Ok)
 }
 
 /// What [`delete_whatever_is_there`] does on an endpoint without conditional deletes.

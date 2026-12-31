@@ -2,7 +2,13 @@
 //! write goes with it, and what stays in its place is nothing to every reader.
 
 use super::*;
-use s3db::{SecondaryIndex, delete_prefix, object_exists};
+use s3db::backup::{
+    BackupOptions, Destination, OnExisting, RestoreOptions, Source, abandon_restore, backup_collection,
+    restore_collection,
+};
+use s3db::compat::{ApplyOptions, Step, apply};
+use s3db::ttl::expiry_of;
+use s3db::{LocalBackend, SecondaryIndex, delete_prefix, list_all_keys, object_exists};
 
 const UNCONDITIONAL: [Endpoint; 2] = [Endpoint::DeletesAnyway, Endpoint::RefusesConditionalDelete];
 const MARKER: &[u8] = b"s3db deleted object\n";
@@ -181,4 +187,82 @@ async fn a_refused_probe_does_not_bring_back_the_plain_delete() {
     assert_eq!(sweep(&*s3).await, 1);
     assert_eq!(stored(&fake, "data/a").as_deref(), Some(&b"newer"[..]));
     assert_eq!(fake.count("DELETE data/"), 0);
+}
+
+/// The records of `a.json/b` are at hashed keys in a `files` bucket, and a copy of it has them there too.
+#[tokio::test]
+#[allow(deprecated)]
+async fn the_times_of_a_bucket_copied_from_files_are_moved() {
+    const REPOS: Collection = Collection::new_with_suffix("repos", "/.conf/config.json");
+    let due = SystemTime::UNIX_EPOCH + Duration::from_secs(4_000_000_000);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_string_lossy().into_owned();
+    let files = LocalBackend::new(&LocalParams::new(path, LocalEngine::Files));
+    for name in ["a", "a.json/b"] {
+        let put = REPOS.put(&files, &cipher(), name, &1u32, None).await;
+        assert_eq!(put.unwrap(), Cas::Ok);
+        set_expiry(&files, &cipher(), &REPOS, name, due).await.unwrap();
+    }
+    let created = REPOS.created_at(&files, &cipher(), "a.json/b").await.unwrap();
+    assert!(created.is_some());
+    for endpoint in UNCONDITIONAL {
+        let (_fake, s3) = Fake::start(endpoint).await;
+        for (key, _) in files.list_prefix("").await.unwrap() {
+            let body = files.get(&key).await.unwrap().0;
+            assert_eq!(s3.put_cas(&key, body, None).await.unwrap(), Cas::Ok);
+        }
+        let hashed = async || {
+            let mut keys = list_all_keys(&*s3, "repos/").await.unwrap();
+            // The due markers always are.
+            keys.retain(|key| key.contains("/.by-hash/") && !key.contains("/.expiry/"));
+            keys
+        };
+        assert!(!hashed().await.is_empty());
+
+        let options = ApplyOptions::default().with_steps([Step::MoveTimes]);
+        let report = apply(&*s3, &cipher(), &options).await.unwrap();
+
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(hashed().await, [""; 0]);
+        let moved = expiry_of(&*s3, &cipher(), &REPOS, "a.json/b").await.unwrap();
+        assert_eq!(moved, Some(due));
+        let kept = REPOS.created_at(&*s3, &cipher(), "a.json/b").await.unwrap();
+        assert_eq!(kept, created);
+    }
+}
+
+#[tokio::test]
+async fn an_unfinished_restore_is_abandoned_and_a_finished_one_leaves_no_cursor() {
+    const USERS: Collection = Collection::new("users");
+    const CURSOR: &str = "users/.restore.json";
+    for endpoint in UNCONDITIONAL {
+        let (fake, s3) = Fake::start(endpoint).await;
+        let cipher = Arc::new(cipher());
+        let put = USERS.put(&*s3, &cipher, "a", &1u32, None).await;
+        assert_eq!(put.unwrap(), Cas::Ok);
+        let (from, to) = (Source::new(&*s3, &cipher), Destination::new(&*s3, &cipher));
+        let _ = backup_collection(from, to, &USERS, "daily", BackupOptions::default())
+            .await
+            .unwrap();
+        let (_, etag) = USERS.get::<u32>(&*s3, &cipher, "a").await.unwrap();
+        let put = USERS.put(&*s3, &cipher, "a", &2u32, etag.as_deref()).await;
+        assert_eq!(put.unwrap(), Cas::Ok);
+        let restore = async || {
+            let options = RestoreOptions::default().on_existing(OnExisting::Overwrite);
+            let (from, to) = (Source::new(&*s3, &cipher), Destination::new(&*s3, &cipher));
+            restore_collection(from, to, &USERS, "daily", options).await
+        };
+        fake.next("PUT users/a.json", Mishap::Fail);
+        assert!(restore().await.is_err());
+
+        let abandoned = abandon_restore(&*s3, &cipher, &USERS).await.unwrap();
+
+        assert_eq!(abandoned.backup_id, "daily");
+        assert_eq!(s3.get(CURSOR).await.unwrap().1, None);
+
+        restore().await.unwrap();
+
+        assert_eq!(s3.get(CURSOR).await.unwrap().1, None);
+        assert_eq!(USERS.get::<u32>(&*s3, &cipher, "a").await.unwrap().0, Some(1));
+    }
 }

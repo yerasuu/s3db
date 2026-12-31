@@ -126,7 +126,8 @@ and `list_all` or an index lookup followed by its entry are several reads.
 
 On R2 or MinIO, undoing a `txn::run` or freeing a lock never takes what somebody else has just written there: the
 object is replaced on condition that it hasn't changed, by a [marker](configuration-and-backends.md#conditional-deletes)
-that counts as no object. A `Backend` of your own has to implement `delete_cas` to have that guarantee.
+that counts as no object. A `Backend` of your own gives that guarantee with its `delete_cas`. If that one always
+refuses, a failed `txn::run` isn't undone and the keys of a `run_update` stay locked: don't use them there.
 
 ## One native transaction (`redb`)
 

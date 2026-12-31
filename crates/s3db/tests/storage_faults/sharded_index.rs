@@ -43,9 +43,22 @@ async fn a_rebalance_does_not_start_without_conditional_deletes() {
     assert!(!idx.maybe_rebalance(&backend, &cipher, &NoopMetrics, 100).await.unwrap());
 
     assert_eq!(list_all_keys(&backend, "").await.unwrap(), before);
-    idx.release(&backend, &cipher, "a").await.unwrap();
-    assert!(idx.claim_once(&backend, &cipher, "a", &2u32).await.unwrap());
     assert!(!idx.claim_once(&backend, &cipher, "b", &2u32).await.unwrap());
+}
+
+/// It read the claim and then deleted it with no condition, whoever had it by then.
+#[tokio::test]
+async fn a_claim_is_not_released_without_conditional_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (inner, cipher) = Faulty::new(dir.path());
+    let backend = Unconditional(inner);
+    claim_all(&backend, &cipher).await;
+    let before = list_all_keys(&backend, "").await.unwrap();
+
+    let refused = index().release(&backend, &cipher, "a").await.unwrap_err();
+
+    assert_eq!(ErrorKind::of(&refused), ErrorKind::Refused, "{refused:#}");
+    assert_eq!(list_all_keys(&backend, "").await.unwrap(), before);
 }
 
 /// Not being able to ask isn't an answer: nothing starts, and the next call can.

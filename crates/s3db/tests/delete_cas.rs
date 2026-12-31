@@ -181,8 +181,7 @@ async fn a_retried_delete_whose_first_attempt_landed_reports_ok() {
     assert_eq!(etag(store.as_ref(), "k").await, None);
 }
 
-/// Implements only what the trait requires, as a backend written before
-/// `delete_cas` existed would.
+/// A backend whose store has no conditional delete, which says so.
 #[derive(Debug)]
 struct External(Arc<dyn Backend>);
 
@@ -202,6 +201,12 @@ impl Backend for External {
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         self.0.delete(key).await
+    }
+
+    async fn delete_cas(&self, key: &str, _: &str) -> Result<Cas> {
+        Err(s3db::backend::permanent(anyhow::anyhow!(
+            "{key}: this backend has no conditional delete"
+        )))
     }
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {

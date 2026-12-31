@@ -23,6 +23,9 @@ impl Backend for AlwaysPermanentFailure {
     async fn delete(&self, _key: &str) -> Result<DeleteOutcome> {
         unimplemented!("not exercised by this test")
     }
+    async fn delete_cas(&self, _key: &str, _etag: &str) -> Result<Cas> {
+        unimplemented!("not exercised by this test")
+    }
     async fn delete_many(&self, _keys: &[String]) -> Result<DeleteOutcome> {
         unimplemented!("not exercised by this test")
     }

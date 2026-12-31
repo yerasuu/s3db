@@ -63,6 +63,9 @@ impl Backend for Remote {
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         self.store.delete(key).await
     }
+    async fn delete_cas(&self, key: &str, etag: &str) -> Result<Cas> {
+        self.store.delete_cas(key, etag).await
+    }
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         self.store.delete_many(keys).await
     }

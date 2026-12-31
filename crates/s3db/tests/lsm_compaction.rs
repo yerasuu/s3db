@@ -69,6 +69,10 @@ impl Backend for RefusesDeletes {
         bail!("deletes are refused")
     }
 
+    async fn delete_cas(&self, _key: &str, _etag: &str) -> Result<Cas> {
+        bail!("deletes are refused")
+    }
+
     async fn delete_many(&self, _keys: &[String]) -> Result<DeleteOutcome> {
         bail!("deletes are refused")
     }
@@ -180,6 +184,10 @@ impl Backend for CompactsInBetween {
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         self.inner.delete(key).await
+    }
+
+    async fn delete_cas(&self, key: &str, etag: &str) -> Result<Cas> {
+        self.inner.delete_cas(key, etag).await
     }
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {

@@ -70,7 +70,7 @@
 //! changes it for a call that is removing it, and of one that is being removed no copy is
 //! made.
 
-use crate::backend::{Backend, Cas, is_permanent, is_refused};
+use crate::backend::{Backend, Cas, delete_marking, is_permanent, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, Tombstone};
@@ -78,7 +78,7 @@ use crate::error::{is_corrupt, of_record, unreadable_record};
 use crate::gathered::Gathered;
 use crate::migrate::digest;
 use crate::naming::validate_path;
-use crate::payload::{delete_confirmed, delete_unchanged, encode, list_all_keys, put_json};
+use crate::payload::{delete_confirmed, encode, list_all_keys, put_json};
 use crate::record_format::decode_readable;
 use anyhow::{Result, anyhow};
 use std::cmp::Reverse;
@@ -1134,7 +1134,7 @@ async fn copy_shared(
     if is_gone {
         if let Some(etag) = ours {
             // Changed since, it is another run's by now.
-            let _ = delete_unchanged(backend, own_key, &etag).await?;
+            let _ = delete_marking(backend, own_key, &etag).await?;
         }
         return Ok(Copied::Undone);
     }

@@ -1,7 +1,7 @@
 //! An index claim and the entry it points to are two objects: `confirm_claim` and
 //! `release_if_unused` keep them together whatever happens between two requests.
 
-use crate::faulty::{Fault, Faulty, Op, Unconditional};
+use crate::faulty::{Fault, Faulty, Marking, Op};
 use s3db::{Backend, Cas, Cipher, Collection, ErrorKind, IndexHasher, SecondaryIndex, Segment, get_json_uncached};
 use std::sync::Arc;
 
@@ -158,7 +158,7 @@ async fn only_an_unused_claim_of_the_holder_is_released() {
     let (backend, cipher) = Faulty::new(dir.path());
     for store in [
         backend.clone() as Arc<dyn Backend>,
-        Arc::new(Unconditional(backend.clone())),
+        Arc::new(Marking::new(&backend, KEY)),
     ] {
         let store = store.as_ref();
         assert!(release(store, &cipher, "ana").await.unwrap(), "nobody has it");

@@ -930,8 +930,6 @@ impl Backend for S3Backend {
     /// `Conflict` like a mismatched etag: the version the caller meant to
     /// delete is not there either way.
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
-        // Asked before the etag is checked: a permanent error without it means that there is
-        // no conditional delete, and `delete_unchanged` would go on to a plain one.
         let may_mark = crate::backend::may_mark_deleted();
         expected_etag::ensure_one_version(key, expected_etag)?;
         let removal = self.unanswered.removal(key)?;

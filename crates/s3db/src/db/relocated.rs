@@ -96,6 +96,10 @@ impl Backend for Relocated {
         Err(only_read(key))
     }
 
+    async fn delete_cas(&self, key: &str, _: &str) -> Result<Cas> {
+        Err(only_read(key))
+    }
+
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         Err(only_read(keys.first().map_or("", String::as_str)))
     }

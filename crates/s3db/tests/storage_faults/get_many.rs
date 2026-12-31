@@ -90,6 +90,9 @@ impl Backend for Counting {
     async fn delete(&self, _: &str) -> anyhow::Result<DeleteOutcome> {
         anyhow::bail!("read-only")
     }
+    async fn delete_cas(&self, _: &str, _: &str) -> anyhow::Result<Cas> {
+        anyhow::bail!("read-only")
+    }
     async fn delete_many(&self, _: &[String]) -> anyhow::Result<DeleteOutcome> {
         anyhow::bail!("read-only")
     }

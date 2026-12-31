@@ -1,4 +1,4 @@
-use crate::faulty::{Fault, Faulty, Op};
+use crate::faulty::{Fault, Faulty, Marking, Op};
 use s3db::ErrorKind;
 use s3db::backup::{
     BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,
@@ -584,6 +584,11 @@ impl Backend for NoConditionalDelete {
     async fn delete(&self, key: &str) -> anyhow::Result<DeleteOutcome> {
         self.0.delete(key).await
     }
+    async fn delete_cas(&self, key: &str, _: &str) -> anyhow::Result<Cas> {
+        Err(s3db::backend::permanent(anyhow::anyhow!(
+            "{key}: this backend has no conditional delete"
+        )))
+    }
     async fn delete_many(&self, keys: &[String]) -> anyhow::Result<DeleteOutcome> {
         self.0.delete_many(keys).await
     }
@@ -789,7 +794,7 @@ async fn assert_a_later_deadline_counts(backend: &Faulty, cipher: &Cipher) {
 async fn a_restore_gives_a_deleted_name_its_deadline_over_a_cancelled_one() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = due_entry(dir.path()).await;
-    let refusing = NoConditionalDelete(Arc::clone(&backend));
+    let refusing = Marking::new(&backend, "/.restore.json");
     let deadline = SystemTime::now() + Duration::from_secs(3_600);
     set_expiry(&refusing, &cipher, &SESSIONS, "a", deadline).await.unwrap();
     let deadline = expiry_of(&refusing, &cipher, &SESSIONS, "a").await.unwrap();
@@ -1166,7 +1171,7 @@ async fn a_restore_replaces_a_damaged_deadline_without_conditional_deletes() {
     for backed_up in [Some(at(1_000)), None] {
         let dir = tempfile::tempdir().unwrap();
         let (backend, cipher) = due_entry(dir.path()).await;
-        let refusing = NoConditionalDelete(Arc::clone(&backend));
+        let refusing = Marking::new(&backend, "/.restore.json");
         if backed_up.is_none() {
             clear_expiry(&refusing, &cipher, &SESSIONS, "a").await.unwrap();
         }

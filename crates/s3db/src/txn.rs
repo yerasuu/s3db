@@ -86,19 +86,16 @@
 //! drivers replace the object with a marker of 20 bytes instead, `s3db deleted object`
 //! and a newline, which they take for no object from then on.
 //!
-//! A [`Backend`] from outside this crate has to implement [`Backend::delete_cas`] for
-//! that. On one that doesn't, the key is read again right before a plain delete, and
-//! **what is written to it between those two requests is deleted instead**, a write that
-//! a retry has already reported as committed included.
+//! On a [`Backend`] from outside this crate whose [`Backend::delete_cas`] always refuses,
+//! nothing is undone: a batch that fails halfway is an error there, and what it wrote stays,
+//! with its record.
 
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome, as_atomic};
-use crate::backend::{Backend, Cas, is_permanent, is_refused, taking_back};
+use crate::backend::{Backend, Cas, delete_marking, is_permanent, is_refused, taking_back};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::nesting::{key_may_nest, may_create};
-use crate::payload::{
-    delete_best_effort, delete_unchanged, ensure_storable, get_record_or_default, list_all_keys, put_json,
-};
+use crate::payload::{delete_best_effort, ensure_storable, get_record_or_default, list_all_keys, put_json};
 use crate::record_format::RecordFormat;
 use crate::typed_value::{self, Packed};
 use anyhow::{Result, bail};
@@ -661,7 +658,7 @@ async fn apply_recorded(
 
 /// Deletes whichever of an attempt's `writes` landed and nobody has rewritten
 /// since. Idempotent, and safe to run from several places at once: the hash ties
-/// each key to this one attempt, and [`delete_unchanged`] covers a write
+/// each key to this one attempt, and [`delete_marking`] covers a write
 /// landing between the read and the delete.
 ///
 /// A failed delete is an error, not something to skip: the caller must keep
@@ -681,10 +678,8 @@ async fn rollback_own(backend: &dyn Backend, writes: impl IntoIterator<Item = Ow
         };
         let Some(etag) = etag else { continue };
         if sealed_hash(&sealed) == write.sealed_hash {
-            // Refusing on a backend without conditional deletes would leave the
-            // batch half applied, and its record, for good.
             // `taking_back`: were an earlier attempt's write still on its way, its own record leads a sweep to it.
-            let _ = taking_back(delete_unchanged(backend, &write.key, &etag)).await?;
+            let _ = taking_back(delete_marking(backend, &write.key, &etag)).await?;
         }
     }
     Ok(())

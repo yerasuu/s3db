@@ -81,6 +81,9 @@ impl Backend for BoundedListing {
     async fn delete(&self, key: &str) -> anyhow::Result<DeleteOutcome> {
         self.inner.delete(key).await
     }
+    async fn delete_cas(&self, key: &str, etag: &str) -> anyhow::Result<Cas> {
+        self.inner.delete_cas(key, etag).await
+    }
     async fn delete_many(&self, keys: &[String]) -> anyhow::Result<DeleteOutcome> {
         self.inner.delete_many(keys).await
     }
@@ -216,6 +219,9 @@ impl Backend for Overtaken {
     }
     async fn delete(&self, key: &str) -> anyhow::Result<DeleteOutcome> {
         self.inner.delete(key).await
+    }
+    async fn delete_cas(&self, key: &str, etag: &str) -> anyhow::Result<Cas> {
+        self.inner.delete_cas(key, etag).await
     }
     async fn delete_many(&self, keys: &[String]) -> anyhow::Result<DeleteOutcome> {
         self.inner.delete_many(keys).await

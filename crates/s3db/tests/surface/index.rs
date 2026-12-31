@@ -388,8 +388,7 @@ async fn resolve_range_refuses_a_base64_segment() {
     assert!(err.contains("Segment::Raw"), "got: {err}");
 }
 
-/// A store like R2, where `delete_cas` is the permanent error of
-/// [`Backend::delete_cas`]'s provided body.
+/// A store that can't delete on a condition and refuses it.
 #[derive(Debug)]
 struct NoConditionalDelete(LocalBackend);
 
@@ -406,6 +405,11 @@ impl Backend for NoConditionalDelete {
     }
     async fn delete(&self, key: &str) -> anyhow::Result<DeleteOutcome> {
         self.0.delete(key).await
+    }
+    async fn delete_cas(&self, key: &str, _: &str) -> anyhow::Result<s3db::Cas> {
+        Err(s3db::backend::permanent(anyhow::anyhow!(
+            "{key}: this backend has no conditional delete"
+        )))
     }
     async fn delete_many(&self, keys: &[String]) -> anyhow::Result<DeleteOutcome> {
         self.0.delete_many(keys).await
@@ -427,7 +431,7 @@ impl Backend for NoConditionalDelete {
 }
 
 #[tokio::test]
-async fn a_checked_release_works_without_conditional_deletes() {
+async fn a_checked_release_deletes_nothing_without_conditional_deletes() {
     let dir = tempfile::tempdir().unwrap();
     let (inner, cipher) = test_backend_and_cipher(dir.path());
     let backend = NoConditionalDelete(inner);
@@ -439,7 +443,11 @@ async fn a_checked_release_works_without_conditional_deletes() {
     let (held, _) = idx.resolve::<Pointer>(&backend, &cipher, "a").await.unwrap();
     assert_eq!(held.as_ref(), Some(&alice));
 
-    assert!(idx.release_if_held_by(&backend, &cipher, "a", &alice).await.unwrap());
-    let left = idx.resolve::<Pointer>(&backend, &cipher, "a").await.unwrap();
-    assert_eq!(left, (None, None));
+    let refused = idx
+        .release_if_held_by(&backend, &cipher, "a", &alice)
+        .await
+        .unwrap_err();
+    assert_eq!(ErrorKind::of(&refused), ErrorKind::Refused, "{refused:#}");
+    let (held, _) = idx.resolve::<Pointer>(&backend, &cipher, "a").await.unwrap();
+    assert_eq!(held.as_ref(), Some(&alice));
 }

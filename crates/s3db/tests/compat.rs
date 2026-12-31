@@ -767,6 +767,9 @@ impl Backend for Unreachable {
     async fn delete(&self, key: &str) -> anyhow::Result<DeleteOutcome> {
         self.0.delete(key).await
     }
+    async fn delete_cas(&self, key: &str, etag: &str) -> anyhow::Result<Cas> {
+        self.0.delete_cas(key, etag).await
+    }
     async fn delete_many(&self, keys: &[String]) -> anyhow::Result<DeleteOutcome> {
         self.0.delete_many(keys).await
     }
@@ -821,6 +824,9 @@ impl Backend for DeliveredMeanwhile {
     }
     async fn delete(&self, key: &str) -> anyhow::Result<DeleteOutcome> {
         self.store.delete(key).await
+    }
+    async fn delete_cas(&self, key: &str, etag: &str) -> anyhow::Result<Cas> {
+        self.store.delete_cas(key, etag).await
     }
     async fn delete_many(&self, keys: &[String]) -> anyhow::Result<DeleteOutcome> {
         self.store.delete_many(keys).await

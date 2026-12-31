@@ -56,6 +56,9 @@ impl Backend for Driver {
     async fn delete(&self, _key: &str) -> Result<DeleteOutcome> {
         Ok(DeleteOutcome::default())
     }
+    async fn delete_cas(&self, _key: &str, _etag: &str) -> Result<Cas> {
+        Ok(Cas::Conflict)
+    }
     async fn delete_many(&self, _keys: &[String]) -> Result<DeleteOutcome> {
         Ok(DeleteOutcome::default())
     }

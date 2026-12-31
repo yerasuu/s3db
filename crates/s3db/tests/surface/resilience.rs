@@ -45,6 +45,9 @@ impl Backend for FlakyBackend {
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         self.inner.delete(key).await
     }
+    async fn delete_cas(&self, key: &str, etag: &str) -> Result<Cas> {
+        self.inner.delete_cas(key, etag).await
+    }
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         self.inner.delete_many(keys).await
     }
@@ -128,6 +131,9 @@ impl Backend for FirstWriteLandsButReportsFailure {
     }
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         self.inner.delete(key).await
+    }
+    async fn delete_cas(&self, key: &str, etag: &str) -> Result<Cas> {
+        self.inner.delete_cas(key, etag).await
     }
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         self.inner.delete_many(keys).await
@@ -319,6 +325,9 @@ impl Backend for WriteFailingBackend {
     async fn delete(&self, _key: &str) -> Result<DeleteOutcome> {
         anyhow::bail!("simulated write failure")
     }
+    async fn delete_cas(&self, _key: &str, _etag: &str) -> Result<Cas> {
+        anyhow::bail!("simulated write failure")
+    }
     async fn delete_many(&self, _keys: &[String]) -> Result<DeleteOutcome> {
         anyhow::bail!("simulated write failure")
     }
@@ -473,6 +482,9 @@ impl Backend for PassThroughBackend {
     }
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         self.inner.delete(key).await
+    }
+    async fn delete_cas(&self, key: &str, etag: &str) -> Result<Cas> {
+        self.inner.delete_cas(key, etag).await
     }
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         self.inner.delete_many(keys).await

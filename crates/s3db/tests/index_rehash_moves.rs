@@ -7,7 +7,7 @@ mod hashed_entries;
 
 use anyhow::{Result, bail};
 use hashed_entries::drop_values;
-use s3db::backend::{ListPage, permanent};
+use s3db::backend::ListPage;
 use s3db::backup::{BackupOptions, Destination, RestoreOptions, Source, backup_collection, restore_collection};
 use s3db::index_hash::HashedEntry;
 use s3db::{
@@ -39,7 +39,6 @@ enum Event {
 #[derive(Debug)]
 struct Bucket {
     inner: LocalBackend,
-    can_delete_cas: bool,
     writes_left: AtomicU32,
     event: Mutex<Option<(Event, Index)>>,
     calls_before: AtomicU32,
@@ -50,17 +49,11 @@ impl Bucket {
     fn new(root: &Path, engine: LocalEngine) -> Self {
         Bucket {
             inner: LocalBackend::new(&LocalParams::new(root.to_string_lossy().into_owned(), engine)),
-            can_delete_cas: true,
             writes_left: AtomicU32::new(u32::MAX),
             event: Mutex::default(),
             calls_before: AtomicU32::new(u32::MAX),
             happened: AtomicBool::new(false),
         }
-    }
-
-    fn without_conditional_delete(mut self) -> Self {
-        self.can_delete_cas = false;
-        self
     }
 
     fn after(&self, calls: u32, event: Event, index: Index) {
@@ -137,9 +130,6 @@ impl Backend for Bucket {
     }
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
         self.turn().await;
-        if !self.can_delete_cas {
-            return Err(permanent(anyhow::anyhow!("{key}: no conditional delete here")));
-        }
         self.inner.delete_cas(key, expected_etag).await
     }
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
@@ -256,13 +246,9 @@ async fn rebalance(hasher: &IndexHasher, b: &dyn Backend) {
 /// None of these is of a collection: nothing but the index has them.
 #[tokio::test]
 async fn a_rehash_moves_every_entry_by_itself() {
-    for (engine, can_delete_cas) in [
-        (LocalEngine::Redb, true),
-        (LocalEngine::Files, true),
-        (LocalEngine::Redb, false),
-    ] {
+    for engine in [LocalEngine::Redb, LocalEngine::Files] {
         let dir = tempfile::tempdir().unwrap();
-        let mut b = Bucket::new(dir.path(), engine);
+        let b = Bucket::new(dir.path(), engine);
         let c = cipher();
         let old = IndexHasher::get_or_create(&b, &c).await.unwrap();
         for index in INDEXES {
@@ -274,7 +260,6 @@ async fn a_rehash_moves_every_entry_by_itself() {
         for _ in 0..2 {
             rebalance(&old, &b).await;
         }
-        b.can_delete_cas = can_delete_cas;
 
         let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
         for (index, more) in INDEXES.into_iter().zip([2, 0, 0]) {
@@ -493,15 +478,12 @@ fn assert_told(index: Index, result: Result<RehashReport>, at: &str) {
 
 /// With `event` before each of the calls that `rehash` makes, one after another.
 /// Whatever comes of that, no entry is lost and another try gets there.
-async fn moves_whatever_happens(index: Index, event: Event, can_delete_cas: bool) {
+async fn moves_whatever_happens(index: Index, event: Event) {
     let c = cipher();
     for calls in 0.. {
-        let at = format!("{index:?} {event:?} {can_delete_cas} {calls}");
+        let at = format!("{index:?} {event:?} {calls}");
         let dir = tempfile::tempdir().unwrap();
-        let mut b = Bucket::new(dir.path(), LocalEngine::Redb);
-        if !can_delete_cas {
-            b = b.without_conditional_delete();
-        }
+        let b = Bucket::new(dir.path(), LocalEngine::Redb);
         let old = IndexHasher::get_or_create(&b, &c).await.unwrap();
         index.claim_all(&b, &old).await;
         let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
@@ -575,23 +557,21 @@ async fn moves_whatever_happens(index: Index, event: Event, can_delete_cas: bool
 #[tokio::test]
 async fn a_claim_made_while_an_index_is_moved_is_not_lost() {
     for index in INDEXES {
-        for can_delete_cas in [true, false] {
-            moves_whatever_happens(index, Event::Claim, can_delete_cas).await;
-        }
+        moves_whatever_happens(index, Event::Claim).await;
     }
 }
 
 #[tokio::test]
 async fn a_rebalance_while_an_index_is_moved_loses_nothing() {
-    moves_whatever_happens(Index::Nicks, Event::BeginRebalance, true).await;
-    moves_whatever_happens(Index::Nicks, Event::Rebalance, true).await;
+    moves_whatever_happens(Index::Nicks, Event::BeginRebalance).await;
+    moves_whatever_happens(Index::Nicks, Event::Rebalance).await;
 }
 
 #[tokio::test]
 async fn a_rehash_that_ends_while_an_index_is_moved_loses_nothing() {
     for index in INDEXES {
-        moves_whatever_happens(index, Event::Abandon, true).await;
-        moves_whatever_happens(index, Event::Complete, false).await;
+        moves_whatever_happens(index, Event::Abandon).await;
+        moves_whatever_happens(index, Event::Complete).await;
     }
 }
 
@@ -649,41 +629,38 @@ async fn a_rebalance_begun_while_a_sharded_index_is_cleared_loses_nothing() {
 async fn a_whole_rehash_between_two_listing_pages_is_not_cleared() {
     let c = cipher();
     for index in INDEXES {
-        for can_delete_cas in [true, false] {
-            let mut saw_its_entries = false;
-            for calls in 0.. {
-                let at = format!("{index:?} {can_delete_cas} {calls}");
-                let dir = tempfile::tempdir().unwrap();
-                let mut b = Bucket::new(dir.path(), LocalEngine::Redb);
-                b.can_delete_cas = can_delete_cas;
-                let first = IndexHasher::get_or_create(&b, &c).await.unwrap();
-                index.claim_all(&b, &first).await;
-                let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
-                assert!(index.rehash(&b, &next).await.unwrap().is_complete());
-                let current = IndexHasher::complete_rehash(&b, &c, &next).await.unwrap();
+        let mut saw_its_entries = false;
+        for calls in 0.. {
+            let at = format!("{index:?} {calls}");
+            let dir = tempfile::tempdir().unwrap();
+            let b = Bucket::new(dir.path(), LocalEngine::Redb);
+            let first = IndexHasher::get_or_create(&b, &c).await.unwrap();
+            index.claim_all(&b, &first).await;
+            let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
+            assert!(index.rehash(&b, &next).await.unwrap().is_complete());
+            let current = IndexHasher::complete_rehash(&b, &c, &next).await.unwrap();
 
-                b.after(calls, Event::RehashAll, index);
-                let result = index.clear(&b, &current).await;
-                if !b.stop() {
-                    assert!(result.unwrap().is_complete(), "{at}");
-                    break;
-                }
-                let newest = IndexHasher::open(&b, &c).await.unwrap();
-                assert_eq!(newest.generation(), 3, "{at}");
-                index.assert_has_all(&b, &newest, &at).await;
-                if let Ok(report) = result {
-                    assert!(
-                        report.missing.is_empty() && report.conflicts.is_empty(),
-                        "{at}: {report:?}"
-                    );
-                    saw_its_entries |= report.unconfirmed == VALUES.len() as u64;
-                }
-                let report = index.clear(&b, &newest).await.unwrap();
-                assert!(report.is_complete(), "{at}: {report:?}");
-                index.assert_has_all(&b, &newest, &at).await;
+            b.after(calls, Event::RehashAll, index);
+            let result = index.clear(&b, &current).await;
+            if !b.stop() {
+                assert!(result.unwrap().is_complete(), "{at}");
+                break;
             }
-            assert!(saw_its_entries, "{index:?}");
+            let newest = IndexHasher::open(&b, &c).await.unwrap();
+            assert_eq!(newest.generation(), 3, "{at}");
+            index.assert_has_all(&b, &newest, &at).await;
+            if let Ok(report) = result {
+                assert!(
+                    report.missing.is_empty() && report.conflicts.is_empty(),
+                    "{at}: {report:?}"
+                );
+                saw_its_entries |= report.unconfirmed == VALUES.len() as u64;
+            }
+            let report = index.clear(&b, &newest).await.unwrap();
+            assert!(report.is_complete(), "{at}: {report:?}");
+            index.assert_has_all(&b, &newest, &at).await;
         }
+        assert!(saw_its_entries, "{index:?}");
     }
 }
 

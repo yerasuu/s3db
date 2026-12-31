@@ -33,6 +33,10 @@ impl Backend for Gated {
         anyhow::bail!("read-only")
     }
 
+    async fn delete_cas(&self, _key: &str, _etag: &str) -> Result<Cas> {
+        anyhow::bail!("read-only")
+    }
+
     async fn delete_many(&self, _keys: &[String]) -> Result<DeleteOutcome> {
         anyhow::bail!("read-only")
     }

@@ -183,7 +183,7 @@ impl Backend for Faulty {
     }
 }
 
-/// A store as R2 may be: `delete_cas` is the one the trait provides.
+/// A store that has no conditional delete and says so, as only a backend from outside the crate does to its own deletes.
 #[derive(Debug)]
 pub struct Unconditional(pub Arc<Faulty>);
 
@@ -204,6 +204,11 @@ impl Backend for Unconditional {
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         self.0.delete(key).await
     }
+    async fn delete_cas(&self, key: &str, _: &str) -> Result<Cas> {
+        Err(s3db::backend::permanent(anyhow::anyhow!(
+            "{key}: this backend has no conditional delete"
+        )))
+    }
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         self.0.delete_many(keys).await
     }
@@ -212,5 +217,56 @@ impl Backend for Unconditional {
     }
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
         self.0.get_range(key, offset, len).await
+    }
+}
+
+/// [`Unconditional`], but for the keys that contain `marks`. Those stand for what this crate has the `r2` driver replace
+/// by a marker, on condition as well, which only that driver gets to know.
+#[derive(Debug)]
+pub struct Marking {
+    pub store: Unconditional,
+    pub marks: &'static str,
+}
+
+impl Marking {
+    pub fn new(faulty: &Arc<Faulty>, marks: &'static str) -> Self {
+        Marking {
+            store: Unconditional(Arc::clone(faulty)),
+            marks,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Backend for Marking {
+    async fn hides_nested_keys(&self) -> anyhow::Result<bool> {
+        self.store.hides_nested_keys().await
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        self.store.get(key).await
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        self.store.put_cas(key, body, expected_etag).await
+    }
+    async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        self.store.delete(key).await
+    }
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        if key.contains(self.marks) {
+            return self.store.0.delete_cas(key, expected_etag).await;
+        }
+        self.store.delete_cas(key, expected_etag).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        self.store.delete_many(keys).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.store.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.store.get_range(key, offset, len).await
     }
 }
