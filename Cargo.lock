@@ -1970,6 +1970,7 @@ dependencies = [
  "aws-smithy-checksums",
  "aws-smithy-http-client",
  "aws-smithy-runtime-api",
+ "aws-smithy-types",
  "axum",
  "base64",
  "bytes",

@@ -29,10 +29,9 @@ use super::value::Schema;
 use super::{LsmKey, manifest, sstable};
 use crate::backend::{Backend, Cas, of_size};
 use crate::cipher::Cipher;
-use crate::clock::now_ms;
 use crate::lsm::manifest::{Manifest, ManifestEntry};
 use crate::record_format::RecordFormat;
-use crate::store_clock::not_ahead;
+use crate::store_clock::{listed, now_ms};
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 
@@ -226,7 +225,7 @@ async fn merge(
     let new_sstables = if live.is_empty() {
         Vec::new()
     } else {
-        let (new_key, flushed_at_ms) = sstable::new_object_key(root)?;
+        let (new_key, flushed_at_ms) = sstable::new_object_key(root, now_ms(backend).await)?;
         let (object, meta) = sstable::build(cipher, &new_key, schema, &live, rows_per_block)?;
         match backend.put_cas(&new_key, object, None).await? {
             Cas::Ok => {}
@@ -326,9 +325,9 @@ async fn swap(
 
 /// SSTables under `root` that `is_known` doesn't recognise and are older than
 /// [`ORPHAN_GRACE_MS`]. Best-effort: without a listing the compaction still does
-/// its job, and the next one looks again. Nor does it need a clock that is right.
+/// its job, and the next one looks again.
 async fn find_orphans(backend: &dyn Backend, root: &str, is_known: impl Fn(&String) -> bool) -> Vec<String> {
-    let listed = match not_ahead(backend.list_prefix(&sstable::object_prefix(root))).await {
+    let (keys, time) = match listed(backend, backend.list_prefix(&sstable::object_prefix(root))).await {
         Ok(listed) => listed,
         Err(error) => {
             tracing::warn!(
@@ -341,9 +340,8 @@ async fn find_orphans(backend: &dyn Backend, root: &str, is_known: impl Fn(&Stri
         }
     };
     // A clock before 1970 makes everything look new, so nothing is deleted.
-    let now = now_ms();
-    listed
-        .into_iter()
+    let now = time.now_ms();
+    keys.into_iter()
         .map(|(key, _size)| key)
         .filter(|key| {
             sstable::uploaded_at_ms(root, key).is_some_and(|at| now.saturating_sub(at) > ORPHAN_GRACE_MS)

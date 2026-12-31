@@ -5,7 +5,6 @@ use super::{
 };
 use crate::backend::{Backend, Cas, is_refused, or_at_second_key};
 use crate::cipher::{Cipher, CompressionStrategy};
-use crate::clock::now_ms;
 use crate::collection::{Collection, CreatedAt, HistoryTimestamp, StoredTimes, Tombstone};
 use crate::db::refuse_databases_in;
 use crate::naming::validate_segment;
@@ -13,6 +12,7 @@ use crate::nesting::{ENTRY_SUFFIX, ensure_listed, may_nest, warn_if_hidden};
 use crate::payload::{list_all_keys, open_record, put_json};
 use crate::record_format::RecordFormat;
 use crate::record_keys::{self, Layout, RecordKey, needs_hashed};
+use crate::store_clock::now_ms;
 use crate::tombstones;
 use crate::ttl;
 use anyhow::{Context, Result};
@@ -263,7 +263,7 @@ pub async fn backup_collection(
     let (src_backend, src_cipher) = (source.backend, source.cipher);
     let (dest_backend, dest_cipher) = (destination.backend, destination.cipher);
     let include_tombstones = !options.omit_tombstones;
-    let started_at_ms = now_ms();
+    let started_at_ms = now_ms(src_backend).await;
     let prefix = backup_prefix(backup_id, &collection.prefix)?;
     if find_backup(dest_backend, dest_cipher, backup_id, &collection.prefix)
         .await?
@@ -372,7 +372,7 @@ pub async fn backup_collection(
         kind: Some(BackupKind::Collection),
         collection_prefix: collection.prefix.to_string(),
         started_at_ms,
-        finished_at_ms: now_ms(),
+        finished_at_ms: now_ms(src_backend).await,
         consistency: BackupConsistency::FuzzySnapshot,
         includes_tombstones: include_tombstones,
         entity_count,

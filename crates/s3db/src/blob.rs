@@ -63,7 +63,6 @@
 
 use crate::backend::{Backend, Cas, delete_marking, is_clash, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
-use crate::clock::now_ms;
 use crate::collection::{MAX_UPDATE_ATTEMPTS, UPDATE_BASE_BACKOFF};
 use crate::error::{ErrorKind, UnreadableObject, is_corrupt};
 use crate::naming::{ensure_creatable, validate_path, validate_segment};
@@ -75,7 +74,7 @@ use crate::payload::{
 use crate::queued_at::{Look, before_removing_key, is_queued};
 use crate::record_format::{RecordFormat, open_readable};
 use crate::record_keys::stored_as;
-use crate::store_clock::not_ahead;
+use crate::store_clock::{listed, now_ms};
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -358,11 +357,11 @@ impl Blob {
     /// names any more has to carry its own age, or a sweep could not tell an
     /// abandoned write from one still in flight. Fixed width and
     /// millis-first, so the id also sorts chronologically.
-    fn new_generation() -> Result<String> {
+    async fn new_generation(backend: &dyn Backend) -> Result<String> {
         let mut raw = [0u8; 16];
         getrandom::fill(&mut raw).context("generating a blob generation id")?;
         let random: String = raw.iter().map(|byte| format!("{byte:02x}")).collect();
-        Ok(format!("{:013}-{random}", now_ms()))
+        Ok(format!("{:013}-{random}", now_ms(backend).await))
     }
 
     /// How long ago the generation id says its write started, or `None` if
@@ -447,7 +446,7 @@ impl Blob {
         let mut expected = expected_etag.map(str::to_string);
         let mut has_landed = false;
         for _ in 0..MAX_UPLOADS {
-            let generation = Self::new_generation()?;
+            let generation = Self::new_generation(backend).await?;
             let upload = self.upload(backend, cipher, (name, whose), &generation, body, expected.as_deref());
             match upload.await? {
                 Upload::Done(Cas::Ok) => {
@@ -521,7 +520,7 @@ impl Blob {
             part_bytes: u32::try_from(part_bytes).context("part size does not fit a u32")?,
             parts,
             generation: generation.to_string(),
-            written_at_ms: now_ms(),
+            written_at_ms: now_ms(backend).await,
         };
         let manifest_key = self.manifest_key(name)?;
         let stored = stored_as(whose, &manifest);
@@ -934,10 +933,9 @@ impl Blob {
     /// The parts of a write that was cut off right as it was replacing a blob stay until
     /// that blob is next written or deleted: until then, its manifest might still land.
     ///
-    /// [`ErrorKind::Config`], with nothing deleted, if this machine's clock is more than five minutes ahead of the
-    /// store's, as in [`crate::gc::sweep`].
+    /// Ages go by the clock of the store, as in [`crate::gc::sweep`].
     ///
-    /// Also an error if the blob's manifest can't be read, since only it says which parts
+    /// An error if the blob's manifest can't be read, since only it says which parts
     /// are in use. If it is the mark of a write that can't be read, the parts of that write
     /// are kept and the mark is in [`SweepReport::unreadable`].
     pub async fn sweep_orphan_parts(
@@ -966,8 +964,8 @@ impl Blob {
         live: &str,
         min_age_ms: u64,
     ) -> Result<SweepReport> {
-        let generations = not_ahead(self.generations(backend, name)).await?;
-        let now = now_ms();
+        let (generations, time) = listed(backend, self.generations(backend, name)).await?;
+        let now = time.now_ms();
         let orphans = generations
             .into_iter()
             .filter(|generation| generation != live)
@@ -1062,8 +1060,7 @@ impl Blob {
     ///
     /// # Errors
     ///
-    /// When `min_age` is below [`MIN_ORPHAN_PART_AGE`], this machine's clock is ahead of the store's as in
-    /// [`Self::sweep_orphan_parts`], or the store fails to list, give or delete something.
+    /// When `min_age` is below [`MIN_ORPHAN_PART_AGE`], or the store fails to list, give or delete something.
     pub async fn sweep_all_orphan_parts(
         &self,
         backend: &dyn Backend,

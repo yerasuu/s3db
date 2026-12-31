@@ -72,7 +72,6 @@
 
 use crate::backend::{Backend, Cas, delete_marking, is_permanent, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
-use crate::clock::now_ms;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, Tombstone};
 use crate::error::{is_corrupt, of_record, unreadable_record};
 use crate::gathered::Gathered;
@@ -80,6 +79,7 @@ use crate::migrate::digest;
 use crate::naming::validate_path;
 use crate::payload::{delete_confirmed, encode, list_all_keys, put_json};
 use crate::record_format::decode_readable;
+use crate::store_clock::now_ms;
 use anyhow::{Result, anyhow};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -949,7 +949,7 @@ pub(crate) async fn file_after(
         collection,
         name,
         tombstone,
-        now_ms().max(seen.saturating_add(1)),
+        now_ms(backend).await.max(seen.saturating_add(1)),
     )
     .await
 }

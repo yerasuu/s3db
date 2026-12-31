@@ -171,7 +171,6 @@ use crate::backend::{
 };
 use crate::capped::Capped;
 use crate::cipher::{Cipher, CompressionStrategy};
-use crate::clock::now_ms;
 use crate::collection::Collection;
 use crate::error::ErrorKind;
 use crate::index::Segment;
@@ -181,6 +180,7 @@ use crate::payload::{
     decode_record, delete_best_effort, encode, ensure_storable, get_record_or_default, list_all_keys, put_json,
 };
 use crate::record_format::RecordFormat;
+use crate::store_clock::{now_ms, now_to_compare_ms};
 use crate::txn::warn_skipped;
 use crate::typed_value::{self, Packed};
 use anyhow::{Context, Result, bail};
@@ -592,7 +592,7 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
         if archive_expected(backend, cipher, &ops).await? == Cas::Conflict {
             return Ok(UpdateReport::default());
         }
-        let written_at_ms = now_ms();
+        let written_at_ms = now_ms(backend).await;
         if atomic.commit_batch(batch).await? == BatchOutcome::Conflict {
             return Ok(UpdateReport::default());
         }
@@ -617,7 +617,7 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
         format: RecordFormat::CURRENT,
         txn_id: txn_id.clone(),
         status: UpdateStatus::Preparing,
-        started_at_ms: now_ms(),
+        started_at_ms: now_ms(backend).await,
         ops,
     };
     let key = record_key(&txn_id);
@@ -638,7 +638,7 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
         let lock = LockRecord {
             format: RecordFormat::CURRENT,
             txn_id: txn_id.clone(),
-            acquired_at_ms: now_ms(),
+            acquired_at_ms: now_ms(backend).await,
         };
         match put_json(backend, &lock_key(&op.key)?, &lock, None, cipher).await {
             Ok(Cas::Ok) => {}
@@ -790,7 +790,7 @@ async fn apply(backend: &dyn Backend, cipher: &Cipher, record: &UpdateRecord, ef
     let write = async move {
         for (index, op) in record.ops.iter().enumerate() {
             let sealed = seal_op(cipher, op)?;
-            let written_at_ms = now_ms();
+            let written_at_ms = now_ms(backend).await;
             // Phase 3 verified this etag under the lock, so it normally matches.
             if backend.put_cas(&op.key, sealed, op.expected_etag.as_deref()).await? == Cas::Conflict {
                 apply_if_locked(backend, cipher, record, index, &keys, effects)
@@ -906,7 +906,7 @@ async fn apply_if_locked(
         if let Some((etag, plain)) = &current {
             archive_found(backend, cipher, op, etag, plain).await?;
         }
-        let written_at_ms = now_ms();
+        let written_at_ms = now_ms(backend).await;
         let sealed = seal_op(cipher, op)?;
         let write = finishing(
             Arc::clone(keys),
@@ -1077,7 +1077,7 @@ async fn free_orphan_lock(backend: &dyn Backend, cipher: &Cipher, key: &str, max
     // locks and outlives them, so one missing now was not there for this lock.
     let (lock, etag) = get_record_or_default::<LockRecord>(backend, key, cipher).await?;
     let Some(etag) = etag else { return Ok(()) };
-    if now_ms().saturating_sub(lock.acquired_at_ms) <= max_age_ms {
+    if now_to_compare_ms(backend).await.saturating_sub(lock.acquired_at_ms) <= max_age_ms {
         return Ok(());
     }
     // An id that can't name a record has none, and must not become a key.
@@ -1197,7 +1197,7 @@ async fn recover_record(
     let (record, etag) = get_record_or_default::<UpdateRecord>(backend, key, cipher).await?;
     let Some(etag) = etag else { return Ok(false) };
     ensure_own_key(key, &record)?;
-    if now_ms().saturating_sub(record.started_at_ms) <= max_age_ms {
+    if now_to_compare_ms(backend).await.saturating_sub(record.started_at_ms) <= max_age_ms {
         return Ok(false);
     }
     match record.status {

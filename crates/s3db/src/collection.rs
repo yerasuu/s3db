@@ -6,7 +6,6 @@
 use crate::backend::{Backend, Cas, before_removing, delete_marking, is_permanent};
 use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
-use crate::clock::now_ms;
 use crate::doubt::{put_entry, put_for_sure};
 use crate::error::{ErrorKind, UnreadableObject, is_corrupt, of_record, unreadable_record};
 use crate::gathered::Gathered;
@@ -22,6 +21,7 @@ use crate::queued_at::{Look, before_removing_key, queued_under};
 use crate::record_format::{RecordFormat, decode_readable, ensure_known};
 use crate::record_keys::{self, Found};
 use crate::spool::Wanted;
+use crate::store_clock::now_ms;
 use crate::tombstones::{self, Filed, Filings};
 use crate::txn_update::UpdateOp;
 use anyhow::{Context, Result};
@@ -540,7 +540,8 @@ async fn purge_generation(
 /// between the writes they date. [`Self::version_timestamp`],
 /// [`crate::snapshot::ReadSnapshot`], [`crate::ttl`] and the ages of
 /// [`crate::GcConfig`] go by them, and so does which delete counts as the last if two
-/// ran at once and both were cut off.
+/// ran at once and both were cut off. With the `s3` and `r2` drivers, a machine that is more
+/// than five minutes off goes by the clock of the store.
 #[derive(Debug, Clone)]
 pub struct Collection {
     /// `Cow` rather than a plain `&'static str`: most collections (users,
@@ -754,7 +755,7 @@ impl Collection {
         {
             return Ok(Cas::Conflict);
         }
-        let written_at_ms = now_ms();
+        let written_at_ms = now_ms(backend).await;
         let cas = put_entry(backend, cipher, (self, name, &key), sealed, expected_etag).await?;
         if expected_etag.is_none() && cas == Cas::Ok {
             self.record_creation(backend, cipher, name, written_at_ms).await;
@@ -862,7 +863,7 @@ impl Collection {
         let archived = match self.archive_version(backend, cipher, (name, key), etag, plain).await {
             Err(error) if is_corrupt(&error) => {
                 tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "couldn't archive a version under its etag, archiving it next to that");
-                let archived_at_ms = now_ms();
+                let archived_at_ms = now_ms(backend).await;
                 let created_at_ms = self.creation_of_live(backend, cipher, name).await?;
                 let times = HistoryTimestamp {
                     format: RecordFormat::CURRENT,
@@ -1098,7 +1099,7 @@ impl Collection {
         etag: &str,
         created_at_ms: Option<u64>,
     ) -> Result<()> {
-        let archived_at_ms = now_ms();
+        let archived_at_ms = now_ms(backend).await;
         let record = HistoryTimestamp {
             format: RecordFormat::CURRENT,
             archived_at_ms,
@@ -1199,7 +1200,7 @@ impl Collection {
             let created_at_ms = self.creation_of_live(backend, cipher, name).await?;
             let record = HistoryTimestamp {
                 format: RecordFormat::CURRENT,
-                archived_at_ms: now_ms(),
+                archived_at_ms: now_ms(backend).await,
                 // The oldest: an etag that depends only on the content comes back
                 // whenever the same sealed bytes do, as those of equal values did
                 // before 0.2.1 with encryption off.
@@ -1638,13 +1639,13 @@ impl Collection {
         // gone, one of them could be a later delete's, and this one's would come
         // after it naming an older value.
         backend.evict(&key);
-        let read_at_ms = now_ms();
+        let read_at_ms = now_ms(backend).await;
         if backend.get(&key).await?.1.as_deref() != Some(etag) {
             return Ok(SoftPurge::Raced);
         }
         let pending = Tombstone {
             format: RecordFormat::CURRENT,
-            deleted_at_ms: now_ms(),
+            deleted_at_ms: now_ms(backend).await,
             purge_state: PurgeState::Pending,
             restore_etag,
             read_at_ms,
@@ -1757,7 +1758,7 @@ impl Collection {
         let filings = tombstones::load(backend, cipher, self, name).await?;
         let Some((_, tombstone)) = filings.current() else {
             let purged = Tombstone {
-                deleted_at_ms: now_ms(),
+                deleted_at_ms: now_ms(backend).await,
                 purge_state: PurgeState::Purged,
                 ..Tombstone::default()
             };
@@ -1897,7 +1898,7 @@ impl Collection {
                 continue;
             }
             let resealed = cipher.seal(&key, deleted, CompressionStrategy::None)?;
-            let written_at_ms = now_ms();
+            let written_at_ms = now_ms(backend).await;
             if backend.put_cas(&key, resealed, live_etag.as_deref()).await? == Cas::Ok {
                 if live_etag.is_none() {
                     self.record_created_at(backend, cipher, name, written_at_ms).await;

@@ -353,15 +353,21 @@
   the log, of `run_update` too.
 - **`run_update` unlocks each key once it is written**, not all of them at the end. If it died in between, the recovery
   wrote the finished keys again, over what plain writes had stored in them since.
-- **No sweep deletes by a machine clock that is more than five minutes ahead of the store's.** By a clock that was a month
-  ahead, a hard expiry (`soft: false`) and the pruning of history and tombstones deleted for good, a month too early, and
-  nothing told: the SDK makes up for a wrong clock when it signs. `expire_due` (soft or not), `gc::sweep`,
-  `MaintenanceScanner::run`, `forget_unreadable_leases`, `sweep_orphan_parts` and `sweep_all_orphan_parts` now fail with
-  `ErrorKind::Config`: **set the clock and run them again.** So does the `SettleDeletes` step of `compat::apply`, and
-  compactions and `reencrypt` go on without deleting old leftovers, with a warning. The time comes with the listing that
-  each one makes anyway, so it takes no request. The `now` that you give `expire_due` isn't compared. With the `local`
-  engines, and backends from outside this crate, there is no other clock to look at and nothing changes. [More in the
-  wiki](docs/wiki/history-ttl-gc.md#a-clock-that-is-ahead).
+- **A machine whose clock is wrong now goes by the store's.** One that was ahead deleted for good what wasn't old enough
+  yet. One that was behind wrote times in the past, by which the others deleted too early. Nothing told: the SDK makes up
+  for a wrong clock when it signs. With the `s3` and `r2` drivers, if the machine is more than five minutes off, all that
+  s3db writes and compares has the time that the store says in its answers: history, tombstones, `set_ttl`, expiry,
+  snapshots, writer leases, transactions, backups, and the ages of every sweep. One warning (target `s3db::clock`) says by
+  how much it is off. The clock of the system isn't touched. [More in the wiki](docs/wiki/history-ttl-gc.md#a-wrong-clock).
+  - It takes no request but for one `GET` of `.conf/clock`, which is never there, if s3db needs the time before anything
+    else has been read. Another one follows if the store takes any signature.
+  - `expire_due` takes your `now` back by as much as the machine is ahead, and never moves it forward.
+  - **`set_expiry` stores your date as it is.** One made of `SystemTime::now()` is as wrong as the clock: use `set_ttl`.
+  - **Nothing is deleted for its age if the store doesn't say its time**, or never twice the same, with a warning in the
+    log. S3, R2, MinIO and any server that follows HTTP do say it.
+  - What a wrong clock has written already stays as it is, and so does what 0.8.x writes: update every machine.
+  - A decorator of your own has to forward `max_list_bytes`, which is also how the time gets through.
+  - Nothing changes with the `local` engines, and with backends from outside this crate: there is no other clock.
 
 ### Security
 

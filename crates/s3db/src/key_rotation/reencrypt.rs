@@ -6,7 +6,6 @@ use super::{ENCRYPTION_CONFIG_KEY, KeyRing, queue, set_aside, stored, stream_sta
 use crate::backend::{Backend, Cas};
 use crate::capped::Capped;
 use crate::cipher::Cipher;
-use crate::clock::now_ms;
 use crate::collection::{MAX_UPDATE_ATTEMPTS, PurgeState, Tombstone, UPDATE_BASE_BACKOFF};
 use crate::db::refuse_databases;
 use crate::local::is_unnumbered;
@@ -19,6 +18,7 @@ use crate::payload::{MAX_OBJECT_BYTES, StoredObject, damaged_body, read_object};
 use crate::record_format::{decode_readable, ensure_known};
 use crate::record_keys::{self, Whose};
 use crate::spool::Counts;
+use crate::store_clock::{now_ms, now_to_compare_ms};
 use crate::tombstones;
 use crate::txn::{ABORTED_PREFIX, AbortedAttempt, aborted_key, sealed_hash};
 use anyhow::Result;
@@ -301,7 +301,7 @@ async fn go_over(
     max_object_bytes: u64,
     may_hide: bool,
 ) -> Result<ReencryptReport> {
-    let listed_at_ms = now_ms();
+    let listed_at_ms = now_ms(backend).await;
     let objects = backend.list_prefix("").await?;
     // Before anything that writes or deletes, `prune_reencrypted` included.
     refuse_databases(backend, cipher, &objects, may_hide).await?;
@@ -473,7 +473,8 @@ impl Run<'_> {
         if !stored::opens(self.cipher, key, &sealed).await {
             return Ok(Some(Look::Settled(Outcome::Unreadable)));
         }
-        if let Some(reason) = self.held.reason(self.cipher, key, &sealed, &etag) {
+        let now = now_to_compare_ms(self.backend).await;
+        if let Some(reason) = self.held.reason(self.cipher, key, (&sealed, &etag), now) {
             return Ok(Some(Look::Settled(Outcome::Skipped(reason))));
         }
         Ok(Some(Look::Outdated(Rewrite {
@@ -700,7 +701,7 @@ impl Held {
         Ok(held)
     }
 
-    fn reason(&self, cipher: &Cipher, key: &str, sealed: &[u8], etag: &str) -> Option<SkipReason> {
+    fn reason(&self, cipher: &Cipher, key: &str, (sealed, etag): (&[u8], &str), now: u64) -> Option<SkipReason> {
         if TXN_PREFIXES.iter().any(|prefix| key.starts_with(prefix)) || self.in_transaction.contains(key) {
             return Some(SkipReason::InTransaction);
         }
@@ -738,7 +739,7 @@ impl Held {
         let lease_in_use = key.ends_with(WRITER_LEASE_NAME)
             && cipher.open(key, sealed).is_ok_and(|plain| {
                 decode_readable::<LeaseRecord>(key, &plain)
-                    .map_or(true, |lease| lease.is_some_and(|lease| !lease.is_expired(now_ms())))
+                    .map_or(true, |lease| lease.is_some_and(|lease| !lease.is_expired(now)))
             });
         lease_in_use.then_some(SkipReason::HeldLease)
     }

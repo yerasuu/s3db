@@ -42,9 +42,9 @@
 //!
 //! A `holder_id` must be unique per process. A live lease is granted again to
 //! the holder id that has it, so that a restarted writer needn't wait out its
-//! own TTL, and two processes sharing an id would both get to write. Expiry is
-//! judged by each host's own clock, so clocks that disagree shorten or stretch
-//! the TTL.
+//! own TTL, and two processes sharing an id would both get to write. Expiry goes
+//! by the clock of the store, or by each host's own on a backend that has none:
+//! there, clocks that disagree shorten or stretch the TTL.
 //!
 //! What keeps the rows in order is therefore not the lease, but opening the table:
 //! that stores the new writer in the manifest by CAS, before it acknowledges
@@ -85,10 +85,11 @@
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
-use crate::clock::now_ms;
+use crate::clock;
 use crate::nesting::{ENTRY_SUFFIX, may_create, may_nest};
 use crate::payload::{get_record_or_default, open_record};
 use crate::record_format::RecordFormat;
+use crate::store_clock::{now_ms, now_to_compare_ms};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -272,6 +273,10 @@ pub struct WriterLease {
     /// [`Self::looks_valid`] answers from, since asking the bucket on every
     /// write is exactly the cost a local WAL exists to avoid.
     renewed_at_ms: u64,
+    /// The same renewal by the clock of the store, for the record, which other
+    /// hosts read. Kept apart: how far the clocks are from each other may only
+    /// be learned after this.
+    stored_renewed_at_ms: u64,
     /// Set once a renewal found someone else's record. Final: whatever this
     /// holder stores after that would be over theirs.
     lost: bool,
@@ -303,7 +308,9 @@ impl WriterLease {
         ttl: Duration,
     ) -> Result<Self> {
         let key = lease_key(root);
-        let now = now_ms();
+        // Before anything else, as the lease counts from here.
+        let renewed_at_ms = clock::now_ms();
+        let now = now_ms(backend).await;
         // A cache may hold a lease since released, or none since taken, and the
         // refusal or the CAS below would rest on it.
         let (existing, etag) = get_record_or_default::<LeaseRecord>(backend, &key, cipher).await?;
@@ -312,7 +319,7 @@ impl WriterLease {
             // Re-acquiring one's own lease is allowed: a writer restarting
             // after a clean shutdown that failed to release shouldn't have to
             // wait out its own TTL.
-            if existing.holder_id != holder_id && !existing.is_expired(now) {
+            if existing.holder_id != holder_id && !existing.is_expired(now_to_compare_ms(backend).await) {
                 crate::error::fail!(
                     Conflict,
                     "{root} is already being written by {:?} (lease renewed {}ms ago, ttl {}ms) -- \
@@ -336,7 +343,7 @@ an LSM table supports one writer; open it read-only to read it",
             last_opened: existing.last_opened,
             acquisition_id: new_acquisition_id()?,
         };
-        Self::take(backend, cipher, root, record, ttl, (existing, etag)).await
+        Self::take(backend, cipher, root, record, (ttl, renewed_at_ms), (existing, etag)).await
     }
 
     /// Takes a generation for [`WriterAccess::SingleProcess`], or refuses if
@@ -353,8 +360,8 @@ an LSM table supports one writer; open it read-only to read it",
         if etag.is_none() {
             ensure_creatable(backend, root).await?;
         }
-        let now = now_ms();
-        if etag.is_some() && !existing.is_expired(now) {
+        let now = now_ms(backend).await;
+        if etag.is_some() && !existing.is_expired(now_to_compare_ms(backend).await) {
             crate::error::fail!(
                 Conflict,
                 "{root} is being written by {:?}, which holds the writer lease (renewed {}ms ago, ttl {}ms) -- \
@@ -370,7 +377,7 @@ it can't be opened as the only writer; open it read-only to read it",
             acquisition_id: new_acquisition_id()?,
             ..LeaseRecord::default()
         };
-        Self::take(backend, cipher, root, record, Duration::ZERO, (existing, etag)).await
+        Self::take(backend, cipher, root, record, (Duration::ZERO, 0), (existing, etag)).await
     }
 
     /// Stores `record` in place of `existing`: if another process acquired in
@@ -380,7 +387,7 @@ it can't be opened as the only writer; open it read-only to read it",
         cipher: &Cipher,
         root: &str,
         record: LeaseRecord,
-        ttl: Duration,
+        (ttl, renewed_at_ms): (Duration, u64),
         (existing, mut expected_etag): (LeaseRecord, Option<String>),
     ) -> Result<Self> {
         let key = lease_key(root);
@@ -394,7 +401,8 @@ it can't be opened as the only writer; open it read-only to read it",
                     ttl,
                     acquired_at_ms: record.acquired_at_ms,
                     etag,
-                    renewed_at_ms: record.renewed_at_ms,
+                    renewed_at_ms,
+                    stored_renewed_at_ms: record.renewed_at_ms,
                     lost: false,
                     generation: record.generation,
                     last_opened: record.last_opened,
@@ -432,9 +440,11 @@ it can't be opened as the only writer; open it read-only to read it",
                 self.root
             );
         }
-        let now = now_ms();
+        let renewed_at_ms = clock::now_ms();
+        let now = now_ms(backend).await;
         self.write_record(backend, cipher, now).await?;
-        self.renewed_at_ms = now;
+        self.renewed_at_ms = renewed_at_ms;
+        self.stored_renewed_at_ms = now;
         Ok(())
     }
 
@@ -454,6 +464,7 @@ it can't be opened as the only writer; open it read-only to read it",
     pub(super) fn take_from(&mut self, renewed: Self) {
         self.etag = renewed.etag;
         self.renewed_at_ms = self.renewed_at_ms.max(renewed.renewed_at_ms);
+        self.stored_renewed_at_ms = self.stored_renewed_at_ms.max(renewed.stored_renewed_at_ms);
         self.lost |= renewed.lost;
     }
 
@@ -477,7 +488,7 @@ it can't be opened as the only writer; open it read-only to read it",
     /// substitute for renewing.
     pub(super) async fn record_opened(&mut self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
         self.last_opened = self.generation;
-        self.write_record(backend, cipher, self.renewed_at_ms).await
+        self.write_record(backend, cipher, self.stored_renewed_at_ms).await
     }
 
     /// What this holder stores, as of its last renewal.
@@ -486,7 +497,7 @@ it can't be opened as the only writer; open it read-only to read it",
             format: RecordFormat::CURRENT,
             holder_id: self.holder_id.clone(),
             acquired_at_ms: self.acquired_at_ms,
-            renewed_at_ms: self.renewed_at_ms,
+            renewed_at_ms: self.stored_renewed_at_ms,
             ttl_ms: self.ttl.as_millis() as u64,
             generation: self.generation,
             last_opened: self.last_opened,
@@ -585,7 +596,7 @@ it can't be opened as the only writer; open it read-only to read it",
     /// [`Table`](super::Table) checks before accepting a write, since consulting
     /// the bucket per write would undo the entire reason the WAL is local.
     pub fn looks_valid(&self) -> bool {
-        !self.lost && now_ms().saturating_sub(self.renewed_at_ms) <= self.ttl.as_millis() as u64
+        !self.lost && clock::now_ms().saturating_sub(self.renewed_at_ms) <= self.ttl.as_millis() as u64
     }
 
     /// Whether a renewal found the lease taken over, as opposed to this holder

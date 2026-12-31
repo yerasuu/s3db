@@ -75,7 +75,6 @@
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy, EncryptionMode};
-use crate::clock::now_ms;
 use crate::collection::{Collection, StoredTimes};
 use crate::db::refuse_databases_in;
 use crate::error::ErrorKind;
@@ -83,6 +82,7 @@ use crate::payload::{encode, get_cached_record, put_json};
 use crate::queued_at::queued_under;
 use crate::record_format::RecordFormat;
 use crate::spool::Wanted;
+use crate::store_clock::now_ms;
 use crate::tombstones::{self, Filed};
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
@@ -395,7 +395,7 @@ pub async fn baseline(
     state.applied.push(AppliedMigration {
         version,
         name: format!("{BASELINE_NAME}{note}"),
-        applied_at_ms: now_ms(),
+        applied_at_ms: now_ms(backend).await,
         entries_rewritten: 0,
     });
     if put_json(backend, &key, &state, etag.as_deref(), cipher).await? == Cas::Conflict {
@@ -857,7 +857,6 @@ impl InProgress {
         InProgress {
             version,
             name: name.to_string(),
-            started_at_ms: now_ms(),
             ..InProgress::default()
         }
     }
@@ -883,7 +882,9 @@ where
     };
     // Before any entry is read: from here on no other runner can store a new
     // pending rewrite, so what it left in the record is all it can still write.
-    progress.started_at_ms = now_ms().max(progress.started_at_ms.saturating_add(1));
+    progress.started_at_ms = now_ms(record.backend)
+        .await
+        .max(progress.started_at_ms.saturating_add(1));
     record.save_progress(&progress).await?;
 
     // First, because an entry created since may sort before it, and rewriting
@@ -923,7 +924,7 @@ where
     let applied = AppliedMigration {
         version: progress.version,
         name: name.to_string(),
-        applied_at_ms: now_ms(),
+        applied_at_ms: now_ms(record.backend).await,
         entries_rewritten: progress.entries_rewritten,
     };
     Ok((report, Some(applied)))

@@ -35,11 +35,12 @@ pub(crate) mod prune;
 use super::{InProgress, PendingRewrite, SchemaState, digest, is_made_by, state_key};
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, EncryptionMode};
-use crate::clock::now_ms;
+use crate::clock;
 use crate::collection::{Collection, Tombstone};
 use crate::local::{is_unnumbered, is_version_number};
 use crate::payload::{StoredObject, get_named_record_or_default, list_all_keys, put_json, read_object};
 use crate::record_format::{RecordFormat, decode_readable};
+use crate::store_clock::now_ms;
 use crate::tombstones::Filed;
 use anyhow::Result;
 use serde::de::DeserializeOwned;
@@ -71,7 +72,7 @@ pub(crate) struct RecordedAt {
 impl RecordedAt {
     fn now() -> Self {
         RecordedAt {
-            ms: now_ms(),
+            ms: clock::now_ms(),
             instant: tokio::time::Instant::now(),
         }
     }
@@ -80,7 +81,7 @@ impl RecordedAt {
     /// set back since, and the other doesn't run while the machine is suspended.
     pub(crate) fn is_too_old(self) -> bool {
         let elapsed = u64::try_from(self.instant.elapsed().as_millis()).unwrap_or(u64::MAX);
-        now_ms().saturating_sub(self.ms).max(elapsed) > RECORD_AGAIN_MS
+        clock::now_ms().saturating_sub(self.ms).max(elapsed) > RECORD_AGAIN_MS
     }
 }
 
@@ -148,7 +149,7 @@ async fn store(backend: &dyn Backend, cipher: &Cipher, prefix: &str, rewrites: V
         format: RecordFormat::CURRENT,
         rewrites,
     };
-    let mut stored_at_ms = now_ms();
+    let mut stored_at_ms = now_ms(backend).await;
     // The name is taken by another run that stored its own in this millisecond.
     while put_json(
         backend,

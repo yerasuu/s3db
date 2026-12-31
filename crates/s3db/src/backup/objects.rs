@@ -4,7 +4,6 @@ use super::restore_collection;
 use super::{OnExisting, RestoreProgress};
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
-use crate::clock::now_ms;
 use crate::collection::{
     Archived, Collection, CreatedAt, MAX_UPDATE_ATTEMPTS, StoredTimes, Tombstone, UPDATE_BASE_BACKOFF,
 };
@@ -14,6 +13,7 @@ use crate::naming::validate_path;
 use crate::nesting::may_create;
 use crate::payload::{get_record, open_record};
 use crate::record_keys::{self, Layout, Read, RecordKey, Whose, hashed_prefix};
+use crate::store_clock::now_ms;
 use crate::tombstones::{self, Filed, Filings};
 use crate::ttl::{self, ExpiryAt};
 use anyhow::{Context, Result, anyhow};
@@ -131,7 +131,10 @@ pub(super) async fn restore_one_entity(ctx: &RestoreCtx<'_>, name: &str, plain: 
             // there now would delete what the backup brings back.
             has_to_write |= ttl::restore_expiry(backend, cipher, ctx.collection, name, expiry).await?;
             given_deadline = expiry.filter(|_| live.is_none());
-            let came_back_at = live.is_none().then(now_ms);
+            let came_back_at = match live {
+                None => Some(now_ms(backend).await),
+                Some(_) => None,
+            };
             ctx.collection
                 .restore_creation(backend, cipher, name, creation, came_back_at)
                 .await?;
@@ -361,7 +364,7 @@ async fn restore_expiry_of_absent(ctx: &RestoreCtx<'_>, key: &str, name: &str) -
         return Ok(());
     }
     let expires_at_ms = backed_up_expiry(ctx, name).await?.ok_or_else(|| vanished(ctx, key))?;
-    if expires_at_ms > now_ms() {
+    if expires_at_ms > now_ms(ctx.dest_backend).await {
         ttl::set_expiry_ms(ctx.dest_backend, ctx.dest_cipher, ctx.collection, name, expires_at_ms).await?;
     }
     Ok(())

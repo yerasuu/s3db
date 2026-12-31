@@ -25,7 +25,6 @@ use crate::collection::Collection;
 use crate::gc::{self, GcConfig, GcReport};
 use crate::ttl::{self, ExpiryConfig, ExpiryReport};
 use anyhow::Result;
-use std::time::SystemTime;
 
 /// One collection's maintenance outcome.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -79,8 +78,7 @@ impl MaintenanceScanner {
     ///
     /// # Errors
     ///
-    /// When the store fails, or this machine's clock is ahead of the store's as in
-    /// [`gc::sweep`]: the passes that were left are not run. To have the reports of
+    /// When the store fails: the passes that were left are not run. To have the reports of
     /// those that were, call [`ttl::expire_due`] and [`gc::sweep`] for each collection
     /// instead.
     pub async fn run(
@@ -89,10 +87,9 @@ impl MaintenanceScanner {
         cipher: &Cipher,
         collections: &[&Collection],
     ) -> Result<Vec<MaintenanceReport>> {
-        let now = SystemTime::now();
         let mut reports = Vec::with_capacity(collections.len());
         for collection in collections {
-            let expiry = ttl::expire_due(backend, cipher, collection, now, &self.expiry_config).await?;
+            let expiry = ttl::expire_due_now(backend, cipher, collection, &self.expiry_config).await?;
             let gc = gc::sweep(backend, cipher, collection, &self.gc_config).await?;
             reports.push(MaintenanceReport { gc, expiry });
         }

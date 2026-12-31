@@ -34,7 +34,6 @@
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
-use crate::clock::now_ms;
 use crate::collection::{Collection, HistoryTimestamp};
 use crate::error::ErrorKind;
 use crate::gc::GcConfig;
@@ -43,7 +42,7 @@ use crate::payload::{
     list_all_keys, open_json, put_json,
 };
 use crate::record_format::{RecordFormat, ensure_known};
-use crate::store_clock::not_ahead;
+use crate::store_clock::{listed, now_ms, now_to_compare_ms};
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -102,7 +101,7 @@ impl ReadSnapshot {
     /// configurable beyond whatever this caller passes, and not extendable once
     /// open.
     pub async fn open(backend: &dyn Backend, cipher: &Cipher, max_duration: Duration) -> Result<Self> {
-        let timestamp_ms = now_ms();
+        let timestamp_ms = now_ms(backend).await;
         // Truncated instead, a huge duration could come out as a short one.
         let max_duration_ms = u64::try_from(max_duration.as_millis()).unwrap_or(u64::MAX);
         let lease = SnapshotLease {
@@ -142,8 +141,8 @@ impl ReadSnapshot {
     }
 
     /// A sweep prunes by the same clock and the same [`is_live`].
-    fn ensure_live(&self) -> Result<()> {
-        if !is_live(&self.lease, now_ms()) {
+    async fn ensure_live(&self, backend: &dyn Backend) -> Result<()> {
+        if !is_live(&self.lease, now_ms(backend).await) {
             crate::error::fail!(
                 Conflict,
                 "snapshot {} has expired: it was opened for {} ms, and versions it needs may be gone since",
@@ -199,11 +198,11 @@ impl ReadSnapshot {
         collection: &Collection,
         name: &str,
     ) -> Result<Option<T>> {
-        self.ensure_live()?;
+        self.ensure_live(backend).await?;
         let value = self.read(backend, cipher, collection, name).await;
         // Again, and before looking at a failure: a sweep that found the lease
         // expired may have pruned under this very read.
-        self.ensure_live()?;
+        self.ensure_live(backend).await?;
         value
     }
 
@@ -398,10 +397,10 @@ pub(crate) async fn sweep_leases(
     cipher: &Cipher,
     unreadable_max_age: Duration,
 ) -> Result<Protected> {
-    let now = now_ms();
     let max_age_ms = u64::try_from(unreadable_max_age.as_millis()).unwrap_or(u64::MAX);
     let lease_prefix = format!("{SNAPSHOT_PREFIX}/");
-    let keys = list_all_keys(backend, &lease_prefix).await?;
+    let (keys, time) = listed(backend, list_all_keys(backend, &lease_prefix)).await?;
+    let now = time.now_ms();
     let first_seen = list_first_seen(backend).await?;
     let mut protected = Protected::default();
     let mut first_failure = None;
@@ -434,8 +433,11 @@ pub(crate) async fn sweep_leases(
         } else {
             let lease = key.strip_prefix(&lease_prefix).unwrap_or(key);
             let seen_at_ms = first_seen_at(&first_seen, lease, now);
-            if seen_at_ms.is_none() {
-                record_first_seen(backend, cipher, lease, now).await;
+            // Not by the time of the sweep, which is before everything if the store doesn't say its own: each would
+            // store another record.
+            let written_at_ms = now_ms(backend).await;
+            if first_seen_at(&first_seen, lease, now.max(written_at_ms)).is_none() {
+                record_first_seen(backend, cipher, lease, written_at_ms).await;
             }
             let honoured = now.saturating_sub(seen_at_ms.unwrap_or(now)) < max_age_ms;
             protected.everything |= honoured;
@@ -494,17 +496,14 @@ async fn record_first_seen(backend: &dyn Backend, cipher: &Cipher, lease: &str, 
 ///
 /// # Errors
 ///
-/// [`ErrorKind::Config`], with nothing deleted, if this machine's clock is more than five minutes ahead of the store's,
-/// as in [`crate::gc::sweep`].
-///
 /// When the backend fails, or doesn't confirm a delete. The other leases are gone
 /// through anyway, and calling this again goes on with what is left.
 pub async fn forget_unreadable_leases(backend: &dyn Backend, cipher: &Cipher, config: &GcConfig) -> Result<usize> {
     let max_age_ms = u64::try_from(config.unreadable_lease_max_age.as_millis()).unwrap_or(u64::MAX);
     let lease_prefix = format!("{SNAPSHOT_PREFIX}/");
     let first_seen = list_first_seen(backend).await?;
-    let leases = not_ahead(list_all_keys(backend, &lease_prefix)).await?;
-    let now = now_ms();
+    let (leases, time) = listed(backend, list_all_keys(backend, &lease_prefix)).await?;
+    let now = time.now_ms();
     let mut forgotten = 0;
     let mut first_failure = None;
     for key in leases {
@@ -547,7 +546,7 @@ pub async fn forget_unreadable_leases(backend: &dyn Backend, cipher: &Cipher, co
 /// may be open. [`crate::gc::sweep`] copes with such a lease, see
 /// [`crate::GcConfig::unreadable_lease_max_age`].
 pub async fn list_leases(backend: &dyn Backend, cipher: &Cipher) -> Result<Vec<SnapshotLease>> {
-    let now = now_ms();
+    let now = now_to_compare_ms(backend).await;
     let mut leases = Vec::new();
     for key in list_all_keys(backend, &format!("{SNAPSHOT_PREFIX}/")).await? {
         // One closed since it was listed reads as the default, which isn't live.
