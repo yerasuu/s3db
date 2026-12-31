@@ -269,6 +269,24 @@
   process of the spool directory queued them: call `recover_pending`, delete them, or pass `OnExisting::Overwrite`.
   Backups, `reindex`, `ReadSnapshot` and reads still go by what is stored, and the documentation says so: call
   `recover_pending` before a backup or a `reindex` that has to include what is queued.
+- **A restore no longer loses what the application writes meanwhile** (CWE-367). `restore_collection` looked for
+  entries once, at the start, and then wrote over whatever there was, archiving nothing. An entry stored while it ran
+  was lost, and so was a change to any of the last 200 restored when an interrupted one was run again, which also
+  brought back those deleted since. Now each entry is compared with the one in the backup:
+  - With the same value it isn't written again, and keeps its etag.
+  - With another, `OnExisting::Refuse` leaves it, and `OnExisting::Overwrite` archives it first: **a restore over a
+    live collection now leaves a version in the history of each entry that it changes**, with the requests of an
+    overwrite. One `without_history`, or that can't be opened, is replaced as before.
+  - One deleted since the restore began stays deleted, by the clock of who deleted it. A tombstone of the backup no
+    longer takes the place of one that the application has left since either.
+  - `RestoreReport` has the names in `kept`, `left_deleted` and `replaced_unarchived`: **look at them after a
+    restore.**
+  - An interrupted restore goes on with the options it began with. If 0.8.x began it, it goes by those given now: pass
+    `OnExisting::Overwrite` again if it had it.
+- **`restore_blobs` returns a `RestoreReport`**; the `BackupManifest` is its `manifest`. A blob created while it runs
+  with `OnExisting::Refuse` stays and is in `kept`, instead of failing the restore halfway. With
+  `OnExisting::Overwrite`, one with the contents of the backup isn't written again, and the names of the others that it
+  replaces are in `replaced_unarchived`: blobs have no history. One whose parts don't open is replaced, as before.
 - **`clear_expiry` never waits for a `set_expiry` that was given up, nor is it refused over one.** That could take 31
   minutes, and the entry expired meanwhile. If the store may still apply what an earlier `set_expiry` or `clear_expiry` of
   the name sent, it now leaves a small object under `.expiry-at/` that says that there is no deadline, on any endpoint, as

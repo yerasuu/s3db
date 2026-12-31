@@ -50,9 +50,14 @@
 //!
 //! **Into an empty place, unless told otherwise.** A restore refuses a destination
 //! that already holds entries. [`OnExisting::Overwrite`] makes it write over a live
-//! entry of the same name, without archiving the value it replaces, and leave alone
-//! entries the backup doesn't have. That is checked once, at the start: keep writers
-//! out until the restore returns.
+//! entry of the same name, once the value it replaces is archived, and leave alone
+//! entries the backup doesn't have.
+//!
+//! **What is written meanwhile isn't lost.** An entry that the application writes while the
+//! restore runs, or before an interrupted one is run again, stays or is archived, as
+//! [`OnExisting`] says, and one that it deletes stays deleted. The [`RestoreReport`] has their
+//! names. Still, the entries are then of two moments: keep writers out until the restore returns
+//! if they have to agree with each other.
 //!
 //! **Long names.** A backup has an entry at `<name>.json`. The destination may have no
 //! room for that, as the `files` engine with more than 241 bytes after the last `/` of

@@ -5,7 +5,7 @@ use anyhow::{Result, bail};
 use s3db::backup::{BlobSource, Destination, OnExisting, RestoreOptions, backup_blobs, restore_blobs};
 use s3db::{
     Backend, BackupManifest, Blob, Cas, Cipher, CipherAlgorithm, DeleteOutcome, ErrorKind, LocalBackend, LocalEngine,
-    LocalParams, compat, get_json, list_all_keys, put_json,
+    LocalParams, RestoreReport, compat, get_json, list_all_keys, put_json,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -91,7 +91,7 @@ async fn back_up(from: &Arc<dyn Backend>, to: &Arc<dyn Backend>) -> Result<Backu
     backup_blobs(BlobSource::new(from, &cipher), destination, &PAGES, "one").await
 }
 
-async fn restore(from: &Arc<dyn Backend>, to: &Arc<dyn Backend>, options: RestoreOptions) -> Result<BackupManifest> {
+async fn restore(from: &Arc<dyn Backend>, to: &Arc<dyn Backend>, options: RestoreOptions) -> Result<RestoreReport> {
     let cipher = cipher();
     let destination = Destination::new(to.as_ref(), &cipher);
     restore_blobs(BlobSource::new(from, &cipher), destination, &PAGES, "one", options).await

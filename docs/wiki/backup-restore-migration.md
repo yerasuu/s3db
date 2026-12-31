@@ -102,14 +102,29 @@ let report = restore_collection(
 .await?;
 ```
 
-- A destination that has entries is refused unless `OnExisting::Overwrite`, which writes over same-named entries
-  without archiving them and leaves the others. Each entry of the backup is also looked for by its key (since 0.8.1),
-  one more read for each, because MinIO can
+- A destination that has entries is refused unless `OnExisting::Overwrite`, which replaces same-named entries that have
+  another value, once that one is archived, and leaves the others. Each entry of the backup is also looked for by its
+  key (since 0.8.1), one more read for each, because MinIO can
   [leave one out of its listings](configuration-and-backends.md#looking-for-hidden-entries).
 - Without `OnExisting::Overwrite` it is also refused, with `ErrorKind::Conflict`, while an entry is
   [queued](cache-and-spool.md#write-spool) to be created there: call `recover_pending`, or delete it. With it, what is
   queued for an entry of the backup is set aside in `rejected` when its turn comes, and any other is delivered.
-- **Keep writers out until it returns.** An interrupted restore continues when run again;
+- **What the application writes while it runs, or before an interrupted restore is run again, isn't lost.** The restore
+  decides entry by entry, by what is there then:
+
+  | In the collection | `Refuse` | `Overwrite` |
+  |---|---|---|
+  | The value of the backup | Not written again | Not written again |
+  | Another value | Stays: `report.kept` | Archived and replaced. `without_history`, or if it can't be opened: only replaced, `report.replaced_unarchived` |
+  | Deleted since the restore began | Stays deleted: `report.left_deleted` | The same |
+
+  Each list has up to 1000 names (fewer if they are very long) and counts the rest: see `omitted()`. "Since the
+  restore began" goes by the clocks of the two machines. A delete that leaves no
+  tombstone, as one by raw key (`Backend::delete`, `BatchOp::delete`), can't be told: the entry may come back if the
+  restore is interrupted and run again.
+- Keep writers out until it returns all the same if entries have to agree with each other: some would be of the backup
+  and others of now.
+- An interrupted restore continues when run again, with the options that it began with;
   `abandon_restore` gives it up, leaving the collection half restored, so that another backup can be restored over it
   (for when its backup is damaged by then). A version whose archive time is damaged in the backup comes back without it.
 - Then [rebuild the indexes](queries-and-indexes.md#rebuilding-indexes) before letting writers back, and until then
@@ -142,7 +157,9 @@ restore_blobs(
 ```
 
 `restore_blobs` keeps no cursor: run again after a failure, it starts over, and with `OnExisting::Refuse` takes the
-blobs that are there with the contents of the backup for restored, refusing any other. It looks for each blob of the
+blobs that are there with the contents of the backup for restored, refusing any other. One created while it runs stays,
+and is in `report.kept`. **Blobs have no history**: `OnExisting::Overwrite` replaces those with other contents for good,
+with their names in `report.replaced_unarchived`. It looks for each blob of the
 backup by its key too (since 0.8.1), and refuses while the manifest of a blob is queued, as `restore_collection` does.
 
 `delete_backup(backend, id)` deletes everything stored under a backup id. It waits for, or refuses over, a write of that

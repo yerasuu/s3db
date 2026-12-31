@@ -1,12 +1,12 @@
 use super::long_blobs::{HeldBlobs, LongBlob, needs_long};
 use super::{
-    BackupKind, BackupManifest, BlobSource, Destination, OnExisting, RestoreOptions, already_used, id_prefix,
-    manifest_key,
+    BackupKind, BackupManifest, BlobSource, Destination, OnExisting, RestoreOptions, RestoreReport, already_used,
+    id_prefix, manifest_key,
 };
 #[cfg(doc)]
 use super::{backup_collection, restore_collection, write_over};
 use crate::backend::{Backend, Cas};
-use crate::blob::Blob;
+use crate::blob::{Blob, Held};
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::index::Segment;
@@ -57,6 +57,44 @@ async fn write_blob_over(
     crate::error::fail!(
         Conflict,
         "blob {name}: too many CAS conflicts writing it (giving up after 3 attempts)"
+    )
+}
+
+/// Writes `body`, that of the blob `name` in the backup, to `blobs`, and says in `report` what became of
+/// another one that was there.
+///
+/// `there` is what `name` has now, as far as the caller knows. What somebody has written since is noticed.
+async fn restore_blob(
+    blobs: &Blob,
+    (backend, cipher): (&dyn Backend, &Cipher),
+    (name, body): (&str, &[u8]),
+    on_existing: OnExisting,
+    mut there: Held,
+    report: &mut RestoreReport,
+) -> Result<()> {
+    for _ in 0..3 {
+        let replaced = match there {
+            Held::Same => return Ok(()),
+            Held::Other { .. } if on_existing == OnExisting::Refuse => {
+                report.kept.push(name.to_string());
+                return Ok(());
+            }
+            Held::Other { etag, .. } => Some(etag),
+            Held::Nothing => None,
+        };
+        let put = blobs.put_any_name(backend, cipher, name, None, body, replaced.as_deref());
+        if put.await? == Cas::Ok {
+            if replaced.is_some() {
+                tracing::warn!(target: "s3db::backup", prefix = %blobs.prefix(), name = %crate::redact::name(name), "a restore replaced a blob that had other contents");
+                report.replaced_unarchived.push(name.to_string());
+            }
+            return Ok(());
+        }
+        there = blobs.compare(backend, cipher, name, body).await?;
+    }
+    crate::error::fail!(
+        Conflict,
+        "restore: too many CAS conflicts writing blob {name} (gave up after 3 attempts)"
     )
 }
 
@@ -146,6 +184,12 @@ pub async fn backup_blobs(
 /// already there with the very contents of the backup for restored, and doesn't
 /// write them again.
 ///
+/// **A blob that somebody else writes meanwhile** stays with [`OnExisting::Refuse`], and is in
+/// [`RestoreReport::kept`]. With [`OnExisting::Overwrite`] any with other contents than in the backup is replaced,
+/// also one that was there before. Blobs have no history, so copy elsewhere first those you may need: they are in
+/// [`RestoreReport::replaced_unarchived`]. One that has the contents of the backup isn't written again.
+/// A blob deleted meanwhile leaves nothing that says so, and may come back.
+///
 /// # Errors
 ///
 /// Before anything is written, when the backup doesn't exist or doesn't hold as many
@@ -158,15 +202,14 @@ pub async fn backup_blobs(
 /// listed: so each blob of the backup that isn't is also looked for by its key, on any store,
 /// which takes one more read for each, and is treated as a listed one if it is there. One that
 /// the backup doesn't have isn't noticed, nor written over. Also when any other blob can't be
-/// read whole, when `blobs` has no room for a name, or, with [`OnExisting::Refuse`], when
-/// somebody else creates one of them meanwhile.
+/// read whole, when `blobs` has no room for a name, or when somebody else keeps writing one of them.
 pub async fn restore_blobs(
     source: BlobSource<'_>,
     destination: Destination<'_>,
     blobs: &Blob,
     backup_id: &str,
     options: RestoreOptions,
-) -> Result<BackupManifest> {
+) -> Result<RestoreReport> {
     let view = backup_view_of(blobs, backup_id)?;
     // Uncached: `delete_backup` frees an id, so what is cached under it may belong to a
     // backup that is gone.
@@ -195,10 +238,14 @@ pub async fn restore_blobs(
         // Found out halfway, some of them would be there already. One that is there stays.
         let _ = may_create(backend, &blobs.manifest_key(name)?).await?;
     }
+    let mut report = RestoreReport::new(manifest);
     match options.on_existing {
         OnExisting::Overwrite => {
             for name in held.names() {
-                write_blob_over(blobs, (backend, cipher), name, None, &held.read(name).await?).await?;
+                let body = held.read(name).await?;
+                let there = blobs.compare(backend, cipher, name, &body).await?;
+                let blob = (name.as_str(), body.as_slice());
+                restore_blob(blobs, (backend, cipher), blob, options.on_existing, there, &mut report).await?;
             }
         }
         OnExisting::Refuse => {
@@ -232,7 +279,18 @@ pub async fn restore_blobs(
             there.extend(unlisted);
             let mut restored = HashSet::new();
             for name in there {
-                if !held.has(&name) || !blobs.holds(backend, cipher, &name, &held.read(&name).await?).await? {
+                let found = if held.has(&name) {
+                    Some(blobs.compare(backend, cipher, &name, &held.read(&name).await?).await?)
+                } else {
+                    None
+                };
+                if let Some(Held::Other {
+                    damage: Some(error), ..
+                }) = found
+                {
+                    return Err(error);
+                }
+                if !matches!(found, Some(Held::Same)) {
                     crate::error::fail!(
                         Conflict,
                         "restore: {} already holds blob {name}, which is not as in backup {backup_id}; \
@@ -244,15 +302,11 @@ pub async fn restore_blobs(
             }
             for name in held.names().filter(|name| !restored.contains(*name)) {
                 let body = held.read(name).await?;
-                let put = blobs.put_any_name(backend, cipher, name, None, &body, None);
-                if put.await? == Cas::Conflict {
-                    crate::error::fail!(
-                        Conflict,
-                        "restore: blob {name} was created while backup {backup_id} was being restored"
-                    );
-                }
+                let blob = (name.as_str(), body.as_slice());
+                let there = Held::Nothing;
+                restore_blob(blobs, (backend, cipher), blob, options.on_existing, there, &mut report).await?;
             }
         }
     }
-    Ok(manifest)
+    Ok(report)
 }

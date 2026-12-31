@@ -1,7 +1,8 @@
 #[cfg(doc)]
-use super::{BackupManifest, backup_blobs, backup_collection, restore_blobs, restore_collection};
+use super::{BackupManifest, RestoreReport, backup_blobs, backup_collection, restore_blobs, restore_collection};
 use crate::backend::Backend;
 use crate::cipher::Cipher;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 /// Where a copy is read from: the live bucket for [`backup_collection`], the one
@@ -80,14 +81,21 @@ impl RestoreOptions {
 }
 
 /// What a restore does if its destination already holds entries, or blobs.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+///
+/// It also decides about an entry that the application writes while the restore runs, or between
+/// one that was interrupted and the run that finishes it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum OnExisting {
     /// Fail before anything is written. A restore that was interrupted can still be
     /// run again to finish it.
+    ///
+    /// Once it has begun, an entry with another value than in the backup is the application's: it stays,
+    /// and is in [`RestoreReport::kept`].
     #[default]
     Refuse,
-    /// Replace those the backup also has, without archiving the value they had, and
-    /// leave the others alone.
+    /// Replace those the backup also has with another value, and leave the others alone. The
+    /// value they had is archived first, as [`crate::Collection::put`] does. Where it can't be, it is lost, and the
+    /// name is in [`RestoreReport::replaced_unarchived`].
     Overwrite,
 }

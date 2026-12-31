@@ -152,6 +152,17 @@ enum Taken {
     UnlessStored(String),
 }
 
+/// What [`Blob::compare`] finds.
+pub(crate) enum Held {
+    Nothing,
+    Same,
+    /// The blob with this etag, which has other contents. Or `damage`, why they can't be read.
+    Other {
+        etag: String,
+        damage: Option<anyhow::Error>,
+    },
+}
+
 /// What became of one upload.
 enum Upload {
     Done(Cas),
@@ -633,11 +644,43 @@ impl Blob {
         self.assemble(backend, cipher, name, (manifest, etag)).await
     }
 
-    /// Whether what is stored as `name` is exactly `body`. Uncached, and one part at
-    /// a time. A blob that lacks a part holds nothing.
-    pub(crate) async fn holds(&self, backend: &dyn Backend, cipher: &Cipher, name: &str, body: &[u8]) -> Result<bool> {
+    /// What is stored as `name`, next to `body`. Uncached, and one part at a time.
+    ///
+    /// # Errors
+    ///
+    /// Also when its manifest can't be read.
+    pub(crate) async fn compare(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+        body: &[u8],
+    ) -> Result<Held> {
         let (manifest, etag) = self.stored_manifest(backend, cipher, name).await?;
-        if etag.is_none() || manifest.total_len != body.len() as u64 {
+        let Some(etag) = etag else {
+            return Ok(Held::Nothing);
+        };
+        Ok(match self.has_parts(backend, cipher, name, &manifest, body).await {
+            Ok(true) => Held::Same,
+            Ok(false) => Held::Other { etag, damage: None },
+            Err(error) if is_corrupt(&error) => Held::Other {
+                etag,
+                damage: Some(error),
+            },
+            Err(error) => return Err(error),
+        })
+    }
+
+    /// Whether the parts that `manifest` names are exactly `body`. Not if one is missing.
+    async fn has_parts(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+        manifest: &BlobManifest,
+        body: &[u8],
+    ) -> Result<bool> {
+        if manifest.total_len != body.len() as u64 {
             return Ok(false);
         }
         let mut rest = body;

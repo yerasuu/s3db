@@ -2,6 +2,7 @@
 //! write to it can make more, so a pass over it that kept something of each could run out of memory
 //! before its end, and never do its work.
 
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// How many entries are kept. Whoever deals with them one by one gets the rest from the next run.
@@ -26,7 +27,7 @@ const MAX_KEPT: usize = 1000;
 ///     Ok(())
 /// }
 /// ```
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capped<T> {
     kept: Vec<T>,
     omitted: u64,
@@ -65,10 +66,15 @@ impl<T> Capped<T> {
 
     pub(crate) fn push(&mut self, entry: T) {
         if self.kept.len() >= MAX_KEPT {
-            self.omitted = self.omitted.saturating_add(1);
+            self.omit();
         } else {
             self.kept.push(entry);
         }
+    }
+
+    /// Counts one more without keeping it.
+    pub(crate) fn omit(&mut self) {
+        self.omitted = self.omitted.saturating_add(1);
     }
 
     /// Adds those of another report. What there is no room for is omitted.

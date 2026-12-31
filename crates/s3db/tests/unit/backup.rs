@@ -85,6 +85,9 @@ async fn restore_one_tombstone_refuses_a_name_that_would_escape_the_deleted_name
         includes_history: true,
         includes_times: true,
         started_at_ms: 0,
+        restoring_since_ms: 0,
+        on_existing: OnExisting::Refuse,
+        keeps_times: false,
         hashed_times: std::collections::HashSet::new(),
     };
     let err = restore_one_tombstone(&ctx, "../../evil", tombstone).await.unwrap_err();

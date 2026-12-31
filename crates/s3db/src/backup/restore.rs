@@ -3,13 +3,16 @@ use super::backup_collection;
 use super::long_entries::long_entries_prefix;
 #[cfg(test)]
 use super::objects::restore_one_tombstone;
-use super::objects::{RestoreCtx, history_prefix, read_object, restore_one_entity, restore_one_key, tombstones_prefix};
+use super::objects::{
+    Outcome, RestoreCtx, history_prefix, read_object, restore_one_entity, restore_one_key, tombstones_prefix,
+};
 use super::verify::{
     HISTORY_OBJECTS, TIMES, check_backup, check_count, expected_entities, expected_times, expected_tombstones,
     refuse_databases,
 };
 use super::{BackupManifest, Destination, OnExisting, RestoreOptions, Source, find_backup};
 use crate::backend::{Backend, Cas, before_removing, is_permanent};
+use crate::capped::Capped;
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::Collection;
@@ -30,6 +33,10 @@ use std::collections::HashSet;
 /// most one page's worth of already-redone work, and the checkpoint write
 /// is noise next to the page it covers.
 const RESTORE_PAGE: usize = 200;
+
+/// How many bytes of names a [`RestoreProgress`] keeps. It has to fit in
+/// [`crate::payload::MAX_OBJECT_BYTES`], or the restore could never go on.
+const MAX_NAMES_BYTES: usize = 128 * 1024;
 
 /// Which part of a restore a [`RestoreProgress`] cursor belongs to, in the
 /// order they run (the same [`backup_collection`] itself writes them in), so a
@@ -86,9 +93,42 @@ pub struct RestoreProgress {
     /// What [`RestoreReport::undated_versions`] will say, so far.
     #[serde(default)]
     pub undated_versions: u64,
+    /// What the restore was begun with, which is what it goes on with. `None` if a version up
+    /// to 0.8 began it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_existing: Option<OnExisting>,
+    /// What [`RestoreReport::kept`] will say, so far. It may omit names sooner, as the other two.
+    #[serde(default, skip_serializing_if = "Capped::is_empty")]
+    pub kept: Capped<String>,
+    /// What [`RestoreReport::left_deleted`] will say, so far.
+    #[serde(default, skip_serializing_if = "Capped::is_empty")]
+    pub left_deleted: Capped<String>,
+    /// What [`RestoreReport::replaced_unarchived`] will say, so far.
+    #[serde(default, skip_serializing_if = "Capped::is_empty")]
+    pub replaced_unarchived: Capped<String>,
 }
 
-/// What [`restore_collection`] did.
+impl RestoreProgress {
+    /// Counts the entry `name` of the backup as gone through.
+    pub(super) fn account(&mut self, name: String, outcome: Outcome) {
+        self.entities_restored = self.entities_restored.saturating_add(1);
+        let names = [&self.kept, &self.left_deleted, &self.replaced_unarchived];
+        let bytes: usize = names.into_iter().flatten().map(String::len).sum();
+        let names = match outcome {
+            Outcome::Restored => return,
+            Outcome::Kept => &mut self.kept,
+            Outcome::LeftDeleted => &mut self.left_deleted,
+            Outcome::ReplacedUnarchived => &mut self.replaced_unarchived,
+        };
+        if bytes.saturating_add(name.len()) > MAX_NAMES_BYTES {
+            names.omit();
+        } else {
+            names.push(name);
+        }
+    }
+}
+
+/// What [`restore_collection`] or [`super::restore_blobs`] did.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct RestoreReport {
@@ -99,6 +139,30 @@ pub struct RestoreReport {
     /// own for one of them gets it back undated: no [`crate::ReadSnapshot`] finds
     /// it, and [`crate::gc::sweep`] counts its age from when it first sees it.
     pub undated_versions: u64,
+    /// Entries, or blobs, of the backup that were written with another value while it was
+    /// being restored, and were left as they are. Only with [`OnExisting::Refuse`].
+    pub kept: Capped<String>,
+    /// Entries of the backup that were deleted while it was being restored, and stay deleted:
+    /// [`Collection::restore`] brings back what they had. Always empty for blobs, whose deletes
+    /// leave no trace.
+    pub left_deleted: Capped<String>,
+    /// Entries, or blobs, whose value was replaced with no copy left of it: those of a
+    /// collection [`Collection::without_history`], every blob, and those that couldn't be opened.
+    /// Only with [`OnExisting::Overwrite`]. If the process died halfway, it may lack
+    /// some of the last ones replaced before that, which the log does have.
+    pub replaced_unarchived: Capped<String>,
+}
+
+impl RestoreReport {
+    pub(super) fn new(manifest: BackupManifest) -> Self {
+        RestoreReport {
+            manifest,
+            undated_versions: 0,
+            kept: Capped::default(),
+            left_deleted: Capped::default(),
+            replaced_unarchived: Capped::default(),
+        }
+    }
 }
 
 fn restore_progress_key(collection: &Collection) -> String {
@@ -253,15 +317,29 @@ async fn refuse_entries(backend: &dyn Backend, collection: &Collection, backup_i
 /// A collection that already holds entries is refused, unless `options` say
 /// [`OnExisting::Overwrite`]. Tombstones and archived versions alone don't count: a
 /// collection whose every entry was deleted can be restored without it. Nor does a
-/// restore of this backup left unfinished, which goes on whatever the options, as it
-/// was let in when it began. An entry that is [queued](crate::SpooledBackend::enqueue) to be
-/// created, by any process that shares the spool directory of `destination`, does count: it is
+/// restore of this backup left unfinished, which goes on with the options it began with, whatever
+/// `options` say now, unless a version up to 0.8 began it. An entry that is
+/// [queued](crate::SpooledBackend::enqueue) to be created, by any process that shares the spool directory of `destination`, does count: it is
 /// about to be there.
 ///
 /// Where [`Backend::hides_nested_keys`], the collection may hold entries that aren't listed.
 /// So each entry of the backup is also looked for by its key, on any store, which takes one
 /// more read for each, and is refused if it is there. One that the backup doesn't have isn't
 /// noticed, nor written over.
+///
+/// **What the application writes meanwhile isn't lost**, neither while this runs nor before an
+/// interrupted restore is run again. For each entry of the backup, by what the collection has then:
+///
+/// - The same value: it isn't written again, and keeps its etag.
+/// - Another value: with [`OnExisting::Refuse`] it stays, with its times, and is in
+///   [`RestoreReport::kept`]. With [`OnExisting::Overwrite`] it is archived, as [`Collection::put`] does, and then
+///   replaced on that very version. Where there is no archive, it is replaced and is in
+///   [`RestoreReport::replaced_unarchived`].
+/// - None, and a tombstone of a delete made since the restore began: it stays deleted, and is in
+///   [`RestoreReport::left_deleted`]. That goes by the clock of who deleted it, against the
+///   one of who began the restore. A delete that leaves no tombstone, as [`Backend::delete`] of its key, can't
+///   be told: the entry comes back if the restore hadn't noted yet that it was past it, which it does
+///   every 200.
 ///
 /// With [`OnExisting::Overwrite`], entries the backup doesn't have are left
 /// alone: one created again after the delete the backup recorded stays, and
@@ -274,7 +352,8 @@ async fn refuse_entries(backend: &dyn Backend, collection: &Collection, backup_i
 /// both stay, as with [`Collection::restore`].
 ///
 /// A restored entry has the deadline it had in the backup, or none if it had
-/// none there, whatever it has now. One that has passed meanwhile still counts:
+/// none there, whatever it has now. Only with [`OnExisting::Refuse`], one that an interrupted restore had brought
+/// back keeps what it was given since. One that has passed meanwhile still counts:
 /// the next [`ttl::expire_due`] deletes the entry, unless [`ttl::set_expiry`] or
 /// [`ttl::clear_expiry`] comes first. If a sweep is deleting an entry just then, or
 /// died doing so, this fails; run it again after a sweep, or do what the error says if no
@@ -341,6 +420,10 @@ pub async fn restore_collection(
         includes_history: manifest.includes_history,
         includes_times: manifest.includes_times,
         started_at_ms: manifest.started_at_ms,
+        // Before the checks, so that a delete made during them counts.
+        restoring_since_ms: now_ms(),
+        on_existing: options.on_existing,
+        keeps_times: false,
         hashed_times: HashSet::new(),
     };
 
@@ -370,6 +453,10 @@ pub async fn restore_collection(
             ctx.hashed_times = keys.into_iter().collect();
         }
         progress_etag = Some(existing_etag);
+        ctx.restoring_since_ms = existing.started_at_ms;
+        ctx.on_existing = existing.on_existing.unwrap_or(options.on_existing);
+        // One of an earlier release may have left the times behind, so its cursor never says so.
+        ctx.keeps_times = existing.on_existing == Some(OnExisting::Refuse);
         if manifest.includes_times && existing.times_restored.is_none() {
             // Begun by a version that left these behind, with no way to know now
             // which entries had some: go through them all again.
@@ -389,8 +476,9 @@ pub async fn restore_collection(
         check_backup(&mut ctx, &manifest, options.on_existing).await?;
         let fresh = RestoreProgress {
             backup_id: backup_id.to_string(),
-            started_at_ms: now_ms(),
+            started_at_ms: ctx.restoring_since_ms,
             times_restored: Some(0),
+            on_existing: Some(options.on_existing),
             ..RestoreProgress::default()
         };
         progress_etag = checkpoint_restore(dest_backend, dest_cipher, &progress_key, &fresh, None).await?;
@@ -405,12 +493,13 @@ pub async fn restore_collection(
                 let (names, next_after) = backup_view
                     .list_names_page(backup_backend, after.as_deref(), RESTORE_PAGE)
                     .await?;
-                for name in &names {
-                    let plain = read_object(&ctx, &backup_view.key(name)?).await?;
-                    restore_one_entity(&ctx, name, &plain).await?;
-                    progress.entities_restored += 1;
+                let last_name = names.last().cloned();
+                for name in names {
+                    let plain = read_object(&ctx, &backup_view.key(&name)?).await?;
+                    let outcome = restore_one_entity(&ctx, &name, &plain).await?;
+                    progress.account(name, outcome);
                 }
-                progress.last_name = names.last().cloned().or(progress.last_name);
+                progress.last_name = last_name.or(progress.last_name);
                 progress_etag = checkpoint_restore(
                     dest_backend,
                     dest_cipher,
@@ -507,8 +596,11 @@ pub async fn restore_collection(
 
     forget_progress(dest_backend, &progress_key, progress_etag.as_deref()).await?;
     Ok(RestoreReport {
-        manifest,
         undated_versions: progress.undated_versions,
+        kept: progress.kept,
+        left_deleted: progress.left_deleted,
+        replaced_unarchived: progress.replaced_unarchived,
+        ..RestoreReport::new(manifest)
     })
 }
 

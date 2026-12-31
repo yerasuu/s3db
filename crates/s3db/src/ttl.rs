@@ -734,8 +734,8 @@ pub(crate) async fn expiry_to_back_up(
 
 /// Gives `name` the deadline it has in a backup, or none, whatever it has now.
 ///
-/// For a caller that writes the entry after this. Over a record that can't be read, no sweep
-/// claims the entry any more after an `Ok`, but one may still delete the version there is now.
+/// `true` if it was over a record that can't be read. No sweep claims the entry any more then, but
+/// one may still delete the version there is now, so the caller has to write the entry after this.
 ///
 /// # Errors
 ///
@@ -746,7 +746,8 @@ pub(crate) async fn restore_expiry(
     collection: &Collection,
     name: &str,
     backed_up: Option<u64>,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut was_unreadable = false;
     let Found { at, sealed, etag } = find_deadline(backend, collection, name, Read::Uncached).await?;
     // Failing over one that can't be read would leave the restore unfinished for
     // good, and it is being replaced anyway. A `Conflict` is another one's, read
@@ -756,6 +757,7 @@ pub(crate) async fn restore_expiry(
         && let Err(error) = open_readable::<ReverseMarker>(&at.key, &sealed, cipher)?
     {
         tracing::warn!(target: "s3db::ttl", collection = %collection.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "replacing a deadline that can't be read with the backup's");
+        was_unreadable = true;
         match at.layout {
             Layout::Usual => replace_damaged_copy(backend, cipher, collection, name, &etag).await?,
             Layout::Hashed => {
@@ -764,9 +766,23 @@ pub(crate) async fn restore_expiry(
         }
     }
     match backed_up {
-        Some(expires_at_ms) => set_expiry_ms(backend, cipher, collection, name, expires_at_ms).await,
-        None => clear_expiry(backend, cipher, collection, name).await,
+        Some(expires_at_ms) => set_expiry_ms(backend, cipher, collection, name, expires_at_ms).await?,
+        None => clear_expiry(backend, cipher, collection, name).await?,
     }
+    Ok(was_unreadable)
+}
+
+/// Takes back the deadline that [`restore_expiry`] gave `name`, for an entry that turned out not
+/// to be the backup's. One that somebody else has set since stays.
+pub(crate) async fn take_back_expiry(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    name: &str,
+    given_ms: u64,
+) -> Result<()> {
+    // As `set_expiry_ms` stores it.
+    clear_deadline(backend, cipher, collection, name, Some(given_ms.min(NEVER_MS))).await
 }
 
 /// Cancels `name`'s expiry, if it has one. Idempotent. After an `Ok`, no sweep
@@ -786,6 +802,17 @@ pub(crate) async fn restore_expiry(
 /// begun deleting the entry, which is then past saving, except if it isn't known whether one has:
 /// see [`set_expiry`].
 pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &Collection, name: &str) -> Result<()> {
+    clear_deadline(backend, cipher, collection, name, None).await
+}
+
+/// [`clear_expiry`], of any deadline or only of the one at `only_ms`.
+async fn clear_deadline(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    name: &str,
+    only_ms: Option<u64>,
+) -> Result<()> {
     let entry_key = collection.key(name)?;
     for _ in 0..MAX_UPDATE_ATTEMPTS {
         let (found, has_late) = noticing_late(find_to_change(backend, cipher, collection, name)).await;
@@ -795,6 +822,9 @@ pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &C
             etag,
         } = found?;
         let (current, etag) = open_record::<ReverseMarker>(&reverse.key, (sealed, etag), cipher)?;
+        if only_ms.is_some_and(|only_ms| etag.is_none() || current.expires_at_ms != only_ms) {
+            return Ok(());
+        }
         let Some(etag) = etag else {
             // The deadline may still land, and the entry expire while somebody waits to cancel it. It is a creation, so
             // it does nothing once there is something.

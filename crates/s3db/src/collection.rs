@@ -797,6 +797,49 @@ impl Collection {
         Ok(Cas::Ok)
     }
 
+    /// [`Self::archive_replaced`] for a caller that has just read that version, `plain`, and
+    /// whose write is conditional on it. `false` if [`Self::without_history`] nothing is archived.
+    ///
+    /// If what is archived under `etag` already can't be opened, as after a delete that never landed by
+    /// somebody with another key, `plain` goes next to it: refusing, as a `put` does, would leave a
+    /// restore that nobody could finish.
+    pub(crate) async fn archive_read(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+        etag: &str,
+        plain: &[u8],
+    ) -> Result<bool> {
+        if !self.keeps_history {
+            return Ok(false);
+        }
+        let archived = match self.archive_version(backend, cipher, name, etag, plain).await {
+            Err(error) if is_corrupt(&error) => {
+                tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "couldn't archive a version under its etag, archiving it next to that");
+                let archived_at_ms = now_ms();
+                let created_at_ms = self.creation_of_live(backend, cipher, name).await?;
+                let times = HistoryTimestamp {
+                    format: RecordFormat::CURRENT,
+                    archived_at_ms,
+                    created_at_ms: created_at_ms.filter(|at| *at <= archived_at_ms),
+                    first_seen_at_ms: None,
+                    removed_by: None,
+                };
+                let live = Archived {
+                    plain: plain.to_vec(),
+                    times: Some(times),
+                };
+                self.archive_beside(backend, cipher, name, etag, 2, &live)
+                    .await
+                    .map(drop)
+            }
+            archived => archived,
+        };
+        archived.with_context(|| format!("archiving {name} before overwriting it; it was not overwritten"))?;
+        Ok(true)
+    }
+
     /// Records that `name` was created at `at_ms`, now that it is stored. Does
     /// nothing [`Self::without_history`].
     ///
