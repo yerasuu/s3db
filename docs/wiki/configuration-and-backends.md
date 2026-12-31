@@ -567,7 +567,7 @@ or if the credentials can't finish the check. Those go away by themselves, but f
 - A listing that comes across one over 31 minutes old, by the clock of the store, puts another kind of marker in its
   place: 20 bytes that begin with `s3db gone` and a newline and end in random ones. A listing that finds that one as old
   deletes it. Nothing that was sent before can land by then. Both are conditional, so whatever is written there
-  meanwhile stays.
+  meanwhile stays. While [the store's clock is wrong, or may be](history-ttl-gc.md#a-wrong-clock), they all wait.
 - Only a backend object that has already written and deleted on condition does it, so one that only reads sends no writes.
   If no such backend lists the prefix, the markers stay, and do no harm. Each page of a listing sees to 32 at most, and
   waits 10 seconds at most for it.
