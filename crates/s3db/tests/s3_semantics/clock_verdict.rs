@@ -407,7 +407,7 @@ fn the_time_zone_of_the_machine_changes_nothing() {
 }
 
 /// Never with `--yes` where it would be set: whoever runs this may be root.
-async fn clock_command(fake: &Fake, zone: &str, flags: &[&str]) -> (Option<i32>, String) {
+pub(super) async fn clock_command(fake: &Fake, zone: &str, flags: &[&str]) -> (Option<i32>, String) {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.json");
     let servers = fake.time_servers.lock().unwrap().clone();
@@ -419,6 +419,8 @@ async fn clock_command(fake: &Fake, zone: &str, flags: &[&str]) -> (Option<i32>,
     std::fs::write(&config, json.to_string()).unwrap();
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_s3db-inspect"));
     command.arg("--config").arg(&config).arg("clock").args(flags);
+    command.env("S3DB_PASSPHRASE", "compat fixture passphrase");
+    command.env_remove("S3DB_RETIRED_PASSPHRASES");
     command.env("TZ", zone).stdin(std::process::Stdio::null());
     // Not on this thread, on which the fakes answer.
     let ran = tokio::task::spawn_blocking(move || command.output())

@@ -82,21 +82,37 @@ pub async fn run(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &
             if !has_key {
                 bail!("S3DB_PASSPHRASE is not set: compat apply needs the bucket's key");
             }
-            let cipher = super::cipher_with(store, encryption, args.algorithm.unwrap_or_default()).await?;
-            if let Some(algorithm) = args.algorithm
-                && cipher.mode() != EncryptionMode::enabled(algorithm)
-            {
-                bail!(
-                    "--algorithm can't be chosen for this bucket: one with key rotation is always sealed with \
-                     x_cha_cha20_poly1305, and an unencrypted one with nothing"
-                );
-            }
-            if cipher.mode() == EncryptionMode::Disabled {
-                ensure_nothing_encrypted(store.as_ref()).await?;
-            }
+            let cipher = cipher_to_write(store, encryption, args.algorithm).await?;
             apply_steps(store.as_ref(), backend.as_ref(), &cipher, args).await
         }
     }
+}
+
+/// The cipher of a command that writes records in the bucket.
+pub async fn cipher_to_write(
+    store: &Arc<dyn Backend>,
+    encryption: Encryption,
+    algorithm: Option<CipherAlgorithm>,
+) -> Result<Cipher> {
+    let cipher = super::cipher_with(store, encryption, algorithm.unwrap_or_default()).await?;
+    if let Some(algorithm) = algorithm
+        && cipher.mode() != EncryptionMode::enabled(algorithm)
+    {
+        bail!(
+            "--algorithm can't be chosen for this bucket: one with key rotation is always sealed with \
+             x_cha_cha20_poly1305, and an unencrypted one with nothing"
+        );
+    }
+    if cipher.mode() == EncryptionMode::Disabled {
+        ensure_nothing_encrypted(store.as_ref()).await?;
+    }
+    Ok(cipher)
+}
+
+/// A cipher by the name that a config file has for it.
+pub fn algorithm(name: &str) -> Result<CipherAlgorithm> {
+    serde_json::from_value(serde_json::Value::String(name.to_string()))
+        .with_context(|| format!("unknown algorithm {name:?}: x_cha_cha20_poly1305 or aes256_gcm"))
 }
 
 /// `backend` with the spool in `dir` over it, through which the library finds it.
@@ -164,13 +180,7 @@ fn parse(command: Command, flags: &[String]) -> Result<Args> {
                 args.steps.get_or_insert_default().extend(steps);
             }
             (Command::Apply, "--index") => args.indexes.push(index(value()?)?),
-            (Command::Apply, "--algorithm") => {
-                let name = value()?;
-                // The names a config file has for them.
-                let algorithm = serde_json::from_value(serde_json::Value::String(name.to_string()))
-                    .with_context(|| format!("unknown algorithm {name:?}: x_cha_cha20_poly1305 or aes256_gcm"))?;
-                args.algorithm = Some(algorithm);
-            }
+            (Command::Apply, "--algorithm") => args.algorithm = Some(algorithm(value()?)?),
             (Command::Apply, "--max-age-secs") => {
                 let seconds = value()?.parse().context("--max-age-secs takes a number of seconds")?;
                 args.max_age = Some(Duration::from_secs(seconds));

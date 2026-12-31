@@ -186,6 +186,8 @@ pub(super) struct Judged {
     pub(super) to_delete_ms: i64,
     /// The right time, if two that don't depend on each other say it.
     pub(super) proven_ms: Option<i64>,
+    /// Whether the store is one of those that say it.
+    pub(super) is_store_proven: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -246,6 +248,7 @@ impl Heard<'_> {
                 to_write_ms: latest_ms,
                 to_delete_ms: earliest_ms,
                 proven_ms: None,
+                is_store_proven: false,
             };
         };
         let believed = |who| {
@@ -270,6 +273,7 @@ impl Heard<'_> {
             // Also by one that is wrong: others that use the bucket have written what it says.
             to_delete_ms: self.store.map_or(right_ms, |(earliest, _)| earliest.min(right_ms)),
             proven_ms: (votes >= 2).then(|| believed(Who::Server).unwrap_or(right_ms)),
+            is_store_proven: votes >= 2 && store.is_some(),
         }
     }
 

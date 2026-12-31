@@ -160,6 +160,11 @@ struct ReverseMarker {
     /// Only while [`move_deadline()`] is at it, or if it died there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     twin: Option<Twin>,
+    /// When [`set_ttl`] counted from. Together with when the store says that this was stored, it tells whether the clock
+    /// was ahead, see [`crate::clock_skew::repair`]. `None` for a deadline that was given as a date, or by a release up to
+    /// 0.8.1: nothing tells that of those.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    set_at_ms: Option<u64>,
 }
 
 /// What a record says of the one at the other key of its name, see [`move_deadline()`].
@@ -423,6 +428,14 @@ pub async fn set_expiry(
     set_expiry_ms(backend, cipher, collection, name, expires_at_ms).await
 }
 
+/// A deadline to store.
+#[derive(Debug, Clone, Copy)]
+struct NewDeadline {
+    expires_at_ms: u64,
+    /// See [`ReverseMarker::set_at_ms`].
+    set_at_ms: Option<u64>,
+}
+
 /// `duration` in milliseconds, rounded up.
 fn whole_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
@@ -436,11 +449,25 @@ pub(crate) async fn set_expiry_ms(
     name: &str,
     expires_at_ms: u64,
 ) -> Result<()> {
+    let deadline = NewDeadline {
+        expires_at_ms,
+        set_at_ms: None,
+    };
+    set_deadline(backend, cipher, collection, name, deadline).await
+}
+
+async fn set_deadline(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    name: &str,
+    deadline: NewDeadline,
+) -> Result<()> {
     // `CLEARED_MS` means something else, and nobody can tell it from this.
-    let expires_at_ms = if expires_at_ms >= NEVER_MS {
-        NEVER_MS
-    } else {
-        expires_at_ms
+    let expires_at_ms = deadline.expires_at_ms.min(NEVER_MS);
+    let deadline = NewDeadline {
+        expires_at_ms,
+        ..deadline
     };
     let mut is_hashed = false;
     let mut attempts = 0;
@@ -462,7 +489,7 @@ pub(crate) async fn set_expiry_ms(
             found.at = RecordKey::new(&expiry_at_prefix(collection), name, Layout::Hashed);
         }
         let is_new = found.etag.is_none() && found.at.layout == Layout::Usual;
-        match set_found(backend, cipher, collection, expires_at_ms, found, &mut unused).await {
+        match set_found(backend, cipher, collection, deadline, found, &mut unused).await {
             Ok(Cas::Ok) => {
                 for key in &unused {
                     delete_best_effort(backend, key).await;
@@ -481,16 +508,20 @@ pub(crate) async fn set_expiry_ms(
     )
 }
 
-/// One attempt of [`set_expiry_ms`], over what [`find_to_change`] found. Adds the due marker it
+/// One attempt of [`set_deadline`], over what [`find_to_change`] found. Adds the due marker it
 /// writes to `unused` unless it is the one that counts from now on.
 async fn set_found(
     backend: &dyn Backend,
     cipher: &Cipher,
     collection: &Collection,
-    expires_at_ms: u64,
+    deadline: NewDeadline,
     found: Found<'_>,
     unused: &mut Vec<String>,
 ) -> Result<Cas> {
+    let NewDeadline {
+        expires_at_ms,
+        set_at_ms,
+    } = deadline;
     let Found {
         at: reverse,
         sealed,
@@ -534,6 +565,7 @@ async fn set_found(
         due_id,
         fenced: previous.fenced,
         twin: previous.next_twin(),
+        set_at_ms,
     };
     let stored = reverse.put(backend, cipher, &marker, reverse_etag.as_deref()).await?;
     if stored == Cas::Ok {
@@ -654,8 +686,59 @@ pub async fn set_ttl(
         .await
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    let expires_at_ms = whole_ms(since_epoch.saturating_add(ttl));
-    set_expiry_ms(backend, cipher, collection, name, expires_at_ms).await
+    let deadline = NewDeadline {
+        expires_at_ms: whole_ms(since_epoch.saturating_add(ttl)),
+        set_at_ms: Some(whole_ms(since_epoch)),
+    };
+    set_deadline(backend, cipher, collection, name, deadline).await
+}
+
+/// What [`crate::clock_skew::repair`] has to know of a stored deadline.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DeadlineRecord {
+    /// It is over, never comes, or a sweep or [`move_deadline()`] is at it.
+    Settled,
+    At {
+        expires_at_ms: u64,
+        /// See [`ReverseMarker::set_at_ms`].
+        set_at_ms: Option<u64>,
+    },
+}
+
+/// # Errors
+///
+/// If it is damaged or of a newer version.
+pub(crate) fn open_deadline(key: &str, sealed: &[u8], cipher: &Cipher) -> Result<DeadlineRecord> {
+    let (marker, _) = open_record::<ReverseMarker>(key, (sealed.to_vec(), None), cipher)?;
+    let is_settled = marker.expires_at_ms >= NEVER_MS || marker.claim.is_some() || marker.twin.is_some();
+    Ok(match is_settled {
+        true => DeadlineRecord::Settled,
+        false => DeadlineRecord::At {
+            expires_at_ms: marker.expires_at_ms,
+            set_at_ms: marker.set_at_ms,
+        },
+    })
+}
+
+/// Replaces the deadline of `name` that `etag` is of by one that counts from `set_at_ms`. [`Cas::Conflict`] if it isn't that
+/// one by now.
+pub(crate) async fn correct_deadline(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    (name, etag): (&str, &str),
+    (expires_at_ms, set_at_ms): (u64, u64),
+) -> Result<Cas> {
+    let found = find_deadline(backend, collection, name, Read::Uncached).await?;
+    if found.etag.as_deref() != Some(etag) {
+        return Ok(Cas::Conflict);
+    }
+    let deadline = NewDeadline {
+        expires_at_ms,
+        set_at_ms: Some(set_at_ms),
+    };
+    // Whichever isn't named by the deadline is dropped by the sweep that comes to it.
+    set_found(backend, cipher, collection, deadline, found, &mut Vec::new()).await
 }
 
 /// What a stored [`ReverseMarker`] says about the entry `name` holds.
@@ -1442,6 +1525,7 @@ impl Purge<'_> {
             due_id: self.due_id,
             fenced: self.fenced,
             twin: self.twin.clone(),
+            set_at_ms: None,
         };
         self.reverse
             .put(self.backend, self.cipher, &marker, Some(marker_etag))
@@ -1603,6 +1687,7 @@ impl Purge<'_> {
             due_id: Some(due_id),
             fenced: self.fenced,
             twin: self.twin.clone(),
+            set_at_ms: None,
         };
         // `create_due` comes after the read that gave `claim_etag`, as in `set_expiry`.
         let cas = self.reverse.put(backend, cipher, &marker, Some(claim_etag)).await?;

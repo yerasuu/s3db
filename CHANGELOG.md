@@ -379,7 +379,12 @@
     `expiry_of` gives the deadline back by this machine's clock. With a clock that is right neither changes.
   - **Nothing is deleted for its age if the store doesn't say its time**, or never twice the same, with a warning in the
     log. S3, R2, MinIO and any server that follows HTTP do say it.
-  - What a wrong clock has written already stays as it is, and so does what 0.8.x writes: update every machine.
+  - 0.8.x writes the time of its machine: update every one. What a wrong clock has written already stays as it is until you
+    correct it, and **only what one that was ahead wrote can be told**. New `s3db-inspect clock stored`
+    (`clock_skew::check`) finds it by when the store says that it stored each record, and `clock stored --apply`
+    (`clock_skew::repair`) corrects it, but nothing that a sweep would then delete at once unless you say so. `set_ttl` records
+    from now on what it counted from, so that a deadline can be corrected too; older ones can't. [More in the
+    wiki](docs/wiki/history-ttl-gc.md#times-stored-by-a-wrong-clock).
   - A decorator of your own has to forward `max_list_bytes`, which is also how the time gets through.
   - Nothing changes with the `local` engines, and with backends from outside this crate: there is no other clock.
 

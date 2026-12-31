@@ -43,6 +43,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use verdict::{Heard, Judged};
 
 const TOLERATED: Duration = Duration::from_secs(5 * 60);
+pub(crate) const TOLERATED_MS: u64 = 5 * 60 * 1000;
 /// How much earlier than it is an answer may say it is: a `Date` has whole seconds, and is as old as the answer took. So
 /// of two that differ by no more, the later is the better, and going by it the time never goes back: what is written
 /// after something else would have an earlier time.
@@ -475,6 +476,24 @@ pub(crate) async fn learn(backend: &dyn Backend) -> ClockStatus {
 pub(crate) async fn proven_now(backend: &dyn Backend) -> Option<SystemTime> {
     let offset_ms = StoreClock::of(backend)?.judged().await.proven_ms?;
     Some(shifted(SystemTime::now(), offset_ms))
+}
+
+/// Whether the clock of a store can be gone by, for telling when something was stored from what it says of that.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StoreTrust {
+    /// Two that don't depend on each other say the time it has now.
+    pub(crate) is_right: bool,
+    /// It is one whose clock is kept, and was right before too.
+    pub(crate) is_kept: bool,
+}
+
+/// `None` if it has no clock to know of.
+pub(crate) async fn store_trust(backend: &dyn Backend) -> Option<StoreTrust> {
+    let clock = StoreClock::of(backend)?;
+    Some(StoreTrust {
+        is_right: clock.judged().await.is_store_proven,
+        is_kept: clock.readings.is_store_kept,
+    })
 }
 
 /// `time`, which an application has given by this machine's clock, by that of [`now`].

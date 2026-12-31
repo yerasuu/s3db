@@ -235,8 +235,8 @@ close to a number of half hours the error says so. Look at a clock with `date -u
 - With a `local` engine there is no other clock to compare with, and a [backend of your
   own](configuration-and-backends.md#writing-your-own-backend) can't say its time: the machine's clock is trusted. The
   ages of the files in the [spool](cache-and-spool.md#write-spool) go by the machine's too, which is the one that dates them.
-- 0.8.x writes the time of its machine. Until every one is updated, what one with a wrong clock writes is still wrong,
-  and so is what was written before.
+- 0.8.x writes the time of its machine. Until every one is updated, what one with a wrong clock writes is still wrong. What
+  was written before [can be corrected in part](#times-stored-by-a-wrong-clock).
 
 ### Which answers count
 
@@ -257,6 +257,55 @@ When in doubt, less is deleted:
 - If none counts, sweeps delete nothing for its age, with one warning in the log, and what is written has the machine's
   time. Transactions that nobody finishes and leases of writers that are gone go by the machine's as well, or they would
   block their keys for good.
+
+### Times stored by a wrong clock
+
+What was stored before keeps its time: a deadline an hour late, a tombstone that stays a year too long. Nothing corrects that by
+itself. Set the clocks first, then look:
+
+```sh
+s3db-inspect --config s3.json clock stored \
+  --history-max-age-secs 7776000 --tombstone-purge-age-secs 2592000          # writes nothing
+s3db-inspect --config s3.json clock stored \
+  --history-max-age-secs 7776000 --tombstone-purge-age-secs 2592000 --apply
+```
+
+In code they are `clock_skew::check` and `clock_skew::repair`:
+
+```rust
+use s3db::GcConfig;
+use s3db::clock_skew::{RepairOptions, check, repair};
+
+let config = GcConfig::default(); // the one your application sweeps with
+let options = RepairOptions::default().with_gc(config);
+let found = check(b, &cipher, &options).await?;
+for skewed in &found.skewed {
+    println!("{} {}: becomes due: {}", skewed.of, skewed.key, skewed.becomes_due);
+}
+let done = repair(b, &cipher, &options).await?; // `left` says what stays wrong, and why
+```
+
+The proof is the time at which the store says that it stored the object with the record (`LastModified`), and nothing else:
+
+| The record says | Then |
+|---|---|
+| a time more than five minutes **after** it was stored | it is wrong. It becomes when it was stored, and a deadline moves by as much, so it lasts what it was given |
+| an **earlier** one | it stays. A clock that was behind and a record that was written again later (a restore, `reencrypt`, this repair) look the same |
+| a deadline given as a date, or from a release up to 0.8.1 | it stays: nothing says what it was counted from |
+
+It covers the history, tombstones, creation times and `set_ttl` deadlines of every collection in the bucket. Snapshot leases are
+only reported, as they end by themselves. Transactions, writer leases, backups, spools, LSM tables and databases aren't
+looked at.
+
+- **A corrected time can let a sweep delete at once** what it had kept for too long. Those are left, and reported, unless you
+  pass `--allow-due` (`allow_due()`). Give the ages your application sweeps with to tell which: without them every version and
+  tombstone counts as one. `0` is for history that is never pruned.
+- **With a store of your own nothing is corrected until you say that its clock was always right**, with
+  `--store-always-right` (`with_store_always_right()`). If it was behind for a while, times that were right look just as wrong.
+  That it is right now is asked of [`time_servers`](#which-clock-is-right), and `repair` refuses without that.
+- The application can go on meanwhile, but don't run it together with `reencrypt`. What changes, or an open snapshot may need, is
+  left: run it again, as you do if it was cut short.
+- Tombstones in the layout of 0.7.1 and older have to be [moved](command-line-tools.md#compat) first.
 
 ## Maintenance
 

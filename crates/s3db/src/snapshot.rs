@@ -380,6 +380,29 @@ impl Protected {
     }
 }
 
+/// What the leases there are may protect by `now`, for a caller that deletes none: one that can't be read counts whatever its
+/// age is.
+///
+/// # Errors
+///
+/// When the backend fails.
+pub(crate) async fn protected(backend: &dyn Backend, cipher: &Cipher, now: u64) -> Result<Protected> {
+    let mut protected = Protected::default();
+    for key in list_all_keys(backend, &format!("{SNAPSHOT_PREFIX}/")).await? {
+        let window = match read_lease(backend, cipher, &key).await? {
+            StoredLease::Gone => continue,
+            StoredLease::Readable(lease) if !is_live(&lease, now) => continue,
+            StoredLease::Readable(lease) => Some((lease.timestamp_ms, lease.max_duration_ms)),
+            StoredLease::Unreadable(_) => window_in_key(&key),
+        };
+        match window {
+            Some((opened, duration)) => protected.windows.push((opened, opened.saturating_add(duration))),
+            None => protected.everything = true,
+        }
+    }
+    Ok(protected)
+}
+
 /// Goes through every lease for [`crate::gc::sweep`]: says what they protect, and
 /// deletes those past their own `max_duration_ms`, which nothing else removes when
 /// [`ReadSnapshot::close`] is never called or fails.

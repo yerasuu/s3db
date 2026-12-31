@@ -8,9 +8,13 @@
 //! own, set `time_servers` (see [`crate::S3Params::time_servers`]): without one, what is written gets the later time and what
 //! is deleted for its age goes by the earlier, so that nothing goes too early.
 //!
+//! [`check()`] finds what a clock that was ahead has stored already, and [`repair()`] corrects it. Neither runs by itself.
+//!
 //! All of it is UTC, and the time zone of the machine changes nothing.
 //!
 //! Nothing here sets a clock. `s3db-inspect clock --set` does, if it may.
+
+mod repair;
 
 use crate::backend::Backend;
 use crate::error::ErrorKind;
@@ -19,6 +23,7 @@ use anyhow::Result;
 use std::time::SystemTime;
 
 pub use crate::store_clock::{ClockStatus, ClockVerdict};
+pub use repair::{LeftTime, RepairOptions, RepairReport, SkewedTime, TimeOf, WhyLeft, check, repair};
 
 /// What is known of the clocks from the requests made so far, without making any: cheap enough for every health check.
 ///

@@ -161,6 +161,7 @@ mod release;
 mod shapes;
 
 pub use apply::{ApplyOptions, ApplyReport, HashedIndex, Step, StepOutcome, Unmigrated, apply};
+pub(crate) use check::Dated;
 pub use check::{CheckOptions, CheckReport, Finding, Issue, Severity, check};
 pub use detect::{Detection, Evidence, Family, MAX_EXAMPLES};
 pub use release::{Era, Release};

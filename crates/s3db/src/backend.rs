@@ -6,7 +6,7 @@ use crate::error::ErrorKind;
 use anyhow::Context;
 use anyhow::Result;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::io::AsyncWrite;
@@ -274,6 +274,8 @@ tokio::task_local! {
     static REMOVING_ALL: ();
     /// Set while a prefix is listed by [`creations_ended`], with the keys noticed.
     static NOTICED_CREATIONS: RefCell<BTreeSet<String>>;
+    /// Set while a page is listed by [`with_stored_times`], with what the driver has said of its keys.
+    static STORED_TIMES: RefCell<HashMap<String, StoredAt>>;
     /// Set while a key is read by [`noticing_late`], to `true` once something is noticed.
     static NOTICED_LATE: Cell<bool>;
     /// Set while [`taking_back`] is calling into the store.
@@ -463,6 +465,51 @@ pub(crate) fn is_noticing_creations() -> bool {
 pub(crate) fn notice_creations(keys: impl IntoIterator<Item = String>) {
     // Nobody is listening for any other listing.
     let _ = NOTICED_CREATIONS.try_with(|noticed| noticed.borrow_mut().extend(keys));
+}
+
+/// Which version of an object a listing has seen, and when the store says that it was stored.
+#[derive(Debug, Clone)]
+pub(crate) struct StoredAt {
+    etag: String,
+    /// By the clock of the store, in milliseconds since the Unix epoch.
+    pub(crate) at_ms: u64,
+}
+
+impl StoredAt {
+    pub(crate) fn new(etag: &str, at_ms: u64) -> Self {
+        StoredAt {
+            etag: etag.trim_matches('"').to_string(),
+            at_ms,
+        }
+    }
+
+    pub(crate) fn is_of(&self, etag: &str) -> bool {
+        self.etag == etag.trim_matches('"')
+    }
+}
+
+/// Runs `listing`, and gives with it when each key was stored, for those that the store says it of. The `local` engines say
+/// it of none.
+///
+/// Not a method of [`Backend`], as in [`before_creating`]. If a decorator from outside this crate runs the listing in another
+/// task, nothing is told.
+pub(crate) async fn with_stored_times<F: Future>(listing: F) -> (F::Output, HashMap<String, StoredAt>) {
+    STORED_TIMES
+        .scope(RefCell::default(), async {
+            let listed = listing.await;
+            (listed, STORED_TIMES.with(RefCell::take))
+        })
+        .await
+}
+
+/// Tells [`with_stored_times`] of a key.
+pub(crate) fn tell_stored_time(key: &str, stored: impl FnOnce() -> Option<StoredAt>) {
+    // Nobody is listening for any other listing.
+    let _ = STORED_TIMES.try_with(|times| {
+        if let Some(stored) = stored() {
+            times.borrow_mut().insert(key.to_string(), stored);
+        }
+    });
 }
 
 /// Runs `read`, the read of a key that its caller wants without a value, and also says whether the store may still apply

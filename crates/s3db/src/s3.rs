@@ -182,7 +182,7 @@ mod upload;
 pub(crate) use conditional_delete::is_probe_body as is_delete_probe_body;
 pub(crate) use conditional_put::is_probe_body as is_put_probe_body;
 
-use crate::backend::{Backend, Cas, DeleteOutcome, is_permanent};
+use crate::backend::{Backend, Cas, DeleteOutcome, StoredAt, is_permanent, tell_stored_time};
 #[cfg(feature = "streaming")]
 use crate::backend::{download_refused, open_upload, upload_changed};
 #[cfg(feature = "streaming")]
@@ -1131,6 +1131,9 @@ impl Backend for S3Backend {
             // more reliable than comparing the page's length against a
             // `max_keys` the service may have clamped.
             let has_more = listing.advance(&out, &listed)?;
+            for listed in &listed {
+                tell_stored_time(&listed.key, || listed.stored_at());
+            }
             let mut seen = self.look_over(listed, sent_at).await?;
             if !is_removing {
                 self.tidy_markers(&mut seen).await;
@@ -1487,6 +1490,13 @@ struct Listed {
 /// The objects of a page, markers included. The keys are decoded only when the response
 /// says they are encoded: an endpoint that ignores the request sends them as they
 /// are, `%` and `+` included.
+impl Listed {
+    fn stored_at(&self) -> Option<StoredAt> {
+        let at_ms = self.last_modified?.to_millis().ok()?;
+        Some(StoredAt::new(self.etag.as_deref()?, u64::try_from(at_ms).ok()?))
+    }
+}
+
 fn listed_entries(page: &ListObjectsV2Output) -> Result<Vec<Listed>> {
     let encoded = page.encoding_type() == Some(&EncodingType::Url);
     page.contents()
