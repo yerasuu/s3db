@@ -6,7 +6,7 @@ use super::{Encryption, USAGE, utc};
 use anyhow::{Context, Result, bail};
 use rustix::io::Errno;
 use rustix::time::{ClockId, Timespec, clock_settime};
-use s3db::clock_skew::{RepairOptions, RepairReport, check, learn, proven_time, repair};
+use s3db::clock_skew::{ClockOffset, RepairOptions, RepairReport, WrongClock, check, learn, proven_time, repair};
 use s3db::{Backend, CipherAlgorithm, ClockVerdict, GcConfig};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -95,6 +95,7 @@ fn parse_stored(flags: &[String]) -> Result<Stored> {
         options: RepairOptions::default(),
     };
     let (mut history, mut tombstones) = (None, None);
+    let mut wrong = Wrong::default();
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
         let mut value = || flags.next().with_context(|| format!("{flag} needs a value"));
@@ -110,6 +111,11 @@ fn parse_stored(flags: &[String]) -> Result<Stored> {
             "--store-always-right" => args.options = args.options.with_store_always_right(),
             "--history-max-age-secs" => history = Some(seconds(value()?)?),
             "--tombstone-purge-age-secs" => tombstones = Some(seconds(value()?)?),
+            "--clock-behind-secs" => wrong.set_offset(ClockOffset::Behind(seconds(value()?)?))?,
+            "--clock-ahead-secs" => wrong.set_offset(ClockOffset::Ahead(seconds(value()?)?))?,
+            "--from" => wrong.from = Some(utc::parse(value()?)?),
+            "--to" => wrong.to = Some(utc::parse(value()?)?),
+            "--unsaid-deadlines" => wrong.has_unsaid_deadlines = true,
             "--algorithm" => args.algorithm = Some(algorithm(value()?)?),
             _ => bail!("unrecognized argument {flag:?}\n{USAGE}"),
         }
@@ -124,7 +130,54 @@ fn parse_stored(flags: &[String]) -> Result<Stored> {
         ),
         _ => bail!("--history-max-age-secs and --tombstone-purge-age-secs go together"),
     };
+    if let Some(clock) = wrong.clock()? {
+        args.options = args.options.with_wrong_clock(clock);
+    }
     Ok(args)
+}
+
+/// The flags that say how a clock was wrong.
+#[derive(Default)]
+struct Wrong {
+    offset: Option<ClockOffset>,
+    from: Option<SystemTime>,
+    to: Option<SystemTime>,
+    has_unsaid_deadlines: bool,
+}
+
+impl Wrong {
+    fn set_offset(&mut self, offset: ClockOffset) -> Result<()> {
+        match self.offset.replace(offset) {
+            None => Ok(()),
+            Some(_) => bail!("a clock is said to be off once, --clock-behind-secs or --clock-ahead-secs"),
+        }
+    }
+
+    fn clock(self) -> Result<Option<WrongClock>> {
+        let (offset, from, to) = match (self.offset, self.from, self.to) {
+            (None, None, None) if !self.has_unsaid_deadlines => return Ok(None),
+            (Some(offset), Some(from), Some(to)) => (offset, from, to),
+            _ => bail!(
+                "--clock-behind-secs or --clock-ahead-secs, --from and --to go together, and --unsaid-deadlines with them"
+            ),
+        };
+        let clock = WrongClock::new(offset, from, to)?;
+        let (by, way) = match offset {
+            ClockOffset::Behind(by) => (by, "behind"),
+            ClockOffset::Ahead(by) => (by, "ahead"),
+        };
+        // It may have been given in another zone.
+        println!(
+            "a clock that was {} s {way}, for what was stored from {} to {}",
+            by.as_secs(),
+            utc::format(from),
+            utc::format(to)
+        );
+        Ok(Some(match self.has_unsaid_deadlines {
+            true => clock.with_unsaid_deadlines(),
+            false => clock,
+        }))
+    }
 }
 
 /// `clock stored`.
@@ -156,13 +209,16 @@ fn print_stored(report: &RepairReport, writes: bool) {
             (true, false) => ", and A SWEEP WOULD THEN DELETE what it is of",
             (true, true) => ", and A SWEEP CAN NOW DELETE what it is of",
         };
-        println!(
-            "{done} {} {}: {} is later than when it was stored, {}{due}",
-            skewed.of,
-            printable(&skewed.key),
-            utc::format_ms(skewed.recorded_at_ms),
-            utc::format_ms(skewed.stored_at_ms)
-        );
+        let (of, key) = (skewed.of, printable(&skewed.key));
+        let recorded = utc::format_ms(skewed.recorded_at_ms);
+        let stored = utc::format_ms(skewed.stored_at_ms);
+        match skewed.is_proven {
+            true => println!("{done} {of} {key}: {recorded} is later than when it was stored, {stored}{due}"),
+            false => println!(
+                "{done} {of} {key}: {recorded} by that clock was {}, and it was stored {stored}{due}",
+                utc::format_ms(skewed.corrected_at_ms)
+            ),
+        }
     }
     let at = |ms: Option<u64>| ms.map_or_else(|| "unknown".to_string(), utc::format_ms);
     for left in &report.left {

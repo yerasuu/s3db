@@ -11,7 +11,7 @@ use crate::doubt::{put_entry, put_for_sure};
 use crate::error::{ErrorKind, UnreadableObject, is_corrupt, of_record, unreadable_record};
 use crate::gathered::Gathered;
 use crate::history_times::{TimeRecord, dated_version};
-use crate::migrate::rewrites::{Deleted, Lineage, lineage};
+use crate::migrate::rewrites::{self, Deleted, Lineage, lineage};
 use crate::naming::{ensure_creatable, validate_new_name, validate_path};
 use crate::nesting::may_create;
 use crate::payload::{
@@ -86,6 +86,10 @@ pub struct Tombstone {
     /// It counts for nothing: the delete may have been undone meanwhile.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) is_provisional: bool,
+    /// What the time said before [`crate::clock_skew::repair`] corrected it: it is never corrected again, whatever clock is
+    /// said to have been wrong. It goes with the record, and whoever writes a new time leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) corrected_from_ms: Option<u64>,
 }
 
 impl Tombstone {
@@ -94,6 +98,24 @@ impl Tombstone {
         Tombstone {
             deleted_at_ms: self.deleted_at_ms.min(latest_ms),
             read_at_ms: self.read_at_ms.min(latest_ms),
+            corrected_from_ms: Some(self.deleted_at_ms),
+            ..self.clone()
+        }
+    }
+
+    /// Of a clock that was behind by `by_ms`, with no time after `latest_ms`.
+    pub(crate) fn moved_later(&self, by_ms: u64, latest_ms: u64) -> Self {
+        let later = |at_ms: u64| at_ms.saturating_add(by_ms).min(latest_ms);
+        // The records of rewrites that an owed delete needs are looked for from this long before that time. Those by the
+        // same clock are as far behind as it was, and would be missed if it was behind by more.
+        let live_at_ms = match by_ms <= rewrites::KEEP_MS {
+            true => later(self.live_at_ms()),
+            false => self.live_at_ms(),
+        };
+        Tombstone {
+            deleted_at_ms: later(self.deleted_at_ms),
+            read_at_ms: live_at_ms,
+            corrected_from_ms: Some(self.deleted_at_ms),
             ..self.clone()
         }
     }
@@ -149,6 +171,10 @@ pub(crate) struct HistoryTimestamp {
     /// [`crate::history_times`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) removed_by: Option<String>,
+    /// What the time said before [`crate::clock_skew::repair`] corrected it: it is never corrected again, whatever clock is
+    /// said to have been wrong. It goes with the record, and whoever writes a new time leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) corrected_from_ms: Option<u64>,
 }
 
 impl HistoryTimestamp {
@@ -160,6 +186,7 @@ impl HistoryTimestamp {
         created_at_ms: None,
         first_seen_at_ms: None,
         removed_by: None,
+        corrected_from_ms: None,
     };
 
     /// For a version whose own times are lost, found at `at_ms`.
@@ -176,8 +203,21 @@ impl HistoryTimestamp {
             archived_at_ms: self.archived_at_ms.min(latest_ms),
             created_at_ms: self.created_at_ms.map(|created| created.min(latest_ms)),
             first_seen_at_ms: self.first_seen_at_ms.map(|seen| seen.min(latest_ms)),
+            corrected_from_ms: Some(self.aged_from_ms()),
             ..self.clone()
         }
+    }
+
+    /// With `at_ms` in place of [`Self::aged_from_ms`]. When the entry was created is copied from another record, and
+    /// nothing says which clock that was by.
+    pub(crate) fn aged_from(&self, at_ms: u64) -> Self {
+        let mut moved = self.clone();
+        match &mut moved.first_seen_at_ms {
+            Some(seen) => *seen = at_ms,
+            None => moved.archived_at_ms = at_ms,
+        }
+        moved.corrected_from_ms = Some(self.aged_from_ms());
+        moved
     }
 
     /// When the age of the version starts to count for a sweep.
@@ -284,17 +324,42 @@ pub(crate) struct CreatedAt {
     /// Where the entry is. A release that doesn't know them leaves them out of a record it writes again.
     #[serde(default, skip_serializing_if = "EntryKeys::is_unsaid")]
     pub(crate) keys: EntryKeys,
+    /// What [`Self::last`] said before [`crate::clock_skew::repair`] corrected it: it is never corrected again, whatever clock is
+    /// said to have been wrong. It goes with the record, and whoever writes a new time leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) corrected_from_ms: Option<u64>,
 }
 
 impl CreatedAt {
     /// With no time after `latest_ms`.
     pub(crate) fn no_later_than(self, latest_ms: u64) -> CreatedAt {
         CreatedAt {
+            corrected_from_ms: Some(self.last()),
             format: RecordFormat::CURRENT,
             created_at_ms: self.created_at_ms.min(latest_ms),
             last_created_at_ms: self.last_created_at_ms.map(|last| last.min(latest_ms)),
             keys: self.keys,
         }
+    }
+
+    /// With `at_ms` in place of [`Self::last`]. An earlier time is of another write, and nothing says by which clock.
+    pub(crate) fn last_at(self, at_ms: u64) -> CreatedAt {
+        let (created_at_ms, last_created_at_ms) = match self.last_created_at_ms {
+            Some(_) => (self.created_at_ms, Some(at_ms)),
+            None => (at_ms, None),
+        };
+        CreatedAt {
+            format: RecordFormat::CURRENT,
+            created_at_ms,
+            last_created_at_ms,
+            corrected_from_ms: Some(self.last()),
+            keys: self.keys,
+        }
+    }
+
+    /// [`Self::corrected_from_ms`] for a record made of this one, whose last time is `last_ms`.
+    fn mark_for(&self, last_ms: u64) -> Option<u64> {
+        self.corrected_from_ms.filter(|_| self.last() == last_ms)
     }
 
     pub(crate) fn first(&self) -> u64 {
@@ -315,6 +380,7 @@ impl CreatedAt {
             created_at_ms,
             last_created_at_ms: (last > created_at_ms).then_some(last),
             keys: self.keys.and(&other.keys, usual_key),
+            corrected_from_ms: self.mark_for(last).or_else(|| other.mark_for(last)),
         }
     }
 }
@@ -910,6 +976,7 @@ impl Collection {
                     created_at_ms: created_at_ms.filter(|at| *at <= archived_at_ms),
                     first_seen_at_ms: None,
                     removed_by: None,
+                    corrected_from_ms: None,
                 };
                 let live = Archived {
                     plain: plain.to_vec(),
@@ -948,6 +1015,7 @@ impl Collection {
                 created_at_ms: at_ms,
                 last_created_at_ms: None,
                 keys: EntryKeys::only(key, &self.usual_key(name)),
+                corrected_from_ms: None,
             };
             self.store_creation(backend, cipher, name, &record).await
         };
@@ -978,6 +1046,7 @@ impl Collection {
                         record.last_created_at_ms
                     },
                     keys: record.keys.and(&EntryKeys::only(key, &usual_key), &usual_key),
+                    corrected_from_ms: record.corrected_from_ms.filter(|_| !is_later),
                     ..record
                 };
                 if at.put(backend, cipher, &record, etag.as_deref()).await? == Cas::Ok {
@@ -1065,6 +1134,7 @@ impl Collection {
                 format: RecordFormat::CURRENT,
                 created_at_ms: first.created_at_ms,
                 last_created_at_ms: (last > first.created_at_ms).then_some(last),
+                corrected_from_ms: stored.as_ref().unwrap_or(first).mark_for(last),
                 keys: match &stored {
                     Some(stored) => stored.keys.and(&own_keys, &usual_key),
                     None => own_keys.clone(),
@@ -1170,6 +1240,7 @@ impl Collection {
             created_at_ms: created_at_ms.filter(|at| *at <= archived_at_ms),
             first_seen_at_ms: None,
             removed_by: None,
+            corrected_from_ms: None,
         };
         let written = match self.store_times(backend, cipher, (name, etag), &record, None).await {
             Ok(Cas::Ok) => Ok(()),
@@ -1274,6 +1345,7 @@ impl Collection {
                     .min(),
                 first_seen_at_ms: None,
                 removed_by: None,
+                corrected_from_ms: None,
             };
             if backend.get_uncached(key).await?.1.as_deref() != Some(etag)
                 || stored.is_some_and(|stored| stored.archived_at_ms >= record.archived_at_ms)

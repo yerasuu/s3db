@@ -411,6 +411,13 @@
     (`clock_skew::repair`) corrects it, but nothing that a sweep would then delete at once unless you say so. `set_ttl` records
     from now on what it counted from, so that a deadline can be corrected too; older ones can't. [More in the
     wiki](docs/wiki/history-ttl-gc.md#times-stored-by-a-wrong-clock).
+  - **If you know that a clock was wrong, and nothing proves it, you can say so**: one that was behind, or deadlines of 0.8.1
+    and older. `clock stored --clock-behind-secs 3600 --from 2026-12-01T08:00:00Z --to 2026-12-03T16:30:00Z`
+    (`RepairOptions::with_wrong_clock`, with a `WrongClock`) corrects what was stored in that period and is off by that much.
+    What was stored again since is listed and stays. Deadlines that don't say what they were counted from only move with
+    `--unsaid-deadlines` (`with_unsaid_deadlines`), all those of the period. A time without its zone is refused. **No time is
+    ever corrected twice**: each corrected record has a mark, the new optional field `corrected_from_ms`, which older releases
+    ignore. [More in the wiki](docs/wiki/history-ttl-gc.md#a-clock-that-you-know-was-wrong).
   - A decorator of your own has to forward `max_list_bytes`, which is also how the time gets through.
   - Nothing changes with the `local` engines, and with backends from outside this crate: there is no other clock.
 

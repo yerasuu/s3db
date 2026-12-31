@@ -80,11 +80,15 @@ Kubernetes](history-ttl-gc.md#containers-and-kubernetes) do it on the node.
 ```text
 clock stored [--apply] [--allow-due] [--history-max-age-secs N] [--tombstone-purge-age-secs N]
              [--store-always-right] [--algorithm <name>]
+             [--clock-behind-secs N | --clock-ahead-secs N --from T --to T [--unsaid-deadlines]]
 ```
 
 Finds [the times that a wrong clock has stored](history-ttl-gc.md#times-stored-by-a-wrong-clock), and corrects those it can prove
 with `--apply`. The ages go together, and 0 is for history that is never pruned. `--algorithm` is as in `compat`. It exits with
 1 if a wrong time stays, and 0 if none does; what isn't proven (`NOT PROVEN`) doesn't count.
+
+The last flags are for [a clock that you know was wrong](history-ttl-gc.md#a-clock-that-you-know-was-wrong), whose times nothing
+proves: by how much, and from when to when. Times need their zone, as `2026-12-31T23:59:59Z` or `2027-01-01T00:59:59+01:00`.
 
 ### `compat`
 

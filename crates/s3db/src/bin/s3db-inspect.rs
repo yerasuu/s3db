@@ -133,6 +133,8 @@ commands:
   clock stored [--apply] [--allow-due] [--history-max-age-secs N]
                [--tombstone-purge-age-secs N] [--store-always-right]
                [--algorithm <name>]
+               [--clock-behind-secs N | --clock-ahead-secs N --from T --to T
+                [--unsaid-deadlines]]
                           the times in the bucket that a clock that was ahead has
                           written, compared with when the store says that it stored
                           them. --apply corrects those that are proven wrong, but not
@@ -141,7 +143,16 @@ commands:
                           sweeps with (0 for history that is never pruned), or all
                           count as such. --store-always-right says that the clock of
                           your own store never was wrong, which is known only of AWS
-                          and R2. Exits with 1 if a wrong time stays, 0 if none does
+                          and R2. Exits with 1 if a wrong time stays, 0 if none does.
+                          A clock that was behind leaves no proof. If you know of
+                          one, say by how much, and in which period, by the right
+                          time: with a Z for UTC (2026-12-31T23:59:59Z), or what the
+                          zone is from UTC (+01:00). What was stored in it, and is
+                          that much too early, is corrected too. What was stored
+                          again since is listed and stays. --unsaid-deadlines moves
+                          also all the deadlines stored in it that don't say what
+                          they were counted from, those of 0.8.1 or older and those
+                          given as a date, right or wrong. No time is corrected twice
   compat check [--quick] [--collections p,q] [--collection <spec>]...
                [--spool <dir>]
                           which releases wrote what is in the bucket and what it

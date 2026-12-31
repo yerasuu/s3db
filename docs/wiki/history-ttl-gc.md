@@ -236,7 +236,7 @@ close to a number of half hours the error says so. Look at a clock with `date -u
   own](configuration-and-backends.md#writing-your-own-backend) can't say its time: the machine's clock is trusted. The
   ages of the files in the [spool](cache-and-spool.md#write-spool) go by the machine's too, which is the one that dates them.
 - 0.8.x writes the time of its machine. Until every one is updated, what one with a wrong clock writes is still wrong. What
-  was written before [can be corrected in part](#times-stored-by-a-wrong-clock).
+  was written before [can be corrected](#times-stored-by-a-wrong-clock), in part only if you know how that clock was wrong.
 
 ### Which answers count
 
@@ -290,8 +290,8 @@ The proof is the time at which the store says that it stored the object with the
 | The record says | Then |
 |---|---|
 | a time more than five minutes **after** it was stored | it is wrong. It becomes when it was stored, and a deadline moves by as much, so it lasts what it was given |
-| an **earlier** one | it stays. A clock that was behind and a record that was written again later (a restore, `reencrypt`, this repair) look the same |
-| a deadline given as a date, or from a release up to 0.8.1 | it stays: nothing says what it was counted from |
+| an **earlier** one | it stays, unless you [say which clock was behind](#a-clock-that-you-know-was-wrong). That and a record that was written again later (a restore, `reencrypt`) look the same |
+| a deadline given as a date, or from a release up to 0.8.1 | it stays, unless you say so there too: nothing says what it was counted from |
 
 It covers the history, tombstones, creation times and `set_ttl` deadlines of every collection in the bucket. Snapshot leases are
 only reported, as they end by themselves. Transactions, writer leases, backups, spools, LSM tables and databases aren't
@@ -306,6 +306,48 @@ looked at.
 - The application can go on meanwhile, but don't run it together with `reencrypt`. What changes, or an open snapshot may need, is
   left: run it again, as you do if it was cut short.
 - Tombstones in the layout of 0.7.1 and older have to be [moved](command-line-tools.md#compat) first.
+
+### A clock that you know was wrong
+
+What a clock that was behind wrote proves nothing, and neither does a deadline of 0.8.1 or older. If you know of such a clock,
+from its logs or those of NTP, say by how much it was off and when:
+
+```sh
+s3db-inspect --config s3.json clock stored \
+  --history-max-age-secs 7776000 --tombstone-purge-age-secs 2592000 \
+  --clock-behind-secs 3600 --from 2026-12-01T08:00:00Z --to 2026-12-03T17:30:00+01:00   # and then with --apply
+```
+
+```rust
+use s3db::clock_skew::{ClockOffset, RepairOptions, WrongClock, check};
+use std::time::{Duration, UNIX_EPOCH};
+
+let [from, to] = [1_796_112_000, 1_796_315_400].map(|at| UNIX_EPOCH + Duration::from_secs(at));
+let clock = WrongClock::new(ClockOffset::Behind(Duration::from_secs(3600)), from, to)?;
+let options = RepairOptions::default().with_wrong_clock(clock);
+let found = check(b, &cipher, &options).await?; // `is_proven` is false for what only you say
+```
+
+- **The period is by the right time, not by that clock, and is compared with when the store says that it stored each record.** It
+  has to be over, and to end before the clock was put right. A time without its zone is refused: `Z` is UTC, `+01:00` an hour
+  ahead of it. The command prints the period in UTC.
+- An offset is more than five minutes and 366 days at most. For a clock that drifted, or several, run it once for each part.
+- **A time is only moved if your offset explains it**: moved by it, it has to be when it was stored, to within five minutes. So
+  what another machine with a right clock wrote in the period stays.
+- **What was stored again after the period stays**, as after a restore or `reencrypt`: nothing says any more when it was
+  written first. It is listed (`LEFT`, `WhyLeft::StoredSince`), as is what was stored in the period and is off by something else
+  (`WhyLeft::OtherOffset`).
+- **No time is moved twice**, however often you run it and with whatever period and offset. The write that corrects a record
+  also marks it (`corrected_from_ms`, what it said before), so one that was cut short can just be run again. Something that
+  writes a new time there, as another `set_ttl`, leaves the mark out. Nor can a wrong statement be taken back by a second one.
+- `--unsaid-deadlines` (`with_unsaid_deadlines()`) is for the deadlines that don't say what they were counted from: of 0.8.1
+  and older, and those given to `set_expiry`. **There is nothing to check those against, so all that were stored in the period
+  move**, right ones too: only use it if that clock's machine was the only one to write them, all of them counted from its
+  time, and end the period before it was updated to 0.9, which makes up for the clock itself. Look at the list first.
+- One that a sweep would then expire at once is left without `--allow-due`, as above. That takes a clock that was ahead: what
+  one that was behind wrote only gets later.
+- A creation time that an open snapshot may go by is left until that is over, and an archived version from about when a
+  migration was applied without its [history pass](backup-restore-migration.md#schema-migrations) until `migrate_history` has run.
 
 ## Maintenance
 

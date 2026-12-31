@@ -7,12 +7,12 @@ use s3db::clock_skew::{RepairOptions, RepairReport, TimeOf, WhyLeft, check, repa
 use s3db::ttl::{expiry_of, set_ttl};
 use s3db::{ErrorKind, MaintenanceScanner, ReadSnapshot, gc};
 
-const HOUR_MS: u64 = 60 * 60 * 1000;
-const DAY: Duration = Duration::from_secs(24 * 60 * 60);
-const TTL_KEY: &str = "widgets/.expiry-at/ttl.json";
+pub(super) const HOUR_MS: u64 = 60 * 60 * 1000;
+pub(super) const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+pub(super) const TTL_KEY: &str = "widgets/.expiry-at/ttl.json";
 
 /// Two versions of `a`, `gone` deleted, `ttl` with one of `ttl`, and `dated` with a date.
-async fn fill(backend: &dyn Backend, cipher: &Cipher, ttl: Duration) {
+pub(super) async fn fill(backend: &dyn Backend, cipher: &Cipher, ttl: Duration) {
     let (mut etag, puts) = (None, [("a", 1), ("a", 2), ("gone", 3), ("ttl", 4), ("dated", 5)]);
     for (name, value) in puts {
         if name != "a" {
@@ -30,7 +30,7 @@ async fn fill(backend: &dyn Backend, cipher: &Cipher, ttl: Duration) {
 
 /// Copies what `written` has as if whoever wrote it had written it to `fake`. That one is this many seconds from this
 /// machine, with a time server that says the same.
-async fn copied(written: &Fake, offset: i64) -> (Arc<Fake>, Arc<dyn Backend>) {
+pub(super) async fn copied(written: &Fake, offset: i64) -> (Arc<Fake>, Arc<dyn Backend>) {
     let (fake, s3) = Fake::start_at(offset, false).await;
     fake.says_stored_at.store(true, Ordering::Relaxed);
     for (key, (body, _)) in written.objects.lock().unwrap().iter() {
@@ -40,30 +40,30 @@ async fn copied(written: &Fake, offset: i64) -> (Arc<Fake>, Arc<dyn Backend>) {
 }
 
 /// A bucket that a machine has filled whose clock is this many seconds ahead.
-async fn written_ahead(seconds: i64, ttl: Duration) -> (Arc<Fake>, Arc<dyn Backend>) {
+pub(super) async fn written_ahead(seconds: i64, ttl: Duration) -> (Arc<Fake>, Arc<dyn Backend>) {
     let (written, writer) = Fake::start(Endpoint::Aws).await;
     fill(&*writer, &cipher(), ttl).await;
     copied(&written, -seconds).await
 }
 
-fn ages(age: Duration) -> GcConfig {
+pub(super) fn ages(age: Duration) -> GcConfig {
     GcConfig::default()
         .with_history_max_age(Some(age))
         .with_tombstone_purge_age(age)
 }
 
-fn trusting(age: Duration) -> RepairOptions {
+pub(super) fn trusting(age: Duration) -> RepairOptions {
     RepairOptions::default().with_gc(ages(age)).with_store_always_right()
 }
 
-fn kinds(report: &RepairReport) -> Vec<TimeOf> {
+pub(super) fn kinds(report: &RepairReport) -> Vec<TimeOf> {
     let mut kinds: Vec<_> = report.skewed.iter().map(|skewed| skewed.of).collect();
     kinds.sort_by_key(|of| *of as u8);
     kinds
 }
 
 /// Each time that s3db gives, but that of the date: the archived version, the tombstone, the creation and the deadline.
-async fn times(s3: &dyn Backend) -> [u64; 4] {
+pub(super) async fn times(s3: &dyn Backend) -> [u64; 4] {
     let version = WIDGETS.list_versions(s3, "a").await.unwrap().remove(0);
     let archived = WIDGETS.version_timestamp(s3, &cipher(), "a", &version).await.unwrap();
     let tombstones = WIDGETS.list_tombstones(s3, &cipher()).await.unwrap();
@@ -77,7 +77,7 @@ async fn times(s3: &dyn Backend) -> [u64; 4] {
     ]
 }
 
-fn changes(fake: &Fake) -> usize {
+pub(super) fn changes(fake: &Fake) -> usize {
     fake.count("PUT widgets/") + fake.count("DELETE widgets/")
 }
 

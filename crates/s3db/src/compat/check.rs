@@ -1178,7 +1178,7 @@ impl<'a> Kind<'a> {
 /// A record that says when something was, for [`crate::clock_skew::repair`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Dated<'a> {
-    Archived,
+    Archived { prefix: &'a str },
     Tombstone { is_shared: bool },
     Creation { whose: Whose<'a> },
     Deadline { prefix: &'a str, whose: Whose<'a> },
@@ -1189,7 +1189,7 @@ impl<'a> Dated<'a> {
     /// `None` for any other key, those of what a backup holds included.
     pub(crate) fn of(key: &'a str) -> Option<Self> {
         match Kind::of(key) {
-            Some(Kind::HistoryDate { .. }) => Some(Dated::Archived),
+            Some(Kind::HistoryDate { prefix, .. }) => Some(Dated::Archived { prefix }),
             Some(Kind::Tombstone { is_shared, .. }) => Some(Dated::Tombstone { is_shared }),
             Some(Kind::ExpiryMark { prefix }) => {
                 let whose = recorded(key, &format!("{prefix}/.expiry-at/"))?;

@@ -9,12 +9,14 @@
 //! is deleted for its age goes by the earlier, so that nothing goes too early.
 //!
 //! [`check()`] finds what a clock that was ahead has stored already, and [`repair()`] corrects it. Neither runs by itself.
+//! What one that was behind has stored proves nothing, so for that they have to be told of it: [`WrongClock`].
 //!
 //! All of it is UTC, and the time zone of the machine changes nothing.
 //!
 //! Nothing here sets a clock. `s3db-inspect clock --set` does, if it may.
 
 mod repair;
+mod stated;
 
 use crate::backend::Backend;
 use crate::error::ErrorKind;
@@ -24,6 +26,7 @@ use std::time::SystemTime;
 
 pub use crate::store_clock::{ClockStatus, ClockVerdict};
 pub use repair::{LeftTime, RepairOptions, RepairReport, SkewedTime, TimeOf, WhyLeft, check, repair};
+pub use stated::{ClockOffset, WrongClock};
 
 /// What is known of the clocks from the requests made so far, without making any: cheap enough for every health check.
 ///

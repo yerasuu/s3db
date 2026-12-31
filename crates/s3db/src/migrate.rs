@@ -78,7 +78,7 @@ use crate::cipher::{Cipher, CompressionStrategy, EncryptionMode};
 use crate::collection::{Collection, StoredTimes};
 use crate::db::refuse_databases_in;
 use crate::error::ErrorKind;
-use crate::payload::{encode, get_cached_record, put_json};
+use crate::payload::{encode, get_cached_record, get_named_record_or_default, put_json};
 use crate::queued_at::queued_under;
 use crate::record_format::RecordFormat;
 use crate::spool::Wanted;
@@ -757,6 +757,27 @@ where
     Ok(report)
 }
 
+/// Whether a migration of the collection at `prefix` whose history pass never ran was applied in `from_ms..to_ms`. An
+/// archive from before it that is dated later would pass [`ensure_no_older_archives`], in the older shape.
+pub(crate) async fn is_history_pass_missing(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    prefix: &str,
+    (from_ms, to_ms): (u64, u64),
+) -> Result<bool> {
+    let collection = Collection::new_owned(prefix.to_string());
+    let (state, _) = get_named_record_or_default::<SchemaState>(backend, &state_key(&collection), cipher).await?;
+    Ok(without_history_pass(&state).any(|done| (from_ms..to_ms).contains(&done.applied_at_ms)))
+}
+
+fn without_history_pass(state: &SchemaState) -> impl Iterator<Item = &AppliedMigration> {
+    state
+        .applied
+        .iter()
+        .filter(|done| !done.name.starts_with(BASELINE_NAME))
+        .filter(|done| !state.history_applied.iter().any(|pass| pass.version == done.version))
+}
+
 /// Refuses if an archive may date from before a migration below `version` whose
 /// history pass never ran, and so be in a shape older than the caller's.
 async fn ensure_no_older_archives(
@@ -766,11 +787,8 @@ async fn ensure_no_older_archives(
     state: &SchemaState,
     version: u32,
 ) -> Result<()> {
-    let skipped = state
-        .applied
-        .iter()
-        .filter(|done| done.version < version && !done.name.starts_with(BASELINE_NAME))
-        .filter(|done| !state.history_applied.iter().any(|pass| pass.version == done.version))
+    let skipped = without_history_pass(state)
+        .filter(|done| done.version < version)
         .max_by_key(|done| done.applied_at_ms);
     let Some(skipped) = skipped else {
         return Ok(());

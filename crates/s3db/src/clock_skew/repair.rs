@@ -1,5 +1,6 @@
 //! Finds the times that a wrong clock has written, and puts them right.
 
+use super::stated::{Explained, WrongClock};
 use crate::backend::{Backend, Cas, StoredAt, with_stored_times};
 use crate::capped::Capped;
 use crate::cipher::Cipher;
@@ -8,6 +9,7 @@ use crate::collection::{Collection, CreatedAt, HistoryTimestamp, PurgeState, Tom
 use crate::compat::Dated;
 use crate::error::ErrorKind;
 use crate::gc::GcConfig;
+use crate::migrate::is_history_pass_missing;
 use crate::payload::{open_record, put_json};
 use crate::record_keys::{Whose, name_of, stored_as};
 use crate::snapshot::{self, Protected};
@@ -37,6 +39,8 @@ pub struct RepairOptions {
     /// The clock of the store was right whenever something was stored, and not only now. Of AWS and R2 it is known. Of any
     /// other nobody but you can say it: if it was behind for a while, times that were right look as wrong as these.
     pub is_store_always_right: bool,
+    /// Corrects also what was written by a clock that you know to have been wrong, and that nothing proves.
+    pub wrong_clock: Option<WrongClock>,
 }
 
 impl RepairOptions {
@@ -58,6 +62,14 @@ impl RepairOptions {
     #[must_use]
     pub fn with_store_always_right(mut self) -> Self {
         self.is_store_always_right = true;
+        self
+    }
+
+    /// Sets [`Self::wrong_clock`]. For several clocks, or one that was off by more and more, run it once for each, with a
+    /// period that is only of that one.
+    #[must_use]
+    pub fn with_wrong_clock(mut self, clock: WrongClock) -> Self {
+        self.wrong_clock = Some(clock);
         self
     }
 }
@@ -90,16 +102,22 @@ impl fmt::Display for TimeOf {
     }
 }
 
-/// A time proven to be wrong: it is later than when the store says that the record with it was stored.
+/// A time that is wrong: it is later than when the store says that the record with it was stored, or it is of the
+/// [`RepairOptions::wrong_clock`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SkewedTime {
     pub key: String,
     pub of: TimeOf,
-    /// What the record says, in milliseconds since the Unix epoch.
+    /// What the record says, in milliseconds since the Unix epoch. Of a deadline, what it was counted from, or the deadline
+    /// itself if the record doesn't say that ([`WrongClock::with_unsaid_deadlines`]).
     pub recorded_at_ms: u64,
-    /// When it was stored, which is what goes in its place.
+    /// When it was stored.
     pub stored_at_ms: u64,
+    /// What goes in place of [`Self::recorded_at_ms`]: when it was stored, if that proves it wrong.
+    pub corrected_at_ms: u64,
+    /// When it was stored proves it wrong. If not, only [`RepairOptions::wrong_clock`] says that it is.
+    pub is_proven: bool,
     /// A sweep can delete at once what it is of, or expire it, which it wouldn't have by the wrong time: see
     /// [`RepairOptions::gc`].
     pub becomes_due: bool,
@@ -132,8 +150,19 @@ pub enum WhyLeft {
     /// Something is at it. Run it again.
     Changing,
     /// It is earlier than when it was stored. Either a clock was behind, or something wrote the record again later, as a
-    /// restore, [`crate::key_rotation::reencrypt`] or this very repair does: nothing tells which.
+    /// restore or [`crate::key_rotation::reencrypt`] does: nothing tells which. See [`RepairOptions::wrong_clock`].
     Earlier,
+    /// [`repair`] has corrected it before, which it does once.
+    Corrected,
+    /// It was stored in the period of the [`RepairOptions::wrong_clock`], earlier than it says, but isn't off by what that
+    /// clock was: another clock wrote it, or it was on its way for more than five minutes.
+    OtherOffset,
+    /// It may have been written by the [`RepairOptions::wrong_clock`], but was stored again after the period, as a
+    /// restore, [`crate::key_rotation::reencrypt`] or a sweep does. So nothing says when it was written first.
+    StoredSince,
+    /// A migration of the entries whose [history pass](crate::migrate::migrate_history) never ran came between what it
+    /// says and the right time, by which that pass would take the version for one from after it. Run it first.
+    HistoryNotMigrated,
     /// The clock of the store isn't proven to be right, or not to have been then: see
     /// [`RepairOptions::is_store_always_right`].
     StoreClock,
@@ -150,7 +179,7 @@ impl WhyLeft {
     fn is_unproven(&self) -> bool {
         matches!(
             self,
-            WhyLeft::Earlier | WhyLeft::StoreClock | WhyLeft::NotSaid | WhyLeft::GivenDate
+            WhyLeft::Earlier | WhyLeft::Corrected | WhyLeft::StoreClock | WhyLeft::NotSaid | WhyLeft::GivenDate
         )
     }
 }
@@ -163,6 +192,10 @@ impl fmt::Display for WhyLeft {
             WhyLeft::NotCorrected => "it is of a snapshot, or of a tombstone to be moved first",
             WhyLeft::Changing => "something is changing it",
             WhyLeft::Earlier => "a clock was behind, or it was written again later",
+            WhyLeft::Corrected => "it was corrected before",
+            WhyLeft::OtherOffset => "it was stored in that period, and isn't off by that much",
+            WhyLeft::StoredSince => "it may be of that clock, but was stored again after the period",
+            WhyLeft::HistoryNotMigrated => "a migration of about then lacks its history pass, to be run first",
             WhyLeft::StoreClock => "the clock of the store may have been the one that was wrong",
             WhyLeft::NotSaid => "the store doesn't say when it was stored",
             WhyLeft::GivenDate => "nothing says what it was counted from",
@@ -184,8 +217,8 @@ pub struct RepairReport {
     pub becoming_due: u64,
     /// Those that stay and are wrong, or that couldn't be looked at.
     pub left: Capped<LeftTime>,
-    /// Those that stay and may be right: [`WhyLeft::Earlier`], [`WhyLeft::StoreClock`], [`WhyLeft::NotSaid`] and
-    /// [`WhyLeft::GivenDate`]. There are always some.
+    /// Those that stay and may be right: [`WhyLeft::Earlier`], [`WhyLeft::Corrected`], [`WhyLeft::StoreClock`],
+    /// [`WhyLeft::NotSaid`] and [`WhyLeft::GivenDate`]. There are always some.
     pub unproven: Capped<LeftTime>,
 }
 
@@ -195,7 +228,9 @@ pub struct RepairReport {
 /// Each record that says when something was done is compared with when the store says that it stored it, by its own clock and
 /// no other. A time can't be later than that, so one that is, by more than five minutes, is proven wrong. An earlier one
 /// proves nothing: see [`WhyLeft::Earlier`]. So **what a clock that was behind has written can't be told**, nor a wrong
-/// deadline from a release up to 0.8.1.
+/// deadline from a release up to 0.8.1, unless you say how that clock was wrong, and when: [`RepairOptions::wrong_clock`].
+/// Then a time is of that clock if it was stored in the period, and is as much earlier than that as the clock was behind, to
+/// within five minutes. What isn't is left, and reported.
 ///
 /// It looks at the whole bucket, at history, tombstones, creation times and deadlines of every collection and at snapshot
 /// leases, and reads each. Not at transactions and leases of writers, which are over by themselves, nor at backups or
@@ -203,24 +238,28 @@ pub struct RepairReport {
 ///
 /// # Errors
 ///
-/// When the backend fails. A record that can't be read is in [`RepairReport::left`], and doesn't stop the rest.
+/// [`ErrorKind::InvalidInput`] if the period of [`RepairOptions::wrong_clock`] isn't over. When the backend fails. A record
+/// that can't be read is in [`RepairReport::left`], and doesn't stop the rest.
 pub async fn check(backend: &dyn Backend, cipher: &Cipher, options: &RepairOptions) -> Result<RepairReport> {
     run(backend, cipher, options, false).await
 }
 
 /// Corrects what [`check`] finds: the time of a record becomes when it was stored, the latest that it can have been, and a
-/// deadline moves by as much, so that it lasts what it was given. Nothing else changes, and nothing is deleted.
+/// deadline moves by as much, so that it lasts what it was given. One of the [`RepairOptions::wrong_clock`] moves by what that
+/// clock was off. Nothing else changes, and nothing is deleted.
 ///
 /// But **a sweep may then delete what it wouldn't have**, since it was kept for longer than it should. That is in
 /// [`SkewedTime::becomes_due`], and is only corrected with [`RepairOptions::allows_due`].
 ///
-/// The application can go on meanwhile: a record is only written over as it was read. Cut short or failed, run it again: what
-/// was corrected is no longer found, but as [`WhyLeft::Earlier`]. Only not while [`crate::key_rotation::reencrypt`] runs, which
-/// takes a tombstone that has changed for one of a later delete.
+/// The application can go on meanwhile: a record is only written over as it was read. Cut short or failed, run it again:
+/// **no time is ever corrected twice**, also if you state another period or offset. The same write that corrects a record
+/// marks it, and the mark stays until something writes a new time there. It is [`WhyLeft::Corrected`] then. Only not while
+/// [`crate::key_rotation::reencrypt`] runs, which takes a tombstone that has changed for one of a later delete.
 ///
 /// # Errors
 ///
-/// [`ErrorKind::Config`] with nothing changed, if the clock of the store isn't [proven](super::proven_time) to be right now.
+/// [`ErrorKind::Config`] with nothing changed, if the clock of the store isn't [proven](super::proven_time) to be right now,
+/// and [`ErrorKind::InvalidInput`] as [`check`].
 /// When the backend fails: what was corrected until then stays so.
 pub async fn repair(backend: &dyn Backend, cipher: &Cipher, options: &RepairOptions) -> Result<RepairReport> {
     if !store_clock::store_trust(backend)
@@ -237,6 +276,14 @@ pub async fn repair(backend: &dyn Backend, cipher: &Cipher, options: &RepairOpti
 }
 
 async fn run(backend: &dyn Backend, cipher: &Cipher, options: &RepairOptions, writes: bool) -> Result<RepairReport> {
+    if let Some(clock) = &options.wrong_clock
+        && !clock.is_over_by(clock::to_ms(store_clock::now(backend).await))
+    {
+        crate::error::fail!(
+            InvalidInput,
+            "the period in which a clock was wrong isn't over: it can only end by now, and before the clock was put right"
+        );
+    }
     let mut report = RepairReport::default();
     let mut after = None;
     loop {
@@ -291,8 +338,20 @@ enum Use {
     Nothing,
     /// Deletes what is this old.
     Age(Option<Duration>),
-    /// Expires what has this deadline once corrected.
-    Deadline(u64),
+    /// Expires what has a deadline that has passed.
+    Deadline {
+        replaced_ms: u64,
+        corrected_ms: u64,
+    },
+}
+
+/// What is wrong with a time, and what it was.
+#[derive(Clone, Copy)]
+struct Wrong {
+    stored_at_ms: u64,
+    corrected_at_ms: u64,
+    /// Not proven, and [`RepairOptions::wrong_clock`] was off by this much.
+    stated_off_ms: Option<u64>,
 }
 
 struct Pass<'a> {
@@ -329,7 +388,7 @@ impl Read<'_> {
 impl Pass<'_> {
     async fn look(&self, key: &str, dated: Dated<'_>, stored: Option<&StoredAt>) -> Result<Found> {
         let of = match dated {
-            Dated::Archived => TimeOf::ArchivedVersion,
+            Dated::Archived { .. } => TimeOf::ArchivedVersion,
             Dated::Tombstone { .. } => TimeOf::Tombstone,
             Dated::Creation { .. } => TimeOf::Creation,
             Dated::Deadline { .. } => TimeOf::Deadline,
@@ -348,7 +407,7 @@ impl Pass<'_> {
             Err(error) => return self.unless_unreadable(&read, error),
         }
         let found = match dated {
-            Dated::Archived => self.archived(&read).await,
+            Dated::Archived { prefix } => self.archived(&read, prefix).await,
             Dated::Tombstone { is_shared } => self.tombstone(&read, is_shared).await,
             Dated::Creation { whose } => self.creation(&read, whose).await,
             Dated::Deadline { prefix, whose } => self.deadline(&read, prefix, whose).await,
@@ -370,31 +429,68 @@ impl Pass<'_> {
     }
 
     /// Whether the times of a record, which is there as `read`, are wrong: `latest_ms` is the latest and `main_ms` the one
-    /// that something goes by. The answer to it, or when the record was stored if they are proven to be.
-    fn judge(&self, read: &Read<'_>, main_ms: u64, latest_ms: u64) -> std::result::Result<u64, Found> {
+    /// that something goes by. The answer to it, or what is wrong if they are.
+    fn judge(
+        &self,
+        read: &Read<'_>,
+        (main_ms, latest_ms): (u64, u64),
+        corrected_from_ms: Option<u64>,
+    ) -> std::result::Result<Wrong, Found> {
         // Nobody knew it, see `HistoryTimestamp::UNKNOWN`.
         if latest_ms == 0 {
             return Err(Found::Right);
         }
-        let Some(stored) = read.stored else {
-            return Err(read.left(Some(main_ms), WhyLeft::NotSaid));
-        };
-        if !stored.is_of(&read.etag) {
-            return Err(read.left(Some(main_ms), WhyLeft::Changing));
-        }
-        let is_later = latest_ms > stored.at_ms.saturating_add(TOLERATED_MS);
-        let is_earlier = main_ms.saturating_add(TOLERATED_MS) < stored.at_ms;
+        let stored_at_ms = self.stored_at(read, main_ms)?;
+        let is_later = latest_ms > stored_at_ms.saturating_add(TOLERATED_MS);
+        let is_earlier = main_ms.saturating_add(TOLERATED_MS) < stored_at_ms;
         if !is_later && !is_earlier {
             return Err(Found::Right);
         }
-        // Stored in the future is a clock of the store that was ahead for a while.
-        let is_possible = stored.at_ms <= self.now_ms.saturating_add(TOLERATED_MS);
-        if !self.is_store_trusted || !is_possible {
-            return Err(read.left(Some(main_ms), WhyLeft::StoreClock));
+        self.trust_store(read, main_ms, stored_at_ms)?;
+        if is_later {
+            return Ok(Wrong {
+                stored_at_ms,
+                corrected_at_ms: stored_at_ms,
+                stated_off_ms: None,
+            });
         }
-        match is_later {
-            true => Ok(stored.at_ms),
-            false => Err(read.left(Some(main_ms), WhyLeft::Earlier)),
+        if corrected_from_ms.is_some() {
+            return Err(read.left(Some(main_ms), WhyLeft::Corrected));
+        }
+        let Some(clock) = &self.options.wrong_clock else {
+            return Err(read.left(Some(main_ms), WhyLeft::Earlier));
+        };
+        let why = match clock.explain(main_ms, stored_at_ms) {
+            Explained::By(corrected_at_ms) => {
+                return Ok(Wrong {
+                    stored_at_ms,
+                    corrected_at_ms,
+                    stated_off_ms: Some(clock.off_ms()),
+                });
+            }
+            Explained::No => WhyLeft::Earlier,
+            Explained::OtherOffset => WhyLeft::OtherOffset,
+            Explained::StoredSince => WhyLeft::StoredSince,
+        };
+        Err(read.left(Some(main_ms), why))
+    }
+
+    /// When the store says that it stored `read`.
+    fn stored_at(&self, read: &Read<'_>, said_ms: u64) -> std::result::Result<u64, Found> {
+        match read.stored {
+            None => Err(read.left(Some(said_ms), WhyLeft::NotSaid)),
+            Some(stored) if !stored.is_of(&read.etag) => Err(read.left(Some(said_ms), WhyLeft::Changing)),
+            Some(stored) => Ok(stored.at_ms),
+        }
+    }
+
+    /// Fails unless `stored_at_ms` can be gone by.
+    fn trust_store(&self, read: &Read<'_>, said_ms: u64, stored_at_ms: u64) -> std::result::Result<(), Found> {
+        // Stored in the future is a clock of the store that was ahead for a while.
+        let is_possible = stored_at_ms <= self.now_ms.saturating_add(TOLERATED_MS);
+        match self.is_store_trusted && is_possible {
+            true => Ok(()),
+            false => Err(read.left(Some(said_ms), WhyLeft::StoreClock)),
         }
     }
 
@@ -402,17 +498,21 @@ impl Pass<'_> {
     async fn correct(
         &self,
         read: &Read<'_>,
-        (recorded_at_ms, stored_at_ms): (u64, u64),
+        recorded_at_ms: u64,
+        wrong: Wrong,
         used: Use,
         correct: impl Future<Output = Result<Cas>>,
     ) -> Result<Found> {
         let becomes_due = match used {
             Use::Nothing => false,
-            Use::Deadline(expires_at_ms) => expires_at_ms <= self.now_ms,
+            Use::Deadline {
+                replaced_ms,
+                corrected_ms,
+            } => corrected_ms <= self.now_ms && self.now_ms < replaced_ms,
             Use::Age(None) => self.options.gc.is_none(),
             Use::Age(Some(age)) => {
                 let is_old = |at_ms: u64| u128::from(self.now_ms.saturating_sub(at_ms)) > age.as_millis();
-                is_old(stored_at_ms) && !is_old(recorded_at_ms)
+                is_old(wrong.corrected_at_ms) && !is_old(recorded_at_ms)
             }
         };
         if becomes_due && !self.options.allows_due {
@@ -425,7 +525,9 @@ impl Pass<'_> {
             key: read.key.to_string(),
             of: read.of,
             recorded_at_ms,
-            stored_at_ms,
+            stored_at_ms: wrong.stored_at_ms,
+            corrected_at_ms: wrong.corrected_at_ms,
+            is_proven: wrong.stated_off_ms.is_none(),
             becomes_due,
         }))
     }
@@ -435,27 +537,36 @@ impl Pass<'_> {
         put_json(self.backend, read.key, record, Some(&read.etag), self.cipher).await
     }
 
-    async fn archived(&self, read: &Read<'_>) -> Result<Found> {
+    async fn archived(&self, read: &Read<'_>, prefix: &str) -> Result<Found> {
         let times: HistoryTimestamp = self.open(read)?;
         let main_ms = times.aged_from_ms();
         let latest_ms = main_ms.max(times.archived_at_ms).max(times.created_at_ms.unwrap_or(0));
-        let stored_at_ms = match self.judge(read, main_ms, latest_ms) {
-            Ok(stored_at_ms) => stored_at_ms,
+        let wrong = match self.judge(read, (main_ms, latest_ms), times.corrected_from_ms) {
+            Ok(wrong) => wrong,
             Err(found) => return Ok(found),
         };
         if times.removed_by.is_some() {
             return Ok(read.left(Some(main_ms), WhyLeft::Changing));
         }
-        let corrected = times.no_later_than(stored_at_ms);
+        let is_moved_later = wrong.stated_off_ms.is_some();
+        let corrected = match is_moved_later {
+            true => times.aged_from(wrong.corrected_at_ms),
+            false => times.no_later_than(wrong.stored_at_ms),
+        };
         let is_wanted = |times: &HistoryTimestamp| self.protected.covers(times.archived_at_ms);
         if is_wanted(&times) || is_wanted(&corrected) {
             return Ok(read.left(Some(main_ms), WhyLeft::SnapshotOpen));
         }
-        let used = match main_ms > stored_at_ms {
+        let moved = (times.archived_at_ms, corrected.archived_at_ms);
+        if is_moved_later && is_history_pass_missing(self.backend, self.cipher, prefix, moved).await? {
+            return Ok(read.left(Some(main_ms), WhyLeft::HistoryNotMigrated));
+        }
+        let used = match main_ms > wrong.corrected_at_ms {
             true => Use::Age(self.options.gc.and_then(|config| config.history_max_age)),
             false => Use::Nothing,
         };
-        self.correct(read, (latest_ms, stored_at_ms), used, self.put(read, &corrected))
+        let said_ms = if is_moved_later { main_ms } else { latest_ms };
+        self.correct(read, said_ms, wrong, used, self.put(read, &corrected))
             .await
     }
 
@@ -463,8 +574,8 @@ impl Pass<'_> {
         let tombstone: Tombstone = self.open(read)?;
         let main_ms = tombstone.deleted_at_ms;
         let latest_ms = main_ms.max(tombstone.read_at_ms);
-        let stored_at_ms = match self.judge(read, main_ms, latest_ms) {
-            Ok(stored_at_ms) => stored_at_ms,
+        let wrong = match self.judge(read, (main_ms, latest_ms), tombstone.corrected_from_ms) {
+            Ok(wrong) => wrong,
             Err(found) => return Ok(found),
         };
         if tombstone.removed_by.is_some() || tombstone.is_provisional {
@@ -478,12 +589,15 @@ impl Pass<'_> {
             PurgeState::Pending => config.tombstone_retry_age.min(config.tombstone_purge_age),
             PurgeState::Purged => config.tombstone_purge_age,
         };
-        let used = match main_ms > stored_at_ms {
+        let used = match main_ms > wrong.corrected_at_ms {
             true => Use::Age(self.options.gc.map(age)),
             false => Use::Nothing,
         };
-        let corrected = tombstone.no_later_than(stored_at_ms);
-        self.correct(read, (latest_ms, stored_at_ms), used, self.put(read, &corrected))
+        let (said_ms, corrected) = match wrong.stated_off_ms {
+            Some(by_ms) => (main_ms, tombstone.moved_later(by_ms, wrong.stored_at_ms)),
+            None => (latest_ms, tombstone.no_later_than(wrong.stored_at_ms)),
+        };
+        self.correct(read, said_ms, wrong, used, self.put(read, &corrected))
             .await
     }
 
@@ -491,31 +605,43 @@ impl Pass<'_> {
         let times: CreatedAt = self.open(read)?;
         let last_ms = times.last();
         let latest_ms = last_ms.max(times.first());
-        let stored_at_ms = match self.judge(read, last_ms, latest_ms) {
-            Ok(stored_at_ms) => stored_at_ms,
+        let wrong = match self.judge(read, (last_ms, latest_ms), times.corrected_from_ms) {
+            Ok(wrong) => wrong,
             Err(found) => return Ok(found),
         };
+        // By the later time, a snapshot opened in between by that same clock would no longer have the entry.
+        if wrong.stated_off_ms.is_some() && self.protected.opened_in(last_ms, wrong.corrected_at_ms) {
+            return Ok(read.left(Some(last_ms), WhyLeft::SnapshotOpen));
+        }
         let name = match whose {
             Whose::Name(_) => None,
             Whose::Hash(hash) => Some(name_of(read.key, &read.sealed, hash, self.cipher)?),
         };
-        let corrected = stored_as(name.as_deref(), times.no_later_than(stored_at_ms));
-        let written = self.put(read, &corrected);
-        self.correct(read, (latest_ms, stored_at_ms), Use::Nothing, written)
+        let (said_ms, corrected) = match wrong.stated_off_ms {
+            Some(_) => (last_ms, times.last_at(wrong.corrected_at_ms)),
+            None => (latest_ms, times.no_later_than(wrong.stored_at_ms)),
+        };
+        let corrected = stored_as(name.as_deref(), corrected);
+        self.correct(read, said_ms, wrong, Use::Nothing, self.put(read, &corrected))
             .await
     }
 
     async fn deadline(&self, read: &Read<'_>, prefix: &str, whose: Whose<'_>) -> Result<Found> {
-        let (expires_at_ms, set_at_ms) = match open_deadline(read.key, &read.sealed, self.cipher)? {
-            DeadlineRecord::Settled => return Ok(Found::Right),
-            DeadlineRecord::At { set_at_ms: None, .. } => return Ok(read.left(None, WhyLeft::GivenDate)),
-            DeadlineRecord::At {
-                expires_at_ms,
-                set_at_ms: Some(set_at_ms),
-            } => (expires_at_ms, set_at_ms),
+        let DeadlineRecord::At {
+            expires_at_ms,
+            set_at_ms,
+            is_corrected,
+        } = open_deadline(read.key, &read.sealed, self.cipher)?
+        else {
+            return Ok(Found::Right);
         };
-        let stored_at_ms = match self.judge(read, set_at_ms, set_at_ms) {
-            Ok(stored_at_ms) => stored_at_ms,
+        let judged = match set_at_ms {
+            Some(set_at_ms) => self.judge(read, (set_at_ms, set_at_ms), is_corrected.then_some(set_at_ms)),
+            None if is_corrected => Err(read.left(None, WhyLeft::Corrected)),
+            None => self.unsaid_deadline(read, expires_at_ms),
+        };
+        let wrong = match judged {
+            Ok(wrong) => wrong,
             Err(found) => return Ok(found),
         };
         let name = match whose {
@@ -523,23 +649,50 @@ impl Pass<'_> {
             Whose::Hash(hash) => name_of(read.key, &read.sealed, hash, self.cipher)?,
         };
         let collection = Collection::new_owned(prefix.to_string());
-        // As long after it was really set.
-        let corrected_ms = stored_at_ms.saturating_add(expires_at_ms.saturating_sub(set_at_ms));
+        let (said_ms, corrected_ms) = match set_at_ms {
+            // As long after it was really set.
+            Some(set_at_ms) => {
+                let lasts_ms = expires_at_ms.saturating_sub(set_at_ms);
+                (set_at_ms, wrong.corrected_at_ms.saturating_add(lasts_ms))
+            }
+            None => (expires_at_ms, wrong.corrected_at_ms),
+        };
         let written = correct_deadline(
             self.backend,
             self.cipher,
             &collection,
             (&name, &read.etag),
-            (corrected_ms, stored_at_ms),
+            (expires_at_ms, corrected_ms, set_at_ms.map(|_| wrong.corrected_at_ms)),
         );
-        self.correct(read, (set_at_ms, stored_at_ms), Use::Deadline(corrected_ms), written)
-            .await
+        let used = Use::Deadline {
+            replaced_ms: expires_at_ms,
+            corrected_ms,
+        };
+        self.correct(read, said_ms, wrong, used, written).await
+    }
+
+    /// [`Self::judge`] for a deadline that doesn't say what it was counted from.
+    fn unsaid_deadline(&self, read: &Read<'_>, expires_at_ms: u64) -> std::result::Result<Wrong, Found> {
+        let given = || Err(read.left(None, WhyLeft::GivenDate));
+        let Some(clock) = &self.options.wrong_clock else {
+            return given();
+        };
+        let stored_at_ms = self.stored_at(read, expires_at_ms)?;
+        if !clock.moves_unsaid(stored_at_ms) {
+            return given();
+        }
+        self.trust_store(read, expires_at_ms, stored_at_ms)?;
+        Ok(Wrong {
+            stored_at_ms,
+            corrected_at_ms: clock.right(expires_at_ms),
+            stated_off_ms: Some(clock.off_ms()),
+        })
     }
 
     fn lease(&self, read: &Read<'_>) -> Result<Found> {
         let lease: snapshot::SnapshotLease = self.open(read)?;
         let opened_ms = lease.timestamp_ms;
-        Ok(match self.judge(read, opened_ms, opened_ms) {
+        Ok(match self.judge(read, (opened_ms, opened_ms), None) {
             Ok(_) => read.left(Some(opened_ms), WhyLeft::NotCorrected),
             Err(found) => found,
         })

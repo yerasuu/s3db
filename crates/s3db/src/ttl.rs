@@ -165,6 +165,10 @@ struct ReverseMarker {
     /// 0.8.1: nothing tells that of those.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     set_at_ms: Option<u64>,
+    /// The deadline before [`correct_deadline`] moved it, which is done once, whatever clock is said to have been wrong.
+    /// Another deadline leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    corrected_from_ms: Option<u64>,
 }
 
 /// What a record says of the one at the other key of its name, see [`move_deadline()`].
@@ -434,6 +438,8 @@ struct NewDeadline {
     expires_at_ms: u64,
     /// See [`ReverseMarker::set_at_ms`].
     set_at_ms: Option<u64>,
+    /// See [`ReverseMarker::corrected_from_ms`].
+    corrected_from_ms: Option<u64>,
 }
 
 /// `duration` in milliseconds, rounded up.
@@ -452,6 +458,7 @@ pub(crate) async fn set_expiry_ms(
     let deadline = NewDeadline {
         expires_at_ms,
         set_at_ms: None,
+        corrected_from_ms: None,
     };
     set_deadline(backend, cipher, collection, name, deadline).await
 }
@@ -521,6 +528,7 @@ async fn set_found(
     let NewDeadline {
         expires_at_ms,
         set_at_ms,
+        corrected_from_ms,
     } = deadline;
     let Found {
         at: reverse,
@@ -566,6 +574,7 @@ async fn set_found(
         fenced: previous.fenced,
         twin: previous.next_twin(),
         set_at_ms,
+        corrected_from_ms,
     };
     let stored = reverse.put(backend, cipher, &marker, reverse_etag.as_deref()).await?;
     if stored == Cas::Ok {
@@ -689,6 +698,7 @@ pub async fn set_ttl(
     let deadline = NewDeadline {
         expires_at_ms: whole_ms(since_epoch.saturating_add(ttl)),
         set_at_ms: Some(whole_ms(since_epoch)),
+        corrected_from_ms: None,
     };
     set_deadline(backend, cipher, collection, name, deadline).await
 }
@@ -702,6 +712,7 @@ pub(crate) enum DeadlineRecord {
         expires_at_ms: u64,
         /// See [`ReverseMarker::set_at_ms`].
         set_at_ms: Option<u64>,
+        is_corrected: bool,
     },
 }
 
@@ -716,18 +727,19 @@ pub(crate) fn open_deadline(key: &str, sealed: &[u8], cipher: &Cipher) -> Result
         false => DeadlineRecord::At {
             expires_at_ms: marker.expires_at_ms,
             set_at_ms: marker.set_at_ms,
+            is_corrected: marker.corrected_from_ms.is_some(),
         },
     })
 }
 
-/// Replaces the deadline of `name` that `etag` is of by one that counts from `set_at_ms`. [`Cas::Conflict`] if it isn't that
-/// one by now.
+/// Replaces the deadline of `name` that `etag` is of, which is `replaced_ms`, by one that counts from `set_at_ms`, if that is
+/// known. [`Cas::Conflict`] if it isn't that one by now.
 pub(crate) async fn correct_deadline(
     backend: &dyn Backend,
     cipher: &Cipher,
     collection: &Collection,
     (name, etag): (&str, &str),
-    (expires_at_ms, set_at_ms): (u64, u64),
+    (replaced_ms, expires_at_ms, set_at_ms): (u64, u64, Option<u64>),
 ) -> Result<Cas> {
     let found = find_deadline(backend, collection, name, Read::Uncached).await?;
     if found.etag.as_deref() != Some(etag) {
@@ -735,7 +747,8 @@ pub(crate) async fn correct_deadline(
     }
     let deadline = NewDeadline {
         expires_at_ms,
-        set_at_ms: Some(set_at_ms),
+        set_at_ms,
+        corrected_from_ms: Some(replaced_ms),
     };
     // Whichever isn't named by the deadline is dropped by the sweep that comes to it.
     set_found(backend, cipher, collection, deadline, found, &mut Vec::new()).await
@@ -1470,6 +1483,7 @@ async fn expire_one(
         // still be about to name it, and it goes when this is done.
         fenced: current.fenced || (current.due_id.is_none() && due.id.is_some()),
         twin: current.next_twin(),
+        corrected_from_ms: current.corrected_from_ms,
     };
     if let Some(earlier) = current.claim {
         let is_delivered = earlier.covers_delivered(&sealed);
@@ -1514,6 +1528,8 @@ struct Purge<'a> {
     fenced: bool,
     /// For what this sweep writes at `reverse`.
     twin: Option<Twin>,
+    /// See [`ReverseMarker::corrected_from_ms`]. The deadline may be given back.
+    corrected_from_ms: Option<u64>,
 }
 
 impl Purge<'_> {
@@ -1526,6 +1542,7 @@ impl Purge<'_> {
             fenced: self.fenced,
             twin: self.twin.clone(),
             set_at_ms: None,
+            corrected_from_ms: self.corrected_from_ms,
         };
         self.reverse
             .put(self.backend, self.cipher, &marker, Some(marker_etag))
@@ -1688,6 +1705,7 @@ impl Purge<'_> {
             fenced: self.fenced,
             twin: self.twin.clone(),
             set_at_ms: None,
+            corrected_from_ms: self.corrected_from_ms,
         };
         // `create_due` comes after the read that gave `claim_etag`, as in `set_expiry`.
         let cas = self.reverse.put(backend, cipher, &marker, Some(claim_etag)).await?;

@@ -55,7 +55,7 @@ pub(crate) const REWRITES_PER_OBJECT: usize = 50;
 /// How long an object is kept at least. A delete that read its entry before the
 /// rewrite may still be about to store its tombstone, and no process stays
 /// between those two requests this long.
-const KEEP_MS: u64 = 24 * 3600 * 1000;
+pub(crate) const KEEP_MS: u64 = 24 * 3600 * 1000;
 
 /// How long after recording a rewrite it may be made before it has to be recorded again.
 /// A small part of [`KEEP_MS`], which counts from the record: a delete may need it for

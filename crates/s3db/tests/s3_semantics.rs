@@ -57,6 +57,8 @@ mod log_capture;
 mod markers;
 #[path = "s3_semantics/object_cas.rs"]
 mod object_cas;
+#[path = "s3_semantics/stated_clock.rs"]
+mod stated_clock;
 #[path = "s3_semantics/stored_times.rs"]
 mod stored_times;
 #[path = "s3_semantics/verify_reads.rs"]

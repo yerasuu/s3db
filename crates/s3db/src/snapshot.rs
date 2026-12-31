@@ -378,6 +378,11 @@ impl Protected {
                 .iter()
                 .any(|(first, last)| (*first..=*last).contains(&archived_at_ms))
     }
+
+    /// Whether a live snapshot was opened in `from_ms..to_ms`, or one that says nothing of when.
+    pub(crate) fn opened_in(&self, from_ms: u64, to_ms: u64) -> bool {
+        self.everything || self.windows.iter().any(|(first, _)| (from_ms..to_ms).contains(first))
+    }
 }
 
 /// What the leases there are may protect by `now`, for a caller that deletes none: one that can't be read counts whatever its
