@@ -124,6 +124,12 @@ is more. It counts keys, values, about a hundred bytes for each row, and the row
 - Deleting a row that isn't flushed always works.
 - Rows can go beyond the limit by one, however large, and a log with more of them still opens.
 
+The local log has the same limit, times four: 256 MiB on disk if nothing is set. It holds every write since the last
+flush, so **a table that changes the same rows all the time** fills it with hardly any rows in memory. A flush is due
+once the log takes `max_unflushed_bytes`, and at four times that a write flushes, waits or fails as above. The message
+says which of the two is full. Without rows written over, the memory always runs out first. While a flush that failed is
+tried again, the log may take up to twice as much for a moment.
+
 Raise it for a table that has to go on taking writes for long while the bucket can't be reached.
 
 ## Typed tables

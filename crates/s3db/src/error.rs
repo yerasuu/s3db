@@ -79,7 +79,8 @@ pub enum ErrorKind {
     Unavailable,
     /// A limit of this crate on what it holds locally is reached, such as the queue of
     /// [`crate::SpooledBackend::enqueue`] that of the commits of [`crate::db`] or
-    /// [`crate::TableConfig::max_unflushed_bytes`]. Nothing was accepted: retry once there is room.
+    /// [`crate::TableConfig::max_unflushed_bytes`], of rows or of the log. Nothing was accepted: retry
+    /// once there is room.
     Overloaded,
     /// Stored data can't be authenticated or decoded: damaged, truncated,
     /// replaced, sealed under another key, or a table row that doesn't match the

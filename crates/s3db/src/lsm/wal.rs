@@ -629,6 +629,8 @@ pub struct Wal {
     /// Bytes of `file` known to be whole frames -- where the next append
     /// has to start.
     intact_len: u64,
+    /// Bytes of the rotated file while there is one, see [`Self::size`].
+    rotated_len: u64,
     /// Set while an append is in progress, so it stays set when that append
     /// fails or its future is dropped, and from the start if an earlier process
     /// left one: `file` may then hold part of a frame past `intact_len`.
@@ -637,6 +639,13 @@ pub struct Wal {
     /// synced, so that it stays set if that fails or is cancelled.
     dir_unsynced: bool,
     lock: Arc<WalLock>,
+}
+
+/// How many bytes the files of a log have.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct LogSize {
+    pub(super) current: u64,
+    pub(super) rotated: u64,
 }
 
 /// What a log says of itself in its first frame, see this module's doc comment.
@@ -782,6 +791,8 @@ impl Wal {
             cipher,
             aad,
             intact_len,
+            // Folded in before this, so there is none.
+            rotated_len: 0,
             append_unfinished: intact_len < len,
             dir_unsynced: true,
             lock,
@@ -953,8 +964,8 @@ impl Wal {
     /// to -- see this module's doc comment. A sibling an earlier rotation
     /// left behind is folded in first, so its records end up in the new one
     /// instead of being replaced by it. Returns the rotated-away file's path;
-    /// the caller removes it once its records are durable elsewhere, and
-    /// leaves it alone otherwise.
+    /// the caller has [`Self::remove_rotated`] remove it once its records are
+    /// durable elsewhere, and leaves it alone otherwise.
     ///
     /// On error or cancellation no record is lost and this `Wal` can still
     /// append: its handle follows its file wherever a rename took it.
@@ -971,6 +982,7 @@ impl Wal {
             self.ensure_dir_synced().await?;
             retire_folded(&self.path, folded.lost).await?;
         }
+        self.rotated_len = 0;
         let rotating = rotating_path(&self.path);
         self.dir_unsynced = true;
         std::fs::rename(&self.path, &rotating)
@@ -983,10 +995,29 @@ impl Wal {
             .with_context(|| format!("reopening WAL {}", self.path.display()))?;
         self.head = open_head(&self.path)?;
         self.file = LogFile::new(file, &self.lock);
-        self.intact_len = 0;
+        self.rotated_len = std::mem::take(&mut self.intact_len);
         self.header = Some(Header::default());
         self.ensure_dir_synced().await?;
         Ok(rotating)
+    }
+
+    /// Removes the file that [`Self::rotate`] set aside, once its records are durable elsewhere.
+    ///
+    /// Not a correctness problem if it fails: the next rotation or [`super::Table::open`] folds
+    /// it in. Until then it goes on counting as part of the log.
+    pub(super) fn remove_rotated(&mut self) {
+        match std::fs::remove_file(rotating_path(&self.path)) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {}
+            _ => self.rotated_len = 0,
+        }
+    }
+
+    /// What the log takes on disk, except for what an unfinished append left.
+    pub(super) fn size(&self) -> LogSize {
+        LogSize {
+            current: self.intact_len,
+            rotated: self.rotated_len,
+        }
     }
 }
 

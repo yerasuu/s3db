@@ -18,7 +18,7 @@ pub enum Acknowledge {
     ///
     /// Makes no request, so it is as fast as the disk, unless nobody flushes in time: a write
     /// that finds [`TableConfig::max_unflushed_bytes`](super::TableConfig::max_unflushed_bytes)
-    /// taken flushes first. For rows that can be
+    /// taken, or the log four times that, flushes first. For rows that can be
     /// produced again, or whose loss since the last flush is acceptable.
     InLocalLog,
     /// The write is in the bucket and the manifest lists it: every reader sees it,

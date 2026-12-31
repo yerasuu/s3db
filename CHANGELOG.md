@@ -813,6 +813,14 @@
   there was memory: try it again later. No acknowledged row is lost or changes its place, and deleting one that isn't
   flushed always works. The new `TableConfig::max_unflushed_bytes` (`with_max_unflushed_bytes`) sets another limit: raise
   it for a table that has to take writes for long without the bucket.
+- **The local log of a `lsm::Table` no longer grows without limit** (CWE-770). It holds every write since the last flush,
+  and neither `flush_threshold_bytes` nor the limit to the rows counted the ones written over: a table that changed the
+  same few keys all the time and wasn't flushed filled the disk. `Table::should_flush`, and so `tick`, now also says that
+  a flush is due once the log takes `max_unflushed_bytes` (64 MiB if not set). At four times that a write flushes first,
+  waits for the flush under way, or **fails with `ErrorKind::Overloaded`** if it fails. A table that doesn't write over
+  its unflushed rows never gets there.
+- **Flushing a `lsm::Table` again after a failure, with nothing written since, no longer copies its log** nor makes it
+  longer.
 - **The log of a table stays locked until the last write to it has ended**, also if that one was cancelled. If a `put`,
   `delete` or `flush` was dropped before the disk was done with it, as by a timeout, and then the `Table` was too, the lock
   was given up with the write still to come. Another handle could open the log in between, and the late write went into
