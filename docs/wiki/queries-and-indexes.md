@@ -117,6 +117,13 @@ hot.release(b, &cipher, "evt-1").await?;
 still land there, or one is [queued](cache-and-spool.md#write-spool), it fails with `ErrorKind::Conflict` and the
 rebalance stays in flight, with every claim reachable: call `recover_pending`, or wait, and call it again.
 
+A caller that claims a value just as a rebalance ends, and dies before it is told of the new layout, leaves its claim in the
+old one. It was never acknowledged and nothing finds it. `complete_rebalance` deletes such claims once it is over, which
+takes one more listing of the index, and `maybe_rebalance` those it comes across; `occupancy` counts them until then. On a
+store that hides keys, as MinIO, one whose value isn't claimed in the layout in use stays, with a warning, since releases
+up to 0.8.x could leave good claims behind there: run `reindex` and delete it with `Backend::delete`. An object that isn't a
+claim of the index stays anywhere, with a warning too.
+
 Rebalancing works on every built-in driver; a `Backend` of your own needs `delete_cas` for it. Behind a cache, `resolve`
 can lag another process by up to the cache TTL; claims and releases read past the cache.
 

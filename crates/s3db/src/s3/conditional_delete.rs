@@ -88,6 +88,13 @@ pub(super) struct ConditionalDelete {
     probing: Probing,
 }
 
+impl ConditionalDelete {
+    /// The verdict, if there is one by now.
+    pub(super) fn known(&self) -> Option<Verdict> {
+        self.verdict.get().copied()
+    }
+}
+
 impl S3Backend {
     /// What [`crate::Backend::delete_cas`] can count on here.
     ///

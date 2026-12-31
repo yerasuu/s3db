@@ -7,19 +7,44 @@
 //! One is also left on any endpoint when a key is deleted while a creation of it may still land, see
 //! [`super::unanswered`]: it keeps the key taken.
 //!
-//! A marker stays until something is created over it, and nobody deletes it afterwards:
-//! that delete would be a plain one too, however late it lands, and take whatever was
-//! created by then.
+//! # What takes them away again
+//!
+//! Where there is no conditional delete, only something created over it, a delete of its key or the removal of all
+//! there is under a prefix. No other plain delete is ever sent for one: however late it lands, it would take whatever
+//! was created by then.
+//!
+//! Where there is, the listings that come across an old one do it, in two steps. All markers have the same body, and so
+//! mostly the same etag: a delete on condition of that one could take a marker that was left a moment ago, for a
+//! creation that is still on its way. So an old marker is first replaced by a [closing](CLOSING) one, which has an etag
+//! of its own, and that is deleted once it is old too. Old is what no request from before it can land after, see
+//! [`MAY_STILL_LAND`].
+//!
+//! Whoever needs the key taken and finds a marker there, of either kind, stores a new one over it: that is as old as
+//! what it is needed for, and a delete of the one before does nothing if that was closing.
 
-use super::{Listed, Removal, S3Backend, content_md5, is_not_found, status_is_permanent, tag_if};
+use super::{
+    Listed, REMOVAL_TIMEOUT, Removal, S3Backend, Verdict, content_md5, is_not_found, status_is_permanent, tag_if,
+};
 use crate::backend::{Backend, Cas, delete_marking};
+use crate::landing::MAY_STILL_LAND;
 use anyhow::{Context, Result};
+use aws_sdk_s3::config::ConfigBag;
+use aws_sdk_s3::primitives::{DateTime, DateTimeFormat};
+use aws_smithy_runtime_api::box_error::BoxError;
+use aws_smithy_runtime_api::client::interceptors::context::BeforeDeserializationInterceptorContextRef;
+use aws_smithy_runtime_api::client::interceptors::{Intercept, dyn_dispatch_hint};
+use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
+use std::sync::{Arc, OnceLock};
 
 /// Shorter than anything sealed can be, so that a listing already tells almost every other
 /// object apart by its size.
 pub(super) const BODY: &[u8] = b"s3db deleted object\n";
+
+/// What a closing marker begins with. Random bytes follow, which make it as long as [`BODY`], so that telling it from
+/// other objects costs no more. Releases before 0.9 take it for an object.
+const CLOSING: &[u8] = b"s3db gone\n";
 
 /// The etag of [`BODY`] wherever it is the MD5 of the body, as on S3 without KMS, R2 and
 /// MinIO: it saves a request for each marker listed. Elsewhere the body is read.
@@ -31,11 +56,21 @@ const CONCURRENT_LOOKS: usize = 16;
 /// How often a key that others are writing is looked at again to leave a marker there.
 pub(super) const MAX_MARKS: usize = 5;
 
+/// How many markers one page of a listing sees to, for the caller not to wait for thousands of them.
+const MAX_TIDIED: usize = 32;
+
+/// One that is there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Marker {
+    pub(super) etag: String,
+    /// Whether it is to be deleted next.
+    pub(super) is_closing: bool,
+}
+
 /// What a key has.
 pub(super) enum Version {
     Absent,
-    /// With its etag.
-    Marker(String),
+    Marker(Marker),
     /// With its etag, if the endpoint told.
     Object(Option<String>),
 }
@@ -48,11 +83,79 @@ fn has_etag(etag: Option<&str>) -> bool {
     etag.is_some_and(|etag| etag.trim_matches('"') == ETAG)
 }
 
+/// Whether an object that holds `body` is a marker, of either kind.
+pub(super) fn is_marker(body: &[u8]) -> bool {
+    body == BODY || is_closing(body)
+}
+
+fn is_closing(body: &[u8]) -> bool {
+    body.len() == BODY.len() && body.starts_with(CLOSING)
+}
+
+fn closing_body() -> Result<Bytes> {
+    let mut body = [0u8; BODY.len()];
+    let (start, id) = body.split_at_mut(CLOSING.len());
+    start.copy_from_slice(CLOSING);
+    getrandom::fill(id).context("generating the id of a marker")?;
+    Ok(Bytes::copy_from_slice(&body))
+}
+
+/// When the store answered, by its own clock, as an interceptor of the request. This machine's may be wrong, and what an
+/// object says of its age is by the store's.
+#[derive(Clone, Debug, Default)]
+pub(super) struct AnsweredAt(Arc<OnceLock<DateTime>>);
+
+impl AnsweredAt {
+    pub(super) fn get(&self) -> Option<DateTime> {
+        self.0.get().copied()
+    }
+}
+
+#[dyn_dispatch_hint]
+impl Intercept for AnsweredAt {
+    fn name(&self) -> &'static str {
+        "AnsweredAt"
+    }
+
+    fn read_before_deserialization(
+        &self,
+        context: &BeforeDeserializationInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        let date = context.response().headers().get("date");
+        if let Some(at) = date.and_then(|date| DateTime::from_str(date, DateTimeFormat::HttpDate).ok()) {
+            // If the SDK repeats the request the first one stays, which makes objects younger.
+            let _ = self.0.set(at);
+        }
+        Ok(())
+    }
+}
+
+/// What a page of a listing has.
+#[derive(Default)]
+pub(super) struct Seen {
+    /// The keys and sizes of the objects.
+    pub(super) entries: Vec<(String, u64)>,
+    /// The markers that nothing sent before them can land after any more.
+    old_markers: Vec<(String, Marker)>,
+}
+
+/// Whether what was stored at `since` is so old, `now`, that no request from before it can still land.
+fn is_old(since: Option<DateTime>, now: Option<DateTime>) -> bool {
+    let (Some(since), Some(now)) = (since, now) else {
+        return false;
+    };
+    // Whole seconds, as `Date` has no more: up to one less than it was, and the limit has a minute to spare.
+    let age = now.secs().saturating_sub(since.secs());
+    u64::try_from(age).is_ok_and(|age| age > MAY_STILL_LAND.as_secs())
+}
+
 impl S3Backend {
     /// The etag of the marker at `key`, if that is what is there.
     pub(super) async fn marker_at(&self, key: &str) -> Result<Option<String>> {
         Ok(match self.version_at(key).await? {
-            Version::Marker(etag) => Some(etag),
+            Version::Marker(marker) => Some(marker.etag),
             Version::Absent | Version::Object(_) => None,
         })
     }
@@ -75,29 +178,133 @@ impl S3Backend {
             return Ok(Version::Object(etag));
         }
         if has_etag(etag.as_deref()) {
-            return Ok(etag.map_or(Version::Absent, Version::Marker));
+            return Ok(etag.map_or(Version::Absent, |etag| {
+                Version::Marker(Marker {
+                    etag,
+                    is_closing: false,
+                })
+            }));
         }
         // Something larger, if it has been written meanwhile, is no marker, however much there is of it.
         let (body, etag) = self.read(key, BODY.len() as u64).await?;
-        Ok(match etag {
-            None => Version::Absent,
-            Some(etag) if body.as_deref() == Some(BODY) => Version::Marker(etag),
-            Some(etag) => Version::Object(Some(etag)),
+        Ok(match (etag, body) {
+            (None, _) => Version::Absent,
+            (Some(etag), Some(body)) if is_marker(&body) => Version::Marker(Marker {
+                etag,
+                is_closing: is_closing(&body),
+            }),
+            (Some(etag), _) => Version::Object(Some(etag)),
         })
     }
 
-    /// The keys and sizes of what a page has, without those of markers.
-    pub(super) async fn live_entries(&self, listed: Vec<Listed>) -> Result<Vec<(String, u64)>> {
+    /// Tells the markers of a page, which the store sent at `now`, from the rest.
+    pub(super) async fn look_over(&self, listed: Vec<Listed>, now: Option<DateTime>) -> Result<Seen> {
         let looks = listed.into_iter().map(|listed| async move {
-            let deleted = has_size(Some(listed.size))
-                && (has_etag(listed.etag.as_deref()) || self.marker_at(&listed.key).await?.is_some());
-            anyhow::Ok((!deleted).then_some((listed.key, listed.size.max(0) as u64)))
+            let found = match has_size(Some(listed.size)) {
+                false => None,
+                true if has_etag(listed.etag.as_deref()) => listed.etag.clone().map(|etag| Marker {
+                    etag,
+                    is_closing: false,
+                }),
+                true => match self.version_at(&listed.key).await? {
+                    Version::Marker(marker) => Some(marker),
+                    Version::Absent | Version::Object(_) => None,
+                },
+            };
+            // The age is of what was listed, which may not be what is there now.
+            let is_same = |marker: &Marker| {
+                let listed = listed.etag.as_deref().map(|etag| etag.trim_matches('"'));
+                listed == Some(marker.etag.trim_matches('"'))
+            };
+            let is_old = found.as_ref().is_some_and(is_same) && is_old(listed.last_modified, now);
+            anyhow::Ok((listed.key, listed.size.max(0) as u64, found, is_old))
         });
-        futures::stream::iter(looks)
-            .buffered(CONCURRENT_LOOKS)
-            .try_filter_map(|entry| async move { Ok(entry) })
-            .try_collect()
-            .await
+        let mut looks = futures::stream::iter(looks).buffered(CONCURRENT_LOOKS);
+        let mut seen = Seen::default();
+        while let Some((key, size, found, is_old)) = looks.try_next().await? {
+            match found {
+                None => seen.entries.push((key, size)),
+                Some(marker) if is_old => seen.old_markers.push((key, marker)),
+                Some(_) => {}
+            }
+        }
+        Ok(seen)
+    }
+
+    /// Goes on taking away the old markers that a listing has `seen`, see the [module](self), but only with what the
+    /// endpoint is known to honour by now: whoever only lists sends no writes, and may not be allowed to.
+    ///
+    /// Best-effort, as the listing is whole with them there.
+    pub(super) async fn tidy_markers(&self, seen: &mut Seen) {
+        let old = std::mem::take(&mut seen.old_markers);
+        if old.is_empty() || !matches!(self.conditional_delete.known(), Some(Verdict::Honours)) {
+            return;
+        }
+        let steps: Vec<_> = old
+            .into_iter()
+            .filter(|(_, marker)| marker.is_closing || self.conditional_put.is_known_to_honour())
+            // This driver may know of a request that a marker left before it is needed for.
+            .filter(|(key, _)| matches!(self.unanswered.removal(key), Ok(Removal::Any)))
+            .take(MAX_TIDIED)
+            .map(|(key, marker)| async move {
+                let step = match marker.is_closing {
+                    true => self.send_delete_if(&key, &marker.etag).await,
+                    false => match closing_body() {
+                        Ok(body) => self.put_marker_body(&key, body, Some(&marker.etag)).await,
+                        Err(error) => Err(error),
+                    },
+                };
+                if let Err(error) = step {
+                    tracing::debug!(target: "s3db::s3", key = %crate::redact::key(&key), cause = %crate::redact::cause(error.as_ref()), "couldn't take away what is left of a deleted object");
+                }
+            })
+            .collect();
+        let all = futures::stream::iter(steps).for_each_concurrent(CONCURRENT_LOOKS, |step| step);
+        // One cut short does no harm, whether it lands or not.
+        let _ = tokio::time::timeout(REMOVAL_TIMEOUT, all).await;
+    }
+
+    /// Deletes the old markers that a listing has `seen`, for a removal of all that is under its prefix. `true` if there
+    /// may be more to list for it: where [`Backend::hides_nested_keys`], a marker hides what is below its key, and that
+    /// has to go too. Those of `tried` were deleted already, and an endpoint that lists them again would have this go on
+    /// for ever.
+    ///
+    /// A plain delete is as right for them as for the objects there: whoever writes under the prefix meanwhile can lose
+    /// that write anyway.
+    pub(super) async fn delete_markers(&self, seen: &mut Seen, tried: &mut Vec<String>) -> Result<bool> {
+        let old = std::mem::take(&mut seen.old_markers).into_iter().map(|(key, _)| key);
+        let is_needed = |key: &String| matches!(self.unanswered.removal(key), Ok(Removal::LeavingMarker));
+        let keys: Vec<String> = old.filter(|key| !tried.contains(key) && !is_needed(key)).collect();
+        if keys.is_empty() {
+            return Ok(false);
+        }
+        self.delete_many(&keys).await?.ensure_complete()?;
+        *tried = keys;
+        Ok(true)
+    }
+
+    /// For a removal of all that is under `prefix`, whose listing shows nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ErrorKind::Refused`] if that is because of a marker at the directory where it begins, which
+    /// [`Self::delete_markers`] never sees: it isn't under the prefix.
+    pub(super) async fn ensure_not_hidden(&self, prefix: &str) -> Result<()> {
+        let Some((directory, _)) = prefix.rsplit_once('/') else {
+            return Ok(());
+        };
+        let may_hide = !matches!(self.conditional_delete.known(), Some(Verdict::Honours))
+            && self.hides_nested_keys.get() != Some(&false);
+        if directory.is_empty() || !may_hide || self.marker_at(directory).await?.is_none() {
+            return Ok(());
+        }
+        if self.hides_nested_keys().await? {
+            return Err(crate::nesting::left_out(
+                "the removal of a prefix",
+                &format!("{directory}/"),
+            ));
+        }
+        Ok(())
     }
 
     /// [`crate::Backend::delete_cas`] that leaves a marker behind.
@@ -119,7 +326,8 @@ impl S3Backend {
         self.ensure_conditional_put().await?;
         for _ in 0..MAX_MARKS {
             let stored = match self.version_at(key).await? {
-                Version::Marker(_) => return Ok(()),
+                // Again, or it would be older than what it is needed for.
+                Version::Marker(marker) => Some(marker.etag),
                 Version::Absent => None,
                 Version::Object(Some(etag)) => Some(etag),
                 Version::Object(None) => crate::error::fail!(Unconfirmed, "S3 didn't tell the etag of {key}"),
@@ -140,9 +348,9 @@ impl S3Backend {
     /// Those of [`super::Unanswered::removal`], among others.
     pub(super) async fn keep_absent(&self, key: &str, marker: Option<&str>) -> Result<bool> {
         let kept = match (self.unanswered.removal(key)?, marker) {
-            (Removal::LeavingMarker, None) => {
+            (Removal::LeavingMarker, _) => {
                 self.ensure_conditional_put().await?;
-                self.put_marker(key, None).await
+                self.put_marker(key, marker).await
             }
             // This one waits for a marker, which has to go, and on condition: somebody may be creating the key over it.
             (Removal::LeavingNothing, Some(etag)) => delete_marking(self, key, etag).await,
@@ -173,8 +381,7 @@ impl S3Backend {
             .into_iter()
             .map(|key| async move {
                 if self.unanswered.removal(&key)? != Removal::LeavingNothing {
-                    // Whatever has taken the key meanwhile, it is taken.
-                    let _ = self.keep_absent(&key, None).await?;
+                    self.keep_taken(&key).await?;
                 } else if self.marker_at(&key).await?.is_some() {
                     // A plain delete, as everything under the prefix gets: one on condition is refused where it leaves a
                     // marker, which is what that creation waits for.
@@ -189,10 +396,32 @@ impl S3Backend {
             .await
     }
 
+    /// [`Self::keep_absent`] for a key that may have anything: an object is left there.
+    async fn keep_taken(&self, key: &str) -> Result<()> {
+        for _ in 0..MAX_MARKS {
+            if self.keep_absent(key, None).await? {
+                return Ok(());
+            }
+            match self.version_at(key).await? {
+                Version::Absent => {}
+                Version::Marker(marker) => {
+                    if self.keep_absent(key, Some(&marker.etag)).await? {
+                        return Ok(());
+                    }
+                }
+                Version::Object(_) => return Ok(()),
+            }
+        }
+        crate::error::fail!(Unconfirmed, "{key} wasn't deleted: others kept writing it")
+    }
+
     /// Needs no note if it gets no answer: landing late, it only takes the place of the version that was to be deleted,
     /// or of nothing.
     async fn put_marker(&self, key: &str, expected_etag: Option<&str>) -> Result<Cas> {
-        let body = Bytes::from_static(BODY);
+        self.put_marker_body(key, Bytes::from_static(BODY), expected_etag).await
+    }
+
+    async fn put_marker_body(&self, key: &str, body: Bytes, expected_etag: Option<&str>) -> Result<Cas> {
         let md5 = match self.uses_md5 {
             true => Some(content_md5::of_bytes(&body).await?),
             false => None,

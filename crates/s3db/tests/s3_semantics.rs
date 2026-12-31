@@ -44,6 +44,8 @@ mod hidden_entries;
 mod hidden_exists;
 #[path = "s3_semantics/hidden_keys.rs"]
 mod hidden_keys;
+#[path = "s3_semantics/hidden_markers.rs"]
+mod hidden_markers;
 #[path = "s3_semantics/hidden_migrations.rs"]
 mod hidden_migrations;
 #[path = "s3_semantics/history_times.rs"]
@@ -185,6 +187,8 @@ struct Fake {
     mishaps: Mutex<Vec<(String, Mishap)>>,
     /// Key to body and version, the version being its etag.
     objects: Mutex<BTreeMap<String, (Vec<u8>, usize)>>,
+    /// Those that listings say were stored at midnight, when it is noon. They say nothing of the rest.
+    old: Mutex<HashSet<String>>,
     writes: AtomicUsize,
     /// Keys with a `PUT` under way.
     writing: Mutex<HashSet<String>>,
@@ -211,6 +215,7 @@ impl Fake {
             endpoint,
             mishaps: Mutex::default(),
             objects: Mutex::default(),
+            old: Mutex::default(),
             writes: AtomicUsize::new(1),
             writing: Mutex::default(),
             date: Mutex::default(),
@@ -263,11 +268,18 @@ impl Fake {
             }
             false => self.writes.fetch_add(1, Ordering::Relaxed),
         };
+        self.old.lock().unwrap().remove(key);
         self.objects
             .lock()
             .unwrap()
             .insert(key.to_string(), (body.to_vec(), version));
         etag(version)
+    }
+
+    /// [`Self::store`], half a day ago.
+    fn store_long_ago(&self, key: &str, body: &[u8]) {
+        self.store(key, body);
+        self.old.lock().unwrap().insert(key.to_string());
     }
 
     fn has_below(&self, key: &str) -> bool {
@@ -359,6 +371,9 @@ impl Fake {
             }
             if let Some(range) = response.content_range {
                 out.push_str(&format!("Content-Range: {range}\r\n"));
+            }
+            if request.key.is_empty() && !self.old.lock().unwrap().is_empty() {
+                out.push_str("Date: Thu, 01 Jan 2026 12:00:00 GMT\r\n");
             }
             if response.status != 204 {
                 out.push_str(&format!("Content-Length: {content_length}\r\n"));
@@ -537,8 +552,16 @@ impl Fake {
         let contents: String = listed
             .iter()
             .map(|key| {
-                let size = self.objects.lock().unwrap().get(*key).map_or(0, |(body, _)| body.len());
-                format!("<Contents><Key>{key}</Key><Size>{size}</Size></Contents>")
+                let found = self.objects.lock().unwrap().get(*key).cloned();
+                let (size, version) = found.map_or((0, 0), |(body, version)| (body.len(), version));
+                let since = match self.old.lock().unwrap().contains(*key) {
+                    true => format!(
+                        "<ETag>{}</ETag><LastModified>2026-01-01T00:00:00.000Z</LastModified>",
+                        etag(version)
+                    ),
+                    false => String::new(),
+                };
+                format!("<Contents><Key>{key}</Key><Size>{size}</Size>{since}</Contents>")
             })
             .collect();
         let next = match self.endpoint {

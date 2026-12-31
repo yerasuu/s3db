@@ -85,10 +85,18 @@
 //! request, to look at what is there, and a listing one or two for each marker if the
 //! endpoint's etags aren't the MD5 of the body.
 //!
-//! A marker stays until its key is created or deleted again, as removing it safely would
-//! take the delete that is missing. s3db 0.7.x and other tools see it as an object. To
-//! clean up, stop every process that uses the bucket and delete the objects with exactly
-//! that body.
+//! A marker stays until its key is created or deleted again, or all under a prefix is, as
+//! removing it safely would take the delete that is missing. s3db 0.7.x and other tools see
+//! it as an object. To clean up, stop every process that uses the bucket and delete the
+//! objects with exactly that body.
+//!
+//! Where there is one, a marker is only left by [a request without an answer](#requests-without-an-answer),
+//! or if the credentials don't let that be found out. A [`Backend::list_prefix`] or
+//! [`Backend::list_page`] that comes across one over 31 minutes old replaces it by a marker of
+//! a second kind, as long and beginning with `s3db gone`, and one that finds that as old
+//! deletes it, both with `If-Match`. That is up to 32 for each page, and none by a backend that
+//! hasn't written and deleted anything on condition before. Releases before 0.9 take the
+//! second kind for an object.
 //!
 //! # What the bucket has to be
 //!
@@ -197,12 +205,13 @@ use aws_sdk_s3::operation::delete_objects::DeleteObjectsOutput;
 use aws_sdk_s3::operation::get_object::GetObjectOutput;
 use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output;
 use aws_sdk_s3::operation::list_objects_v2::builders::ListObjectsV2FluentBuilder;
-use aws_sdk_s3::primitives::ByteStream;
+use aws_sdk_s3::primitives::{ByteStream, DateTime};
 use aws_sdk_s3::types::{Delete, EncodingType, ObjectIdentifier};
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_smithy_runtime_api::client::result::SdkError;
 use bytes::Bytes;
 use conditional_delete::Verdict;
+use conditional_put::REMOVAL_TIMEOUT;
 #[cfg(feature = "streaming")]
 use marker::Version;
 #[cfg(feature = "streaming")]
@@ -420,18 +429,25 @@ impl S3Backend {
         Ok(Vec::new())
     }
 
-    async fn send_listing(&self, prefix: &str, req: ListObjectsV2FluentBuilder) -> Result<ListObjectsV2Output> {
+    /// The page, and when the store sent it.
+    async fn send_listing(
+        &self,
+        prefix: &str,
+        req: ListObjectsV2FluentBuilder,
+    ) -> Result<(ListObjectsV2Output, Option<DateTime>)> {
         let first_page = req.get_continuation_token().is_none();
+        let answered_at = marker::AnsweredAt::default();
         let mut req = req
             .encoding_type(EncodingType::Url)
             .customize()
-            .interceptor(store_time::StoreTime);
+            .interceptor(store_time::StoreTime)
+            .interceptor(answered_at.clone());
         // A retry from above starts again from the first page: without the
         // SDK's own, a long listing would need every page to work first time.
         if first_page {
             req = Self::leave_retries_above(req);
         }
-        req.send().await.or_else(|err| {
+        let page = req.send().await.or_else(|err| {
             // Not so for a request that changes something, which was carried out if it was answered like that.
             let is_too_long = raw_status(&err).is_some_and(|status| status < 300) && answer_limit::is_exceeded(&err);
             let permanent = is_too_long || status_is_permanent(&err);
@@ -439,7 +455,8 @@ impl S3Backend {
                 permanent,
                 Err(err).with_context(|| format!("listing {prefix} in {}", self.bucket)),
             )
-        })
+        })?;
+        Ok((page, answered_at.get()))
     }
 
     fn from_parts(
@@ -606,6 +623,29 @@ impl S3Backend {
         }
     }
 
+    /// `DeleteObject` with `If-Match`, for an endpoint that honours it.
+    async fn send_delete_if(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        let req = self
+            .client()
+            .delete_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .if_match(expected_etag)
+            .customize()
+            .config_override(Self::conditional_call(0));
+        match req.send().await {
+            Ok(_) => Ok(Cas::Ok),
+            Err(err) if is_precondition_failed(&err) || is_not_found(&err) => Ok(Cas::Conflict),
+            Err(err) => {
+                let permanent = status_is_permanent(&err);
+                tag_if(
+                    permanent,
+                    Err(err).with_context(|| format!("couldn't delete {key} from S3")),
+                )
+            }
+        }
+    }
+
     /// One `DeleteObjects`, of at most [`DELETE_BATCH_SIZE`] keys.
     ///
     /// # Errors
@@ -671,7 +711,7 @@ impl S3Backend {
     async fn upload_condition(&self, key: &str) -> Result<(Condition, Kind)> {
         Ok(match self.version_at(key).await? {
             Version::Absent => (Condition::IfAbsent, Kind::Create),
-            Version::Marker(etag) => (Condition::IfVersion(etag), Kind::CreateOverMarker),
+            Version::Marker(marker) => (Condition::IfVersion(marker.etag), Kind::CreateOverMarker),
             Version::Object(Some(etag)) => (Condition::IfVersion(etag), Kind::Replace),
             Version::Object(None) => (Condition::Always, Kind::Store),
         })
@@ -763,7 +803,7 @@ impl Backend for S3Backend {
             if etag.is_some() {
                 let body =
                     body.ok_or_else(|| crate::backend::over_the_limit(key, limit, "read it by ranges or as a stream"))?;
-                if body != marker::BODY {
+                if !marker::is_marker(&body) {
                     return Ok((body, etag));
                 }
             }
@@ -966,25 +1006,7 @@ impl Backend for S3Backend {
                  deleted"
             )));
         }
-        let req = self
-            .client()
-            .delete_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .if_match(expected_etag)
-            .customize()
-            .config_override(Self::conditional_call(0));
-        match req.send().await {
-            Ok(_) => Ok(Cas::Ok),
-            Err(err) if is_precondition_failed(&err) || is_not_found(&err) => Ok(Cas::Conflict),
-            Err(err) => {
-                let permanent = status_is_permanent(&err);
-                tag_if(
-                    permanent,
-                    Err(err).with_context(|| format!("couldn't delete {key} from S3")),
-                )
-            }
-        }
+        self.send_delete_if(key, expected_etag).await
     }
 
     /// Sent in requests of up to 1000 keys, after those of the keys that go on their own.
@@ -1073,7 +1095,9 @@ impl Backend for S3Backend {
         if after.is_none() {
             self.before_listing(prefix).await?;
         }
+        let is_removing = crate::backend::is_removing_all();
         let mut listing = listing::Listing::new(&self.bucket, prefix, after);
+        let mut tried = Vec::new();
         loop {
             let req = self
                 .client()
@@ -1086,13 +1110,23 @@ impl Backend for S3Backend {
                 // value; ask for the clamped number rather than pretending a
                 // bigger page was honoured.
                 .max_keys(limit.clamp(1, 1000) as i32);
-            let out = self.send_listing(prefix, req).await?;
+            let (out, sent_at) = self.send_listing(prefix, req).await?;
             let listed = listed_entries(&out)?;
             // `is_truncated` is S3's own answer to "is there more", which is
             // more reliable than comparing the page's length against a
             // `max_keys` the service may have clamped.
             let has_more = listing.advance(&out, &listed)?;
-            let entries = self.live_entries(listed).await?;
+            let mut seen = self.look_over(listed, sent_at).await?;
+            if !is_removing {
+                self.tidy_markers(&mut seen).await;
+            } else if self.delete_markers(&mut seen, &mut tried).await? {
+                listing = listing::Listing::new(&self.bucket, prefix, after);
+                continue;
+            }
+            let entries = seen.entries;
+            if is_removing && after.is_none() && !has_more && entries.is_empty() {
+                self.ensure_not_hidden(prefix).await?;
+            }
             // A caller takes a page without entries for the end of the listing.
             if has_more && entries.is_empty() {
                 continue;
@@ -1135,10 +1169,12 @@ impl Backend for S3Backend {
                 .bucket(&self.bucket)
                 .prefix(prefix)
                 .set_continuation_token(listing.token().map(str::to_string));
-            let out = self.send_listing(prefix, req).await?;
+            let (out, sent_at) = self.send_listing(prefix, req).await?;
             let listed = listed_entries(&out)?;
             let has_more = listing.advance(&out, &listed)?;
-            let entries = self.live_entries(listed).await?;
+            let mut seen = self.look_over(listed, sent_at).await?;
+            self.tidy_markers(&mut seen).await;
+            let entries = seen.entries;
             let taken: usize = entries.iter().map(|entry| size_of_val(entry) + entry.0.len()).sum();
             left = left.checked_sub(taken as u64).ok_or_else(|| {
                 crate::backend::permanent(anyhow::anyhow!(
@@ -1413,6 +1449,7 @@ struct Listed {
     key: String,
     size: i64,
     etag: Option<String>,
+    last_modified: Option<DateTime>,
 }
 
 /// The objects of a page, markers included. The keys are decoded only when the response
@@ -1428,6 +1465,7 @@ fn listed_entries(page: &ListObjectsV2Output) -> Result<Vec<Listed>> {
                 key: if encoded { url_decode(key)? } else { key.to_string() },
                 size: object.size().unwrap_or(0),
                 etag: object.e_tag().map(str::to_string),
+                last_modified: object.last_modified().copied(),
             })
         })
         .collect()
