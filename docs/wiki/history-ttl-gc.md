@@ -137,27 +137,106 @@ If you also queue writes with [`enqueue`](cache-and-spool.md#write-spool), keep 
 ## A wrong clock
 
 Ages and deadlines are shared by every machine that uses the bucket. With the `s3` and `r2` drivers s3db compares the
-machine's clock with the store's, which comes in the `Date` of every answer. **If they are more than five minutes apart it
-goes by the store's**, for all it writes and compares: history, tombstones, `set_ttl`, expiry, snapshots, writer leases,
-transactions, backups and the ages of every sweep. The log has one warning (target `s3db::clock`) that says by how much
-the machine is off. Set its clock all the same: s3db doesn't touch the clock of the system, and the rest of your application uses
-it.
+machine's clock with the store's, which comes in the `Date` of every answer. **If they are more than five minutes apart, all it
+writes and compares goes by whichever is right**: history, tombstones, `set_ttl`, expiry, snapshots, writer leases,
+transactions, backups and the ages of every sweep.
 
-- **Give deadlines as a duration, with `set_ttl`.** `set_expiry` stores the date it is given, as it may come from
-  elsewhere, so one made of `SystemTime::now()` is as wrong as the clock. With that behind, the entry goes too early.
+### Which clock is right
+
+Two clocks that differ don't tell. This does:
+
+| Store | Goes by |
+|---|---|
+| AWS or R2, over `https` | the store |
+| any other (MinIO), with `time_servers` | what two clocks that don't depend on each other say: the machine's or the store's, and a time server's |
+| any other, without `time_servers` | nobody: **what is written gets the later time, and what is deleted goes by the earlier** |
+
+In the last case nothing goes too early, but a deadline comes later than it should. So with a store of your own set the
+servers, which are asked over SNTP (UDP), at most once an hour, and only when the time is needed. s3db has none by default and never asks one that isn't
+there:
+
+```json
+{"driver": "s3", "endpoint_url": "https://minio.internal:9000", "time_servers": ["ntp.internal", "time.example.com:123"]}
+```
+
+- **Give every machine the same ones.** If the store runs on the machine of the application they have one clock between
+  them, so give two servers or more: one alone can't outvote them, nor they it.
+- SNTP isn't authenticated, so one server is never believed against the rest. Use one of your network, or of your provider.
+- If the store is the one that is wrong, s3db writes by the right time and still deletes by the earlier of the two, since
+  others may have written by the store's.
+
+### Finding out
+
+**An error in the log about once a minute for as long as it lasts** (target `s3db::clock`, on the requests there are) says which
+clock is wrong, by how much, since when, what s3db does and how to put it right. A warning says when it is over: after the
+machine's clock is set, at the next answer; after the store's is, within an hour.
+
+```rust
+use s3db::{ClockVerdict, clock_skew};
+
+let status = clock_skew::status(b); // no request: what the ones so far have said
+if status.is_skewed() {
+    eprintln!("{status}"); // verdict, store_ahead_secs, time_server_ahead_secs, lasting
+}
+let asked = clock_skew::learn(b).await; // asks if nothing has said the time yet
+if asked.verdict == ClockVerdict::Undecided {
+    eprintln!("set `time_servers` to find out which clock is wrong");
+}
+```
+
+`HealthProbe::clock`, `GET /clock` of [the browser](rest-browser.md) and
+[`s3db-inspect clock`](command-line-tools.md#clock) give the same.
+
+### Containers and Kubernetes
+
+**A container has no clock of its own: it has that of its host, and a pod that of its node.** Nothing inside can set it
+without root and `CAP_SYS_TIME`, and setting it changes it for everything on that host. So put it right on the node:
+
+```sh
+timedatectl                      # "System clock synchronized" should be yes
+timedatectl set-ntp true         # with systemd-timesyncd
+chronyc tracking; chronyc makestep   # with chrony
+```
+
+Or, where NTP can't be reached, [`s3db-inspect clock --set`](command-line-tools.md#clock) as root on the node, by the time of the
+store or of a time server.
+
+On a managed cluster, replace the node if you can't reach it. A virtual machine that was suspended is a common cause.
+
+For the probes:
+
+- **Don't fail liveness for it.** A restart has the same clock, and s3db goes on working.
+- Readiness: don't fail it either, unless your application does something of its own with the time. Pods of one node would
+  all go at once.
+- Expose `is_skewed()` as a metric, or alert on the errors of `s3db::clock`. The verdict tells whom to call: `machine_wrong` is that
+  node, `store_wrong` the server of the store, and `undecided` asks for `time_servers`.
+
+### Time zones
+
+Every time of s3db is UTC, in what it stores, compares, logs and prints (a `Z` at the end says so), so neither `TZ` nor a change
+to summer time makes any difference, and machines in several zones can share a bucket. But a clock can be wrong by a zone:
+a hardware clock kept in local time (`timedatectl set-local-rtc 0` undoes that), or one set by hand. If the difference is
+close to a number of half hours the error says so. Look at a clock with `date -u`.
+
+### What to know
+
+- **The date given to `set_expiry` is a time of this machine's clock**, as one made of `SystemTime::now()` is, and is moved
+  by as much as that is wrong: an hour from now is an hour. So is a date that comes from elsewhere, which nothing tells
+  apart. `expiry_of` gives the deadline by this machine's clock again, to be compared with `SystemTime::now()`.
 - The `now` given to `expire_due` is taken back by as much as the machine is ahead, whatever it is. It is never moved
-  forward: with a clock that is behind, entries expire later. `MaintenanceScanner` goes by the store in both cases.
+  forward: with a clock that is behind, entries expire later. `MaintenanceScanner` goes by the right time in both cases.
 - The time is learned from the requests there are anyway. If s3db needs it before the first of them, it makes one `GET` of
   `.conf/clock`, an object that is never there, or two if the first doesn't settle it. If the machine's clock is set
   meanwhile, or the machine was suspended, it learns it again.
 - The times that a corrected machine writes are right to about a second, and a snapshot or a history that spans several
   machines is no more exact than that.
 - Up to five minutes nothing is corrected: keep every machine's clock in time (NTP).
+- s3db doesn't touch the clock of the system, and the rest of your application uses it: set it all the same.
 - With a `local` engine there is no other clock to compare with, and a [backend of your
   own](configuration-and-backends.md#writing-your-own-backend) can't say its time: the machine's clock is trusted. The
   ages of the files in the [spool](cache-and-spool.md#write-spool) go by the machine's too, which is the one that dates them.
-- 0.8.x writes the time of its machine. Until every one is updated, what one with a wrong clock writes is still wrong,
-  and so is what was written before.
+- 0.8.x writes the time of its machine. Until every one is updated, what one with a wrong clock writes is still wrong. What
+  was written before [can be corrected in part](#times-stored-by-a-wrong-clock).
 
 ### Which answers count
 
@@ -172,11 +251,61 @@ A proxy on the way may have a clock of its own. So a `Date` only counts if:
 
 When in doubt, less is deleted:
 
-- If answers that count contradict each other, as those of several servers with a clock each, sweeps go by the earlier time
+- If answers that count contradict each other, as those of several servers with a clock each, the store counts for nothing
+  in telling who is right. If nobody else tells, sweeps go by the earlier time
   and what is written gets the later one, for an hour since the last contradiction.
 - If none counts, sweeps delete nothing for its age, with one warning in the log, and what is written has the machine's
   time. Transactions that nobody finishes and leases of writers that are gone go by the machine's as well, or they would
   block their keys for good.
+
+### Times stored by a wrong clock
+
+What was stored before keeps its time: a deadline an hour late, a tombstone that stays a year too long. Nothing corrects that by
+itself. Set the clocks first, then look:
+
+```sh
+s3db-inspect --config s3.json clock stored \
+  --history-max-age-secs 7776000 --tombstone-purge-age-secs 2592000          # writes nothing
+s3db-inspect --config s3.json clock stored \
+  --history-max-age-secs 7776000 --tombstone-purge-age-secs 2592000 --apply
+```
+
+In code they are `clock_skew::check` and `clock_skew::repair`:
+
+```rust
+use s3db::GcConfig;
+use s3db::clock_skew::{RepairOptions, check, repair};
+
+let config = GcConfig::default(); // the one your application sweeps with
+let options = RepairOptions::default().with_gc(config);
+let found = check(b, &cipher, &options).await?;
+for skewed in &found.skewed {
+    println!("{} {}: becomes due: {}", skewed.of, skewed.key, skewed.becomes_due);
+}
+let done = repair(b, &cipher, &options).await?; // `left` says what stays wrong, and why
+```
+
+The proof is the time at which the store says that it stored the object with the record (`LastModified`), and nothing else:
+
+| The record says | Then |
+|---|---|
+| a time more than five minutes **after** it was stored | it is wrong. It becomes when it was stored, and a deadline moves by as much, so it lasts what it was given |
+| an **earlier** one | it stays. A clock that was behind and a record that was written again later (a restore, `reencrypt`, this repair) look the same |
+| a deadline given as a date, or from a release up to 0.8.1 | it stays: nothing says what it was counted from |
+
+It covers the history, tombstones, creation times and `set_ttl` deadlines of every collection in the bucket. Snapshot leases are
+only reported, as they end by themselves. Transactions, writer leases, backups, spools, LSM tables and databases aren't
+looked at.
+
+- **A corrected time can let a sweep delete at once** what it had kept for too long. Those are left, and reported, unless you
+  pass `--allow-due` (`allow_due()`). Give the ages your application sweeps with to tell which: without them every version and
+  tombstone counts as one. `0` is for history that is never pruned.
+- **With a store of your own nothing is corrected until you say that its clock was always right**, with
+  `--store-always-right` (`with_store_always_right()`). If it was behind for a while, times that were right look just as wrong.
+  That it is right now is asked of [`time_servers`](#which-clock-is-right), and `repair` refuses without that.
+- The application can go on meanwhile, but don't run it together with `reencrypt`. What changes, or an open snapshot may need, is
+  left: run it again, as you do if it was cut short.
+- Tombstones in the layout of 0.7.1 and older have to be [moved](command-line-tools.md#compat) first.
 
 ## Maintenance
 

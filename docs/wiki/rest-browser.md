@@ -20,6 +20,7 @@ IP address for a wildcard bind. Host names other than `localhost` are refused.
 
 | Route | Returns |
 |---|---|
+| `GET /clock` | whether [the clocks](history-ttl-gc.md#a-wrong-clock) are right: `{"is_skewed": .., "message": "..", "status": {..}}`, always with a 200 |
 | `GET /collections` | `{"collections": [..]}` |
 | `GET /collections/{name}?after=<entry>&limit=<n>` | `{"entries": [..], "next_after": ..}`; `limit` 1 to 500 |
 | `GET /collections/{name}/{entry}` | the value as JSON; bytes appear as `"base64:..."` |

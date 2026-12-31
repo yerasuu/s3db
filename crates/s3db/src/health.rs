@@ -15,6 +15,7 @@
 //! reaching the backend.
 
 use crate::backend::Backend;
+use crate::clock_skew::{self, ClockStatus};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -61,5 +62,12 @@ impl HealthProbe {
     /// probing again -- `false` if [`Self::ready`] has never been called.
     pub fn last_ready(&self) -> bool {
         self.last_ready.load(Ordering::Relaxed)
+    }
+
+    /// Whether the clocks of this machine and of the store are right, from what [`Self::ready`] and any other request of
+    /// the probe backend has heard, without another one: see [`clock_skew::status`]. It has no part in [`Self::ready`],
+    /// since this crate goes on working with a wrong clock, and a restart doesn't put it right.
+    pub fn clock(&self) -> ClockStatus {
+        clock_skew::status(self.probe_backend.as_ref())
     }
 }

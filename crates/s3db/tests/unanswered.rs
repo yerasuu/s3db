@@ -1,6 +1,7 @@
 //! What the S3 driver does after a request that got no answer, against a local server that can still carry it out later.
 //! Nothing here leaves the machine.
 
+use aws_sdk_s3::primitives::{DateTime, DateTimeFormat};
 use md5::{Digest, Md5};
 use s3db::backup::{
     BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, delete_backup,
@@ -221,21 +222,23 @@ impl Store {
                 let after = between(query, "start-after=", "&").first().map_or("", |after| *after);
                 let after = decoded(after.split(' ').next().unwrap());
                 let mut listed = String::new();
+                // As this machine's, or the age of nothing would be believed.
+                let now = SystemTime::now();
+                let written = |at: SystemTime, format| DateTime::from(at).fmt(format).unwrap();
                 for (key, body) in objects.iter() {
                     if key.starts_with(&prefix) && *key > after {
                         let (etag, size) = (etag(body), body.len());
                         let age = self.ages.lock().unwrap().get(key).copied().unwrap_or_default();
-                        let since = 12 * 60 * 60 - age;
-                        let (hour, minute, second) = (since / 3600, since / 60 % 60, since % 60);
+                        let since = written(now - Duration::from_secs(age.into()), DateTimeFormat::DateTime);
                         listed.push_str(&format!(
                             "<Contents><Key>{key}</Key><Size>{size}</Size><ETag>{etag}</ETag>\
-                             <LastModified>2026-01-01T{hour:02}:{minute:02}:{second:02}.000Z</LastModified></Contents>"
+                             <LastModified>{since}</LastModified></Contents>"
                         ));
                     }
                 }
                 let answer = format!("<ListBucketResult><IsTruncated>false</IsTruncated>{listed}</ListBucketResult>");
-                let date = "date: Thu, 01 Jan 2026 12:00:00 GMT\r\n";
-                (200, date.to_string(), answer.into_bytes())
+                let date = format!("date: {}\r\n", written(now, DateTimeFormat::HttpDate));
+                (200, date, answer.into_bytes())
             }
             "GET" | "HEAD" => match current {
                 Some(body) => (200, format!("etag: {}\r\n", etag(&body)), body),

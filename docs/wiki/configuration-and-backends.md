@@ -46,8 +46,10 @@ let r2 = R2Params::new("b", "account", "k", "s".to_string().into());
 | `allow_insecure_http` | `false` | required for an `http://` endpoint |
 | `max_get_bytes` | 256 MiB (268435456) | the largest object read into memory whole; 32 MiB at least |
 | `max_list_bytes` | 1 GiB (1073741824) | how much memory the keys of one `list_prefix` may take; 32 MiB at least |
+| `time_servers` | none | SNTP servers, `host` or `host:port`, that tell [which clock is wrong](history-ttl-gc.md#a-wrong-clock). Set one with any endpoint but AWS and R2 |
 
-`r2` takes `bucket`, `account_id`, `access_key_id`, `secret_access_key`, `max_get_bytes` and `max_list_bytes`.
+`r2` takes `bucket`, `account_id`, `access_key_id`, `secret_access_key`, `max_get_bytes`, `max_list_bytes` and `time_servers`.
+Versions up to 0.8.1 refuse a config that has `time_servers`.
 
 `max_get_bytes` keeps a server, or anybody who can write to the bucket, from using up the memory of your process. A
 `Backend::get` of a larger object fails with `ErrorKind::Refused`, also if the server gives a wrong length or none.
@@ -590,7 +592,7 @@ or if the credentials can't finish the check. Those go away by themselves, but f
 - A listing that comes across one over 31 minutes old, by the clock of the store, puts another kind of marker in its
   place: 20 bytes that begin with `s3db gone` and a newline and end in random ones. A listing that finds that one as old
   deletes it. Nothing that was sent before can land by then. Both are conditional, so whatever is written there
-  meanwhile stays.
+  meanwhile stays. While [the store's clock is wrong, or may be](history-ttl-gc.md#a-wrong-clock), they all wait.
 - Only a backend object that has already written and deleted on condition does it, so one that only reads sends no writes.
   If no such backend lists the prefix, the markers stay, and do no harm. Each page of a listing sees to 32 at most, and
   waits 10 seconds at most for it.

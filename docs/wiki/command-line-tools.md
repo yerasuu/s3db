@@ -31,6 +31,8 @@ Passphrases come only from the environment: `S3DB_PASSPHRASE` (for a keyring buc
 | `rebind <key> --from <old-key> [--apply]` | re-seal an object that was moved without re-sealing | with `--apply` |
 | `migrate-bootstrap [--apply]` | rewrap the key of a very old bucket | with `--apply` |
 | `repair-counters [--apply]` | `files` engine: fix damaged or missing version counters | with `--apply` |
+| `clock [--set [--yes]]` | see below | no |
+| `clock stored [--apply]` | see below | with `--apply` |
 | `compat check`, `compat apply`, `compat config` | see below | `apply` only |
 
 `rm` removes the raw object: it leaves no tombstone and no archive. Use `Collection::delete` from your application
@@ -55,6 +57,34 @@ record again breaks the log for good. If its objects were moved, move all of the
 S3DB_PASSPHRASE=... s3db-inspect --local ./data names users
 S3DB_PASSPHRASE=... s3db-inspect --config s3.json get users/alice.json
 ```
+
+### `clock`
+
+Says [which clock is wrong](history-ttl-gc.md#a-wrong-clock), if any, for the store of `--config`. It takes no passphrase, and
+every time it prints is UTC.
+
+```sh
+s3db-inspect --config s3.json clock              # exits with 0 if they agree, 1 if one is wrong, 2 if nothing tells
+s3db-inspect --config s3.json clock --set        # what this machine's would be set to
+s3db-inspect --config s3.json clock --set --yes  # sets it
+```
+
+`--set` sets the clock of this machine by the right time, and only if two clocks that don't depend on each other agree on it: that
+of AWS or R2, or a time server of `time_servers` and another one. It refuses otherwise, and does nothing if it is the
+store's that is wrong. It isn't kept in time by that: turn NTP on.
+
+Setting it takes root with `CAP_SYS_TIME`, which a container doesn't have by default (`--cap-add SYS_TIME`), and **changes the
+clock of the host and of everything on it**. Without permission it says what to run there. [On
+Kubernetes](history-ttl-gc.md#containers-and-kubernetes) do it on the node.
+
+```text
+clock stored [--apply] [--allow-due] [--history-max-age-secs N] [--tombstone-purge-age-secs N]
+             [--store-always-right] [--algorithm <name>]
+```
+
+Finds [the times that a wrong clock has stored](history-ttl-gc.md#times-stored-by-a-wrong-clock), and corrects those it can prove
+with `--apply`. The ages go together, and 0 is for history that is never pruned. `--algorithm` is as in `compat`. It exits with
+1 if a wrong time stays, and 0 if none does; what isn't proven (`NOT PROVEN`) doesn't count.
 
 ### `compat`
 

@@ -1985,6 +1985,7 @@ dependencies = [
  "redb",
  "rmp-serde",
  "rmpv",
+ "rustix",
  "s3db-crypto",
  "s3db-macros",
  "serde",

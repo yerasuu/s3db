@@ -15,7 +15,7 @@ use crate::key_rotation::{queue, set_aside};
 use crate::migrate::{BASELINE_NAME, SchemaState};
 use crate::payload::{StoredObject, damaged_body, read_object};
 use crate::record_format::{decode_readable, ensure_known};
-use crate::record_keys::{may_lack_room, name_in};
+use crate::record_keys::{Whose, may_lack_room, name_in, recorded};
 use crate::sharded_index::open_claim;
 use crate::snapshot;
 use crate::tombstones::{Place, parse_key};
@@ -1172,5 +1172,39 @@ impl<'a> Kind<'a> {
                 version: rest.strip_suffix(".json")?,
             },
         })
+    }
+}
+
+/// A record that says when something was, for [`crate::clock_skew::repair`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Dated<'a> {
+    Archived,
+    Tombstone { is_shared: bool },
+    Creation { whose: Whose<'a> },
+    Deadline { prefix: &'a str, whose: Whose<'a> },
+    Lease,
+}
+
+impl<'a> Dated<'a> {
+    /// `None` for any other key, those of what a backup holds included.
+    pub(crate) fn of(key: &'a str) -> Option<Self> {
+        match Kind::of(key) {
+            Some(Kind::HistoryDate { .. }) => Some(Dated::Archived),
+            Some(Kind::Tombstone { is_shared, .. }) => Some(Dated::Tombstone { is_shared }),
+            Some(Kind::ExpiryMark { prefix }) => {
+                let whose = recorded(key, &format!("{prefix}/.expiry-at/"))?;
+                Some(Dated::Deadline { prefix, whose })
+            }
+            Some(Kind::SnapshotLease) => Some(Dated::Lease),
+            Some(Kind::CreationAtHash) | None => {
+                if OWN_PREFIXES.into_iter().any(|own| key.starts_with(own)) {
+                    return None;
+                }
+                let (prefix, _) = key.split_once("/.created/")?;
+                let whose = recorded(key, &format!("{prefix}/.created/"))?;
+                Some(Dated::Creation { whose })
+            }
+            Some(_) => None,
+        }
     }
 }

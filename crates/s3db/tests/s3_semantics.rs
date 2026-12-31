@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -24,6 +24,8 @@ use tokio::net::{TcpListener, TcpStream};
 
 #[path = "s3_semantics/batch_deletes.rs"]
 mod batch_deletes;
+#[path = "s3_semantics/clock_verdict.rs"]
+mod clock_verdict;
 #[path = "s3_semantics/conditional_delete.rs"]
 mod conditional_delete;
 #[path = "s3_semantics/conditional_put.rs"]
@@ -55,6 +57,8 @@ mod log_capture;
 mod markers;
 #[path = "s3_semantics/object_cas.rs"]
 mod object_cas;
+#[path = "s3_semantics/stored_times.rs"]
+mod stored_times;
 #[path = "s3_semantics/verify_reads.rs"]
 mod verify_reads;
 #[path = "s3_semantics/verify_tail.rs"]
@@ -189,11 +193,16 @@ struct Fake {
     objects: Mutex<BTreeMap<String, (Vec<u8>, usize)>>,
     /// Those that listings say were stored at midnight, when it is noon. They say nothing of the rest.
     old: Mutex<HashSet<String>>,
+    /// When each was stored, by the clock of here, which listings only say if this is on.
+    stored_at: Mutex<BTreeMap<String, SystemTime>>,
+    says_stored_at: AtomicBool,
     writes: AtomicUsize,
     /// Keys with a `PUT` under way.
     writing: Mutex<HashSet<String>>,
     /// What time it is here.
     clock: Mutex<wrong_clock::Clock>,
+    /// The `time_servers` of whoever connects.
+    time_servers: Mutex<Vec<String>>,
     /// `METHOD key` of every request, in order.
     seen: Mutex<Vec<String>>,
 }
@@ -216,9 +225,12 @@ impl Fake {
             mishaps: Mutex::default(),
             objects: Mutex::default(),
             old: Mutex::default(),
+            stored_at: Mutex::default(),
+            says_stored_at: AtomicBool::new(false),
             writes: AtomicUsize::new(1),
             writing: Mutex::default(),
             clock: Mutex::default(),
+            time_servers: Mutex::default(),
             seen: Mutex::default(),
         });
         let accepting = Arc::clone(&fake);
@@ -235,7 +247,9 @@ impl Fake {
         let addr = self.addr;
         let config: BackendConfig = toml::from_str(&format!(
             "driver = 's3'\nbucket = 'b'\naccess_key_id = 'AKIDEXAMPLE'\nsecret_access_key = 'secret'\n\
-             endpoint_url = 'http://{addr}'\npath_style = true\nallow_insecure_http = true"
+             endpoint_url = 'http://{addr}'\npath_style = true\nallow_insecure_http = true\n\
+             time_servers = {servers:?}",
+            servers = self.time_servers.lock().unwrap(),
         ))
         .unwrap();
         build_backend(&config).unwrap()
@@ -269,6 +283,8 @@ impl Fake {
             false => self.writes.fetch_add(1, Ordering::Relaxed),
         };
         self.old.lock().unwrap().remove(key);
+        let now = self.clock.lock().unwrap().now();
+        self.stored_at.lock().unwrap().insert(key.to_string(), now);
         self.objects
             .lock()
             .unwrap()
@@ -280,6 +296,11 @@ impl Fake {
     fn store_long_ago(&self, key: &str, body: &[u8]) {
         self.store(key, body);
         self.old.lock().unwrap().insert(key.to_string());
+    }
+
+    fn last_modified(&self, key: &str) -> String {
+        let at = aws_sdk_s3::primitives::DateTime::from(self.stored_at.lock().unwrap()[key]);
+        at.fmt(aws_sdk_s3::primitives::DateTimeFormat::DateTime).unwrap()
     }
 
     fn has_below(&self, key: &str) -> bool {
@@ -553,13 +574,11 @@ impl Fake {
             .map(|key| {
                 let found = self.objects.lock().unwrap().get(*key).cloned();
                 let (size, version) = found.map_or((0, 0), |(body, version)| (body.len(), version));
-                let since = match self.old.lock().unwrap().contains(*key) {
-                    true => format!(
-                        "<ETag>{}</ETag><LastModified>2026-01-01T00:00:00.000Z</LastModified>",
-                        etag(version)
-                    ),
-                    false => String::new(),
-                };
+                let old = (self.old.lock().unwrap().contains(*key)).then(|| "2026-01-01T00:00:00.000Z".to_string());
+                let stored = (self.says_stored_at.load(Ordering::Relaxed)).then(|| self.last_modified(key));
+                let since = old.or(stored).map_or(String::new(), |at| {
+                    format!("<ETag>{}</ETag><LastModified>{at}</LastModified>", etag(version))
+                });
                 format!("<Contents><Key>{key}</Key><Size>{size}</Size>{since}</Contents>")
             })
             .collect();

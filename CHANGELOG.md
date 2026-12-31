@@ -376,19 +376,38 @@
   the log, of `run_update` too.
 - **`run_update` unlocks each key once it is written**, not all of them at the end. If it died in between, the recovery
   wrote the finished keys again, over what plain writes had stored in them since.
-- **A machine whose clock is wrong now goes by the store's.** One that was ahead deleted for good what wasn't old enough
-  yet. One that was behind wrote times in the past, by which the others deleted too early. Nothing told: the SDK makes up
-  for a wrong clock when it signs. With the `s3` and `r2` drivers, if the machine is more than five minutes off, all that
-  s3db writes and compares has the time that the store says in its answers: history, tombstones, `set_ttl`, expiry,
-  snapshots, writer leases, transactions, backups, and the ages of every sweep. One warning (target `s3db::clock`) says by
-  how much it is off. The clock of the system isn't touched. [More in the wiki](docs/wiki/history-ttl-gc.md#a-wrong-clock).
+- **A machine whose clock is wrong now goes by the right time.** One that was ahead deleted for good what wasn't old
+  enough yet. One that was behind wrote times in the past, by which the others deleted too early. Nothing told: the SDK
+  makes up for a wrong clock when it signs. With the `s3` and `r2` drivers, if the machine and the store are more than five
+  minutes apart, what s3db writes and compares goes by whichever is right: history, tombstones, `set_ttl`, expiry,
+  snapshots, writer leases, transactions, backups, and the ages of every sweep. [More in the
+  wiki](docs/wiki/history-ttl-gc.md#a-wrong-clock).
+  - **The clock of AWS or R2 is believed. That of any other endpoint isn't, since it may be the one that is wrong**: set
+    the new `time_servers` of the configuration (`["ntp.example.com"]`, SNTP), the same for every machine, and two if the store
+    runs on the machine of the application. Without any, for as long as the two differ, what is written gets the later time
+    and what is deleted goes by the earlier, so deadlines come later than they should and nothing goes too early. No time
+    server is ever asked unless you set one.
+  - **It is an error in the log about once a minute, for as long as it lasts** (target `s3db::clock`): which clock is wrong,
+    by how much, what s3db does meanwhile and how to put it right. There is a warning when it is over.
+  - New `s3db::clock_skew`: `status` (no request, for health checks), `learn` and `proven_time`. `HealthProbe::clock` and
+    `GET /clock` of the REST browser say the same.
+  - New `s3db-inspect clock` prints it, in UTC, and `clock --set --yes` sets the clock of the system by the right time if two
+    clocks that don't depend on each other agree on it. It takes root with `CAP_SYS_TIME`; without them it says what to do on
+    the host or node. The library never sets a clock.
   - It takes no request but for one `GET` of `.conf/clock`, which is never there, if s3db needs the time before anything
     else has been read. Another one follows if the store takes any signature.
   - `expire_due` takes your `now` back by as much as the machine is ahead, and never moves it forward.
-  - **`set_expiry` stores your date as it is.** One made of `SystemTime::now()` is as wrong as the clock: use `set_ttl`.
+  - **`set_expiry` takes your date for a time of this machine's clock**, and moves it by as much as that is wrong, so that
+    `SystemTime::now()` and an hour is an hour from now. A date from elsewhere is moved as well: nothing tells it apart.
+    `expiry_of` gives the deadline back by this machine's clock. With a clock that is right neither changes.
   - **Nothing is deleted for its age if the store doesn't say its time**, or never twice the same, with a warning in the
     log. S3, R2, MinIO and any server that follows HTTP do say it.
-  - What a wrong clock has written already stays as it is, and so does what 0.8.x writes: update every machine.
+  - 0.8.x writes the time of its machine: update every one. What a wrong clock has written already stays as it is until you
+    correct it, and **only what one that was ahead wrote can be told**. New `s3db-inspect clock stored`
+    (`clock_skew::check`) finds it by when the store says that it stored each record, and `clock stored --apply`
+    (`clock_skew::repair`) corrects it, but nothing that a sweep would then delete at once unless you say so. `set_ttl` records
+    from now on what it counted from, so that a deadline can be corrected too; older ones can't. [More in the
+    wiki](docs/wiki/history-ttl-gc.md#times-stored-by-a-wrong-clock).
   - A decorator of your own has to forward `max_list_bytes`, which is also how the time gets through.
   - Nothing changes with the `local` engines, and with backends from outside this crate: there is no other clock.
 

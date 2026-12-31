@@ -88,6 +88,15 @@ pub struct Tombstone {
 }
 
 impl Tombstone {
+    /// With no time after `latest_ms`.
+    pub(crate) fn no_later_than(&self, latest_ms: u64) -> Self {
+        Tombstone {
+            deleted_at_ms: self.deleted_at_ms.min(latest_ms),
+            read_at_ms: self.read_at_ms.min(latest_ms),
+            ..self.clone()
+        }
+    }
+
     /// A time at which the version it names was still there. That may be long before
     /// the tombstone was stored, if the process was stopped in between.
     pub(crate) fn live_at_ms(&self) -> u64 {
@@ -157,6 +166,16 @@ impl HistoryTimestamp {
         HistoryTimestamp {
             first_seen_at_ms: Some(at_ms),
             ..Self::UNKNOWN
+        }
+    }
+
+    /// With no time after `latest_ms`.
+    pub(crate) fn no_later_than(&self, latest_ms: u64) -> Self {
+        HistoryTimestamp {
+            archived_at_ms: self.archived_at_ms.min(latest_ms),
+            created_at_ms: self.created_at_ms.map(|created| created.min(latest_ms)),
+            first_seen_at_ms: self.first_seen_at_ms.map(|seen| seen.min(latest_ms)),
+            ..self.clone()
         }
     }
 
@@ -264,7 +283,20 @@ pub(crate) struct CreatedAt {
 }
 
 impl CreatedAt {
-    fn last(&self) -> u64 {
+    /// With no time after `latest_ms`.
+    pub(crate) fn no_later_than(self, latest_ms: u64) -> CreatedAt {
+        CreatedAt {
+            format: RecordFormat::CURRENT,
+            created_at_ms: self.created_at_ms.min(latest_ms),
+            last_created_at_ms: self.last_created_at_ms.map(|last| last.min(latest_ms)),
+        }
+    }
+
+    pub(crate) fn first(&self) -> u64 {
+        self.created_at_ms
+    }
+
+    pub(crate) fn last(&self) -> u64 {
         self.last_created_at_ms.unwrap_or(self.created_at_ms)
     }
 

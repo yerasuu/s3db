@@ -49,6 +49,17 @@ async fn get(addr: SocketAddr, path: &str, host: Option<&str>) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Of a `local` engine there is no other clock.
+#[tokio::test]
+async fn it_tells_of_the_clocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let response = get(serving(dir.path()).await, "/clock", Some("localhost")).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    let body: serde_json::Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["is_skewed"], false);
+    assert_eq!(body["status"]["verdict"], "unknown");
+}
+
 #[tokio::test]
 async fn a_zero_limit_gets_an_answer() {
     let dir = tempfile::tempdir().unwrap();
