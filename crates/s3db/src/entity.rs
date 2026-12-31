@@ -10,6 +10,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::collection::{Collection, PurgeState};
 use crate::txn::TxnOp;
+use crate::txn_update::UpdateOp;
 use anyhow::Result;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -58,6 +59,12 @@ pub trait Entity: Serialize + DeserializeOwned + Default + Send + Sync {
         let name = self.entity_key();
         let op = TxnOp::create(Self::COLLECTION.key(name)?, self)?;
         Ok(op.with_may_nest(Self::COLLECTION.may_nest(name)))
+    }
+
+    /// Builds, but doesn't send, a write of this entity for a [`crate::run_update`]
+    /// batch -- see [`Collection::put_op`].
+    fn put_op(&self, expected_etag: Option<&str>) -> Result<UpdateOp> {
+        Self::COLLECTION.put_op(self.entity_key(), self, expected_etag)
     }
 
     /// Soft-delete by key -- see [`Collection::delete`]. Releases no index.

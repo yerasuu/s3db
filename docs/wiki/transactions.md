@@ -13,8 +13,7 @@ use one native transaction instead.
 | `txn::run` | creates only | `Cas::Conflict` if any key already exists; nothing left behind |
 | `run_update` | creates and updates | `UpdateReport` |
 
-**Transactions keep no history** and record no creation time: replaced values are gone, and a
-[snapshot](history-ttl-gc.md#point-in-time-reads) opened earlier sees the new ones.
+**Only the ops of `Collection::put_op` keep [history](#history).**
 
 ## Create-only batches
 
@@ -41,12 +40,12 @@ for derived entities and indexes.
 ## Batches with updates
 
 ```rust
-use s3db::{UpdateOp, UpdateState, recover_stale_updates, run_update};
+use s3db::{recover_stale_updates, run_update};
 
 let (_, etag) = NOTES.get::<Note>(b, &cipher, "t1").await?;
 let ops = vec![
-    UpdateOp::update(NOTES.key("t1")?, &Note { text: "new".into() }, etag.as_deref().unwrap())?,
-    UpdateOp::create(NOTES.key("t2")?, &note)?,
+    NOTES.put_op("t1", &Note { text: "new".into() }, etag.as_deref())?, // over the version read
+    NOTES.put_op("t2", &note, None)?,                                   // must not exist yet
 ];
 let report = run_update(b, &cipher, ops).await?;
 assert!(report.is_committed());
@@ -57,6 +56,12 @@ recover_stale_updates(b, &cipher, Duration::from_secs(300)).await?;
 `report.state` is `NotApplied` (a key was locked or had moved on), `Applied`, or `Unfinished`: committed, with some
 writes still to be made by recovery. Don't run an `Unfinished` batch again.
 
+| Op | For |
+|---|---|
+| `Collection::put_op`, `Entity::put_op` | An entry, with its history |
+| `SecondaryIndex::put_op`, `MultiIndex::put_op` | The entry of an index. No op of an entry writes its indexes |
+| `UpdateOp::create`, `UpdateOp::update` | Any other key, such as that of a `Singleton` |
+
 What to know:
 
 - Atomic against other `run_update` calls, **not isolated against plain writes**: a `Collection::put` doesn't see the
@@ -66,6 +71,25 @@ What to know:
 - A crashed transaction leaves locks; only `recover_stale_updates` frees them. Run it at startup and periodically,
   with a `max_age` well above the longest pause a live process can have.
 - A committed value that can never be stored is kept under `.conf/txn-update-aborted/` for a person to resolve.
+
+### History
+
+`Collection::put_op` does what `put` does: the value it replaces is archived, a creation has its time recorded, and the
+deadline of the entry stays as it is. A `put` or `update` that got no answer so finds that its value was stored, also if a
+transaction read it and replaced it before the retry. A recovery keeps the same history.
+
+- It costs what it does in `put`: two reads and two writes per value replaced, less the read that the transaction makes
+  anyway, and a write per creation. `without_history()` turns it off. Up to eight entries are archived at a time.
+- It archives with the locks held and before committing. If a value can't be archived, `run_update` fails and nothing is
+  written. Readers see the batch half written for no longer than without it. A snapshot opened while the transaction
+  runs can read the old value first and the new one later.
+- **`UpdateOp::create` and `UpdateOp::update` on the key of an entry keep none**: replaced values are gone, a
+  [snapshot](history-ttl-gc.md#point-in-time-reads) opened earlier sees the new ones, and
+  [a write without an answer](entities-and-collections.md#create-read-compare-and-swap) can be made twice. Nor does
+  `txn::run`, which replaces nothing, record when it creates. `op.key` changed afterwards has the same effect.
+- **Build the ops with a collection as the rest of the application has it**, `without_history()` or not.
+- A release before 0.9 that finishes the transaction of a process that died keeps the values, archived by then, but
+  records no creation.
 
 ### Values that a transaction replaced
 
@@ -93,6 +117,7 @@ for copy in &report.kept_copies {
 - `recover_stale_updates` returns the same two lists for what it overwrote. If it returns an error, or the process dies
   first, what is under the prefix is the whole account. `s3db-inspect ls .conf/txn-update-replaced/` lists it,
   `s3db-inspect get` shows a copy, and `compat::check` reports `ReplacedValues`.
+- What an op of `Collection::put_op` overwrites like this is also in the history of the entry. The copy is there all the same.
 - A copy also has `txn_id` and `replaced_at_ms`. That of the entry of a hashed index has all of it in `raw`, for
   `HashedEntry::parse`. An object that wasn't a value has a null `value`, and is in `raw`, or in `sealed` if the
   cipher didn't open it.
@@ -114,7 +139,7 @@ looks at the records or locks of a transaction: not `get`, listings, index looku
 - Keep values that must always be read together in one entry.
 - Don't act on a key that `txn::run` may be creating (an e-mail sent, a payment made) before that call returns
   `Cas::Ok`. If readers can't know, use `run_update` with `UpdateOp::create` only: it writes nothing before
-  committing. In exchange, a plain write that creates one of its keys at the same time can be overwritten, and is
+  committing (or `Collection::put_op` with no etag). In exchange, a plain write that creates one of its keys at the same time can be overwritten, and is
   then listed in `report.overwrote_unlocked`, with a copy kept; `txn::run` would give way to it.
 - Run both recoveries at startup and periodically: they end what a crash left in sight.
 - A backup taken meanwhile keeps the half it saw, and no recovery completes it where it is restored.

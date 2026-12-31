@@ -202,7 +202,7 @@ async fn apply_recognizes_an_op_already_applied_by_a_prior_attempt() {
     };
     hold_lock(&backend, &cipher, "a", "retry").await;
 
-    let mut overwrote = Overwritten::default();
+    let mut overwrote = Effects::default();
     let _ = apply(&backend, &cipher, &record, &mut overwrote).await.unwrap();
     let overwrote = overwrote.keys;
 

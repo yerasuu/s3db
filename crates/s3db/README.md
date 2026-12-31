@@ -196,7 +196,8 @@ txn::recover_stale(b, &cipher, Duration::from_secs(300)).await?; // undoes what 
 ```
 
 `txn::run` creates only; `run_update` mixes creates and updates and has its own recovery, `recover_stale_updates`.
-Neither keeps history. More:
+For the entries of a collection, build the ops of `run_update` with `Collection::put_op`: they keep
+history, and nothing else in a transaction does. More:
 [transactions](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/transactions.md).
 
 ### Blobs

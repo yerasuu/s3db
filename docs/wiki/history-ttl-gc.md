@@ -4,9 +4,9 @@
 
 ## History
 
-`Collection::put`, `update` and `put_with_index` archive the value they replace under
+`Collection::put`, `update`, `put_with_index` and the ops of `Collection::put_op` archive the value they replace under
 `<prefix>/.history/<name>/`, keyed by the etag it had. That costs two extra reads and two extra writes per overwrite,
-and one extra write per creation. `without_history()` turns it off. Transactions, `Singleton`, `Blob` and
+and one extra write per creation. `without_history()` turns it off. Other [transactions](transactions.md#history), `Singleton`, `Blob` and
 [LSM tables](lsm-tables.md) keep none.
 
 ```rust
@@ -69,7 +69,8 @@ let old: Option<Note> = snapshot.get(b, &cipher, &NOTES, "h").await?; // the val
 snapshot.close(b).await?;
 ```
 
-This is per entry, not a consistent view across entries. It sees only what history recorded; after a transaction, or
+This is per entry, not a consistent view across entries. It sees only what history recorded; after a transaction with ops from
+anywhere but `Collection::put_op`, or
 in a collection `without_history`, it returns the newer value. The same goes for what
 [`enqueue`](cache-and-spool.md#write-spool) delivers after the snapshot was opened: it gives an entry created that way,
 or its newer value. Past `max_duration` reads fail. The snapshot's lease

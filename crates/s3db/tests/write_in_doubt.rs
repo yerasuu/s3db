@@ -5,7 +5,8 @@ use futures::future::BoxFuture;
 use md5::{Digest, Md5};
 use s3db::{
     Backend, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, ErrorKind, ResilienceConfig, RetryBackend,
-    Singleton, Update, UpdateOp, WriteCoalescer, build_resilient_backend, run_update,
+    Singleton, Update, UpdateOp, UpdateState, WriteCoalescer, build_resilient_backend, recover_stale_updates,
+    run_update,
 };
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -550,6 +551,72 @@ async fn nor_is_one_of_a_singleton() {
 
     assert_eq!(added.await.unwrap(), 11);
     assert_eq!((s.total().await, runs), (100, 1));
+}
+
+/// A transaction that adds 100 to the counter, with the version that it reads as the one it expects.
+async fn add_hundred_in_a_transaction(backend: &dyn Backend, collection: &Collection) -> UpdateState {
+    let (read, etag) = collection.get::<u32>(backend, &cipher(), "c").await.unwrap();
+    let op = collection.put_op("c", &(read.unwrap() + 100), etag.as_deref()).unwrap();
+    let report = run_update(backend, &cipher(), vec![op]).await.unwrap();
+    assert!(report.overwrote_unlocked.is_empty());
+    report.state
+}
+
+#[tokio::test]
+async fn a_change_that_a_transaction_had_read_is_not_made_twice() {
+    let s = setup().await;
+    s.lose("counters/c.json", true, |bucket| async move {
+        let state = add_hundred_in_a_transaction(&*bucket, &COUNTERS).await;
+        assert_eq!(state, UpdateState::Applied);
+    });
+
+    let (added, runs) = s.add_one().await;
+
+    assert_eq!(added.unwrap(), 11);
+    assert_eq!((s.stored().await, runs), (Some(111), 1));
+}
+
+#[tokio::test]
+async fn nor_if_the_transaction_died_and_was_finished_by_the_recovery() {
+    let s = setup().await;
+    s.lose("counters/c.json", true, |bucket| async move {
+        let dying = Line {
+            bucket: Arc::clone(&bucket),
+            mishap: Mutex::new(Some(Mishap {
+                key: "counters/c.json".into(),
+                lands: false,
+                meanwhile: Box::new(|_| Box::pin(async {})),
+            })),
+        };
+        let state = add_hundred_in_a_transaction(&dying, &COUNTERS).await;
+        assert_eq!(state, UpdateState::Unfinished);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let recovered = recover_stale_updates(&*bucket, &cipher(), Duration::ZERO).await;
+        assert_eq!(recovered.unwrap().recovered, 1);
+    });
+
+    let (added, runs) = s.add_one().await;
+
+    assert_eq!(added.unwrap(), 11);
+    assert_eq!((s.stored().await, runs), (Some(111), 1));
+}
+
+#[tokio::test]
+async fn without_history_what_a_transaction_had_read_is_unconfirmed() {
+    let s = setup().await;
+    s.lose("counters/c.json", true, |bucket| async move {
+        add_hundred_in_a_transaction(&*bucket, &PLAIN).await;
+    });
+
+    let mut runs = 0;
+    let added = PLAIN.update(&*s.backend, &s.cipher, "c", |n: &mut u32| {
+        runs += 1;
+        *n += 1;
+        Ok(Update::Write)
+    });
+
+    assert_unconfirmed(added.await);
+    assert_eq!((s.stored().await, runs), (Some(111), 1));
 }
 
 /// It says of a conflict that nothing was stored.

@@ -57,10 +57,11 @@ one found another value there, `put` looks for its own in the history of the ent
 - an entry that is gone by then, with no copy of what was written;
 - a history that can't be read.
 
-A `run_update` archives nothing, but a value that it overwrites without having expected it goes to
-[a copy](transactions.md#values-that-a-transaction-replaced), and `put` looks there too: it is then `Cas::Ok`, also in the
-cases above. One that replaces the value at that very moment because its caller had already read it and passed its etag
-leaves no trace, and the write that was stored can then end as a `Cas::Conflict`.
+A `run_update` archives what the ops of `Collection::put_op` replace, so `put` finds it as after any other write. A value
+that it overwrites without having expected it goes to [a copy](transactions.md#values-that-a-transaction-replaced), and
+`put` looks there too: it is then `Cas::Ok`, also in the cases above. **An op of `UpdateOp::update` on the key of an entry
+leaves no trace** if its caller had read that very value: the write that was stored can then end as a `Cas::Conflict`, and
+`update` makes its change twice. [Use `put_op`](transactions.md#history).
 
 ## Read-modify-write
 
@@ -157,7 +158,7 @@ let (one, etag) = Account::get(b, &cipher, "ana").await?;
 Account::delete(b, &cipher, "ana").await?;
 ```
 
-- The `Entity` trait gives `get`, `put`, `create_op`, `delete`, `list_keys`, `write_key` and the constant `COLLECTION`.
+- The `Entity` trait gives `get`, `put`, `create_op`, `put_op`, `delete`, `list_keys`, `write_key` and the constant `COLLECTION`.
 - **`put` and `delete` don't maintain indexes.** Claim after writing, release before changing a value or deleting.
   `release_<field>` leaves a value another entity holds alone and returns `false`; `reindex_<field>` claims the field
   for every stored entity.

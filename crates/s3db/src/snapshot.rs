@@ -8,9 +8,9 @@
 //! actually operates at.
 //!
 //! It sees the past of what [`Collection::put`], [`Collection::update`],
-//! [`crate::put_with_index`] and [`Collection::delete`] replaced or removed,
-//! since they archive it. These keep no history: transactions
-//! ([`crate::txn::run`], [`crate::run_update`],
+//! [`Collection::put_op`], [`crate::put_with_index`] and [`Collection::delete`]
+//! replaced or removed, since they archive it. These keep no history: transactions
+//! ([`crate::txn::run`], [`crate::run_update`] with ops from anywhere else,
 //! [`crate::AtomicBackend::commit_batch`]), a collection
 //! [`Collection::without_history`], [`Collection::delete_without_archive`], an
 //! expiry that isn't [`crate::ExpiryConfig::soft`], and `put` and `update`

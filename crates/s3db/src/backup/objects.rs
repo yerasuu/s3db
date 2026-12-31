@@ -115,7 +115,9 @@ pub(super) async fn restore_one_entity(ctx: &RestoreCtx<'_>, name: &str, plain: 
         // Before the creation time is replaced, which the archive needs.
         let is_archived = match &live {
             Some((etag, Some(value))) if !is_same => {
-                ctx.collection.archive_read(backend, cipher, name, etag, value).await?
+                ctx.collection
+                    .archive_read(backend, cipher, (name, &dest_key), etag, value)
+                    .await?
             }
             Some((_, None)) => false,
             _ => true,

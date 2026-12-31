@@ -220,7 +220,11 @@ pub async fn put_with_index<T: Serialize, P: Serialize>(
     // Outside the batch: an archive of a value that ends up not being replaced
     // does no harm, and it may already exist.
     if let Some(etag) = row.expected_etag
-        && row.collection.archive_replaced(backend, cipher, row.name, etag).await? == Cas::Conflict
+        && row
+            .collection
+            .archive_replaced(backend, cipher, (row.name, &row_key), etag)
+            .await?
+            == Cas::Conflict
     {
         return Ok(BatchOutcome::Conflict);
     }

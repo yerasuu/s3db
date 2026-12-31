@@ -80,10 +80,21 @@
 //! such state, but there too two reads are two instants, with a whole transaction
 //! possibly in between.
 //!
-//! **No history.** Unlike [`crate::Collection::put`], a transaction doesn't
-//! archive the values it replaces nor record when it creates an entry: they are
-//! gone once it commits, and a [`crate::snapshot::ReadSnapshot`] opened before it
-//! answers with the new ones.
+//! **History only for the ops that name their entry**, those of
+//! [`crate::Collection::put_op`]: a key alone doesn't tell the collection nor the name.
+//! For them it archives what it replaces and records when it creates an entry, as
+//! [`crate::Collection::put`] does. It archives with the locks taken, before it commits, so if
+//! that fails nothing is written, and what comes after the commit takes no longer. What
+//! it replaces without having expected it is archived too, besides the copy. A snapshot
+//! opened between the archive and the write of its key reads the old value and then the
+//! new one, as with a `put`, but here the rest of the batch goes in between.
+//!
+//! With [`UpdateOp::create`] and [`UpdateOp::update`] on the key of an entry, the values
+//! replaced are gone once it commits, and a [`crate::snapshot::ReadSnapshot`] opened
+//! before it answers with the new ones. Nor can a `put` that got no answer find out then
+//! that its value was stored before this replaced it: it can end as a [`Cas::Conflict`],
+//! for which [`crate::Collection::update`] makes its change again. The creation-only
+//! [`crate::txn::run`] records nothing either.
 //!
 //! The `files` engine of [`crate::LocalBackend`] can't hold both `a` and `a/b`, so
 //! there overwriting isn't enough. A transaction reserves the place of its keys as
@@ -161,6 +172,7 @@ use crate::backend::{
 use crate::capped::Capped;
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
+use crate::collection::Collection;
 use crate::error::ErrorKind;
 use crate::index::Segment;
 use crate::naming::validate_segment;
@@ -173,12 +185,14 @@ use crate::record_format::RecordFormat;
 use crate::txn::warn_skipped;
 use crate::typed_value::{self, Packed};
 use anyhow::{Context, Result, bail};
+use history::{Creation, Entry, archive_expected, archive_found, record_creations};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+mod history;
 pub(crate) mod replaced;
 
 /// Records and locks live under `.conf/`, alongside every other piece of
@@ -198,12 +212,14 @@ fn random_txn_id() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// One write inside a [`run_update`] batch. For the entry of an index, use
+/// One write inside a [`run_update`] batch. For an entry of a collection, use
+/// [`Collection::put_op`], which keeps its history. For the entry of an index,
 /// [`SecondaryIndex::put_op`](crate::SecondaryIndex::put_op) or
 /// [`MultiIndex::put_op`](crate::MultiIndex::put_op).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct UpdateOp {
+    /// Changed to that of another entry, the op of a [`Collection::put_op`] keeps no history.
     pub key: String,
     /// Already a `serde_json::Value` so one batch can mix ops for different
     /// concrete types — the record has to serialize the whole `Vec` as one
@@ -224,10 +240,15 @@ pub struct UpdateOp {
     /// if whoever built the op only knew the key. Of no use once the batch is recorded.
     #[serde(skip)]
     may_nest: Option<bool>,
+    /// Only if its history is to be kept. In the record too: the recovery has to keep it as well.
+    /// Releases that don't know it finish the transaction without.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entry: Option<Entry>,
 }
 
 impl UpdateOp {
     /// An op that creates `key`, failing the transaction if it already exists.
+    /// See [`Self::update`] for the key of an entry.
     pub fn create<T: Serialize>(key: String, value: &T) -> Result<Self> {
         let (value, packed) = typed_value::split(value)?;
         Ok(UpdateOp {
@@ -236,11 +257,16 @@ impl UpdateOp {
             expected_etag: None,
             packed,
             may_nest: None,
+            entry: None,
         })
     }
 
     /// An op that replaces `key`'s current value, failing the transaction if
     /// the key has moved on from `expected_etag`.
+    ///
+    /// For keys that aren't of a [`Collection`], such as that of a [`crate::Singleton`]. The value
+    /// of an entry is replaced without a trace, see the module doc: use
+    /// [`Collection::put_op`] for those.
     pub fn update<T: Serialize>(key: String, value: &T, expected_etag: &str) -> Result<Self> {
         let (value, packed) = typed_value::split(value)?;
         Ok(UpdateOp {
@@ -249,6 +275,7 @@ impl UpdateOp {
             expected_etag: Some(expected_etag.to_string()),
             packed,
             may_nest: None,
+            entry: None,
         })
     }
 
@@ -269,7 +296,28 @@ impl UpdateOp {
             expected_etag: expected_etag.map(str::to_string),
             packed,
             may_nest: None,
+            entry: None,
         })
+    }
+
+    /// That of [`Collection::put_op`], with the `key` of `name`.
+    pub(crate) fn of_collection<T: Serialize>(
+        collection: &Collection,
+        name: &str,
+        key: String,
+        value: &T,
+        expected_etag: Option<&str>,
+    ) -> Result<Self> {
+        let mut op = Self::of_entry(key, None, value, expected_etag)?.with_may_nest(collection.may_nest(name));
+        if collection.keeps_history() {
+            op.entry = Entry::new(collection, name, &op.key);
+        }
+        Ok(op)
+    }
+
+    /// The entry whose history this is to keep.
+    fn entry(&self) -> Option<&Entry> {
+        self.entry.as_ref().filter(|entry| entry.is_at(&self.key))
     }
 
     /// Says of the key what can't be told from it alone, see [`crate::nesting`].
@@ -349,14 +397,16 @@ pub struct UpdateRecoveryReport {
     pub kept_copies: Capped<String>,
 }
 
-/// What a transaction replaced without having expected it.
+/// What there is to tell, or to record, of the writes of a transaction.
 #[derive(Default)]
-struct Overwritten {
+struct Effects {
+    /// What it replaced without having expected it.
     keys: Vec<String>,
     copies: Vec<String>,
+    created: Vec<Creation>,
 }
 
-impl Overwritten {
+impl Effects {
     /// Counts the write of `op`, with the copies it took, if it was `unexpected`.
     fn add(&mut self, unexpected: bool, op: &UpdateOp, copies: Vec<String>) {
         if unexpected {
@@ -508,6 +558,8 @@ async fn held_lock(backend: &dyn Backend, cipher: &Cipher, data_key: &str) -> Re
 /// An error means the transaction didn't happen, with one exception: if the
 /// write of the commit point fails and the record can't be read back, whether it
 /// happened is unknown, and [`recover_stale_updates`] settles it either way.
+/// If a value that an op of [`Collection::put_op`] replaces can't be archived, that is an
+/// error too, and nothing was written.
 /// Once it is known to be committed, a failure is reported as
 /// [`UpdateState::Unfinished`], not as an error.
 pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<UpdateOp>) -> Result<UpdateReport> {
@@ -537,10 +589,18 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
                 expected_etag: op.expected_etag.clone(),
             });
         }
-        return Ok(match atomic.commit_batch(batch).await? {
-            BatchOutcome::Applied => UpdateReport::of(UpdateState::Applied),
-            BatchOutcome::Conflict => UpdateReport::default(),
-        });
+        // Outside the native transaction, as `put_with_index` does.
+        if archive_expected(backend, cipher, &ops).await? == Cas::Conflict {
+            return Ok(UpdateReport::default());
+        }
+        let written_at_ms = now_ms();
+        if atomic.commit_batch(batch).await? == BatchOutcome::Conflict {
+            return Ok(UpdateReport::default());
+        }
+        let created = ops.iter().filter(|op| op.expected_etag.is_none());
+        let created = created.filter_map(|op| Creation::of(op, written_at_ms)).collect();
+        record_creations(backend, cipher, created).await;
+        return Ok(UpdateReport::of(UpdateState::Applied));
     }
 
     // Deterministic order, so two overlapping transactions can't each end up
@@ -616,6 +676,9 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
     // Phase 3: the etags the caller expected must still hold.
     let keys = record.keys();
     for op in &record.ops {
+        if op.expected_etag.is_some() && op.entry().is_some() {
+            continue; // `archive_expected` checks it
+        }
         let read = read_target(backend, op);
         let read = match op.expected_etag {
             Some(_) => read.await,
@@ -633,6 +696,15 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
         if current.as_deref() != op.expected_etag.as_deref() {
             abandon(backend, cipher, &record, record.ops.len()).await;
             return Ok(UpdateReport::default());
+        }
+    }
+
+    match archive_expected(backend, cipher, &record.ops).await {
+        Ok(Cas::Ok) => {}
+        // Whatever the error, every lock is known to be held and nothing is applied.
+        failed => {
+            abandon(backend, cipher, &record, record.ops.len()).await;
+            return failed.map(|_| UpdateReport::default());
         }
     }
 
@@ -673,8 +745,10 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
     }
 
     // Phase 5: apply, letting go of each key as it is written.
-    let mut overwritten = Overwritten::default();
-    let state = match apply(backend, cipher, &committed, &mut overwritten).await {
+    let mut effects = Effects::default();
+    let applied = apply(backend, cipher, &committed, &mut effects).await;
+    record_creations(backend, cipher, effects.created).await;
+    let state = match applied {
         Ok(released) => {
             finish(backend, cipher, &committed, released).await;
             UpdateState::Applied
@@ -686,8 +760,8 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
     };
     Ok(UpdateReport {
         state,
-        overwrote_unlocked: overwritten.keys,
-        kept_copies: overwritten.copies,
+        overwrote_unlocked: effects.keys,
+        kept_copies: effects.copies,
     })
 }
 
@@ -711,22 +785,20 @@ enum Locks {
 /// Writes every op of a record this call has just committed, and releases the lock of
 /// each as soon as its write is confirmed. Held for any longer, a crash would have the sweep
 /// write the key again, over whatever a plain write had put there since.
-async fn apply(
-    backend: &dyn Backend,
-    cipher: &Cipher,
-    record: &UpdateRecord,
-    overwritten: &mut Overwritten,
-) -> Result<Locks> {
+async fn apply(backend: &dyn Backend, cipher: &Cipher, record: &UpdateRecord, effects: &mut Effects) -> Result<Locks> {
     let keys = record.keys();
     let (written, mut to_release) = mpsc::unbounded_channel();
     let write = async move {
         for (index, op) in record.ops.iter().enumerate() {
             let sealed = seal_op(cipher, op)?;
+            let written_at_ms = now_ms();
             // Phase 3 verified this etag under the lock, so it normally matches.
             if backend.put_cas(&op.key, sealed, op.expected_etag.as_deref()).await? == Cas::Conflict {
-                apply_if_locked(backend, cipher, record, index, &keys, overwritten)
+                apply_if_locked(backend, cipher, record, index, &keys, effects)
                     .await
                     .map_err(Unwritten::into_error)?;
+            } else if op.expected_etag.is_none() {
+                effects.created.extend(Creation::of(op, written_at_ms));
             }
             // The receiver outlives this future.
             let _ = written.send(op);
@@ -751,8 +823,8 @@ async fn apply(
 
 /// Writes the op at `index` of a committed record that may already be applied, only
 /// while its lock still names the transaction. `keys` are those of its batch, in
-/// order. Adds to `overwritten` if it replaced a value other than the one phase 3 verified,
-/// of which there is a copy by then.
+/// order. Adds to `effects` if it replaced a value other than the one phase 3 verified,
+/// of which there is a copy by then, and if it created the key.
 ///
 /// Idempotent, which is what lets recovery run it again.
 async fn apply_if_locked(
@@ -761,7 +833,7 @@ async fn apply_if_locked(
     record: &UpdateRecord,
     index: usize,
     keys: &Arc<[String]>,
-    overwritten: &mut Overwritten,
+    effects: &mut Effects,
 ) -> Result<(), Unwritten> {
     let op = &record.ops[index];
     // Over both attempts: the first may have replaced a value and been told that it lost,
@@ -791,12 +863,20 @@ async fn apply_if_locked(
         // fresh random nonce every call, so two seals of the identical
         // plaintext are never byte-equal. Compare what the bytes actually
         // decrypt to instead.
-        let already_ours = current_etag.is_some()
-            && cipher
-                .open(&op.key, &current_sealed)
-                .is_ok_and(|plain| typed_value::is_stored(&plain, &op.value, op.packed.as_ref()));
+        let current = match &current_etag {
+            Some(etag) => cipher.open(&op.key, &current_sealed).ok().map(|plain| (etag, plain)),
+            None => None,
+        };
+        let already_ours = current
+            .as_ref()
+            .is_some_and(|(_, plain)| typed_value::is_stored(plain, &op.value, op.packed.as_ref()));
         if already_ours {
-            overwritten.add(unexpected, op, copies);
+            if op.expected_etag.is_none() && !unexpected {
+                // Written by a process that died before recording it. All that is known of when is
+                // that it was after this.
+                effects.created.extend(Creation::of(op, record.started_at_ms));
+            }
+            effects.add(unexpected, op, copies);
             return Ok(());
         }
         // Any other value came from a writer that doesn't take locks. The
@@ -805,7 +885,7 @@ async fn apply_if_locked(
         // stored, so it has to be somewhere else before it is gone from here.
         if current_etag != op.expected_etag {
             unexpected = true;
-            let copy = match current_etag {
+            let copy = match &current_etag {
                 Some(_) => Some(
                     replaced::keep(backend, cipher, &record.txn_id, &op.key, &current_sealed)
                         .await
@@ -823,13 +903,21 @@ async fn apply_if_locked(
             );
             copies.extend(copy);
         }
+        // Right before the write, which a snapshot goes by. One that doesn't open is in the copy.
+        if let Some((etag, plain)) = &current {
+            archive_found(backend, cipher, op, etag, plain).await?;
+        }
+        let written_at_ms = now_ms();
         let sealed = seal_op(cipher, op)?;
         let write = finishing(
             Arc::clone(keys),
             backend.put_cas(&op.key, sealed, current_etag.as_deref()),
         );
         if write.await? == Cas::Ok {
-            overwritten.add(unexpected, op, copies);
+            if current_etag.is_none() {
+                effects.created.extend(Creation::of(op, written_at_ms));
+            }
+            effects.add(unexpected, op, copies);
             return Ok(());
         }
         // The copy stays, even if that value turns out not to have been overwritten by
@@ -1122,10 +1210,10 @@ async fn recover_record(
         UpdateStatus::Committed => {
             let mut first_owed = None;
             let mut first_unreleased = None;
-            let mut overwritten = Overwritten::default();
+            let mut effects = Effects::default();
             let keys = record.keys();
             for (index, op) in record.ops.iter().enumerate() {
-                let outcome = match apply_if_locked(backend, cipher, &record, index, &keys, &mut overwritten).await {
+                let outcome = match apply_if_locked(backend, cipher, &record, index, &keys, &mut effects).await {
                     // Committed by a version that didn't check, or a key that
                     // was deleted since. No sweep will ever get to write it,
                     // and stopping here would keep the rest from being written.
@@ -1153,11 +1241,12 @@ async fn recover_record(
                     first_unreleased.get_or_insert(error);
                 }
             }
-            overwritten
+            record_creations(backend, cipher, effects.created).await;
+            effects
                 .keys
                 .into_iter()
                 .for_each(|key| report.overwrote_unlocked.push(key));
-            overwritten
+            effects
                 .copies
                 .into_iter()
                 .for_each(|copy| report.kept_copies.push(copy));

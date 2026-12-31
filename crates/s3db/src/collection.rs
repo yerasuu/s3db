@@ -12,7 +12,7 @@ use crate::error::{ErrorKind, UnreadableObject, is_corrupt, of_record, unreadabl
 use crate::gathered::Gathered;
 use crate::history_times::{TimeRecord, dated_version};
 use crate::migrate::rewrites::{Deleted, Lineage, lineage};
-use crate::naming::{ensure_creatable, validate_path};
+use crate::naming::{ensure_creatable, validate_new_name, validate_path};
 use crate::nesting::may_create;
 use crate::payload::{
     decode, delete_confirmed, encode, get_cached_record, get_json, get_json_uncached, get_named_record_or_default,
@@ -23,6 +23,7 @@ use crate::record_format::{RecordFormat, decode_readable, ensure_known};
 use crate::record_keys::{self, Found};
 use crate::spool::Wanted;
 use crate::tombstones::{self, Filed, Filings};
+use crate::txn_update::UpdateOp;
 use anyhow::{Context, Result};
 use futures::{StreamExt, TryStreamExt};
 use serde::de::DeserializeOwned;
@@ -728,8 +729,9 @@ impl Collection {
     /// three reads, only then. It can't tell [`Self::without_history`], with S3 encrypting by
     /// SSE-KMS or SSE-C, or if the entry is gone and no copy of this value was kept. A
     /// [`crate::run_update`] that overwrites this value as it lands keeps a copy that tells
-    /// too, everywhere. But one that had read it, and replaces it as the version it expects,
-    /// leaves no trace: it can then end as a `Conflict`.
+    /// too, everywhere. One that had read it, and replaces it as the version it expects, archives
+    /// it if its op is from [`Self::put_op`]. **An [`UpdateOp::update`] doesn't**, and leaves no
+    /// trace: this can then end as a `Conflict`.
     pub async fn put<T: Serialize>(
         &self,
         backend: &dyn Backend,
@@ -748,7 +750,7 @@ impl Collection {
         // Before the archive: a value that can't be stored replaces nothing.
         let sealed = cipher.seal(&key, &encode(&key, value)?, CompressionStrategy::None)?;
         if let Some(etag) = expected_etag
-            && self.archive_replaced(backend, cipher, name, etag).await? == Cas::Conflict
+            && self.archive_replaced(backend, cipher, (name, &key), etag).await? == Cas::Conflict
         {
             return Ok(Cas::Conflict);
         }
@@ -760,7 +762,50 @@ impl Collection {
         Ok(cas)
     }
 
-    /// Archives the value `name` holds under `etag`, which the caller is about to
+    /// [`Self::put`] as one of the writes of a [`crate::run_update`] batch.
+    ///
+    /// Unlike an [`UpdateOp::update`] of the same key, it keeps history as `put` does. The value it
+    /// replaces is archived before the transaction commits, and a creation has its time recorded, at
+    /// the same cost, unless the collection is [`Self::without_history`]. A `put` that got no answer
+    /// so finds that its value was stored, also if this has replaced it since.
+    ///
+    /// As `put`, it writes no index and moves no deadline (see [`crate::ttl`]). The writes of an
+    /// index go in the same batch, with [`crate::SecondaryIndex::put_op`] and
+    /// [`crate::MultiIndex::put_op`].
+    ///
+    /// ```
+    /// use s3db::{Backend, Cipher, Collection, run_update};
+    ///
+    /// const ACCOUNTS: Collection = Collection::new("accounts");
+    ///
+    /// /// `false`, with nothing written, if either has changed meanwhile.
+    /// async fn transfer(backend: &dyn Backend, cipher: &Cipher, from: &str, to: &str) -> anyhow::Result<bool> {
+    ///     let (payer, payer_etag) = ACCOUNTS.get_or_default::<i64>(backend, cipher, from).await?;
+    ///     let (payee, payee_etag) = ACCOUNTS.get_or_default::<i64>(backend, cipher, to).await?;
+    ///     let ops = vec![
+    ///         ACCOUNTS.put_op(from, &(payer - 1), payer_etag.as_deref())?,
+    ///         ACCOUNTS.put_op(to, &(payee + 1), payee_etag.as_deref())?,
+    ///     ];
+    ///     Ok(run_update(backend, cipher, ops).await?.is_committed())
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// When `name` isn't valid, when `value` can't be serialized, and when it would create an entry
+    /// whose name is longer than 512 bytes. [`crate::run_update`] fails, with nothing written, if the
+    /// value to be replaced can't be archived.
+    pub fn put_op<T: Serialize>(&self, name: &str, value: &T, expected_etag: Option<&str>) -> Result<UpdateOp> {
+        let key = self.key(name)?;
+        if expected_etag.is_none() {
+            // Without the read of `put`: one already stored under such a name is a conflict,
+            // so there is nothing that this op could write.
+            validate_new_name(name, "entity name")?;
+        }
+        UpdateOp::of_collection(self, name, key, value, expected_etag)
+    }
+
+    /// Archives the value `name`, at `key`, holds under `etag`, which the caller is about to
     /// write over. `Conflict` if it doesn't hold that version: there is nothing
     /// to write over then. Does nothing [`Self::without_history`].
     ///
@@ -771,28 +816,27 @@ impl Collection {
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
-        name: &str,
+        (name, key): (&str, &str),
         etag: &str,
     ) -> Result<Cas> {
         if !self.keeps_history {
             return Ok(Cas::Ok);
         }
-        let key = self.key(name)?;
         // Uncached: an older cached version would pass for a conflict.
-        let (sealed, live_etag) = backend.get_uncached(&key).await?;
+        let (sealed, live_etag) = backend.get_uncached(key).await?;
         if live_etag.as_deref() != Some(etag) {
             return Ok(Cas::Conflict);
         }
         // As bytes, not through the caller's type: that is the new value's, and
         // the old one may not have its shape.
-        let plaintext = cipher.open(&key, &sealed).map_err(|e| {
+        let plaintext = cipher.open(key, &sealed).map_err(|e| {
             let message = format!(
                 "{name} can't be decrypted, so no copy of it can be archived and it was not overwritten; \
                  a collection without_history overwrites it"
             );
             ErrorKind::Corrupt.context(e, message)
         })?;
-        self.archive_version(backend, cipher, name, etag, &plaintext)
+        self.archive_version(backend, cipher, (name, key), etag, &plaintext)
             .await
             .with_context(|| format!("archiving {name} before overwriting it; it was not overwritten"))?;
         Ok(Cas::Ok)
@@ -808,14 +852,14 @@ impl Collection {
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
-        name: &str,
+        (name, key): (&str, &str),
         etag: &str,
         plain: &[u8],
     ) -> Result<bool> {
         if !self.keeps_history {
             return Ok(false);
         }
-        let archived = match self.archive_version(backend, cipher, name, etag, plain).await {
+        let archived = match self.archive_version(backend, cipher, (name, key), etag, plain).await {
             Err(error) if is_corrupt(&error) => {
                 tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "couldn't archive a version under its etag, archiving it next to that");
                 let archived_at_ms = now_ms();
@@ -1008,7 +1052,7 @@ impl Collection {
     }
 
     /// When `name` was first created, if known -- `None` if it was never recorded
-    /// (created [`Self::without_history`], by a transaction, or with `put` or
+    /// (created [`Self::without_history`], by a transaction other than with [`Self::put_op`], or with `put` or
     /// `update` before 0.8.0, or its record couldn't be written). Deleting the entry and creating it again doesn't
     /// change it.
     ///
@@ -1050,7 +1094,7 @@ impl Collection {
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
-        name: &str,
+        (name, key): (&str, &str),
         etag: &str,
         created_at_ms: Option<u64>,
     ) -> Result<()> {
@@ -1066,9 +1110,9 @@ impl Collection {
         };
         let written = match self.store_times(backend, cipher, (name, etag), &record, None).await {
             Ok(Cas::Ok) => Ok(()),
-            Ok(Cas::Conflict) => self.redate_archive(backend, cipher, name, etag).await,
+            Ok(Cas::Conflict) => self.redate_archive(backend, cipher, (name, key), etag).await,
             // There is one, damaged: it must not keep the entry from being replaced.
-            Err(e) if is_corrupt(&e) => self.redate_archive(backend, cipher, name, etag).await,
+            Err(e) if is_corrupt(&e) => self.redate_archive(backend, cipher, (name, key), etag).await,
             Err(e) => Err(e),
         };
         self.dated(name, written)?;
@@ -1089,8 +1133,11 @@ impl Collection {
         }
     }
 
-    /// Archives `plain`, the value `name` holds under `etag`, with the current
+    /// Archives `plain`, the value `name` holds at `key` under `etag`, with the current
     /// time as its [`Self::version_timestamp`].
+    ///
+    /// Nothing from here on works out the key: a transaction finished by its record has it,
+    /// and only knows the prefix of the collection, see [`UpdateOp`].
     ///
     /// The value goes first: under a reused etag, the time would otherwise date
     /// the older value still archived there as if it were the live one.
@@ -1098,7 +1145,7 @@ impl Collection {
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
-        name: &str,
+        (name, key): (&str, &str),
         etag: &str,
         plain: &[u8],
     ) -> Result<()> {
@@ -1109,7 +1156,7 @@ impl Collection {
         if !stored? {
             self.displace_version(backend, cipher, name, etag, plain).await?;
         }
-        self.archive_history_timestamp(backend, cipher, name, etag, created_at_ms?)
+        self.archive_history_timestamp(backend, cipher, (name, key), etag, created_at_ms?)
             .await
     }
 
@@ -1140,7 +1187,13 @@ impl Collection {
     /// written over the record read before that, which whoever did replace it
     /// has been through too. The creation time is read before as well, or it
     /// could be that of an entry created since.
-    async fn redate_archive(&self, backend: &dyn Backend, cipher: &Cipher, name: &str, etag: &str) -> Result<()> {
+    async fn redate_archive(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        (name, key): (&str, &str),
+        etag: &str,
+    ) -> Result<()> {
         for attempt in 0..MAX_UPDATE_ATTEMPTS {
             let (stored, replaced) = self.recorded_times(backend, cipher, name, etag).await?;
             let created_at_ms = self.creation_of_live(backend, cipher, name).await?;
@@ -1159,7 +1212,7 @@ impl Collection {
                 first_seen_at_ms: None,
                 removed_by: None,
             };
-            if backend.get_uncached(&self.key(name)?).await?.1.as_deref() != Some(etag)
+            if backend.get_uncached(key).await?.1.as_deref() != Some(etag)
                 || stored.is_some_and(|stored| stored.archived_at_ms >= record.archived_at_ms)
             {
                 return Ok(());
@@ -1732,14 +1785,15 @@ impl Collection {
         sealed: &[u8],
         etag: &str,
     ) -> Result<()> {
-        let plaintext = cipher.open(&self.key(name)?, sealed).map_err(|e| {
+        let key = self.key(name)?;
+        let plaintext = cipher.open(&key, sealed).map_err(|e| {
             let message = format!(
                 "{name} can't be decrypted, so no copy of it can be kept and it was not deleted; \
                  delete_without_archive removes it for good"
             );
             ErrorKind::Corrupt.context(e, message)
         })?;
-        self.archive_version(backend, cipher, name, etag, &plaintext)
+        self.archive_version(backend, cipher, (name, &key), etag, &plaintext)
             .await
             .with_context(|| format!("archiving {name} before deleting it; it was not deleted"))
     }
@@ -2008,7 +2062,8 @@ impl Collection {
         let purged = async {
             if let Some(etag) = &tombstone.restore_etag {
                 // Archived by the attempt that failed, and live until now.
-                self.dated(name, self.redate_archive(backend, cipher, name, etag).await)?;
+                let key = self.key(name)?;
+                self.dated(name, self.redate_archive(backend, cipher, (name, &key), etag).await)?;
             }
             purge_generation(backend, cipher, self, name, (filed, tombstone)).await
         };

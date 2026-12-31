@@ -8,8 +8,9 @@
 //! had. Where the etags are the MD5 of the body, that of the write is known without the store having told it, and no
 //! other write has the same, as each sealed body has a nonce of its own.
 //!
-//! [`crate::run_update`] archives nothing: it only knows keys, and one doesn't tell the collection nor the name. But what
-//! it replaces without having expected it goes to a copy that is found by the key and the body, history or not.
+//! [`crate::run_update`] archives what the ops of [`Collection::put_op`] replace. For any other it only knows the key, which
+//! doesn't tell the collection nor the name, and what it replaces as the version it expects leaves no trace. But what it
+//! replaces without having expected it goes to a copy that is found by the key and the body, history or not.
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;

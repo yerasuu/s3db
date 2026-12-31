@@ -151,8 +151,9 @@
   - `Singleton::put` and `update`, which have no history, and `WriteCoalescer::write_confirmed`, which said that nothing
     was stored, always fail with it in that case.
   - They also find a value that a `run_update` overwrote as it landed, by the copy that it now keeps, with any etags and
-    without history too. If a `run_update` whose caller had read the value replaces it at that moment, the
-    change can still be made twice: that leaves no trace.
+    without history too. If a `run_update` whose caller had read the value replaces it at that moment, they
+    find it too **if its op is from the new `Collection::put_op`**. With `UpdateOp::update` the change can still be made
+    twice: that leaves no trace.
   - `Backend::put_cas`, `put_json` and `SecondaryIndex::put_raw` still return `Cas::Conflict`.
 - **A `delete` without an answer keeps its key from being written for up to 31 minutes, with the `s3` and `r2` drivers**
   (CWE-367). A `delete` or `delete_many` that timed out or lost its connection may still be carried out by the store, also
@@ -300,6 +301,13 @@
   for up to 31 minutes.
 - Other processes, other backend objects and restarts don't know of requests without an answer. The wiki has
   [the whole table](docs/wiki/configuration-and-backends.md#requests-without-an-answer).
+- **New: `Collection::put_op(name, &value, expected_etag)`**, a write of an entry for a `run_update` batch, and `Entity::put_op`.
+  It keeps history as `put` does: the value replaced is archived before the transaction commits, and creations have their
+  time recorded, also if `recover_stale_updates` finishes it. Snapshots see the past of those entries, and a `put` or
+  `update` without an answer isn't made twice when a transaction replaces its value. **Use it instead of
+  `UpdateOp::update(collection.key(name)?, ..)`**, which still works and keeps nothing. It costs what history does in `put`;
+  other ops, and those of a collection `without_history`, make the same requests as before. See
+  [History](docs/wiki/transactions.md#history).
 - **`run_update` no longer loses the value of a plain write that it overwrites.** A `put` that landed on a key of a committed
   transaction was told that it was stored, and was then replaced. The transaction still wins, but first it stores a
   copy of that value under `.conf/txn-update-replaced/`. If the copy can't be confirmed the key isn't written, and the
