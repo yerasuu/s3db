@@ -245,15 +245,27 @@ fn shifted(time: SystemTime, offset_ms: i64) -> SystemTime {
 /// Not to be compared with a reading of [`clock::now_ms`], nor with one of its own from before to tell how long something
 /// takes in this process: the store may have been heard for the first time in between.
 pub(crate) async fn now(backend: &dyn Backend) -> SystemTime {
-    let machine = SystemTime::now;
+    let offset_ms = offset_to_write_ms(backend).await;
+    shifted(SystemTime::now(), offset_ms)
+}
+
+/// How much later than this machine's clock what is written is.
+async fn offset_to_write_ms(backend: &dyn Backend) -> i64 {
     let Some(clock) = StoreClock::of(backend) else {
-        return machine();
+        return 0;
     };
     clock.learn().await;
-    shifted(
-        machine(),
-        clock.readings.known().map_or(0, |known| known.latest.offset_ms),
-    )
+    clock.readings.known().map_or(0, |known| known.latest.offset_ms)
+}
+
+/// `time`, which an application has given by this machine's clock, by that of [`now`].
+pub(crate) async fn from_machine(backend: &dyn Backend, time: SystemTime) -> SystemTime {
+    shifted(time, offset_to_write_ms(backend).await)
+}
+
+/// The opposite of [`from_machine`], for an application that compares it with its own clock.
+pub(crate) async fn to_machine(backend: &dyn Backend, time: SystemTime) -> SystemTime {
+    shifted(time, offset_to_write_ms(backend).await.saturating_neg())
 }
 
 /// [`now`], in milliseconds since the Unix epoch.

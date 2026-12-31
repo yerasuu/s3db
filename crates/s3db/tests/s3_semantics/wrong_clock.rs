@@ -121,8 +121,13 @@ async fn expired(s3: &dyn Backend, now: SystemTime) -> u64 {
     swept.expired
 }
 
+/// As it is stored: [`expiry_of`] gives it by the clock of this machine.
 async fn deadline_ms(s3: &dyn Backend, name: &str) -> u64 {
-    to_ms(expiry_of(s3, &cipher(), &WIDGETS, name).await.unwrap().unwrap())
+    let key = format!("widgets/.expiry-at/{name}.json");
+    let (record, _) = get_json::<BTreeMap<String, serde_json::Value>>(s3, &key, &cipher())
+        .await
+        .unwrap();
+    record["expires_at_ms"].as_u64().unwrap()
 }
 
 #[tokio::test]
@@ -183,14 +188,28 @@ async fn the_time_never_goes_back() {
     }
 }
 
-/// A date may come from elsewhere, and nothing tells.
 #[tokio::test]
-async fn a_deadline_given_as_a_date_is_stored_as_it_is() {
-    for offset in [-HOUR, HOUR] {
-        let (_, s3) = Fake::start_at(offset, true).await;
-        let at = UNIX_EPOCH + Duration::from_secs(4_000_000_000);
-        set_expiry(&*s3, &cipher(), &WIDGETS, "a", at).await.unwrap();
-        assert_eq!(expiry_of(&*s3, &cipher(), &WIDGETS, "a").await.unwrap(), Some(at));
+async fn a_deadline_that_the_application_gives_is_of_the_clock_of_this_machine() {
+    for offset in [-HOUR, 0, HOUR] {
+        let (fake, s3) = Fake::start_at(offset, true).await;
+        let (s3, at) = (&*s3, SystemTime::now() + HALF_AN_HOUR);
+        set_expiry(s3, &cipher(), &WIDGETS, "a", at).await.unwrap();
+        assert_near(deadline_ms(s3, "a").await, fake.now_ms() + 30 * 60 * 1000);
+
+        // It comes back as it was given, so that it can be compared with `now`, or given to another entry.
+        let read = expiry_of(s3, &cipher(), &WIDGETS, "a").await.unwrap().unwrap();
+        assert_near(to_ms(read), to_ms(at));
+        set_expiry(s3, &cipher(), &WIDGETS, "b", read).await.unwrap();
+        assert_near(deadline_ms(s3, "b").await, fake.now_ms() + 30 * 60 * 1000);
+
+        // Not even an hour before that is one before 1970.
+        set_expiry(s3, &cipher(), &WIDGETS, "c", UNIX_EPOCH).await.unwrap();
+        let too_early = set_expiry(s3, &cipher(), &WIDGETS, "c", UNIX_EPOCH - Duration::from_secs(1)).await;
+        assert_eq!(ErrorKind::of(&too_early.unwrap_err()), ErrorKind::InvalidInput);
+
+        set_ttl(s3, &cipher(), &WIDGETS, "d", Duration::MAX).await.unwrap();
+        let never = expiry_of(s3, &cipher(), &WIDGETS, "d").await.unwrap();
+        assert_eq!(never, UNIX_EPOCH.checked_add(Duration::from_millis(u64::MAX)));
     }
 }
 
@@ -218,11 +237,12 @@ async fn entries_expire_by_the_time_of_the_store() {
     }
 }
 
-/// What a caller says the time is may be anything, as that of a replay. It is only ever taken back.
+/// What a caller says the time is may be anything, as that of a replay. It is only ever taken back, so on a machine that
+/// is behind an entry expires later.
 #[tokio::test]
 async fn the_time_that_a_caller_gives_is_only_taken_back() {
     let day = Duration::from_secs(24 * 3600);
-    for (offset, late_by, expires) in [(0, 0, true), (HOUR, 0, true), (-HOUR, 0, false), (-HOUR, 61, true)] {
+    for (offset, late_by, expires) in [(0, 0, true), (HOUR, 0, false), (HOUR, 61, true), (-HOUR, 0, true)] {
         let (_, s3) = Fake::start_at(offset, true).await;
         put(&*s3, "a", 1).await;
         let deadline = SystemTime::now() + day;

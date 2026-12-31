@@ -143,8 +143,9 @@ transactions, backups and the ages of every sweep. The log has one warning (targ
 the machine is off. Set its clock all the same: s3db doesn't touch the clock of the system, and the rest of your application uses
 it.
 
-- **Give deadlines as a duration, with `set_ttl`.** `set_expiry` stores the date it is given, as it may come from
-  elsewhere, so one made of `SystemTime::now()` is as wrong as the clock. With that behind, the entry goes too early.
+- **The date given to `set_expiry` is a time of this machine's clock**, as one made of `SystemTime::now()` is, and is moved
+  by as much as that is wrong: an hour from now is an hour. So is a date that comes from elsewhere, which nothing tells
+  apart. `expiry_of` gives the deadline by this machine's clock again, to be compared with `SystemTime::now()`.
 - The `now` given to `expire_due` is taken back by as much as the machine is ahead, whatever it is. It is never moved
   forward: with a clock that is behind, entries expire later. `MaintenanceScanner` goes by the store in both cases.
 - The time is learned from the requests there are anyway. If s3db needs it before the first of them, it makes one `GET` of

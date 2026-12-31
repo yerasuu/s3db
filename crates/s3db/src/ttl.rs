@@ -378,9 +378,10 @@ fn is_unreadable(error: &anyhow::Error) -> bool {
 
 /// Schedules `name` for removal at or after `expires_at`.
 ///
-/// `expires_at` is stored as it is, because it may be a date from elsewhere. One counted from [`SystemTime::now`] is
-/// wrong by as much as this machine's clock, and with that behind the entry is removed too early: that is what [`set_ttl`]
-/// is for.
+/// `expires_at` is read as a time of this machine's clock, as one counted from [`SystemTime::now`] is. Where that clock is
+/// found to be more than five minutes off (see [`set_ttl`]) it is moved by as much, so an hour from now is an hour. A date
+/// from elsewhere, as one that a user has typed, is moved too: put the clock right, or it is off by what the clock is.
+/// [`expiry_of`] gives it back by this machine's clock again.
 ///
 /// Re-scheduling is supported: the deadline this replaces no longer counts, and its
 /// due marker is dropped. Nothing here changes the entry itself, so scheduling an
@@ -411,7 +412,15 @@ pub async fn set_expiry(
     let since_epoch = expires_at.duration_since(UNIX_EPOCH).map_err(|e| {
         crate::error::ErrorKind::InvalidInput.context(e, format!("{name}: its expiry can't be before 1970"))
     })?;
-    set_expiry_ms(backend, cipher, collection, name, whole_ms(since_epoch)).await
+    let expires_at_ms = match whole_ms(since_epoch) {
+        // No time of any clock.
+        never @ NEVER_MS.. => never,
+        _ => {
+            let expires_at = store_clock::from_machine(backend, expires_at).await;
+            whole_ms(expires_at.duration_since(UNIX_EPOCH).unwrap_or_default())
+        }
+    };
+    set_expiry_ms(backend, cipher, collection, name, expires_at_ms).await
 }
 
 /// `duration` in milliseconds, rounded up.
@@ -631,7 +640,7 @@ async fn is_over(backend: &dyn Backend, entry_key: &str, claim: Option<&Claim>) 
 /// [`set_expiry`] for a deadline `ttl` from now. With [`Duration::MAX`], one that never comes.
 ///
 /// "Now" is by the clock of the store with the `s3` and `r2` drivers, if this machine's is more than five minutes
-/// off. So prefer this to [`set_expiry`] with a time counted from [`SystemTime::now`], which is as wrong as that clock.
+/// off.
 pub async fn set_ttl(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -695,6 +704,9 @@ impl Deadline {
 /// `None`, which also stands for a deadline later than this platform's
 /// [`SystemTime`] can say.
 ///
+/// It is by this machine's clock, to be compared with [`SystemTime::now`] or given to [`set_expiry`]: where that clock is
+/// found to be wrong, the deadline is moved by as much as [`set_expiry`] does, the other way.
+///
 /// Cheap enough to call on every read, so a cache in `backend` may answer it: a
 /// change made by another process can go unnoticed for the cache's TTL.
 pub async fn expiry_of(
@@ -713,7 +725,10 @@ pub async fn expiry_of(
     let marker = what_counts(backend, cipher, collection, name, marker).await?;
     Ok(match Deadline::of(backend, cipher, collection, name, &marker).await? {
         Deadline::None => None,
-        Deadline::At(expires_at_ms) => UNIX_EPOCH.checked_add(Duration::from_millis(expires_at_ms)),
+        Deadline::At(expires_at_ms) => match UNIX_EPOCH.checked_add(Duration::from_millis(expires_at_ms)) {
+            Some(expires_at) if expires_at_ms < NEVER_MS => Some(store_clock::to_machine(backend, expires_at).await),
+            never => never,
+        },
         Deadline::Passed => Some(UNIX_EPOCH),
     })
 }

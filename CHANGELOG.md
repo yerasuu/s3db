@@ -362,7 +362,9 @@
   - It takes no request but for one `GET` of `.conf/clock`, which is never there, if s3db needs the time before anything
     else has been read. Another one follows if the store takes any signature.
   - `expire_due` takes your `now` back by as much as the machine is ahead, and never moves it forward.
-  - **`set_expiry` stores your date as it is.** One made of `SystemTime::now()` is as wrong as the clock: use `set_ttl`.
+  - **`set_expiry` takes your date for a time of this machine's clock**, and moves it by as much as that is wrong, so that
+    `SystemTime::now()` and an hour is an hour from now. A date from elsewhere is moved as well: nothing tells it apart.
+    `expiry_of` gives the deadline back by this machine's clock. With a clock that is right neither changes.
   - **Nothing is deleted for its age if the store doesn't say its time**, or never twice the same, with a warning in the
     log. S3, R2, MinIO and any server that follows HTTP do say it.
   - What a wrong clock has written already stays as it is, and so does what 0.8.x writes: update every machine.
