@@ -1,0 +1,192 @@
+//! What is in the bucket under one key, and what a listing of it means.
+
+use crate::Bug;
+use std::collections::BTreeMap;
+
+/// The body of a value, or `None` for a key that isn't there.
+pub type Value = Option<u8>;
+
+/// Names one call of one process. A value keeps the name of the write it comes from (`o` in the
+/// design) when somebody else finishes it.
+pub type CallId = u8;
+
+/// Never used twice. `tie` stands for the random half of the name: it may put a ballot before or
+/// after any other with the same counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Ballot {
+    pub counter: u16,
+    pub tie: i16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Written {
+    pub by: CallId,
+    pub body: Value,
+}
+
+/// `p(b, c)` in the design.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Claim {
+    pub firm: Option<Ballot>,
+}
+
+/// In the order in which the names of one ballot are listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Part {
+    /// `a(b, o)` in the design.
+    Value,
+    Claim,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ObjectId {
+    pub ballot: Ballot,
+    pub part: Part,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Entry {
+    pub claim: Option<Claim>,
+    pub value: Option<Written>,
+}
+
+/// The objects of a key, or those of them that a listing showed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Objects(pub BTreeMap<Ballot, Entry>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Listing {
+    pub objects: Objects,
+    /// There was more than fits in a page.
+    pub is_cut: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct View {
+    /// The last value that counts.
+    pub top: Option<(Ballot, Written)>,
+    pub is_firm: bool,
+}
+
+impl View {
+    pub fn body(&self) -> Value {
+        self.top.and_then(|(_, written)| written.body)
+    }
+
+    pub fn by(&self) -> Option<CallId> {
+        self.top.map(|(_, written)| written.by)
+    }
+}
+
+impl Objects {
+    pub fn view(&self, bug: Option<Bug>) -> View {
+        let counts = |entry: &Entry| entry.claim.is_some() || bug == Some(Bug::ValueCountsWithoutClaim);
+        let top = self
+            .0
+            .iter()
+            .rev()
+            .filter(|(_, entry)| counts(entry))
+            .find_map(|(ballot, entry)| entry.value.map(|written| (*ballot, written)));
+        let is_firm = top.is_none_or(|(top, _)| {
+            let mut above = self.claims().filter(|(ballot, _)| *ballot > top).peekable();
+            above.peek().is_none() || above.any(|(_, claim)| claim.firm == Some(top))
+        });
+        View {
+            top,
+            is_firm: is_firm || bug == Some(Bug::AnyValueTakenForFirm),
+        }
+    }
+
+    pub fn claims(&self) -> impl Iterator<Item = (Ballot, Claim)> {
+        self.0
+            .iter()
+            .filter_map(|(ballot, entry)| entry.claim.map(|claim| (*ballot, claim)))
+    }
+
+    pub fn highest_claim(&self) -> Option<Ballot> {
+        self.claims().last().map(|(ballot, _)| ballot)
+    }
+
+    pub fn entry(&self, ballot: Ballot) -> Entry {
+        self.0.get(&ballot).copied().unwrap_or_default()
+    }
+
+    /// As they are listed: the highest ballot first.
+    pub fn names(&self) -> impl Iterator<Item = ObjectId> {
+        self.0.iter().rev().flat_map(|(ballot, entry)| {
+            let name = |part| ObjectId { ballot: *ballot, part };
+            let value = entry.value.map(|_| name(Part::Value));
+            value.into_iter().chain(entry.claim.map(|_| name(Part::Claim)))
+        })
+    }
+
+    pub fn has(&self, id: ObjectId) -> bool {
+        let entry = self.entry(id.ballot);
+        match id.part {
+            Part::Value => entry.value.is_some(),
+            Part::Claim => entry.claim.is_some(),
+        }
+    }
+
+    pub fn remove(&mut self, id: ObjectId) {
+        let Some(entry) = self.0.get_mut(&id.ballot) else {
+            return;
+        };
+        match id.part {
+            Part::Value => entry.value = None,
+            Part::Claim => entry.claim = None,
+        }
+        if *entry == Entry::default() {
+            self.0.remove(&id.ballot);
+        }
+    }
+
+    /// Up to `limit` objects of those listed after `after`.
+    pub fn page(&self, after: Option<ObjectId>, limit: usize) -> Listing {
+        let is_after = |id: &ObjectId| {
+            after.is_none_or(|after| id.ballot < after.ballot || (id.ballot == after.ballot && id.part > after.part))
+        };
+        let mut objects = Objects::default();
+        let mut names = self.names().filter(is_after);
+        for id in names.by_ref().take(limit) {
+            objects.copy(self, id);
+        }
+        Listing {
+            objects,
+            is_cut: names.next().is_some(),
+        }
+    }
+
+    pub fn join(&mut self, other: &Objects) {
+        for id in other.names() {
+            self.copy(other, id);
+        }
+    }
+
+    fn copy(&mut self, from: &Objects, id: ObjectId) {
+        let entry = self.0.entry(id.ballot).or_default();
+        match id.part {
+            Part::Value => entry.value = from.entry(id.ballot).value,
+            Part::Claim => entry.claim = from.entry(id.ballot).claim,
+        }
+    }
+}
+
+/// A request that was sent and hasn't arrived. It may do so at any later step, after its sender gave
+/// it up or died too, or never.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Request {
+    Claim(Ballot, Claim),
+    Write(Ballot, Written),
+    Delete(ObjectId),
+}
+
+impl Request {
+    pub fn arrive(self, objects: &mut Objects) {
+        match self {
+            Request::Claim(ballot, claim) => objects.0.entry(ballot).or_default().claim = Some(claim),
+            Request::Write(ballot, written) => objects.0.entry(ballot).or_default().value = Some(written),
+            Request::Delete(id) => objects.remove(id),
+        }
+    }
+}

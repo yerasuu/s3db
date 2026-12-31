@@ -1,0 +1,876 @@
+//! What the processes do, one request at a time.
+//!
+//! A step of a process is a listing, what it decides from it and the request that it sends. Taking
+//! them together leaves nothing out: a process that stops in between is one whose request takes
+//! longer to arrive. One that dies is one that takes no more steps.
+
+use crate::Bug;
+use crate::history::{Answer, Call, Expected, History};
+use crate::store::{Ballot, CallId, Claim, Listing, ObjectId, Objects, Part, Request, Value, View, Written};
+use stateright::{Model, Property};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const EXPLAINED: &str = "the answers can be explained";
+const INITIAL: CallId = 0;
+const CALLS_PER_PROCESS: usize = 16;
+
+pub type KeyIndex = usize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Task {
+    Read(KeyIndex),
+    Write(KeyIndex, Expected, Value),
+    /// A conditional write over what this process last knew of the key.
+    WriteOverSeen(KeyIndex, Value),
+    /// Takes away what a dead process left.
+    Sweep(KeyIndex),
+    /// Lists all the keys, page by page.
+    Scan,
+}
+
+pub type Situation = fn(&Scenario, &State) -> bool;
+
+#[derive(Debug, Clone)]
+pub struct Scenario {
+    /// Of every key, stored with a ballot of its own.
+    pub initial: Value,
+    pub keys: usize,
+    pub processes: Vec<Vec<Task>>,
+    /// How many ballots a call may use before it gives up, for each process.
+    pub ballots: Vec<u8>,
+    /// Objects in a page of a listing.
+    pub page: usize,
+    /// Requests whose sender stops waiting for the answer, in all.
+    pub timeouts: u8,
+    pub crashes: u8,
+    /// Whether to read a value takes another request after the listing, as it does. What is under a
+    /// name never changes, so it only matters that the object may have gone.
+    pub fetches: bool,
+    /// Whether values without a claim are cleaned up too, which the design doesn't say.
+    pub cleans_strays: bool,
+    /// Whether a sweep takes a deletion away only after putting its own over it. The design lets
+    /// anybody take away the deletion of another, and a write can get lost that way.
+    pub sweeps_in_turn: bool,
+    /// Whether creating a key skips the first listing, as when its place in a log is known to be free.
+    pub creates_blindly: bool,
+    pub bug: Option<Bug>,
+    /// What has to happen in some run, or the scenario proves less than it says.
+    pub reaches: Vec<(&'static str, Situation)>,
+}
+
+impl Default for Scenario {
+    fn default() -> Self {
+        Scenario {
+            initial: None,
+            keys: 1,
+            processes: Vec::new(),
+            ballots: Vec::new(),
+            page: usize::MAX,
+            timeouts: 0,
+            crashes: 0,
+            fetches: false,
+            cleans_strays: false,
+            sweeps_in_turn: false,
+            creates_blindly: false,
+            bug: None,
+            reaches: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Key {
+    pub objects: Objects,
+    /// Before the last request that arrived. Only for a store with stale listings.
+    before: Option<Objects>,
+    pub on_their_way: Vec<Request>,
+    pub cleaners: BTreeSet<Cleaner>,
+    pub history: History,
+    /// The first and the last ballot there was with each counter.
+    ties: BTreeMap<u16, (i16, i16)>,
+}
+
+/// Takes a deleted key away.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Cleaner {
+    deletion: Ballot,
+    /// What has to be gone before the deletion itself goes.
+    first: BTreeSet<ObjectId>,
+    has_more: bool,
+}
+
+/// The last value that a call sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Sent {
+    ballot: Ballot,
+    /// The write that it was to replace.
+    over: Option<CallId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Phase {
+    /// Steps 1 and 2 of the design are next.
+    Look,
+    /// Waits for its claim to arrive, and then takes steps 3 and 4.
+    Claimed {
+        ballot: Ballot,
+        has_arrived: bool,
+    },
+    /// Waits for its value to arrive, and then takes step 5.
+    Wrote {
+        ballot: Ballot,
+        then: Answer,
+        has_arrived: bool,
+    },
+    Fetch(Ballot, Value),
+    Scan {
+        next: KeyIndex,
+        after: Option<ObjectId>,
+        joined: Objects,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Running {
+    id: CallId,
+    key: KeyIndex,
+    /// `None` for a sweep, that nobody waits for.
+    call: Option<Call>,
+    is_new: bool,
+    ballots_left: u8,
+    sent: Option<Sent>,
+    phase: Phase,
+    /// Only in the variant that doesn't list again.
+    first_listing: Option<Listing>,
+    /// Keys that a scan has to read on their own.
+    to_read: Vec<KeyIndex>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Process {
+    pub next: usize,
+    running: Option<Running>,
+    /// What it last knew of each key.
+    pub seen: Vec<Value>,
+    pub last_answer: Option<Answer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct State {
+    pub keys: Vec<Key>,
+    pub processes: Vec<Process>,
+    timeouts: u8,
+    crashes: u8,
+}
+
+/// Which listing a process gets. All but `Now` only in the variant without what the protocol asks
+/// of the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    Now,
+    Stale,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Arrive(KeyIndex, Request),
+    /// With the random half of the ballot, if it takes one.
+    Step(usize, i16, Shown),
+    TimeOut(usize),
+    Crash(usize),
+    Clean(KeyIndex, Cleaner),
+}
+
+impl Key {
+    fn new(value: Value) -> Self {
+        let mut objects = Objects::default();
+        let mut ties = BTreeMap::new();
+        if value.is_some() {
+            let ballot = Ballot { counter: 1, tie: 0 };
+            Request::Claim(ballot, Claim { firm: None }).arrive(&mut objects);
+            let written = Written {
+                by: INITIAL,
+                body: value,
+            };
+            Request::Write(ballot, written).arrive(&mut objects);
+            ties.insert(1, (0, 0));
+        }
+        Key {
+            objects,
+            before: None,
+            on_their_way: Vec::new(),
+            cleaners: BTreeSet::new(),
+            history: History::new(value),
+            ties,
+        }
+    }
+
+    fn send(&mut self, request: Request) {
+        // Nothing with a name that was deleted is stored again, so another one adds nothing.
+        let is_settled = matches!(request, Request::Delete(id) if !self.objects.has(id));
+        if !is_settled && !(matches!(request, Request::Delete(_)) && self.on_their_way.contains(&request)) {
+            let at = self.on_their_way.partition_point(|other| *other < request);
+            self.on_their_way.insert(at, request);
+        }
+    }
+
+    fn arrive(&mut self, request: Request, bug: Option<Bug>) {
+        if let Some(at) = self.on_their_way.iter().position(|other| *other == request) {
+            self.on_their_way.remove(at);
+        }
+        if bug == Some(Bug::ListingsLagBehind) {
+            self.before = Some(self.objects.clone());
+        }
+        request.arrive(&mut self.objects);
+        self.observe(bug);
+    }
+
+    /// Any process can read at any moment, and what it would get has to fit too. So there is no need
+    /// for processes that do nothing else.
+    fn observe(&mut self, bug: Option<Bug>) {
+        let view = self.objects.view(bug);
+        if view.is_firm {
+            self.history.observe(view.body());
+        }
+    }
+
+    fn take_ballot(&mut self, ballot: Ballot) {
+        let ties = self.ties.entry(ballot.counter).or_insert((ballot.tie, ballot.tie));
+        ties.0 = ties.0.min(ballot.tie);
+        ties.1 = ties.1.max(ballot.tie);
+    }
+
+    fn next_counter(objects: &Objects) -> u16 {
+        objects.highest_claim().map_or(0, |ballot| ballot.counter) + 1
+    }
+
+    /// The places that a new ballot can have among those with the same counter. With none, they are
+    /// all the same.
+    fn free_ties(&self, objects: &Objects) -> Vec<i16> {
+        self.ties
+            .get(&Self::next_counter(objects))
+            .map_or_else(|| vec![0], |(first, last)| vec![first - 1, last + 1])
+    }
+
+    /// Step 6, and the first half of taking a deletion away.
+    fn clean(&mut self, listing: &Listing, ballot: Ballot, body: Value, scenario: &Scenario) {
+        let bug = scenario.bug;
+        let is_stray = |id: &ObjectId| scenario.cleans_strays && listing.objects.entry(id.ballot).claim.is_none();
+        let below: BTreeSet<ObjectId> = listing
+            .objects
+            .names()
+            .filter(|id| {
+                id.ballot < ballot
+                    || is_stray(id)
+                    || (bug == Some(Bug::CleansClaimsAbove) && body.is_none() && id.ballot > ballot)
+            })
+            .collect();
+        for id in &below {
+            self.send(Request::Delete(*id));
+        }
+        if body.is_none() {
+            let is_careless = bug == Some(Bug::DeletionGoesWithTheRest);
+            self.cleaners.insert(Cleaner {
+                deletion: ballot,
+                first: if is_careless { BTreeSet::new() } else { below },
+                has_more: listing.is_cut && bug != Some(Bug::DeletionGoesAfterOnePage),
+            });
+        }
+    }
+
+    fn is_ready(&self, cleaner: &Cleaner) -> bool {
+        !cleaner.first.iter().any(|id| self.objects.has(*id))
+    }
+}
+
+/// Rule R: whether a value that was sent may have counted, and been replaced since.
+fn lost_track(sent: Sent, id: CallId, objects: &Objects, view: &View, bug: Option<Bug>) -> bool {
+    if bug == Some(Bug::WritesAgainWithoutLooking) || view.by() == Some(id) {
+        return false;
+    }
+    let is_over_the_same = if bug == Some(Bug::AbsentTakenForSameAbsent) {
+        view.by() == sent.over
+    } else {
+        view.by().is_some() && view.by() == sent.over
+    };
+    let has_claim = objects.entry(sent.ballot).claim.is_some() || bug == Some(Bug::OwnClaimNotNeeded);
+    let is_highest = view.top.is_none_or(|(top, _)| top <= sent.ballot) || bug == Some(Bug::OwnClaimIsEnough);
+    !(is_over_the_same || has_claim && is_highest)
+}
+
+impl Scenario {
+    fn begin(&self, state: &mut State, who: usize) -> Running {
+        let process = &mut state.processes[who];
+        let task = self.processes[who][process.next];
+        let id = (who * CALLS_PER_PROCESS + process.next + 1) as CallId;
+        process.next += 1;
+        process.last_answer = None;
+        let (key, call, phase) = match task {
+            Task::Read(key) => (key, Some(Call::Read), Phase::Look),
+            Task::Write(key, expected, new) => (key, Some(Call::Write { expected, new }), Phase::Look),
+            Task::WriteOverSeen(key, new) => {
+                let expected = Expected::Is(process.seen[key]);
+                (key, Some(Call::Write { expected, new }), Phase::Look)
+            }
+            Task::Sweep(key) => (key, None, Phase::Look),
+            Task::Scan => {
+                let phase = Phase::Scan {
+                    next: 0,
+                    after: None,
+                    joined: Objects::default(),
+                };
+                (0, Some(Call::Read), phase)
+            }
+        };
+        if let Some(call) = call {
+            for (index, other) in state.keys.iter_mut().enumerate() {
+                if index == key || task == Task::Scan {
+                    other.history.begin(id, call);
+                }
+            }
+        }
+        Running {
+            id,
+            key,
+            call,
+            is_new: true,
+            ballots_left: self.ballots[who],
+            sent: None,
+            phase,
+            first_listing: None,
+            to_read: Vec::new(),
+        }
+    }
+
+    fn step(&self, state: &mut State, who: usize, tie: i16, shown: Shown) {
+        let mut running = match state.processes[who].running.take() {
+            Some(running) => running,
+            None => self.begin(state, who),
+        };
+        let answer = if let Phase::Scan { .. } = running.phase {
+            self.scan(state, who, &mut running);
+            None
+        } else {
+            let key = &mut state.keys[running.key];
+            let listed = match (&key.before, shown) {
+                (Some(before), Shown::Stale) => before,
+                _ => &key.objects,
+            };
+            let listing = listed.page(None, self.page);
+            match running.phase.clone() {
+                Phase::Look => self.look(key, &mut running, &listing, tie),
+                Phase::Claimed { ballot, .. } => {
+                    let listing = running.first_listing.take().unwrap_or(listing);
+                    self.take_turn(key, &mut running, &listing, ballot)
+                }
+                Phase::Wrote { ballot, then, .. } => self.confirm(key, &mut running, &listing, ballot, then),
+                Phase::Fetch(ballot, body) => {
+                    running.phase = Phase::Look;
+                    let is_there = key.objects.entry(ballot).value.is_some();
+                    is_there.then_some(Done::Answer(Answer::Value(body)))
+                }
+                Phase::Scan { .. } => None,
+            }
+        };
+        let is_scan_over = !matches!(running.phase, Phase::Scan { .. }) && running.key == state.keys.len();
+        match answer {
+            Some(Done::Answer(answer)) => {
+                self.tell(state, who, running.id, running.key, answer);
+                if let Some(key) = running.to_read.pop() {
+                    running.key = key;
+                    running.ballots_left = self.ballots[who];
+                    running.phase = Phase::Look;
+                    state.processes[who].running = Some(running);
+                }
+            }
+            Some(Done::Nothing) => {}
+            None if is_scan_over => {}
+            None => state.processes[who].running = Some(running),
+        }
+    }
+
+    fn tell(&self, state: &mut State, who: usize, id: CallId, key: KeyIndex, answer: Answer) {
+        let process = &mut state.processes[who];
+        process.last_answer = Some(answer);
+        match (answer, self.processes[who][process.next - 1]) {
+            (Answer::Value(value), _) => process.seen[key] = value,
+            (Answer::Written, Task::Write(_, _, new) | Task::WriteOverSeen(_, new)) => process.seen[key] = new,
+            _ => {}
+        }
+        state.keys[key].history.answer(id, answer);
+    }
+
+    fn lost(&self) -> Answer {
+        if self.bug == Some(Bug::LostTrackTakenForConflict) {
+            Answer::Conflict
+        } else {
+            Answer::Unconfirmed
+        }
+    }
+
+    /// Whether this call sends its claim without having listed anything.
+    fn is_blind(&self, running: &Running) -> bool {
+        let creates = matches!(
+            running.call,
+            Some(Call::Write {
+                expected: Expected::Is(None),
+                ..
+            })
+        );
+        self.creates_blindly && creates && running.is_new
+    }
+
+    fn look(&self, key: &mut Key, running: &mut Running, listing: &Listing, tie: i16) -> Option<Done> {
+        if self.is_blind(running) {
+            let nothing = Objects::default();
+            self.claim(key, running, &nothing.page(None, 0), tie, None);
+            return None;
+        }
+        let objects = &listing.objects;
+        let view = objects.view(self.bug);
+        let give_up = if running.sent.is_some() {
+            Answer::Unconfirmed
+        } else {
+            Answer::Failed
+        };
+        if listing.is_cut && view.top.is_none() {
+            return Some(Done::Answer(give_up));
+        }
+        let is_written = view.by() == Some(running.id);
+        match (running.call, running.sent) {
+            (Some(Call::Read), _) if view.is_firm => {
+                let Some((ballot, _)) = view.top.filter(|_| self.fetches) else {
+                    return Some(Done::Answer(Answer::Value(view.body())));
+                };
+                running.phase = Phase::Fetch(ballot, view.body());
+                return None;
+            }
+            (Some(Call::Write { .. }), Some(sent)) if lost_track(sent, running.id, objects, &view, self.bug) => {
+                return Some(Done::Answer(self.lost()));
+            }
+            (Some(Call::Write { .. }), _) if view.is_firm && is_written => {
+                return Some(Done::Answer(Answer::Written));
+            }
+            (Some(Call::Write { expected, .. }), None) if view.is_firm && !expected.is_met(view.body()) => {
+                return Some(Done::Answer(Answer::Conflict));
+            }
+            (Some(Call::Write { new: None, .. }), None) if objects.0.is_empty() => {
+                return Some(Done::Answer(Answer::Written));
+            }
+            (None, _) if objects.0.is_empty() => return Some(Done::Nothing),
+            (None, _)
+                if view.is_firm
+                    && let Some((top, written)) = view.top
+                    && !(self.sweeps_in_turn && written.body.is_none()) =>
+            {
+                key.clean(listing, top, written.body, self);
+                return Some(Done::Nothing);
+            }
+            (None, _) if view.is_firm => {
+                // A claim without a value is taken away by proposing that there is nothing.
+                let call = Call::Write {
+                    expected: Expected::Is(None),
+                    new: None,
+                };
+                key.history.begin(running.id, call);
+                running.call = Some(call);
+            }
+            _ => {}
+        }
+        if running.ballots_left == 0 {
+            return Some(running.call.map_or(Done::Nothing, |_| Done::Answer(give_up)));
+        }
+        let names_it = view.is_firm || self.bug == Some(Bug::AnyValueNamedFirm);
+        let firm = view.top.filter(|_| names_it).map(|(top, _)| top);
+        self.claim(key, running, listing, tie, firm);
+        None
+    }
+
+    fn claim(&self, key: &mut Key, running: &mut Running, listing: &Listing, tie: i16, firm: Option<Ballot>) {
+        running.is_new = false;
+        running.ballots_left -= 1;
+        let ballot = Ballot {
+            counter: Key::next_counter(&listing.objects),
+            tie,
+        };
+        key.take_ballot(ballot);
+        key.send(Request::Claim(ballot, Claim { firm }));
+        running.phase = Phase::Claimed {
+            ballot,
+            has_arrived: false,
+        };
+        if self.bug == Some(Bug::ProposesFromTheFirstListing) {
+            let mut listing = listing.clone();
+            listing.objects.0.entry(ballot).or_default().claim = Some(Claim { firm });
+            running.first_listing = Some(listing);
+        }
+    }
+
+    fn take_turn(&self, key: &mut Key, running: &mut Running, listing: &Listing, ballot: Ballot) -> Option<Done> {
+        let objects = &listing.objects;
+        let is_highest = objects.highest_claim() == Some(ballot);
+        if !is_highest && self.bug != Some(Bug::WritesOutOfTurn) {
+            running.phase = Phase::Look;
+            return None;
+        }
+        let view = objects.view(self.bug);
+        if listing.is_cut && view.top.is_none() {
+            running.phase = Phase::Look;
+            return None;
+        }
+        let has_sent = running.sent.is_some();
+        let (written, then) = match running.call {
+            Some(Call::Write { expected, new }) => {
+                if running
+                    .sent
+                    .is_some_and(|sent| lost_track(sent, running.id, objects, &view, self.bug))
+                {
+                    return Some(Done::Answer(self.lost()));
+                }
+                let own = Written {
+                    by: running.id,
+                    body: new,
+                };
+                if view.by() == Some(running.id) {
+                    (Some(own), Answer::Written)
+                } else if expected.is_met(view.body()) {
+                    running.sent = Some(Sent {
+                        ballot,
+                        over: view.by(),
+                    });
+                    (Some(own), Answer::Written)
+                } else if has_sent && self.bug != Some(Bug::ConflictAfterSending) {
+                    (None, Answer::Unconfirmed)
+                } else {
+                    (None, Answer::Conflict)
+                }
+            }
+            Some(Call::Read) | None => (None, Answer::Value(view.body())),
+        };
+        let written = match (written, view.top) {
+            (Some(written), _) => written,
+            // Somebody else's value, that this one finishes.
+            (None, Some((_, others))) if !view.is_firm => {
+                let by = if self.bug == Some(Bug::FinishesInItsOwnName) {
+                    running.id
+                } else {
+                    others.by
+                };
+                Written { by, ..others }
+            }
+            (None, _) => return Some(Done::Answer(then)),
+        };
+        key.send(Request::Write(ballot, written));
+        running.phase = Phase::Wrote {
+            ballot,
+            then,
+            has_arrived: false,
+        };
+        None
+    }
+
+    fn confirm(
+        &self,
+        key: &mut Key,
+        running: &mut Running,
+        listing: &Listing,
+        ballot: Ballot,
+        then: Answer,
+    ) -> Option<Done> {
+        let objects = &listing.objects;
+        let entry = objects.entry(ballot);
+        let has_claim = entry.claim.is_some() || self.bug == Some(Bug::ClaimNotLookedForAgain);
+        let is_highest = objects.highest_claim().is_none_or(|highest| highest <= ballot);
+        let is_done = entry.value.is_some() && has_claim && is_highest;
+        let cleans_early = self.bug == Some(Bug::CleansWithoutConfirming) && entry.value.is_some();
+        if let Some(written) = entry.value.filter(|_| is_done || cleans_early) {
+            key.clean(listing, ballot, written.body, self);
+        }
+        if is_done || self.bug == Some(Bug::AnswersWithoutConfirming) {
+            return Some(Done::Answer(then));
+        }
+        running.phase = Phase::Look;
+        None
+    }
+
+    fn scan(&self, state: &mut State, who: usize, running: &mut Running) {
+        let Phase::Scan { next, after, joined } = &mut running.phase else {
+            return;
+        };
+        let mut left = self.page;
+        let mut read = Vec::new();
+        while *next < state.keys.len() && left > 0 {
+            let page = state.keys[*next].objects.page(*after, left);
+            let shown = page.objects.names().count();
+            left -= shown;
+            // Nobody can tell that a key was over when the page is too.
+            let is_split = page.is_cut || (left == 0 && *next + 1 < state.keys.len());
+            joined.join(&page.objects);
+            if is_split && self.bug == Some(Bug::JoinsPagesOfAKey) {
+                *after = page.objects.names().last().or(*after);
+                break;
+            }
+            let view = joined.view(self.bug);
+            if view.is_firm && !is_split {
+                read.push((*next, view.body()));
+            } else {
+                running.to_read.push(*next);
+            }
+            *joined = Objects::default();
+            *after = None;
+            *next += 1;
+        }
+        if *next == state.keys.len() {
+            running.phase = Phase::Look;
+            running.key = running.to_read.pop().unwrap_or(state.keys.len());
+        }
+        for (key, value) in read {
+            self.tell(state, who, running.id, key, Answer::Value(value));
+        }
+    }
+
+    fn clean_further(&self, key: &mut Key, cleaner: &Cleaner) {
+        key.cleaners.remove(cleaner);
+        if !cleaner.has_more {
+            for part in [Part::Value, Part::Claim] {
+                key.send(Request::Delete(ObjectId {
+                    ballot: cleaner.deletion,
+                    part,
+                }));
+            }
+            return;
+        }
+        let listing = key.objects.page(None, self.page);
+        let view = listing.objects.view(self.bug);
+        if let Some((top, written)) = view.top.filter(|(top, _)| view.is_firm && *top == cleaner.deletion) {
+            key.clean(&listing, top, written.body, self);
+        }
+    }
+
+    pub fn start(&self) -> State {
+        let process = Process {
+            next: 0,
+            running: None,
+            seen: vec![self.initial; self.keys],
+            last_answer: None,
+        };
+        State {
+            keys: vec![Key::new(self.initial); self.keys],
+            processes: vec![process; self.processes.len()],
+            timeouts: self.timeouts,
+            crashes: self.crashes,
+        }
+    }
+
+    pub fn is_over(&self, state: &State, who: usize) -> bool {
+        let process = &state.processes[who];
+        process.running.is_none() && process.next == self.processes[who].len()
+    }
+
+    /// The listings and the ballots that the next step of a process can have, or nothing if it waits.
+    pub fn steps(&self, state: &State, who: usize) -> Vec<Action> {
+        if self.is_over(state, who) {
+            return Vec::new();
+        }
+        let running = state.processes[who].running.as_ref();
+        let is_waiting = running.is_some_and(Running::is_waiting);
+        if is_waiting {
+            return Vec::new();
+        }
+        let process = &state.processes[who];
+        let (looks_at, is_blind) = match running {
+            Some(running) => ((running.phase == Phase::Look).then_some(running.key), false),
+            None => match self.processes[who][process.next] {
+                Task::Write(key, expected, _) => (Some(key), expected == Expected::Is(None)),
+                Task::WriteOverSeen(key, _) => (Some(key), process.seen[key].is_none()),
+                Task::Read(key) | Task::Sweep(key) => (Some(key), false),
+                Task::Scan => (None, false),
+            },
+        };
+        let Some(key) = looks_at
+            .or(running.map(|running| running.key))
+            .map(|key| &state.keys[key])
+        else {
+            return vec![Action::Step(who, 0, Shown::Now)];
+        };
+        let nothing = Objects::default();
+        // A step that takes no ballot is the same one with any of these.
+        let ties = |objects: &Objects| match looks_at {
+            Some(_) if is_blind && self.creates_blindly => key.free_ties(&nothing),
+            Some(_) => key.free_ties(objects),
+            None => vec![0],
+        };
+        let now = ties(&key.objects).into_iter().map(|tie| (tie, Shown::Now));
+        let stale = key.before.iter().flat_map(ties).map(|tie| (tie, Shown::Stale));
+        now.chain(stale)
+            .map(|(tie, shown)| Action::Step(who, tie, shown))
+            .collect()
+    }
+
+    pub fn cleanings(state: &State) -> impl Iterator<Item = Action> {
+        state.keys.iter().enumerate().flat_map(|(index, key)| {
+            let ready = key.cleaners.iter().filter(|cleaner| key.is_ready(cleaner));
+            ready.map(move |cleaner| Action::Clean(index, cleaner.clone()))
+        })
+    }
+
+    pub fn apply(&self, state: &mut State, action: &Action) {
+        match action {
+            Action::Arrive(key, request) => {
+                state.keys[*key].arrive(*request, self.bug);
+                for process in &mut state.processes {
+                    if let Some(running) = &mut process.running
+                        && running.key == *key
+                    {
+                        running.notice(*request);
+                    }
+                }
+            }
+            Action::Step(who, tie, shown) => self.step(state, *who, *tie, *shown),
+            Action::TimeOut(who) => {
+                state.timeouts -= 1;
+                self.time_out(state, *who);
+            }
+            Action::Crash(who) => {
+                state.crashes -= 1;
+                if let Some(running) = state.processes[*who].running.take() {
+                    for key in &mut state.keys {
+                        key.history.answer(running.id, Answer::Unconfirmed);
+                    }
+                }
+            }
+            Action::Clean(key, cleaner) => self.clean_further(&mut state.keys[*key], cleaner),
+        }
+    }
+
+    fn time_out(&self, state: &mut State, who: usize) {
+        let Some(running) = &mut state.processes[who].running else {
+            return;
+        };
+        match &mut running.phase {
+            Phase::Claimed { ballot, .. } if self.bug == Some(Bug::SendsTheClaimAgain) => {
+                let key = &mut state.keys[running.key];
+                let sent = |request: &&Request| matches!(request, Request::Claim(other, _) if other == ballot);
+                if let Some(request) = key.on_their_way.iter().find(sent).copied() {
+                    key.send(request);
+                }
+            }
+            Phase::Claimed { .. } => running.phase = Phase::Look,
+            Phase::Wrote { .. } if self.bug == Some(Bug::TimeoutTakenForFailure) => {
+                let (id, key) = (running.id, running.key);
+                state.processes[who].running = None;
+                self.tell(state, who, id, key, Answer::Failed);
+            }
+            Phase::Wrote { has_arrived, .. } => *has_arrived = true,
+            Phase::Look | Phase::Fetch(..) | Phase::Scan { .. } => {}
+        }
+    }
+}
+
+enum Done {
+    Answer(Answer),
+    Nothing,
+}
+
+impl Running {
+    fn is_waiting(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Claimed { has_arrived: false, .. } | Phase::Wrote { has_arrived: false, .. }
+        )
+    }
+
+    fn notice(&mut self, arrived: Request) {
+        match (&mut self.phase, arrived) {
+            (Phase::Claimed { ballot, has_arrived }, Request::Claim(other, _))
+            | (
+                Phase::Wrote {
+                    ballot, has_arrived, ..
+                },
+                Request::Write(other, _),
+            ) if *ballot == other => {
+                *has_arrived = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl State {
+    pub fn is_idle(&self, who: usize) -> bool {
+        self.processes[who].running.is_none()
+    }
+
+    /// The request that a process waits for.
+    pub fn awaited(&self, who: usize) -> Option<(KeyIndex, Request)> {
+        let running = self.processes[who]
+            .running
+            .as_ref()
+            .filter(|running| running.is_waiting())?;
+        let is_it = |request: &&Request| match (&running.phase, request) {
+            (Phase::Claimed { ballot, .. }, Request::Claim(other, _))
+            | (Phase::Wrote { ballot, .. }, Request::Write(other, _)) => ballot == other,
+            _ => false,
+        };
+        let request = self.keys[running.key].on_their_way.iter().find(is_it)?;
+        Some((running.key, *request))
+    }
+
+    /// Whether giving up on an answer changes anything: a claim is given up even if it did arrive.
+    pub fn can_time_out(&self, who: usize) -> bool {
+        self.timeouts > 0
+            && self.processes[who]
+                .running
+                .as_ref()
+                .is_some_and(|running| running.is_waiting() || matches!(running.phase, Phase::Claimed { .. }))
+    }
+
+    pub fn can_crash(&self, who: usize) -> bool {
+        self.crashes > 0 && self.processes[who].running.is_some()
+    }
+
+    pub fn is_explained(&self) -> bool {
+        self.keys.iter().all(|key| key.history.is_explained())
+    }
+}
+
+impl Model for Scenario {
+    type State = State;
+    type Action = Action;
+
+    fn init_states(&self) -> Vec<State> {
+        vec![self.start()]
+    }
+
+    fn actions(&self, state: &State, actions: &mut Vec<Action>) {
+        for (index, key) in state.keys.iter().enumerate() {
+            actions.extend(key.on_their_way.iter().map(|request| Action::Arrive(index, *request)));
+        }
+        for who in 0..state.processes.len() {
+            actions.extend(self.steps(state, who));
+            if state.can_time_out(who) {
+                actions.push(Action::TimeOut(who));
+            }
+            if state.can_crash(who) {
+                actions.push(Action::Crash(who));
+            }
+        }
+        actions.extend(Self::cleanings(state));
+    }
+
+    fn next_state(&self, last: &State, action: Action) -> Option<State> {
+        let mut state = last.clone();
+        self.apply(&mut state, &action);
+        Some(state)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        let reached = self
+            .reaches
+            .iter()
+            .map(|(name, reached)| Property::sometimes(name, *reached));
+        std::iter::once(Property::always(EXPLAINED, |_, state: &State| state.is_explained()))
+            .chain(reached)
+            .collect()
+    }
+}

@@ -1,0 +1,670 @@
+//! A model of the ballots of `docs/s3db-slot-arbitration.md` (section 4), which write to a store
+//! without atomic conditions. There is no driver to run yet: this is about the protocol, before it is
+//! written.
+//!
+//! Small scenarios are checked in every state that the processes and the network can lead to, and
+//! larger ones in random runs. [`Bug`] has the rules of the protocol, each one left out: a model that
+//! didn't notice would prove nothing about the rest.
+//!
+//! **The design has a hole**, which `a_second_cleaner_loses_a_confirmed_write` shows: when somebody
+//! other than who deleted a key cleans up behind the deletion, a write that was confirmed can get
+//! lost. Everything else holds, also with a sweep that takes a turn of its own first
+//! ([`Scenario::sweeps_in_turn`]), which the design doesn't say yet.
+//!
+//! What it takes for granted is what the design does: that a listing is one instant, and shows
+//! whatever was answered before it was asked for.
+
+mod history;
+mod model;
+mod random;
+mod store;
+
+use history::{Answer, Call, Expected, History};
+use model::{EXPLAINED, KeyIndex, Scenario, State, Task};
+use random::{Rules, Sweeps};
+use stateright::{Checker, HasDiscoveries, Model};
+use std::collections::BTreeSet;
+use std::time::Instant;
+use store::Value;
+
+/// One rule of the protocol left out, or one thing that the store doesn't give.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bug {
+    /// Rule V.
+    ValueCountsWithoutClaim,
+    /// Rule R.
+    WritesAgainWithoutLooking,
+    /// In rule R, an absent key counts as the same absence that there was.
+    AbsentTakenForSameAbsent,
+    /// In rule R, it is enough that there is no value above.
+    OwnClaimNotNeeded,
+    /// In rule R, it is enough that its claim is still there.
+    OwnClaimIsEnough,
+    /// What rule R stops is answered as if it hadn't been written.
+    LostTrackTakenForConflict,
+    /// Rule R lets it go on and the value is another's: it says so, instead of that nobody knows.
+    ConflictAfterSending,
+    TimeoutTakenForFailure,
+    /// Step 1 doesn't look at whether the value is firm.
+    AnyValueTakenForFirm,
+    /// Step 2 names the last value even if it isn't firm.
+    AnyValueNamedFirm,
+    /// Step 2 sends the same claim again when there is no answer.
+    SendsTheClaimAgain,
+    /// Without step 3.
+    ProposesFromTheFirstListing,
+    /// Step 3 doesn't mind that there is a higher claim.
+    WritesOutOfTurn,
+    /// Step 3 finishes a value of another without the name of the write that it comes from.
+    FinishesInItsOwnName,
+    /// Without step 5.
+    AnswersWithoutConfirming,
+    /// Step 5 doesn't mind that its claim has gone.
+    ClaimNotLookedForAgain,
+    /// Step 6 before knowing that the value is firm.
+    CleansWithoutConfirming,
+    /// Taking a deletion away takes the claims above it too.
+    CleansClaimsAbove,
+    /// It doesn't wait until what is below has gone.
+    DeletionGoesWithTheRest,
+    /// It waits for what was in one page, and there was more.
+    DeletionGoesAfterOnePage,
+    /// A key that is split between two pages is put together from both.
+    JoinsPagesOfAKey,
+    /// The store shows what there was before the last request that it answered.
+    ListingsLagBehind,
+}
+
+/// Everything that loses, repeats or undoes a write. The two others are in [`NOT_NEEDED`].
+const HARMFUL: [Bug; 20] = [
+    Bug::ValueCountsWithoutClaim,
+    Bug::WritesAgainWithoutLooking,
+    Bug::AbsentTakenForSameAbsent,
+    Bug::OwnClaimNotNeeded,
+    Bug::OwnClaimIsEnough,
+    Bug::LostTrackTakenForConflict,
+    Bug::TimeoutTakenForFailure,
+    Bug::AnyValueTakenForFirm,
+    Bug::AnyValueNamedFirm,
+    Bug::SendsTheClaimAgain,
+    Bug::ProposesFromTheFirstListing,
+    Bug::FinishesInItsOwnName,
+    Bug::AnswersWithoutConfirming,
+    Bug::ClaimNotLookedForAgain,
+    Bug::CleansWithoutConfirming,
+    Bug::CleansClaimsAbove,
+    Bug::DeletionGoesWithTheRest,
+    Bug::DeletionGoesAfterOnePage,
+    Bug::JoinsPagesOfAKey,
+    Bug::ListingsLagBehind,
+];
+
+/// Leaving these out breaks nothing else. The first saves requests, since step 5 finds the same, and
+/// the second is an answer that says less than is known.
+const NOT_NEEDED: [Bug; 2] = [Bug::WritesOutOfTurn, Bug::ConflictAfterSending];
+
+const A: Value = Some(1);
+const B: Value = Some(2);
+const C: Value = Some(3);
+
+const fn replace(old: Value, new: Value) -> Task {
+    Task::Write(0, Expected::Is(old), new)
+}
+
+/// One task for each process, with the ballots that it may use.
+fn scenario(initial: Value, tasks: &[(Task, u8)]) -> Scenario {
+    Scenario {
+        initial,
+        processes: tasks.iter().map(|(task, _)| vec![*task]).collect(),
+        ballots: tasks.iter().map(|(_, ballots)| *ballots).collect(),
+        timeouts: 1,
+        ..Scenario::default()
+    }
+}
+
+/// A write and a deletion of the same version, which get in each other's way twice.
+fn write_against_delete() -> Scenario {
+    Scenario {
+        reaches: vec![
+            ("a value isn't firm", has_loose_value),
+            ("a value was finished by another", has_finished_value),
+            ("a value comes without its claim", has_stray),
+            ("nobody knows whether it was written", has_unconfirmed),
+            ("a deleted key leaves nothing", is_gone),
+        ],
+        ..scenario(A, &[(replace(A, B), 2), (replace(A, None), 2)])
+    }
+}
+
+/// Two writers and a deletion over the same version.
+fn race(ballots: [u8; 3]) -> Scenario {
+    let [first, second, third] = ballots;
+    let tasks = [
+        (replace(A, B), first),
+        (replace(A, C), second),
+        (replace(A, None), third),
+    ];
+    Scenario {
+        reaches: vec![
+            ("a value was finished by another", has_finished_value),
+            ("a value comes without its claim", has_stray),
+            ("a deleted key leaves nothing", is_gone),
+        ],
+        ..scenario(A, &tasks)
+    }
+}
+
+/// Hole A3: what the first one created was deleted, so the key is again as it expected.
+fn created_and_deleted(ballots: [u8; 3]) -> Scenario {
+    let [first, second, third] = ballots;
+    let tasks = [
+        (replace(None, B), first),
+        (replace(B, None), second),
+        (replace(None, C), third),
+    ];
+    Scenario {
+        reaches: vec![
+            ("nobody knows whether it was written", has_unconfirmed),
+            ("a deleted key leaves nothing", is_gone),
+        ],
+        ..scenario(None, &tasks)
+    }
+}
+
+/// The same content comes back after a deletion, so the condition is met again.
+fn same_content_again(ballots: [u8; 3]) -> Scenario {
+    let [first, second, third] = ballots;
+    let tasks = [
+        (replace(A, B), first),
+        (replace(B, None), second),
+        (replace(None, A), third),
+    ];
+    Scenario {
+        reaches: vec![
+            ("nobody knows whether it was written", has_unconfirmed),
+            ("a deleted key leaves nothing", is_gone),
+        ],
+        ..scenario(A, &tasks)
+    }
+}
+
+/// The same, without a deletion, and with a reader that may have to finish what it finds.
+fn there_and_back() -> Scenario {
+    let tasks = [(replace(A, B), 2), (replace(B, A), 1), (Task::Read(0), 1)];
+    Scenario {
+        reaches: vec![("a value was finished by another", has_finished_value)],
+        ..scenario(A, &tasks)
+    }
+}
+
+/// A deletion that takes whatever there is.
+fn unconditional_delete() -> Scenario {
+    let delete = Task::Write(0, Expected::Any, None);
+    Scenario {
+        reaches: vec![("a deleted key leaves nothing", is_gone)],
+        ..scenario(A, &[(delete, 2), (replace(None, B), 1), (Task::Read(0), 1)])
+    }
+}
+
+/// Somebody else cleans up behind a deletion while the key is created again.
+fn sweeping() -> Scenario {
+    let tasks = [(replace(A, None), 1), (Task::Sweep(0), 1), (replace(None, B), 1)];
+    Scenario {
+        reaches: vec![("a deleted key leaves nothing", is_gone)],
+        ..scenario(A, &tasks)
+    }
+}
+
+/// A key is deleted and created again while two processes clean up behind the deletion.
+fn two_cleaners() -> Scenario {
+    let tasks = [
+        (replace(None, C), 1),
+        (replace(None, B), 1),
+        (replace(B, None), 1),
+        (Task::Sweep(0), 1),
+    ];
+    Scenario {
+        timeouts: 0,
+        reaches: vec![("a deleted key leaves nothing", is_gone)],
+        ..scenario(None, &tasks)
+    }
+}
+
+/// The same with fewer steps, as whoever creates the key does it without listing first.
+fn two_cleaners_and_a_blind_writer() -> Scenario {
+    Scenario {
+        creates_blindly: true,
+        ..sweeping()
+    }
+}
+
+/// Two deletions, each one with its own ballot.
+fn two_deletions() -> Scenario {
+    let mut scenario = two_cleaners();
+    scenario.processes[3] = vec![Task::Write(0, Expected::Any, None)];
+    scenario
+}
+
+/// The objects of the key don't fit in a page.
+fn small_pages() -> Scenario {
+    Scenario {
+        page: 3,
+        reaches: vec![("a deleted key leaves nothing", is_gone)],
+        ..scenario(A, &[(replace(A, B), 2), (replace(B, None), 2)])
+    }
+}
+
+/// The page ends between the two objects of the second key, that is being written.
+fn listing_keys() -> Scenario {
+    let write = Task::Write(1, Expected::Is(A), B);
+    Scenario {
+        keys: 2,
+        page: 3,
+        ..scenario(A, &[(write, 2), (Task::Scan, 2)])
+    }
+}
+
+const FIRST: KeyIndex = 0;
+
+fn has_loose_value(_: &Scenario, state: &State) -> bool {
+    !state.keys[FIRST].objects.view(None).is_firm
+}
+
+fn has_finished_value(_: &Scenario, state: &State) -> bool {
+    let mut seen = BTreeSet::new();
+    let entries = state.keys[FIRST].objects.0.values();
+    let mut writes = entries.filter_map(|entry| entry.value).map(|written| written.by);
+    writes.any(|by| !seen.insert(by))
+}
+
+fn has_stray(_: &Scenario, state: &State) -> bool {
+    let mut entries = state.keys[FIRST].objects.0.values();
+    entries.any(|entry| entry.value.is_some() && entry.claim.is_none())
+}
+
+fn has_unconfirmed(_: &Scenario, state: &State) -> bool {
+    let mut processes = state.processes.iter();
+    processes.any(|process| process.last_answer == Some(Answer::Unconfirmed))
+}
+
+fn is_gone(_: &Scenario, state: &State) -> bool {
+    let deleted =
+        |process: &model::Process| process.last_answer == Some(Answer::Written) && process.seen[FIRST].is_none();
+    state.keys[FIRST].objects.0.is_empty() && state.processes.iter().any(deleted)
+}
+
+fn threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |threads| threads.get().min(4))
+}
+
+fn holds(scenario: Scenario) {
+    let start = Instant::now();
+    let checker = scenario.checker().threads(threads()).spawn_bfs().join();
+    println!(
+        "{} states, {} steps deep, {:.1?}",
+        checker.unique_state_count(),
+        checker.max_depth(),
+        start.elapsed()
+    );
+    checker.assert_properties();
+}
+
+/// Looks for answers that can't be explained, and prints the steps that lead there.
+fn is_broken(scenario: Scenario) -> bool {
+    let scenario = Scenario {
+        reaches: Vec::new(),
+        ..scenario
+    };
+    let bug = scenario.bug;
+    let expected = HasDiscoveries::AllOf(BTreeSet::from([EXPLAINED]));
+    let checker = scenario
+        .checker()
+        .threads(threads())
+        .finish_when(expected)
+        .spawn_bfs()
+        .join();
+    println!("without {bug:?}, {} states:", checker.unique_state_count());
+    let path = checker.discovery(EXPLAINED);
+    let is_broken = path.is_some();
+    for action in path.into_iter().flat_map(stateright::Path::into_actions) {
+        println!("  {action:?}");
+    }
+    is_broken
+}
+
+fn breaks(scenario: Scenario, bug: Bug) {
+    let bug = Some(bug);
+    assert!(is_broken(Scenario { bug, ..scenario }), "{bug:?} went unnoticed");
+}
+
+fn walks(runs: u64, sweeps: Sweeps) {
+    let start = Instant::now();
+    let rules = Rules { bug: None, sweeps };
+    let (found, totals) = random::search(0..runs, rules, threads());
+    println!("{runs} runs: {totals:?}, {:.1?}", start.elapsed());
+    if let Some(seed) = found {
+        for action in random::run(seed, rules).actions {
+            println!("  {action:?}");
+        }
+        panic!("the answers of seed {seed} can't be explained");
+    }
+}
+
+/// A hole in the design, with all its rules on. The deletion is firm, and two processes clean up: one
+/// listed before the claim of a slow writer arrived, and the other one after. The first takes the
+/// deletion away without knowing of the claim. The writer sees no key, writes and is told that it
+/// did. Then the delete that the second sent for its claim arrives, and by rule V the value goes.
+///
+/// It has to fail once the design is mended.
+#[test]
+fn a_second_cleaner_loses_a_confirmed_write() {
+    assert!(is_broken(two_cleaners()));
+    assert!(is_broken(two_cleaners_and_a_blind_writer()));
+}
+
+/// What would mend it: a deletion is only taken away by who put it there, whose ballot stops
+/// everybody until all the deletes that it sent are done.
+#[test]
+fn a_sweep_with_its_own_ballot_loses_nothing() {
+    holds(Scenario {
+        sweeps_in_turn: true,
+        ..two_cleaners_and_a_blind_writer()
+    });
+    holds(Scenario {
+        sweeps_in_turn: true,
+        ..sweeping()
+    });
+}
+
+#[test]
+fn a_write_meets_a_deletion() {
+    holds(write_against_delete());
+}
+
+#[test]
+fn two_writers_meet_a_deletion() {
+    holds(race([1, 1, 1]));
+}
+
+#[test]
+fn a_created_key_is_deleted_under_its_writer() {
+    holds(created_and_deleted([1, 1, 1]));
+    holds(scenario(None, &[(replace(None, B), 2), (replace(B, None), 2)]));
+}
+
+#[test]
+fn the_same_content_comes_back() {
+    holds(same_content_again([2, 1, 1]));
+}
+
+#[test]
+fn a_reader_finishes_what_it_finds() {
+    holds(there_and_back());
+}
+
+#[test]
+fn whatever_there_is_gets_deleted() {
+    holds(unconditional_delete());
+}
+
+#[test]
+fn a_deleted_key_is_swept() {
+    holds(sweeping());
+}
+
+#[test]
+fn a_page_is_too_small_for_a_key() {
+    holds(small_pages());
+}
+
+#[test]
+fn a_key_is_split_between_pages() {
+    holds(listing_keys());
+}
+
+/// Creating without listing first and cleaning up the values without a claim aren't in section 4.
+#[test]
+fn a_key_is_created_blindly() {
+    holds(Scenario {
+        creates_blindly: true,
+        cleans_strays: true,
+        ..created_and_deleted([1, 1, 1])
+    });
+}
+
+#[test]
+fn random_runs_hold_without_sweeps() {
+    walks(25_000, Sweeps::Never);
+}
+
+#[test]
+fn random_runs_hold_with_sweeps_in_turn() {
+    walks(25_000, Sweeps::InTurn);
+}
+
+#[test]
+#[ignore = "takes minutes and gigabytes: for a stress run"]
+fn two_writers_meet_a_deletion_for_longer() {
+    // With a lost answer as well it went past 15 GB without an end.
+    holds(Scenario {
+        timeouts: 0,
+        ..race([1, 1, 2])
+    });
+}
+
+#[test]
+#[ignore = "takes minutes and gigabytes: for a stress run"]
+fn deleted_keys_come_back_for_longer() {
+    holds(created_and_deleted([2, 2, 1]));
+    holds(same_content_again([2, 2, 1]));
+}
+
+#[test]
+#[ignore = "takes minutes and gigabytes: for a stress run"]
+fn two_clean_up_for_longer() {
+    holds(two_deletions());
+    holds(Scenario {
+        sweeps_in_turn: true,
+        ..two_cleaners()
+    });
+}
+
+#[test]
+#[ignore = "takes minutes: for a stress run"]
+fn random_runs_hold_for_longer() {
+    walks(3_000_000, Sweeps::Never);
+    walks(3_000_000, Sweeps::InTurn);
+}
+
+#[test]
+fn some_rules_only_save_requests() {
+    for bug in NOT_NEEDED {
+        let mended = Scenario {
+            bug: Some(bug),
+            sweeps_in_turn: true,
+            ..sweeping()
+        };
+        assert!(!is_broken(mended), "{bug:?}");
+        let rules = Rules {
+            bug: Some(bug),
+            sweeps: Sweeps::InTurn,
+        };
+        assert_eq!(random::search(0..10_000, rules, threads()).0, None, "{bug:?}");
+    }
+}
+
+/// The random runs would prove little if they only went where nothing goes wrong.
+#[test]
+fn random_runs_find_most_of_it() {
+    // Both need a late request to come in one of very few places.
+    let rare = [Bug::SendsTheClaimAgain, Bug::ClaimNotLookedForAgain];
+    // It is about what a sweep doesn't do in turns.
+    let with_sweeps = [Bug::CleansClaimsAbove];
+    for bug in HARMFUL.into_iter().filter(|bug| !rare.contains(bug)) {
+        let sweeps = if with_sweeps.contains(&bug) {
+            Sweeps::AsDesigned
+        } else {
+            Sweeps::Never
+        };
+        let rules = Rules { bug: Some(bug), sweeps };
+        let (found, _) = random::search(0..100_000, rules, threads());
+        let seed = found.unwrap_or_else(|| panic!("{bug:?} went unnoticed"));
+        let same_without = random::run(seed, Rules { bug: None, sweeps });
+        assert!(same_without.is_explained, "{bug:?} isn't what broke seed {seed}");
+    }
+}
+
+#[test]
+fn a_late_value_needs_its_claim() {
+    breaks(sweeping(), Bug::ValueCountsWithoutClaim);
+}
+
+#[test]
+fn a_write_is_not_repeated_over_the_same_content() {
+    breaks(there_and_back(), Bug::WritesAgainWithoutLooking);
+}
+
+#[test]
+fn a_write_is_not_repeated_over_another_absence() {
+    let tasks = [(replace(None, B), 2), (replace(B, None), 2)];
+    breaks(scenario(None, &tasks), Bug::AbsentTakenForSameAbsent);
+}
+
+#[test]
+fn a_write_without_its_claim_is_not_repeated() {
+    breaks(same_content_again([2, 1, 1]), Bug::OwnClaimNotNeeded);
+}
+
+#[test]
+fn a_write_with_another_above_is_not_repeated() {
+    breaks(there_and_back(), Bug::OwnClaimIsEnough);
+}
+
+#[test]
+fn a_write_that_lost_track_is_no_conflict() {
+    breaks(same_content_again([2, 1, 1]), Bug::LostTrackTakenForConflict);
+}
+
+#[test]
+fn a_timeout_is_no_failure() {
+    breaks(write_against_delete(), Bug::TimeoutTakenForFailure);
+}
+
+#[test]
+fn a_value_is_read_once_firm() {
+    breaks(write_against_delete(), Bug::AnyValueTakenForFirm);
+}
+
+#[test]
+fn only_a_firm_value_is_named() {
+    breaks(write_against_delete(), Bug::AnyValueNamedFirm);
+}
+
+#[test]
+fn a_claim_is_sent_once() {
+    breaks(write_against_delete(), Bug::SendsTheClaimAgain);
+}
+
+#[test]
+fn a_value_is_chosen_after_claiming() {
+    breaks(write_against_delete(), Bug::ProposesFromTheFirstListing);
+}
+
+#[test]
+fn a_finished_value_keeps_its_name() {
+    breaks(write_against_delete(), Bug::FinishesInItsOwnName);
+}
+
+#[test]
+fn a_write_is_confirmed_by_a_listing() {
+    breaks(write_against_delete(), Bug::AnswersWithoutConfirming);
+}
+
+#[test]
+fn a_write_is_confirmed_with_its_claim() {
+    breaks(sweeping(), Bug::ClaimNotLookedForAgain);
+}
+
+#[test]
+fn cleaning_waits_for_a_firm_value() {
+    breaks(sweeping(), Bug::CleansWithoutConfirming);
+}
+
+#[test]
+fn claims_above_a_deletion_stay() {
+    breaks(sweeping(), Bug::CleansClaimsAbove);
+}
+
+#[test]
+fn a_deletion_goes_last() {
+    breaks(write_against_delete(), Bug::DeletionGoesWithTheRest);
+}
+
+#[test]
+fn a_deletion_goes_after_every_page() {
+    breaks(small_pages(), Bug::DeletionGoesAfterOnePage);
+}
+
+#[test]
+fn a_split_key_is_listed_again() {
+    breaks(listing_keys(), Bug::JoinsPagesOfAKey);
+}
+
+/// Hole B1: nothing in the protocol makes up for this.
+#[test]
+fn a_store_that_lags_behind_loses_writes() {
+    breaks(same_content_again([1, 1, 1]), Bug::ListingsLagBehind);
+}
+
+fn history_of(calls: &[(u8, Expected, Value)]) -> History {
+    let mut history = History::new(A);
+    for (id, expected, new) in calls {
+        history.begin(
+            *id,
+            Call::Write {
+                expected: *expected,
+                new: *new,
+            },
+        );
+    }
+    history
+}
+
+#[test]
+fn answers_that_cannot_be_are_noticed() {
+    let both = [(1, Expected::Is(A), B), (2, Expected::Is(A), C)];
+
+    let mut twice = history_of(&both);
+    twice.answer(1, Answer::Written);
+    assert!(twice.is_explained());
+    twice.answer(2, Answer::Written);
+    assert!(!twice.is_explained(), "two replaced the same version");
+
+    let mut undone = history_of(&both);
+    undone.observe(B);
+    assert!(undone.is_explained());
+    undone.observe(A);
+    assert!(!undone.is_explained(), "what was read went back");
+
+    let mut untrue = history_of(&both[..1]);
+    untrue.answer(1, Answer::Conflict);
+    assert!(!untrue.is_explained(), "it was as expected all along");
+
+    let mut denied = history_of(&both[..1]);
+    denied.observe(B);
+    denied.answer(1, Answer::Failed);
+    assert!(!denied.is_explained(), "it was read, and denied after");
+
+    let mut late = history_of(&both[..1]);
+    late.answer(1, Answer::Unconfirmed);
+    late.observe(A);
+    late.observe(B);
+    assert!(late.is_explained(), "it may be written after the answer");
+    late.observe(A);
+    assert!(!late.is_explained(), "and once only");
+
+    let mut stale = history_of(&[]);
+    stale.begin(3, Call::Read);
+    stale.answer(3, Answer::Value(B));
+    assert!(!stale.is_explained(), "nobody wrote what it read");
+}
