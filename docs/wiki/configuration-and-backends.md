@@ -413,6 +413,14 @@ Since 0.8.1 these ask for the exact key, so a hidden entry isn't taken for a mis
 The two restores can't notice a hidden entry or blob that the backup doesn't have, and leave it alone. With 0.8.0 on
 such a store, don't remove the history of what `list_deleted_names` gives without reading each entry first.
 
+### `redb` engine
+
+- A write whose future is dropped, as by a timeout, is stored whole or not at all, and never after a write that begins
+  later: if it was still waiting for its turn, it changes nothing. Up to 0.8.1 it could still be done then, and undo the
+  later one. A read right after the drop can still come before it is stored, so write the key again on condition of the
+  etag that you read.
+- A dropped `bulk_load_*` or `migrate_files` stops at the next object and stores none, unless it had them all.
+
 ### `files` engine
 
 - A path is a file or a directory, so keys `a` and `a/b` can't both exist.

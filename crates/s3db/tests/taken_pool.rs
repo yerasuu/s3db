@@ -305,18 +305,17 @@ fn take_the_thread(runtime: &Handle) -> mpsc::Sender<()> {
     gate
 }
 
-/// What a call has begun is done whether or not anybody waits, and lets go of the lock it has.
+/// What a call has begun is done though nobody polls it any more, and lets go of the lock it has. One that is dropped
+/// would write nothing.
 #[test]
-fn a_dropped_call_is_done_without_the_pool() {
+fn a_call_that_is_not_polled_is_done_without_the_pool() {
     let dir = tempfile::tempdir().unwrap();
     let db = local(dir.path(), LocalEngine::Redb);
     let full = runtime(1);
     full.block_on(db.get("k")).unwrap();
     let gate = take_the_thread(full.handle());
-    full.block_on(async {
-        let mut call = db.put_cas("k", b"v".to_vec(), None);
-        assert!(futures::poll!(&mut call).is_pending());
-    });
+    let mut call = db.put_cas("k", b"v".to_vec(), None);
+    full.block_on(async { assert!(futures::poll!(&mut call).is_pending()) });
     let other = runtime(1);
     let deadline = Instant::now() + PATIENCE;
     while other.block_on(db.get("k")).unwrap().0 != b"v" {
@@ -328,6 +327,7 @@ fn a_dropped_call_is_done_without_the_pool() {
     let etag = other.block_on(db.get("k")).unwrap().1;
     full.block_on(db.get("k")).unwrap();
     assert_eq!(other.block_on(db.get("k")).unwrap().1, etag);
+    assert_eq!(full.block_on(call).unwrap(), Cas::Ok);
 }
 
 /// Every connection that is opened takes a lookup of the host, unlike with an endpoint given by its address.

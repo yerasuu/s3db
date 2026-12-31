@@ -11,6 +11,7 @@
 //! again; what they replace doesn't show.
 
 use crate::local::{MAX_VERSION, clock_version, next_version};
+use crate::pulse::GivenUp;
 use crate::redb_file::{begin_write, commit};
 use anyhow::{Context, Result};
 use redb::{
@@ -156,10 +157,14 @@ impl Stored {
     }
 }
 
-/// Begins a transaction to write objects, for [`Rows::open`].
-pub(super) fn begin(db: &Database) -> Result<WriteTransaction> {
+/// Begins a transaction to write objects, for [`Rows::open`]. Fails if the call was given up.
+pub(super) fn begin(db: &Database, given_up: &GivenUp) -> Result<WriteTransaction> {
     record_lengths(db)?;
-    begin_write(db)
+    let write_txn = begin_write(db)?;
+    // Only now that nobody else can write: until then, one that began after the drop could be done first, and this would
+    // undo it. From here on that one waits for the commit.
+    given_up.refuse()?;
+    Ok(write_txn)
 }
 
 /// Gives a database of an older version its lengths. In a transaction of its own, so that it isn't undone, to be done

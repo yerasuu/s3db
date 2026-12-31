@@ -883,6 +883,12 @@
 - **A write to a `redb` bucket that fails while it is being committed is now `ErrorKind::Unconfirmed`**, as it may be
   stored; it was `Other`. Read the key to know: once the database is open again, what it shows is on disk. After any
   other error nothing was written.
+- **A write to a `redb` bucket that was given up no longer undoes a later one** (CWE-367). If the future of a `delete`,
+  `delete_many`, `put_stream`, `commit_batch` or a `put_cas` that creates a key was dropped, as by a timeout, before the
+  write got its turn, it was still done afterwards: a later write that had returned `Ok` could be deleted or replaced,
+  and a deleted key come back. Now such a write changes nothing, and one that had its turn already is done before any
+  that begins after the drop. `files` did so already. Nor does a dropped `RedbBackend::bulk_load_*` or `migrate_files`
+  go on to store what it was still loading.
 - **A `redb` bucket in a directory that takes no new files syncs twice for each write**, as it does anywhere else. With
   a single sync, one that failed could leave the database damaged after a power loss.
 - **A `redb` bucket keeps at most 64 MiB of its database in memory** for each backend that has it open, and not up to

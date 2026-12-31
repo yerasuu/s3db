@@ -55,6 +55,7 @@ use crate::config::{LocalParams, MIN_MAX_GET_BYTES, MIN_MAX_LIST_BYTES};
 use crate::durable_dir;
 use crate::error::ErrorKind;
 use crate::gathered::Gathered;
+use crate::pulse::{Caller, GivenUp};
 use crate::range::{RangeBackend, taken_by};
 use crate::redb_file::{Handle, Lease, SameFile, commit};
 use anyhow::{Context, Result};
@@ -118,6 +119,9 @@ fn restrict_to_owner(path: &std::path::Path) -> Result<()> {
 /// opens the database again. A write that failed while it was being committed is
 /// [`ErrorKind::Unconfirmed`]: read the key to know, which then shows what is on disk. After
 /// any other error, nothing was written.
+///
+/// If the future of a call that writes is dropped before that got its turn, it changes nothing. If it had it,
+/// it is done before any write that begins after the drop, though a read may still come first.
 #[derive(Debug)]
 pub struct RedbBackend {
     /// Opened by the first use, so that construction stays synchronous and infallible, as every
@@ -143,6 +147,27 @@ impl Deref for Opened {
 
     fn deref(&self) -> &Database {
         &self.db
+    }
+}
+
+/// The database for one call that writes to it, which every one of them gets from here.
+struct Writer {
+    db: Lease<Opened>,
+    given_up: GivenUp,
+    caller: Caller,
+}
+
+impl Writer {
+    /// Runs `work` where it may block. It goes on to its end if this future is dropped, so [`begin`] is given what tells
+    /// it of that.
+    async fn run<T: Send + 'static>(
+        self,
+        work: impl FnOnce(&Database, &GivenUp) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let Writer { db, given_up, caller } = self;
+        // Stays with this future, unlike the rest.
+        let _caller = caller;
+        db.run(move |db| work(db, &given_up)).await
     }
 }
 
@@ -241,17 +266,18 @@ impl RedbBackend {
     }
 
     /// [`Self::database`], to write to it.
-    async fn writable_database(&self) -> Result<Lease<Opened>> {
+    async fn writable_database(&self) -> Result<Writer> {
         self.open_to_write(FilesData::Refuse).await
     }
 
-    async fn open_to_write(&self, files_data: FilesData) -> Result<Lease<Opened>> {
+    async fn open_to_write(&self, files_data: FilesData) -> Result<Writer> {
         let db = self.open(files_data).await?;
-        if db.database().takes_writes {
-            Ok(db)
-        } else {
-            Err(durable_dir::refusal(&self.root))
+        if !db.database().takes_writes {
+            return Err(durable_dir::refusal(&self.root));
         }
+        let given_up = GivenUp::default();
+        let caller = given_up.unless_kept();
+        Ok(Writer { db, given_up, caller })
     }
 
     /// [`Self::bulk_load_with_etags`] for entries with no etag worth keeping:
@@ -289,7 +315,7 @@ impl RedbBackend {
         etag_floor: u64,
     ) -> Result<usize> {
         let db = self.open_to_write(FilesData::Migrating).await?;
-        db.run(move |db| load(db, etag_floor, entries.into_iter().map(Ok)))
+        db.run(move |db, given_up| load(db, given_up, etag_floor, entries.into_iter().map(Ok)))
             .await
     }
 }
@@ -298,10 +324,11 @@ impl RedbBackend {
 /// that is an error ends it with nothing committed.
 fn load(
     db: &Database,
+    given_up: &GivenUp,
     etag_floor: u64,
     entries: impl Iterator<Item = Result<(String, Vec<u8>, Option<String>)>>,
 ) -> Result<usize> {
-    let write_txn = begin(db)?;
+    let write_txn = begin(db, given_up)?;
     let mut inserted = 0;
     {
         let mut rows = Rows::open(&write_txn)?;
@@ -328,6 +355,8 @@ fn load(
             }
             .with_context(|| format!("writing {key}"))?;
             inserted += 1;
+            // Whoever gave up on a migration may have gone on to change the files it reads.
+            given_up.refuse()?;
         }
     }
     commit(write_txn, "committing bulk load")?;
@@ -411,8 +440,8 @@ impl Backend for RedbBackend {
         let key = key.to_string();
         let expected_etag = expected_etag.map(str::to_string);
         let second = second_key_of(&key).filter(|_| expected_etag.is_none());
-        db.run(move |db| {
-            let write_txn = begin(db)?;
+        db.run(move |db, given_up| {
+            let write_txn = begin(db, given_up)?;
             let outcome = {
                 let mut rows = Rows::open(&write_txn)?;
                 if rows.has_etag(&key, expected_etag.as_deref())? {
@@ -441,8 +470,8 @@ impl Backend for RedbBackend {
         let key = key.to_string();
         let key_for_log = key.clone();
         let result = db
-            .run(move |db| -> Result<()> {
-                let write_txn = begin(db)?;
+            .run(move |db, given_up| -> Result<()> {
+                let write_txn = begin(db, given_up)?;
                 Rows::open(&write_txn)?.remove(&key)?;
                 commit(write_txn, "committing redb delete")?;
                 Ok(())
@@ -467,8 +496,8 @@ impl Backend for RedbBackend {
         let db = self.writable_database().await?;
         let key = key.to_string();
         let expected_etag = expected_etag.to_string();
-        db.run(move |db| {
-            let write_txn = begin(db)?;
+        db.run(move |db, given_up| {
+            let write_txn = begin(db, given_up)?;
             let outcome = {
                 let mut rows = Rows::open(&write_txn)?;
                 if rows.has_etag(&key, Some(&expected_etag))? {
@@ -500,8 +529,8 @@ impl Backend for RedbBackend {
         // fails) as a single real transaction -- strictly stronger than the
         // "best-effort, per-key" contract this method documents elsewhere.
         let result = db
-            .run(move |db| -> Result<usize> {
-                let write_txn = begin(db)?;
+            .run(move |db, given_up| -> Result<usize> {
+                let write_txn = begin(db, given_up)?;
                 let mut confirmed = 0;
                 {
                     let mut rows = Rows::open(&write_txn)?;
@@ -621,8 +650,8 @@ impl Backend for RedbBackend {
         .ok_or_else(|| upload_changed(key, source))?;
         let db = self.writable_database().await?;
         let key = key.to_string();
-        db.run(move |db| -> Result<()> {
-            let write_txn = begin(db)?;
+        db.run(move |db, given_up| -> Result<()> {
+            let write_txn = begin(db, given_up)?;
             // `put_stream` has no CAS variant (see the trait doc) --
             // same unconditional bump-and-overwrite the files backend
             // does for it.
@@ -692,8 +721,8 @@ impl AtomicBackend for RedbBackend {
     /// nothing" [`AtomicBackend`] promises.
     async fn commit_batch(&self, ops: Vec<BatchOp>) -> Result<BatchOutcome> {
         let db = self.writable_database().await?;
-        db.run(move |db| -> Result<BatchOutcome> {
-            let write_txn = begin(db)?;
+        db.run(move |db, given_up| -> Result<BatchOutcome> {
+            let write_txn = begin(db, given_up)?;
             let outcome = {
                 let mut rows = Rows::open(&write_txn)?;
                 let mut conflict = false;

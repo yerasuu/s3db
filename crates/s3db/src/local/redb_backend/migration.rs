@@ -41,7 +41,7 @@ impl RedbBackend {
         let etag_floor = files.etag_floor().await.context("reading the etag floor")?;
         let db = self.open_to_write(FilesData::Migrating).await?;
         let runtime = Handle::current();
-        let migrated = db.run(move |db| -> Result<(usize, Vec<Read>)> {
+        let migrated = db.run(move |db, given_up| -> Result<(usize, Vec<Read>)> {
             let mut read = Vec::with_capacity(keys.len());
             // Lazy: each object is read as the transaction asks for it.
             let entries = keys.into_iter().map(|key| {
@@ -63,7 +63,7 @@ impl RedbBackend {
                 });
                 Ok((key, body, etag))
             });
-            let loaded = load(db, etag_floor, entries).context("bulk-loading into redb")?;
+            let loaded = load(db, given_up, etag_floor, entries).context("bulk-loading into redb")?;
             Ok((loaded, read))
         });
         let (loaded, read) = migrated.await?;

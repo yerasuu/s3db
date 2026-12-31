@@ -1,196 +1,27 @@
-//! What a dropped future leaves on the local engines.
-//!
-//! What runs on the blocking pool goes on after its future is dropped. One blocking
-//! thread, taken by a gate, is what a busy pool looks like, and makes the interleaving the
-//! same every time. A step that waits that long would be run on a thread of the library's own,
-//! so those are taken as well, see [`take_all_rescue_threads`].
+//! What a dropped future leaves on the `files` engine, and of a download on both. See
+//! `redb_cancel.rs` for the writes of the other one.
 
 #![allow(deprecated)]
 
-use s3db::LocalBackend;
-use s3db::{
-    Backend, Cas, Cipher, CipherAlgorithm, DeleteOutcome, FilesBackend, LocalEngine, LocalParams, UpdateOp, get_json,
-    run_update,
-};
-use std::future::Future;
-use std::path::Path;
-use std::pin::Pin;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Waker};
-use std::time::Duration;
-use std::time::Instant;
-use tokio::runtime::{Builder, Runtime};
+mod dropped_calls;
 
-const KEY: &str = "n/k";
-const MAX_STEPS: usize = 200;
-/// Long enough for another client to get its write done, if no lock is in its way.
-const HEAD_START: Duration = Duration::from_millis(500);
+use dropped_calls::{Abandoned, Call, Engine, KEY, MAX_STEPS, at_v1, drop_at, runtimes, steps_losing_v2};
+#[cfg(feature = "streaming")]
+use s3db::LocalBackend;
+use s3db::{Backend, Cas, Cipher, CipherAlgorithm, DeleteOutcome, FilesBackend, UpdateOp, get_json, run_update};
+#[cfg(feature = "streaming")]
+use s3db::{LocalEngine, LocalParams};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 fn open(dir: &Path) -> Arc<FilesBackend> {
-    let root = dir.to_string_lossy().into_owned();
-    Arc::new(FilesBackend::new(&LocalParams::new(root, LocalEngine::Files)))
-}
-
-type Call = Pin<Box<dyn Future<Output = ()>>>;
-
-/// The step of a dropped call that is queued and has not begun.
-#[derive(Debug)]
-struct Abandoned {
-    let_go: Sender<()>,
-    ran: Receiver<()>,
-}
-
-impl Abandoned {
-    fn let_it_run(&self) {
-        let _ = self.let_go.send(());
-        self.ran.recv().unwrap();
-    }
-}
-
-/// Leaves the library no thread of its own to run what the pool doesn't get to, until this
-/// process ends: each has a job that never ends.
-fn take_all_rescue_threads() {
-    /// More than there can be.
-    const JOBS: usize = 64;
-    static TAKEN: OnceLock<Runtime> = OnceLock::new();
-    TAKEN.get_or_init(|| {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("bucket").to_string_lossy().into_owned();
-        let db = Arc::new(LocalBackend::new(&LocalParams::new(root, LocalEngine::Redb)));
-        let full = Builder::new_multi_thread()
-            .worker_threads(1)
-            .max_blocking_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
-        assert_eq!(full.block_on(db.put_cas(KEY, b"v".to_vec(), None)).unwrap(), Cas::Ok);
-        full.spawn_blocking(|| {
-            loop {
-                std::thread::park();
-            }
-        });
-        for _ in 0..JOBS {
-            full.spawn(s3db_crypto::blocking::run(|| {
-                loop {
-                    std::thread::park();
-                }
-            }));
-        }
-        let deadline = Instant::now() + Duration::from_secs(60);
-        // Until a call gets none any more.
-        while full
-            .block_on(async { tokio::time::timeout(Duration::from_secs(1), db.get(KEY)).await })
-            .is_ok()
-        {
-            assert!(Instant::now() < deadline, "there is always another thread");
-        }
-        full
-    });
-}
-
-/// Drops `call` when its `step`th blocking operation has been queued and not begun, and
-/// hands that to `meanwhile`, which has [`HEAD_START`] to do something before it runs: it
-/// may be waiting for a lock that the operation has. `false` if the call ended first.
-fn drop_at(slow: &Runtime, mut call: Call, step: usize, meanwhile: impl FnOnce(Abandoned) + Send) -> bool {
-    take_all_rescue_threads();
-    let _in_runtime = slow.enter();
-    let mut context = Context::from_waker(Waker::noop());
-    for at in 0..MAX_STEPS {
-        let (open_gate, gate) = channel::<()>();
-        let gate = slow.spawn_blocking(move || gate.recv());
-        let polled = call.as_mut().poll(&mut context);
-        let run_queued = || {
-            open_gate.send(()).unwrap();
-            slow.block_on(async { gate.await.unwrap().unwrap() });
-            slow.block_on(slow.spawn_blocking(|| ())).unwrap();
-        };
-        if at == step && polled.is_pending() {
-            drop(call);
-            let (let_go, asked) = channel();
-            let (told, ran) = channel();
-            std::thread::scope(|scope| {
-                scope.spawn(move || meanwhile(Abandoned { let_go, ran }));
-                let _ = asked.recv_timeout(HEAD_START);
-                run_queued();
-                let _ = told.send(());
-            });
-            return true;
-        }
-        run_queued();
-        if polled.is_ready() {
-            return false;
-        }
-    }
-    panic!("the call never ended");
-}
-
-fn runtimes() -> (Runtime, Runtime) {
-    let slow = Builder::new_current_thread()
-        .max_blocking_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
-    let other = Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    (slow, other)
-}
-
-/// A key at `v1`, read by whoever is about to call.
-fn at_v1(other: &Runtime, dir: &Path) -> String {
-    let db = open(dir);
-    other.block_on(async {
-        assert_eq!(db.put_cas(KEY, b"v1".to_vec(), None).await.unwrap(), Cas::Ok);
-        db.get(KEY).await.unwrap().1.unwrap()
-    })
-}
-
-/// Another client stores `v2` over whatever there is, and is told that it is stored.
-fn store_v2(other: &Runtime, dir: &Path) {
-    let db = open(dir);
-    other.block_on(async {
-        // The dropped call may land in between, once.
-        for _ in 0..2 {
-            let (_, etag) = db.get(KEY).await.unwrap();
-            if db.put_cas(KEY, b"v2".to_vec(), etag.as_deref()).await.unwrap() == Cas::Ok {
-                return;
-            }
-        }
-        panic!("v2 was never stored");
-    });
-}
-
-/// Runs `call` once per step it can be dropped at, and says after which ones the `v2` that
-/// another client stored later isn't what is read.
-fn steps_losing_v2(call: impl Fn(Arc<FilesBackend>, String) -> Call) -> Vec<(usize, String)> {
-    let mut lost = Vec::new();
-    for step in 0..MAX_STEPS {
-        let dir = tempfile::tempdir().unwrap();
-        let (slow, other) = runtimes();
-        let etag = at_v1(&other, dir.path());
-        if !drop_at(&slow, call(open(dir.path()), etag), step, |abandoned| {
-            store_v2(&other, dir.path());
-            abandoned.let_it_run();
-        }) {
-            assert!(step > 0, "the call wasn't cut anywhere");
-            return lost;
-        }
-        let (body, etag) = other.block_on(open(dir.path()).get(KEY)).unwrap();
-        if body != b"v2" {
-            lost.push((step, format!("{:?} {etag:?}", String::from_utf8_lossy(&body))));
-        }
-    }
-    panic!("the call never ended");
+    FilesBackend::open(dir)
 }
 
 #[test]
 fn a_dropped_delete_cas_never_deletes_a_later_version() {
-    let lost = steps_losing_v2(|db, etag| {
+    let lost = steps_losing_v2::<FilesBackend>(|db, etag| {
         Box::pin(async move {
             let _ = db.delete_cas(KEY, &etag).await.unwrap();
         })
@@ -200,7 +31,7 @@ fn a_dropped_delete_cas_never_deletes_a_later_version() {
 
 #[test]
 fn a_dropped_delete_never_deletes_a_later_version() {
-    let lost = steps_losing_v2(|db, _| {
+    let lost = steps_losing_v2::<FilesBackend>(|db, _| {
         Box::pin(async move {
             let _ = db.delete(KEY).await.unwrap();
         })
@@ -210,7 +41,7 @@ fn a_dropped_delete_never_deletes_a_later_version() {
 
 #[test]
 fn a_dropped_put_never_replaces_a_later_version() {
-    let lost = steps_losing_v2(|db, etag| {
+    let lost = steps_losing_v2::<FilesBackend>(|db, etag| {
         Box::pin(async move {
             let _ = db.put_cas(KEY, b"dropped".to_vec(), Some(&etag)).await.unwrap();
         })
@@ -223,7 +54,7 @@ fn a_dropped_put_never_replaces_a_later_version() {
 fn a_dropped_put_stream_never_replaces_a_later_version() {
     let source = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(source.path(), b"dropped").unwrap();
-    let lost = steps_losing_v2(|db, _| {
+    let lost = steps_losing_v2::<FilesBackend>(|db, _| {
         let source = source.path().to_path_buf();
         Box::pin(async move { db.put_stream(KEY, &source).await.unwrap() })
     });
@@ -237,7 +68,7 @@ fn assert_v2_never_has_the_etag_of_v1(call: impl Fn(Arc<FilesBackend>, String) -
     for step in 0..MAX_STEPS {
         let dir = tempfile::tempdir().unwrap();
         let (slow, other) = runtimes();
-        let etag = at_v1(&other, dir.path());
+        let etag = at_v1::<FilesBackend>(&other, dir.path());
         if !drop_at(&slow, call(open(dir.path()), etag.clone()), step, |abandoned| {
             abandoned.let_it_run()
         }) {
@@ -280,7 +111,7 @@ fn a_dropped_put_stream_never_stores_what_its_file_became() {
     for step in 0..MAX_STEPS {
         let dir = tempfile::tempdir().unwrap();
         let (slow, other) = runtimes();
-        at_v1(&other, dir.path());
+        at_v1::<FilesBackend>(&other, dir.path());
         let source = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(source.path(), b"v2").unwrap();
         let (db, path) = (open(dir.path()), source.path().to_path_buf());
