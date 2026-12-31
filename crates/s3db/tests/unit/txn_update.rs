@@ -109,7 +109,7 @@ async fn recovery_rolls_back_a_stale_preparing_record() {
         .await
         .unwrap();
 
-    assert_eq!(recovered, 1);
+    assert_eq!(recovered.recovered, 1);
     assert_eq!(
         value_at(&backend, &cipher, "a").await,
         Some(1),
@@ -157,7 +157,7 @@ async fn recovery_rolls_a_stale_committed_record_forward() {
         .await
         .unwrap();
 
-    assert_eq!(recovered, 1);
+    assert_eq!(recovered.recovered, 1);
     assert_eq!(
         value_at(&backend, &cipher, "a").await,
         Some(2),
@@ -202,8 +202,9 @@ async fn apply_recognizes_an_op_already_applied_by_a_prior_attempt() {
     };
     hold_lock(&backend, &cipher, "a", "retry").await;
 
-    let mut overwrote = Vec::new();
-    apply(&backend, &cipher, &record, &mut overwrote).await.unwrap();
+    let mut overwrote = Overwritten::default();
+    let _ = apply(&backend, &cipher, &record, &mut overwrote).await.unwrap();
+    let overwrote = overwrote.keys;
 
     assert!(
         overwrote.is_empty(),
@@ -236,7 +237,10 @@ async fn recovery_leaves_a_young_transaction_alone() {
         .await
         .unwrap();
 
-    assert_eq!(recovered, 0, "a transaction still in flight must not be dismantled");
+    assert_eq!(
+        recovered.recovered, 0,
+        "a transaction still in flight must not be dismantled"
+    );
     assert_eq!(locks(&backend).await.len(), 1);
     assert_eq!(records(&backend).await.len(), 1);
 }
@@ -305,7 +309,7 @@ async fn recovery_finishes_an_abandoned_aborting_record() {
         .unwrap();
 
     assert_eq!(
-        recovered, 1,
+        recovered.recovered, 1,
         "a sweep that died mid-abort must be finished by the next one"
     );
     assert!(locks(&backend).await.is_empty());

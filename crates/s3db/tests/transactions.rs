@@ -664,6 +664,7 @@ async fn sweep_updates(backend: &Faulty) -> usize {
     recover_stale_updates(backend, &cipher(), Duration::from_millis(1))
         .await
         .unwrap()
+        .recovered
 }
 
 #[tokio::test]
@@ -896,7 +897,7 @@ async fn sweeping_a_record_keeps_a_lock_it_never_took() {
     let swept = recover_stale_updates(&*backend, &cipher(), Duration::from_secs(10))
         .await
         .unwrap();
-    assert_eq!(swept, 1);
+    assert_eq!(swept.recovered, 1);
     assert_eq!(keys(&backend, ".conf/txn-update/.locks/").await.len(), 1);
 
     resume.add_permits(1);
@@ -925,7 +926,7 @@ async fn a_swept_update_keeps_a_type_json_cannot_hold() {
 
     tokio::time::sleep(Duration::from_millis(5)).await;
     let recovered = recover_stale_updates(&*backend, &cipher(), Duration::from_millis(1)).await;
-    assert_eq!(recovered.unwrap(), 1);
+    assert_eq!(recovered.unwrap().recovered, 1);
     for (key, address) in [("data/a", addresses[0]), ("data/b", addresses[1])] {
         let (stored, _) = get_json::<Option<IpAddr>>(&*backend, key, &cipher()).await.unwrap();
         assert_eq!(stored, Some(address));

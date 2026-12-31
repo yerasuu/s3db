@@ -62,7 +62,7 @@ async fn a_lock_landing_after_its_record_is_gone_is_freed() {
 
     tokio::time::sleep(Duration::from_millis(5)).await;
     let recovered = recover_stale_updates(backend, &cipher, Duration::ZERO).await.unwrap();
-    assert_eq!(recovered, 0, "there was no record to finish");
+    assert_eq!(recovered.recovered, 0, "there was no record to finish");
     assert!(run_update(backend, &cipher, vec![op]).await.unwrap().is_committed());
     assert_eq!(get_json::<u32>(backend, KEY, &cipher).await.unwrap().0, 2);
 }
@@ -97,7 +97,8 @@ async fn an_old_lock_with_a_young_record_is_kept() {
     );
 
     let age = Duration::from_secs(60);
-    assert_eq!(recover_stale_updates(backend.as_ref(), &cipher, age).await.unwrap(), 0);
+    let young = recover_stale_updates(backend.as_ref(), &cipher, age).await.unwrap();
+    assert_eq!(young.recovered, 0);
     assert!(backend.get(&lock_key(KEY)).await.unwrap().1.is_some());
 }
 
@@ -158,7 +159,10 @@ async fn a_write_failing_in_the_sweep_leaves_only_its_own_key_locked() {
     }
 
     assert_eq!(
-        recover_stale_updates(backend, &cipher, Duration::ZERO).await.unwrap(),
+        recover_stale_updates(backend, &cipher, Duration::ZERO)
+            .await
+            .unwrap()
+            .recovered,
         1
     );
     assert_eq!(list_all_keys(backend, "").await.unwrap(), [KEY]);

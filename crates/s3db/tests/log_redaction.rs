@@ -371,6 +371,48 @@ async fn a_value_set_aside_is_a_warning_naming_its_object() {
     assert!(!logged("alice"), "{events:?}");
 }
 
+/// If a process dies there, the log is what says that it happened.
+#[tokio::test]
+async fn overwriting_a_plain_write_is_logged_without_its_name() {
+    let capture = Capture::default();
+    let _guard = log_capture::set_default(capture.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let backend = LocalBackend::new(&LocalParams::new(
+        dir.path().to_string_lossy().into_owned(),
+        LocalEngine::Files,
+    ));
+    let cipher = Cipher::from_key(&[7; 32], s3db::CipherAlgorithm::default());
+    let key = "people/alice";
+    let record = serde_json::json!({
+        "txn_id": "00",
+        "status": "Committed",
+        "started_at_ms": 1,
+        "ops": [{ "key": key, "value": 1, "expected_etag": null }],
+    });
+    let lock = serde_json::json!({ "txn_id": "00", "acquired_at_ms": 1 });
+    let encoded = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, key);
+    for (key, value) in [
+        (".conf/txn-update/00.json", record),
+        (&format!(".conf/txn-update/.locks/{encoded}.json"), lock),
+        (key, serde_json::json!(99)),
+    ] {
+        let stored = s3db::put_json(&backend, key, &value, None, &cipher).await;
+        assert_eq!(stored.unwrap(), Cas::Ok);
+    }
+
+    let report = s3db::recover_stale_updates(&backend, &cipher, Duration::ZERO)
+        .await
+        .unwrap();
+
+    let copy = &report.kept_copies.kept()[0];
+    let events = capture.0.lock().unwrap();
+    let logged = events
+        .iter()
+        .find(|(level, line)| *level == Level::WARN && line.contains(copy.as_str()));
+    let (_, line) = logged.unwrap();
+    assert!(line.contains("people/#") && !line.contains("alice"), "{line}");
+}
+
 /// Each goes on over a record it can't read, so the warning is all that says why: the
 /// cause has to be in it, and the name still not.
 #[tokio::test]

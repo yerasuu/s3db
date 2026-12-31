@@ -44,7 +44,8 @@ async fn sweep(backend: &dyn Backend) -> usize {
 
 async fn sweep_updates(backend: &dyn Backend) -> usize {
     tokio::time::sleep(Duration::from_millis(5)).await;
-    recover_stale_updates(backend, &cipher(), MAX_AGE).await.unwrap()
+    let swept = recover_stale_updates(backend, &cipher(), MAX_AGE).await;
+    swept.unwrap().recovered
 }
 
 /// A `run` that fails on `key` is undone by the sweep, which then forgets it.

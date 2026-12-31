@@ -371,7 +371,9 @@ pub async fn apply(backend: &dyn Backend, cipher: &Cipher, options: &ApplyOption
     for step in Step::ALL.into_iter().filter(|step| step.is_recovery()).filter(wanted) {
         let recovered = match step {
             Step::RecoverTransactions => recover_transactions(backend, cipher, options.transaction_max_age).await,
-            _ => crate::recover_stale_updates(backend, cipher, options.transaction_max_age).await,
+            _ => crate::recover_stale_updates(backend, cipher, options.transaction_max_age)
+                .await
+                .map(|report| report.recovered),
         };
         let outcome = match recovered {
             Ok(changed) => StepOutcome::Done {

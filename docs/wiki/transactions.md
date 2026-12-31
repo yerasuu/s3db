@@ -60,10 +60,43 @@ writes still to be made by recovery. Don't run an `Unfinished` batch again.
 What to know:
 
 - Atomic against other `run_update` calls, **not isolated against plain writes**: a `Collection::put` doesn't see the
-  locks. A value overwritten that way is listed in `report.overwrote_unlocked`.
+  locks. The transaction wins: a key overwritten that way is listed in `report.overwrote_unlocked`, or in the report of
+  `recover_stale_updates` if that was what wrote it, and in a warning in the log. The value it had is kept, see
+  [below](#values-that-a-transaction-replaced).
 - A crashed transaction leaves locks; only `recover_stale_updates` frees them. Run it at startup and periodically,
   with a `max_age` well above the longest pause a live process can have.
 - A committed value that can never be stored is kept under `.conf/txn-update-aborted/` for a person to resolve.
+
+### Values that a transaction replaced
+
+A plain write that lands while a `run_update` is writing the same key was told that it was stored. Before the
+transaction overwrites it, it stores a copy under `.conf/txn-update-replaced/`, and leaves the key as it is while that
+can't be confirmed (`Unfinished`). It costs one write more, and only when this happens. `report.kept_copies` has the keys of
+the copies:
+
+```rust
+#[derive(Default, serde::Deserialize)]
+struct Replaced {
+    key: String,
+    value: Note,
+}
+
+for copy in &report.kept_copies {
+    let (replaced, _) = s3db::get_json::<Replaced>(b, copy, &cipher).await?;
+    // Merge `replaced.value` into what is at `replaced.key`, if it still matters.
+    s3db::delete_object(b, copy).await?;
+}
+```
+
+- **Nothing deletes the copies but you**: neither `gc::sweep` nor another transaction. If plain writes and transactions
+  often meet at the same keys, look at them regularly, or do those writes with `run_update` too.
+- `recover_stale_updates` returns the same two lists for what it overwrote. If it returns an error, or the process dies
+  first, what is under the prefix is the whole account. `s3db-inspect ls .conf/txn-update-replaced/` lists it,
+  `s3db-inspect get` shows a copy, and `compat::check` reports `ReplacedValues`.
+- A copy also has `txn_id` and `replaced_at_ms`. That of the entry of a hashed index has all of it in `raw`, for
+  `HashedEntry::parse`. An object that wasn't a value has a null `value`, and is in `raw`, or in `sealed` if the
+  cipher didn't open it.
+- A key deleted meanwhile is written again, and listed without a copy.
 
 ## What readers see meanwhile
 
@@ -80,7 +113,7 @@ looks at the records or locks of a transaction: not `get`, listings, index looku
 - Don't act on a key that `txn::run` may be creating (an e-mail sent, a payment made) before that call returns
   `Cas::Ok`. If readers can't know, use `run_update` with `UpdateOp::create` only: it writes nothing before
   committing. In exchange, a plain write that creates one of its keys at the same time can be overwritten, and is
-  then listed in `report.overwrote_unlocked`; `txn::run` would give way to it.
+  then listed in `report.overwrote_unlocked`, with a copy kept; `txn::run` would give way to it.
 - Run both recoveries at startup and periodically: they end what a crash left in sight.
 - A backup taken meanwhile keeps the half it saw, and no recovery completes it where it is restored.
 

@@ -299,6 +299,19 @@
   for up to 31 minutes.
 - Other processes, other backend objects and restarts don't know of requests without an answer. The wiki has
   [the whole table](docs/wiki/configuration-and-backends.md#requests-without-an-answer).
+- **`run_update` no longer loses the value of a plain write that it overwrites.** A `put` that landed on a key of a committed
+  transaction was told that it was stored, and was then replaced. The transaction still wins, but first it stores a
+  copy of that value under `.conf/txn-update-replaced/`. If the copy can't be confirmed the key isn't written, and the
+  transaction is `Unfinished` until `recover_stale_updates` can. **Nothing deletes the copies but you**: the new
+  `UpdateReport::kept_copies` has their keys, and `compat::check` reports them as `Issue::ReplacedValues`. A batch that meets
+  no such write makes the same requests as before. See
+  [Values that a transaction replaced](docs/wiki/transactions.md#values-that-a-transaction-replaced).
+  - **What was overwritten by 0.8.x is gone**; `overwrote_unlocked` was the only sign, and there was none if a recovery did it.
+- **`recover_stale_updates` returns an `UpdateRecoveryReport` instead of a number**, with what it overwrote: `overwrote_unlocked`
+  and `kept_copies`. It said nothing of it. Replace the number by `report.recovered`. Every overwrite is also a warning in
+  the log, of `run_update` too.
+- **`run_update` unlocks each key once it is written**, not all of them at the end. If it died in between, the recovery
+  wrote the finished keys again, over what plain writes had stored in them since.
 
 ### Security
 

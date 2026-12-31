@@ -201,7 +201,7 @@ async fn assert_nothing_left(backend: &dyn Backend, stored: &[&str], case: &str)
     assert_eq!(keys(backend).await, stored, "{case}");
     tokio::time::sleep(Duration::from_millis(5)).await;
     let swept = recover_stale_updates(backend, &cipher(), Duration::from_millis(1)).await;
-    assert_eq!(swept.unwrap(), 0, "{case}");
+    assert_eq!(swept.unwrap().recovered, 0, "{case}");
 }
 
 #[tokio::test]
