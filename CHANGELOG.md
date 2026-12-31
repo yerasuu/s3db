@@ -368,6 +368,9 @@
     by how much, what s3db does meanwhile and how to put it right. There is a warning when it is over.
   - New `s3db::clock_skew`: `status` (no request, for health checks), `learn` and `proven_time`. `HealthProbe::clock` and
     `GET /clock` of the REST browser say the same.
+  - New `s3db-inspect clock` prints it, in UTC, and `clock --set --yes` sets the clock of the system by the right time if two
+    clocks that don't depend on each other agree on it. It takes root with `CAP_SYS_TIME`; without them it says what to do on
+    the host or node. The library never sets a clock.
   - It takes no request but for one `GET` of `.conf/clock`, which is never there, if s3db needs the time before anything
     else has been read. Another one follows if the store takes any signature.
   - `expire_due` takes your `now` back by as much as the machine is ahead, and never moves it forward.

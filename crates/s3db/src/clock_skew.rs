@@ -10,7 +10,7 @@
 //!
 //! All of it is UTC, and the time zone of the machine changes nothing.
 //!
-//! Nothing here sets a clock.
+//! Nothing here sets a clock. `s3db-inspect clock --set` does, if it may.
 
 use crate::backend::Backend;
 use crate::error::ErrorKind;

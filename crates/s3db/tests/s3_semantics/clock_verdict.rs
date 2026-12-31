@@ -405,3 +405,77 @@ fn the_time_zone_of_the_machine_changes_nothing() {
         assert!(ran.status.success() && said.contains("4 passed"), "{zone}: {said}");
     }
 }
+
+/// Never with `--yes` where it would be set: whoever runs this may be root.
+async fn clock_command(fake: &Fake, zone: &str, flags: &[&str]) -> (Option<i32>, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let servers = fake.time_servers.lock().unwrap().clone();
+    let json = serde_json::json!({
+        "driver": "s3", "bucket": "b", "access_key_id": "AKIDEXAMPLE", "secret_access_key": "secret",
+        "endpoint_url": format!("http://{}", fake.addr), "path_style": true, "allow_insecure_http": true,
+        "time_servers": servers,
+    });
+    std::fs::write(&config, json.to_string()).unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_s3db-inspect"));
+    command.arg("--config").arg(&config).arg("clock").args(flags);
+    command.env("TZ", zone).stdin(std::process::Stdio::null());
+    // Not on this thread, on which the fakes answer.
+    let ran = tokio::task::spawn_blocking(move || command.output())
+        .await
+        .unwrap()
+        .unwrap();
+    let said = [ran.stdout, ran.stderr].concat();
+    (ran.status.code(), String::from_utf8(said).unwrap())
+}
+
+#[tokio::test]
+async fn the_shell_says_which_clock_is_wrong() {
+    for (store, servers, code, said) in [
+        (0, vec![0], 0, "the clocks agree"),
+        (HOUR, vec![HOUR], 1, "this machine is WRONG"),
+        (HOUR, vec![], 1, "nothing tells which is wrong"),
+    ] {
+        let (fake, _) = clocks_at(store, &servers).await;
+        let (exit, output) = clock_command(&fake, "Asia/Kolkata", &[]).await;
+        assert_eq!(exit, Some(code), "{output}");
+        assert!(output.contains(said), "{output}");
+    }
+}
+
+/// `--yes` only where there is nothing to set it to, or no need.
+#[tokio::test]
+async fn the_clock_is_only_set_by_one_that_is_proven() {
+    let (fake, _) = clocks_at(-HOUR, &[-HOUR]).await;
+    let is_right_now = |output: &str| {
+        // To the minute, and it may just be changing.
+        let now = i64::try_from(fake.now_ms() / 1000).unwrap();
+        let minute = |seconds: i64| {
+            let time = aws_sdk_s3::primitives::DateTime::from_secs(seconds);
+            let text = time.fmt(aws_sdk_s3::primitives::DateTimeFormat::DateTime).unwrap();
+            text[..text.rfind(':').unwrap()].to_string()
+        };
+        [now - 30, now + 30]
+            .iter()
+            .any(|at| output.contains(&format!("to {}", minute(*at))))
+    };
+    for zone in ["UTC", "America/Los_Angeles"] {
+        let (exit, output) = clock_command(&fake, zone, &["--set"]).await;
+        assert_eq!(exit, Some(0), "{output}");
+        assert!(output.contains("would set") && is_right_now(&output), "{output}");
+        assert!(output.contains("Z, and with it"), "{output}");
+    }
+    for (store, servers) in [(HOUR, vec![]), (HOUR, vec![2 * HOUR]), (0, vec![HOUR]), (0, vec![])] {
+        let (fake, _) = clocks_at(store, &servers).await;
+        let (exit, output) = clock_command(&fake, "UTC", &["--set", "--yes"]).await;
+        assert_eq!(exit, Some(1), "{output}");
+        assert!(output.contains("none can be trusted"), "{output}");
+    }
+    for (store, servers) in [(0, vec![0]), (HOUR, vec![0])] {
+        let (fake, _) = clocks_at(store, &servers).await;
+        let (exit, output) = clock_command(&fake, "UTC", &["--set", "--yes"]).await;
+        assert_eq!(exit, Some(0), "{output}");
+        assert!(output.contains("nothing to set"), "{output}");
+    }
+    assert_eq!(clock_command(&fake, "UTC", &["--yes"]).await.0, Some(1));
+}

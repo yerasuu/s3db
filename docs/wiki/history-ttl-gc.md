@@ -184,7 +184,8 @@ if asked.verdict == ClockVerdict::Undecided {
 }
 ```
 
-`HealthProbe::clock` and `GET /clock` of [the browser](rest-browser.md) give the same.
+`HealthProbe::clock`, `GET /clock` of [the browser](rest-browser.md) and
+[`s3db-inspect clock`](command-line-tools.md#clock) give the same.
 
 ### Containers and Kubernetes
 
@@ -196,6 +197,9 @@ timedatectl                      # "System clock synchronized" should be yes
 timedatectl set-ntp true         # with systemd-timesyncd
 chronyc tracking; chronyc makestep   # with chrony
 ```
+
+Or, where NTP can't be reached, [`s3db-inspect clock --set`](command-line-tools.md#clock) as root on the node, by the time of the
+store or of a time server.
 
 On a managed cluster, replace the node if you can't reach it. A virtual machine that was suspended is a common cause.
 

@@ -6,7 +6,8 @@
 //! database gives that up on the day of the cutover; this gives it back.
 //!
 //! Read-only apart from `rm`, `destroy-database`, `adopt-database`, `rebind`, `migrate-bootstrap`,
-//! `repair-counters` and `compat apply`. `destroy-database` deletes a database of
+//! `repair-counters`, `clock --set` and `compat apply`. `clock --set` writes nothing in the bucket, it sets the clock of
+//! the system. `destroy-database` deletes a database of
 //! `s3db::db` and needs its id. `adopt-database` writes a new one at a root with nothing. The others need `--yes` or `--apply`: `rm` deletes an
 //! object, `rebind` writes one back re-sealed, `migrate-bootstrap` rewrites
 //! `.conf/encryption.json` and `repair-counters` writes version counters. `compat apply` runs the steps of
@@ -24,6 +25,8 @@
 //! `S3DB_PASSPHRASE` and `S3DB_RETIRED_PASSPHRASES` and never from an argument:
 //! an argument lands in shell history and in every `ps` listing on the machine.
 
+#[path = "shared/clock.rs"]
+mod clock;
 #[path = "shared/compat.rs"]
 mod compat;
 #[path = "../decode_error.rs"]
@@ -33,6 +36,8 @@ mod forms;
 #[path = "../msgpack.rs"]
 mod msgpack;
 mod shared;
+#[path = "shared/utc.rs"]
+mod utc;
 #[path = "shared/verify_log.rs"]
 mod verify_log;
 #[path = "shared/verify_sst.rs"]
@@ -117,6 +122,14 @@ commands:
                           version counter (<key>.s3dbrev) is damaged or missing,
                           and with --apply give them a new version. Changes no
                           object, and the application can be running
+  clock [--set [--yes]]   which clock is wrong, if any: this machine's or the store's.
+                          Without AWS or R2 it takes `time_servers` in the config
+                          to tell. Every time is UTC. Exits with 0 if they agree, 1
+                          if one is wrong or it failed, 2 if nothing tells.
+                          --set prints what the clock of this machine would be set
+                          to, and with --yes sets it, for which it has to be root
+                          with CAP_SYS_TIME. That is the clock of the host, and of
+                          every container and pod on it
   compat check [--quick] [--collections p,q] [--collection <spec>]...
                [--spool <dir>]
                           which releases wrote what is in the bucket and what it
@@ -267,6 +280,7 @@ async fn run() -> Result<()> {
         "rebind" => rebind(&backend, encryption, operands).await,
         "migrate-bootstrap" => migrate_bootstrap(&backend, operands).await,
         "repair-counters" => repair_counters(&backend, operands).await,
+        "clock" => clock::run(&backend, operands).await,
         "compat" => compat::run(&backend, encryption, operands).await,
         "--help" | "-h" | "help" => {
             println!("{USAGE}");
