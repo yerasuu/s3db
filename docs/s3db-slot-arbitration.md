@@ -1,0 +1,555 @@
+# Escribir en un servidor sin condiciones atómicas: diseño
+
+> **Estado: diseño, sin código.** Para servidores como MEGA S4, que aceptan todas las escrituras condicionales que
+> llegan a la vez ([medidas](measurements-s3.md)) y en los que hoy el driver `s3` se niega a escribir. Lo que falta por
+> decidir está en la [sección 13](#13-decisiones-del-dueño).
+
+## 1. Conclusión
+
+La idea de partida era un modo experimental que arbitra con subidas por partes: quien consigue subir la parte 1 de una
+subida gana. **Se puede hacer seguro, pero no compensa.** La propuesta tal cual tiene agujeros que pierden datos
+(sección 3.4); con dos reglas más se cierran, y quedan tres problemas que no tienen arreglo con subidas solas:
+
+1. **No sabe crear una clave.** La subida que decide la versión siguiente la nombra la versión anterior. La primera no
+   tiene anterior, y ponerse de acuerdo en qué subida usar es el mismo problema que se quería resolver.
+2. **Puede dejar una clave sin escritura para siempre.** Basta con que mueran todas sus subidas: por clientes que se
+   cortan o porque el servidor caduque las subidas sin terminar, y no dice cuándo lo hace.
+3. **Cada clave viva tiene varias subidas sin terminar**, por tiempo indefinido. No se sabe si hay límite ni qué
+   cuestan.
+
+Hay otra forma que no usa subidas ni condiciones, solo `PUT`, `GET`, `LIST` y `DELETE` de claves que no se repiten: el
+protocolo de **papeletas** de la sección 4, que es Paxos sobre un disco compartido (Disk Paxos, CASPaxos). Crea claves
+sin ayuda, un cliente muerto no bloquea a nadie y no quedan subidas abiertas. Solo necesita que lo confirmado se
+vea en el listado siguiente, y las subidas necesitan eso también.
+
+| | Subidas | Papeletas |
+|---|---|---|
+| Lo que tiene que cumplir el servidor | Parte 1 atómica, muerte definitiva, `ListParts` al día **y** lecturas y listados al día | Lecturas y listados al día |
+| Documentado por MEGA | Que una parte no se repite. Lo demás, no | No |
+| Crear una clave | No, sin otro mecanismo | Sí |
+| Un cliente se corta | Gasta una subida; calla y para la clave de 70 a 130 s | No afecta a los demás |
+| Clave sin escribir en meses | Depende de cuánto duren las subidas | Sin efecto |
+| Varios escritores a la vez | Siempre gana uno a la primera | Se estorban: con 8 sobre una clave, una escritura cada 5 a 9 s |
+| Escritura sin disputa | Unas 17 peticiones, unos 0,5 s (cálculo) | 5 peticiones y la limpieza, 0,47 s (p50 medido) |
+
+**Recomendación:** si se hace el modo experimental, con papeletas. Y no presentarlo como apto para datos que no estén
+también en otro sitio: la consistencia de la que depende **no está documentada** y solo se ha medido. Si se quiere una
+garantía, la respuesta sigue siendo un servidor con condiciones atómicas (AWS S3, R2, MinIO).
+
+El resto del documento especifica las dos, porque comparten casi todo: dónde se guarda, los métodos y las pruebas.
+
+## 2. Qué hay que dar
+
+Lo de [`Backend`](../crates/s3db/src/backend.rs) y los requisitos R1 a R8 del
+[registro de commits](s3db-commit-log.md#3-qué-tiene-que-dar-cada-driver). Para una clave, con cualquier número de
+procesos y máquinas:
+
+- **G1.** `put_cas` y `delete_cas` son atómicos: cada uno ocurre en un instante entre su petición y su respuesta.
+- **G2.** Tras `Ok`, y tras `Conflict`, cualquier lectura posterior ve ese estado o uno más nuevo.
+- **G3.** Lo que devuelve una lectura no se puede deshacer: ninguna lectura posterior ve algo anterior.
+- **G4.** `Conflict` significa que no se escribió. Lo que no se sabe es `Unconfirmed`, nunca `Conflict`.
+- **G5.** Ante algo que no se entiende, error, no una suposición.
+
+### Lo que se supone del servidor
+
+| | Suposición | Subidas | Papeletas | Qué se sabe |
+|---|---|---|---|---|
+| S1 | Un `PUT` contestado se ve en el `GET` y en el `LIST` que se piden después, desde cualquier máquina. Lo mismo un `DELETE` | Sí | Sí | Medido, 0 fallos en 2 760 parejas entre dos máquinas. No documentado |
+| S2 | Una página de un listado es un instante: lo que hay en ella estaba a la vez | No | Sí | Sin medir. Solo se comprueba en parte con S1 |
+| S3 | Un objeto se ve entero o no se ve | Sí | Sí | Es el contrato de S3 |
+| S4 | De varias subidas de la misma parte gana una | Sí | No | Medido. Que no se repite está documentado |
+| S5 | Una subida que contesta `NoSuchUpload` no vuelve | Sí | No | Medido, sin documentar |
+| S6 | `ListParts` enseña la parte ganada, y deja de enseñarla cuando la subida muere | Sí | No | Medido, sin documentar |
+
+Si S1 falla, **se pierden datos sin aviso** en los dos protocolos. Las que tienen riesgo real son S1 y S2 con el
+servidor degradado o repartido entre regiones: la especificación dice que un bucket se lee por cualquier región, y eso
+no se ha probado. Todos los que usen un bucket tienen que ir por el mismo `endpoint_url`.
+
+## 3. El protocolo con subidas
+
+### 3.1 Objetos
+
+Las versiones de una clave se numeran: 1, 2, 3…
+
+| Objeto | Qué es | Quién lo escribe |
+|---|---|---|
+| `P(n, h)` | Propuesta para la versión `n`: el valor, y los identificadores de las `m` subidas que decidirán la `n+1` | Quien quiere escribir, antes de intentarlo. `h` es el SHA-256 de lo que contiene |
+| `U(n, i)` | Subida sin terminar número `i` para decidir la versión `n`. Nombrada en la versión `n−1` | Quien propuso la `n−1` |
+| `D(n, i)` | «En `U(n, i)` salió `h`» | Cualquiera que vea la parte ganada |
+| `C(n)` | «La versión `n` es `h`», ya firme | Cualquiera que haya confirmado `D(n, i)` |
+
+El cuerpo de una subida sin terminar no se puede leer: `ListParts` solo da el MD5 y el tamaño. Por eso lo que se sube a
+la parte 1 son los 32 bytes de `h`, y `P(n, h)` tiene en su nombre el MD5 de esos 32 bytes, para encontrarlo desde
+`ListParts`. `P` tiene que estar guardada **antes** de subir la parte, o un ganador que muere deja una elección que
+nadie sabe leer.
+
+No se usa `CompleteMultipartUpload`. Haría más cómodo publicar el valor, pero después la subida contesta
+`NoSuchUpload`, igual que una muerta, y las dos cosas hay que poder distinguirlas.
+
+### 3.2 Decidir la versión `n`
+
+Con la versión `n−1` en la mano, para `i` de 0 a `m−1`:
+
+1. `ListParts` de `U(n, i)`.
+2. **Vacía.** Se sube la parte 1 con el `h` propio, o con el heredado del paso 4. Cualquiera que sea la respuesta, `200`
+   incluido, se vuelve al paso 1: quien dice quién ganó es `ListParts`.
+3. **Con ganador `h`.** Se escribe `D(n, i) = h` y **se vuelve a pedir `ListParts`**. Si sigue ahí, la versión `n` es
+   `h`: se escribe `C(n)` y se contesta. Si la subida ha muerto entre medias, paso 4.
+4. **Muerta.** Se lee `D(n, i)`. Si existe, **desde aquí solo se puede proponer ese valor**, no el propio. Se pasa a
+   `i+1`.
+5. **Ocupada sin ganador** (la parte se rechaza y `ListParts` no enseña nada): alguien está enviando. Se espera y se
+   vuelve al paso 1. Puede durar unos dos minutos.
+6. No quedan subidas: la clave no se puede escribir. Error, y nada más (sección 3.5).
+
+### 3.3 Por qué es seguro
+
+Es Paxos: cada subida es una ronda, y la muerte de una subida cierra su ronda para siempre (S5).
+
+1. En una ronda gana como mucho un valor (S4).
+2. *Confirmar* `h` en la ronda `i` es ver `D(n, i) = h` ya escrita y, **después**, la subida viva con `h`.
+3. Quien llega a la ronda `i+1` vio la subida `i` muerta. Como no resucita, lo vio después de toda confirmación en `i`.
+   Entonces `D(n, i)` ya estaba (S1), la lee en el paso 4 y propone `h`.
+4. Por inducción, si `h` se confirma en la ronda `i`, en todas las posteriores solo se propone `h`. No puede confirmarse
+   otro valor.
+5. Nadie contesta `Ok`, ni devuelve un valor leído, sin confirmar o sin `C(n)`.
+
+De aquí sale algo que mejora la propuesta: **no hace falta suponer que una parte ganada sobrevive**. Si una regla del
+servidor, un administrador o un fallo borra la subida en cualquier momento, se pierde disponibilidad, no datos.
+
+### 3.4 Agujeros de la propuesta inicial
+
+| # | Qué pasa | Arreglo |
+|---|---|---|
+| A1 | `U0` se gana y se contesta `Ok`; luego `U0` desaparece. Otro escritor la da por muerta, usa el repuesto `U1` y gana. **Dos valores confirmados para la misma versión** | `D(n, i)`, el segundo `ListParts` y la regla de heredar |
+| A2 | El ganador muere antes de guardar el valor. Se sabe su MD5 y no qué escribió: **la clave queda parada** | La propuesta se guarda antes |
+| A3 | A un escritor se le pierde la respuesta; otro termina su escritura; un tercero borra la clave. El primero ve otra vez el estado que esperaba y **escribe por segunda vez** | Quien ha llegado a proponer en la versión `n` solo puede volver a intentarlo si ve que la `n` es de otro. Si ya va por una posterior, `Unconfirmed` |
+| A4 | Al limpiar, un escritor atrasado ve `U0` abortada y, si `D(n, 0)` ya no está, ocupa `U1`, aún viva | Orden de la limpieza, sección 9 |
+| A5 | Crear la clave | **Sin arreglo** solo con subidas |
+| A6 | Se acaban los repuestos | **Sin arreglo** solo con subidas |
+| A7 | Un cliente con credenciales ocupa la parte y calla: de 70 a 130 s parados por repuesto, y la subida muere | Ninguno. Basta uno por repuesto para llegar a A6 |
+
+A1 y A3 no son teóricos: el modelo de la sección 11 los encuentra al quitar cada regla.
+
+### 3.5 Crear y recuperar, si aun así se hiciera
+
+**Crear.** Un registro de nacimientos: `s` claves internas cuyas primeras subidas se preparan una sola vez, a mano, con
+el bucket parado. Crear `K` es escribir en la clave interna `hash(K) mod s` una versión nueva que nombra las primeras
+subidas de `K`. Cada creación cuesta dos escrituras, y todas las de un mismo grupo van en fila. El registro de commits
+crea **una clave por commit**, así que pagaría esto siempre. Y el registro de nacimientos crece con cada clave, o hay
+que borrar de él, que es otra escritura.
+
+La alternativa de «cada uno abre una subida y gana la menor de `ListMultipartUploads`» **no es segura**: quien lista
+primero ocupa la suya, y después aparece una menor.
+
+**Recuperar.** Elegir subidas nuevas para una clave que se ha quedado sin ellas es ponerse de acuerdo otra vez. Solo es
+seguro con todo parado y a mano, o con las papeletas de la sección siguiente. Y si las papeletas saben crear y
+recuperar, saben hacerlo todo: las subidas sobran.
+
+## 4. El protocolo con papeletas
+
+### 4.1 Objetos
+
+Una **papeleta** es un par (contador, 128 bits al azar), y se ordenan por contador y luego por el resto. Cada intento de
+escribir usa una nueva. Debajo de cada clave solo hay dos clases de objeto:
+
+| Objeto | Qué es |
+|---|---|
+| `p(b, c)` | «Voy a escribir con la papeleta `b`». Vacío. `c` es la papeleta del valor que consta como firme, o nada |
+| `a(b, o)` | El valor, escrito con la papeleta `b`: el cuerpo tal cual, sin envoltorio. `o` identifica la escritura de la que viene, que cambia de papeleta si otro la termina |
+
+Un borrado es un `a` marcado como ausencia, vacío.
+
+Todo está en los nombres, así que **un listado de la clave lo cuenta todo**, con el tamaño y el `ETag` del valor. Este
+es el MD5 del cuerpo, el mismo que da hoy `If-Match`.
+
+**Regla V.** Un `a(b)` solo cuenta si en el mismo listado está su `p(b)`. Es lo que hace inofensivo un valor que llega
+tarde.
+
+Con un listado, el *último valor* es el `a` válido de mayor papeleta. Es **firme** si:
+
+- no hay ninguna `p` de papeleta mayor, o
+- alguna `p` mayor lo nombra en su `c`.
+
+Si no hay ningún `a` válido, la clave está ausente, y eso también es firme.
+
+### 4.2 Sustituir la clave si es la versión `e`
+
+1. **Listar.** Si el último valor es firme y no es `e`, `Conflict`. Es una sola petición.
+2. **Escribir `p(b, c)`**, con `b` mayor que todas las vistas y `c` el último valor si es firme. Un solo intento, sin
+   los reintentos del SDK. Si no hay respuesta, esa papeleta se abandona y se empieza con otra.
+3. **Listar.** Si hay alguna papeleta mayor que `b`, o ya no está `p(b)`, se ha perdido el turno: espera aleatoria y
+   paso 1.
+   - Si el último valor es `e`: se propone el nuevo.
+   - Si no lo es y es firme: `Conflict`.
+   - Si no lo es y no es firme: se propone **ese mismo valor**, con su `o`, para dejarlo firme, y al terminar
+     `Conflict`.
+4. **Escribir `a(b, o)`.** Sin respuesta, se sigue igual: el listado dirá si está.
+5. **Listar.** Si `a(b)` y `p(b)` están y no hay papeleta mayor, está hecho: `Ok`. Si no, no se sabe todavía: paso 1,
+   con la regla R.
+6. **Limpiar**, después de contestar: borrar todo lo de papeleta menor que `b`.
+
+**Regla R** (contra A3). Quien ya ha enviado algún `a` propio solo puede volver a proponer su cambio si se cumple una de
+estas; si no, `Unconfirmed`:
+
+- El último valor tiene su propio `o`: su escritura está ahí. La deja firme y contesta `Ok`.
+- El último valor viene de la misma escritura `o` que cuando lo intentó: nadie ha partido del suyo.
+- Su `p(b)` sigue ahí y no hay ningún valor por encima.
+
+**Leer** es el paso 1. Si el último valor es firme, `GET` de ese objeto. Si no, se vuelve a listar unas pocas veces,
+porque suele ser alguien a medias, y después se deja firme con los pasos 2 a 5 proponiendo el mismo valor. Sin permiso
+de escritura, error `Unconfirmed`.
+
+### 4.3 Por qué es seguro
+
+Supóngase que en el instante `t` un listado enseña `a(b)`, `p(b)` y ninguna papeleta mayor.
+
+1. Toda papeleta `d > b` escribe su `p(d)` después de `t`, y lista después de escribirla. En ese listado está `a(b)` o
+   un valor mayor (S1, S2): lo menor que un valor firme es lo único que se borra.
+2. Entonces lo que propone `d` parte de `b`, o de otro mayor que, por inducción, parte de `b`. El valor de `b` no se
+   pierde nunca: se sustituye.
+3. Los de papeleta menor que `b` que lleguen después no son el último valor.
+4. Si `p(d, c)` nombra `c` como firme es porque alguien vio esa situación, así que cualquiera puede fiarse.
+
+El instante en que ocurre la escritura es el primero en que se cumple la condición de arriba, lo vea o no alguien.
+
+**Borrar del todo.** Un borrado firme `a(t)` se puede quitar del bucket: primero todo lo de papeleta menor, y solo
+cuando esos borrados están confirmados, `a(t)` y `p(t)`. Los contadores empiezan entonces otra vez, y podría parecer
+que una papeleta vieja gana a una nueva. No puede: para escribir su `a`, el atrasado escribió antes su `p`, que se ha
+borrado, y por la regla V no cuenta. Una `p` **mayor** que el último valor firme no se borra nunca, porque puede ser de
+alguien vivo.
+
+A diferencia de las marcas de hoy ([`s3/marker.rs`](../crates/s3db/src/s3/marker.rs)), aquí no queda nada en el sitio de
+lo borrado, ni hay que esperar 31 minutos.
+
+### 4.4 Agujeros
+
+| # | Qué pasa | Qué se hace |
+|---|---|---|
+| B1 | S1 falla una vez: un listado no enseña una `p` o un `a` recientes. **Se pierde una escritura confirmada sin aviso** | Nada lo impide. El sondeo solo lo busca al empezar |
+| B2 | Una `p(b)` duplicada por un proxy llega después de que se borre, **y** también llega tarde su `a(b)`, con la clave borrada del todo entre medias. El valor viejo reaparece | Un solo intento por papeleta y no reutilizar ninguna. Queda el duplicado de un tercero |
+| B3 | Escritores que se quitan el turno unos a otros sin acabar. Con 8 y sin esperas, de 10 a 14 s por escritura (p50) | Espera aleatoria creciente: con 8, baja a 1,4 y 2,4 s para quien gana, pero **entre todos sale una escritura cada 9 s**, peor que los 4,6 s sin ella. Con 2, una cada 0,8 s; con 4, cada 2,9 s. No hay cota. Vale para claves con uno o dos escritores a la vez; para más hay que ajustar las esperas o turnarse con un cerrojo, que solo sería una ayuda y no la garantía |
+| B4 | Más de 1 000 objetos por encima del último valor: no caben en la página que se lee | Orden inverso en los nombres, para que lo mayor salga primero. Si aun así no se llega a un `a` válido y la página está cortada, error |
+| B5 | Tras una limpieza que no llegó a hacerse, el contenido anterior o borrado sigue en el bucket | La siguiente escritura lo quita. Si no la hay, `sweep` (sección 9) |
+| B6 | Más respuestas `Unconfirmed` que con un servidor normal: hasta 13 por cada 24 aceptadas con 8 escritores | Las trata [`doubt.rs`](../crates/s3db/src/doubt.rs). Se pueden reducir añadiendo al nombre de `a` la escritura a la que sustituye; eso no está en el modelo |
+| B7 | Un proceso sin el modo activado, o una versión anterior, escribe en el bucket | Sección 5.2. No se puede impedir a quien tiene credenciales |
+| B8 | Leer puede necesitar escribir | Documentarlo. Con solo lectura, error tras unos intentos |
+
+## 5. Disposición en el bucket
+
+### 5.1 Nombres
+
+Con papeletas:
+
+```text
+.s3db-ballots/<clave escapada>!<contador invertido, 16 hex>-<azar, 32 hex>.p<papeleta firme, o ->
+.s3db-ballots/<clave escapada>!<contador invertido, 16 hex>-<azar, 32 hex>.a<origen, 32 hex>
+.s3db-ballots/<clave escapada>!<contador invertido, 16 hex>-<azar, 32 hex>.d<origen, 32 hex>
+```
+
+- **Contador invertido** (`u64::MAX − n`): lo mayor sale primero, y basta una página. A igual contador gana el menor en
+  orden de texto, para que el orden de los nombres sea el de las papeletas.
+- **Escapado que conserva el orden.** Los listados tienen que salir por orden de la clave de verdad y `list_page` sigue
+  desde una clave. `!` es el separador, así que ningún carácter hasta `"` puede ir tal cual: cada uno se escribe como
+  `"` y otro carácter, en el mismo orden. El resto no cambia. Un prefijo escapado es prefijo de las claves escapadas.
+- **Clave más corta.** El nombre añade hasta 115 bytes, y S4 admite 1 024: quedan unos 900 para la clave ya escapada.
+  Pasarse es `Refused`, como en `ensure_fits`.
+- **Una raíz propia.** Quien lea el bucket sin el modo no toma las papeletas por entradas.
+- Ningún nombre queda debajo de otro (sección 2.1 del registro de commits), así que `hides_nested_keys` no cambia.
+
+Con subidas, `.s3db-slots/<clave escapada>!<versión invertida>.` y `P`, `D` o `C` con lo que lleven.
+
+### 5.2 Marca del modo
+
+`.conf/s3-arbitration.json`, con el protocolo y su versión. Se escribe con un `PUT` sin condición y siempre los mismos
+bytes, así que da igual quién gane.
+
+- **Al escribir por primera vez**, el driver la lee. Si dice otro protocolo o una versión que no conoce, `Refused`.
+- Si no está y el bucket tiene cualquier otro objeto que no sea de un sondeo, `Refused`: hay datos que este modo no
+  vería.
+- Si está y el modo **no** está activado, también las lecturas tienen que fallar. Si no, el bucket parece vacío. Eso
+  cuesta un `GET` por backend y afecta a quien no usa el modo, así que solo se hace donde ya se paga un sondeo, y al
+  abrir una base. Es una decisión (D4).
+- Las versiones ya publicadas no la conocen. Leen el bucket como vacío y, hasta la 0.8.1, **escriben en él**.
+
+## 6. Cada método
+
+En los dos protocolos, `L` es el listado de una clave. Lo que hace hoy el driver está en
+[`s3.rs`](../crates/s3db/src/s3.rs).
+
+| Método | En este modo |
+|---|---|
+| `get`, `get_uncached` | `L`, y `GET` del objeto. Si el `GET` da `404`, alguien lo ha sustituido y limpiado: otra vez desde `L`, con un límite. El `etag` es el MD5, entre comillas, como hoy. `max_get_bytes` se comprueba con el tamaño del listado, antes de descargar |
+| `get_range` | Igual, con `Range` sobre el objeto, que tiene los mismos desplazamientos porque el cuerpo no lleva envoltorio. Cada bloque de una SST cuesta un `L` más. No se puede recordar el nombre sin más: durante la limpieza se leería una versión sustituida |
+| `put_cas` | Sección 4.2 (o 3.2). `None` es «ausente». `expected_etag::ensure_one_version` sigue delante. Los de un ETag igual por tener el mismo cuerpo se comportan como en S3 |
+| `delete_cas` | Lo mismo, proponiendo la ausencia, y después se quita del todo (4.3). No usa `marker.rs`, y vale para todos, no solo para `delete_marking` |
+| `delete` | Un borrado sin condición: propone la ausencia sobre lo que haya. Sin objetos, no hace nada más. Si solo hay una `p` de alguien, propone igual: así su valor ya no puede aparecer después |
+| `delete_many` | `delete` de cada clave, con hasta 16 a la vez, y los borrados físicos juntos en `DeleteObjects`. **Mucho más caro que hoy**: unas 6 peticiones por clave en vez de una por cada 1 000. Para lo que tiene nombre propio y nunca se reescribe (`sst/`, `blob/`, `ckpt/`, trozos) valdría borrar los objetos listados sin más, con un aviso interno como `never_deleted`. Es una mejora aparte |
+| `put_stream` | Se sube a `.s3db-ballots-data/<azar>`, y con eso hecho se pide turno y se copia con `CopyObject` a `a(b)`: durante una subida de minutos cualquiera quitaría el turno. Luego se borra. Sin condición: sustituye a lo que haya. Copiar objetos grandes no está medido; si no vale, el valor sería una referencia, y entonces cambian la limpieza y `get` |
+| `get_stream`, `get_stream_to` | `L` y la descarga de hoy del objeto que diga |
+| `list_prefix`, `list_page` | Listado de la raíz más el prefijo escapado, agrupado por clave. Dos objetos por clave, así que el doble de páginas. Una clave partida entre dos páginas se vuelve a listar sola: la regla V necesita un solo listado. Lo que no sea firme se resuelve como al leer. Los borrados no salen. `next_after` es la clave de verdad, y el siguiente listado empieza tras todos sus objetos |
+| `max_list_bytes` | Sin cambios; cuenta las claves de verdad |
+| `hides_nested_keys` | `false` sin sondear |
+| `evict`, `as_any`, `as_atomic`, `as_range`, `as_spool` | Sin cambios. No hay transacciones de varias claves |
+
+Las marcas locales a la tarea de `backend.rs`:
+
+| Marca | En este modo |
+|---|---|
+| `is_before_removing`, `creations_ended`, `is_removing_all` | Si `L` enseña una `p` sin valor, se propone la ausencia. Lo que estuviera en camino deja de contar, venga de la máquina que venga. Hoy eso solo se sabe de esta máquina |
+| `is_noticing_late` | `true` si queda una `p` mayor que el último valor |
+| `is_never_deleted` | Sin efecto: no hay marcas que mirar |
+| `may_mark_deleted` | Sin efecto |
+| `is_before_creating` | `ensure_listable`, y la longitud nueva |
+| `is_before_forgetting` | Se conserva lo de hoy (sección 8.2) |
+
+### Lo que cambia para el motor de `db`
+
+- `log/<LSN>` se crea con `put_cas(…, None)`, no se borra nunca y se sustituye por su resto: encaja. La regla de no usar
+  `delete_object_cas` en `log/` sigue igual.
+- [`Committer::decide`](../crates/s3db/src/db/committer.rs) no se fía de un `Conflict` ni de un error: lee la posición y
+  compara. Un `Unconfirmed` de más solo cuesta una lectura.
+- La regla L («ningún listado decide nada por sí solo») es del motor y se conserva: el listado de una clave es cosa del
+  driver, y ahí sí decide.
+- **R3 pasa a depender de S1.** Un commit sin disputa pasa de 1 `PUT` a 5 peticiones, 4 si se sabe que la posición está
+  libre: de unos 0,14 s a 0,47 s. Preguntar por la posición siguiente es un listado en vez de un `GET`. Con varios
+  procesos que confirman a la vez en la misma base, todos van a la misma clave, y se nota B3.
+
+## 7. Peticiones sin respuesta y procesos que mueren
+
+Con papeletas. Un `PUT` sin respuesta puede llegar mucho después o nunca.
+
+| Dónde | Qué queda | Qué pasa después |
+|---|---|---|
+| Antes de `p(b)` | Nada | |
+| `p(b)` sin respuesta, o muerte tras ella | Una `p` sin valor, quizá más tarde | Quien escribe elige una mayor. Los lectores no se enteran si su `c` nombra el último valor; si no, alguien lo deja firme una vez |
+| `a(b)` sin respuesta | Quizá el valor, quizá más tarde | El escritor lista. Si está y nadie le supera, `Ok`. Si no, vuelve a intentarlo con otra papeleta: el que llegue tarde tiene una menor, y no cuenta |
+| Muerte tras `a(b)` | El valor, puede que ya firme | Lo termina la siguiente lectura o escritura. Quien llamó no recibió respuesta: pudo ocurrir |
+| `LIST` sin respuesta | Nada | Se repite: no cambia nada |
+| Muerte antes o durante la limpieza | Objetos de papeletas menores | No cuentan. Los quita la siguiente escritura o `sweep` |
+| Muerte al borrar del todo | Lo menor se borra primero, así que el borrado sigue ahí | Quien liste la clave termina |
+| Un `DELETE` que llega tarde | Nada | Solo nombra objetos que no se vuelven a escribir. Hoy un `DELETE` tardío se lleva lo que haya |
+| Un proceso parado horas entre 3 y 4 | Un `a(b)` viejo | Su `p` se ha borrado o hay papeletas mayores. En los dos casos no cuenta, y al listar lo ve |
+
+Con subidas hay que añadir: propuestas sin elegir, subidas abiertas que ninguna versión nombra (quien murió antes de
+proponer), y que **morir enviando la parte gasta un repuesto** y morir en los 32 bytes justos es raro pero posible.
+
+### Lo que contesta el driver
+
+El driver insiste por su cuenta unas pocas veces y con un tiempo total, porque la mayoría de las dudas las aclara un
+listado. Si no lo consigue tras haber enviado un `a`, es `Unconfirmed` **y permanente para `RetryBackend`**, que si no
+repetiría la llamada entera desde cero, sin la regla R, y traería de vuelta A3. Hoy `resilience::in_doubt` da un error
+que
+`is_permanent` no reconoce: hace falta una marca nueva, distinta de «no se hizo nada», que es lo que hoy significa
+permanente. Si no se ha enviado ningún `a`, el error es de los que se repiten.
+
+## 8. Relación con lo que ya hay
+
+### 8.1 Dudas (`doubt.rs`)
+
+`settle` busca la escritura por el MD5 de su cuerpo en el historial, y compara con el `etag` de lo que hay. Los `etag`
+de este modo son esos MD5, así que sirve sin cambios. `noticing_doubt` depende de que `RetryBackend` avise: habrá que
+avisar también desde el driver cuando es él quien duda.
+
+### 8.2 `unanswered.rs` y `landing.rs`
+
+Existen porque un borrado o una subida sin condición que llega tarde puede deshacer algo. Aquí ninguna escritura tardía
+puede, así que **no hay nada que rechazar durante 31 minutos** por ellas, y tampoco importa qué máquina las envió.
+
+Una excepción: `forget_key` tiene que saber que nada sellado con la clave vieja va a aparecer. Un `a(b)` tardío que
+cuenta (su `p` está y nadie la ha superado) puede. Se conserva `ensure_nothing_to_store` para lo de esta máquina, y
+además se cierra toda `p` sin valor que haya en el bucket, que es un recorrido entero.
+
+### 8.3 Spool
+
+- `enqueue` guarda `(clave, etag, cuerpo)` y entrega con `put_cas`: funciona igual.
+- `spool_owner` tiene que ser distinto con el modo y sin él, o lo encolado para una disposición se entregaría en la
+  otra. La forma `s3-<16 hex>` no cambia, que es la que comprueba `spool_owner_in`: el protocolo entra en lo que se
+  resume.
+- Las esperas de `SpooledBackend` por borrados siguen; sobran, y no hacen daño.
+- El driver tiene que seguir recogiendo el directorio en `max_list_bytes` (`landing::take`).
+- Una creación encolada puede seguir resucitando una clave borrada, como dice `spool.rs`: es de la cola, no del
+  servidor.
+
+### 8.4 Reloj
+
+- Ninguno de los dos protocolos usa la hora: ni para ordenar, ni para caducar, ni para dar a nadie por muerto.
+- La hora del servidor se aprende de la cabecera `Date` de cada respuesta (`s3/store_time.rs`), y sigue igual. MEGA no
+  está entre los relojes fiables de `is_clock_kept`, y así debe quedar.
+- **`with_stored_times` cambia de significado.** `LastModified` es del objeto `a`, y si otro terminó la escritura es la
+  hora de quien la terminó. `clock_skew::repair` corrige fechas con eso. Así que solo se puede decir la hora si la
+  papeleta de `a` es la de origen; si no, no se dice ninguna, como ya hacen los motores locales. Para saberlo desde el
+  nombre, `o` tiene que ser la parte al azar de la papeleta con la que se escribió por primera vez.
+
+### 8.5 Copias, migraciones y otras herramientas
+
+Van por `Backend`, y no notan nada. Copiar el bucket con `rclone` u otra vale si nadie escribe mientras. Entrar o salir
+del modo es una copia lógica a otro bucket, nunca un cambio en el sitio.
+
+## 9. Limpieza
+
+**Papeletas.** Tras cada escritura, lo de papeleta menor. Tras un borrado, todo, en dos lotes y con el primero
+confirmado. Un `sweep` nuevo, que recorre la raíz, para lo que dejen los procesos muertos: papeletas menores que un
+valor firme, borrados firmes, y datos de `put_stream` sin usar. Este último es lo único que necesita edad, porque una
+subida lenta puede seguir viva: un día, por la hora del servidor. Una `p` sin valor de una clave ausente se quita
+proponiendo la ausencia, nunca borrándola directamente.
+
+**Subidas.** Cuando `C(n)` está guardada:
+
+1. Abortar **todas** las `U(n, i)`, y comprobar con `ListParts` que ya no están.
+2. Solo entonces, borrar las `D(n, i)`, las propuestas de la versión `n` que perdieron y `C(n−1)`.
+
+Un escritor atrasado, con la versión `n−1` en la mano, encuentra entonces una de estas dos cosas. O la subida muerta y
+`D` en su sitio, y propone lo ya decidido, que no cambia nada; o todas muertas, y al listar ve una versión más nueva.
+Nunca una subida viva sin la `D` que la precede. Si vuelve a escribir `C(n)` o `D(n, i)` tras la limpieza son basura:
+manda la versión mayor. Las subidas que nadie nombra se encuentran con `ListMultipartUploads`, y también necesitan edad:
+su dueño puede no haber guardado aún la propuesta.
+
+## 10. Datos dañados u hostiles
+
+Quien tiene credenciales de escritura puede borrar el bucket. No se intenta impedir eso, sino no empeorarlo y no fallar
+de formas raras. Todo se comprueba una vez, al leer un listado:
+
+| Qué | Respuesta |
+|---|---|
+| Un nombre bajo la raíz con otra forma, un escapado que no es el único posible, un contador de más de 2⁴⁸ | `Corrupt` para esa clave. No se ignora: puede ser de una versión futura, y saltárselo sería perder una escritura. El límite del contador evita que uno inventado agote los números y deje la clave sin papeletas mayores |
+| Dos `a` con la misma papeleta | `Corrupt`: las papeletas no se repiten |
+| Una `p` con cuerpo, o un borrado con cuerpo | `Corrupt` |
+| `c` que nombra una papeleta que no está | Normal: se ha limpiado. Si es mayor que la suya, `Corrupt` |
+| Muchas `p` sin valor por encima | Sección 4.4, B4 |
+| Un listado que no avanza, con claves ajenas o demasiado largo | Lo que ya comprueban `listing.rs` y `answer_limit.rs` |
+| Un valor viejo copiado con una papeleta mayor | **No se detecta** aquí: es volver atrás, y en S3 normal también se puede. Lo sellado va atado a su clave, y el registro de commits encadena resúmenes |
+| Una marca del modo dañada | `Corrupt`, también al leer |
+
+Con subidas además: identificadores de subida de un registro dañado, que van en la URL y hay que validar antes; más de
+`m` subidas; una propuesta cuyo SHA-256 no es el de su nombre; y una `D` que no coincide con `ListParts`.
+
+Los errores no llevan nombres completos de clave sin pasar por `redact`.
+
+## 11. Comprobación del protocolo
+
+### Lo hecho
+
+Un modelo en Python que ejecuta los dos protocolos sobre un almacén en memoria, con el orden de las peticiones al azar.
+Cuatro clientes, tres operaciones cada uno, una clave. Cualquier petición puede perder la respuesta y llegar en
+cualquier momento posterior o nunca, cualquier proceso puede morir entre dos peticiones y, en las subidas, cualquier
+subida puede desaparecer en cualquier momento. Cada historia se comprueba entera: tiene que existir un orden de las
+operaciones que la explique (linealizable).
+
+| Qué | Ejecuciones | Incorrectas |
+|---|---|---|
+| Papeletas | 250 000 | 0 |
+| Subidas | 210 000 | 0 |
+| Papeletas sin el listado del paso 5 | 20 000 | 5 687 |
+| Papeletas sin la regla V | 40 000 | 18 |
+| Papeletas sin la regla R | 20 000 | 18 |
+| Subidas sin heredar el valor de una muerta | 20 000 | 579 |
+| Subidas sin volver a mirar tras guardar `D` | 60 000 | 12 |
+| Subidas sin la regla de A3 | 20 000 | 2 |
+
+A3 lo encontró el modelo: la primera versión de los dos protocolos lo tenía.
+
+**No es una demostración.** Es al azar y no exhaustivo, con una sola clave, supone S1 a S6 ciertas, y no modela las
+propuestas separadas de las subidas, `put_stream`, los listados de varias claves ni el modo de crear de la sección 3.5.
+Los guiones no están en el repositorio.
+
+En el servidor de verdad, un prototipo de las papeletas no aceptó nunca dos escrituras sobre la misma versión: en más
+de 200 aceptadas con 2 a 8 escritores ([cifras](measurements-s3.md#también-escribir-una-clave-propia-y-después-listar)).
+
+### El sondeo del driver
+
+Antes de la primera escritura, bajo `.conf/s3-delete-probe/`, como hoy `ensure_conditional_put`:
+
+1. **S1, cuatro escritores y tres rondas.** Cada uno abre su conexión, espera a los demás, escribe una clave propia y
+   lista. Si dos no se ven mutuamente, o uno no se ve a sí mismo, `Refused`, y se recuerda.
+2. Un borrado, y un listado que no lo tiene que enseñar.
+3. El `ETag` del listado es el MD5 de lo escrito, también tras `CopyObject`. Sin eso los `etag` no son los de hoy.
+4. El orden del listado es el de los bytes, con `!` y `"`, y `start-after` se cumple.
+5. Una respuesta que falta no decide nada: falla esa escritura y se vuelve a sondear.
+
+Con subidas, además: cuatro que suben la misma parte y gana uno, `ListParts` lo enseña, otra subida abortada contesta
+`NoSuchUpload` a `ListParts` y a la parte, y sigue así al repetir.
+
+**El sondeo no demuestra nada.** Descarta un servidor que falla casi siempre, desde una máquina y en ese momento. El de
+hoy tiene la misma limitación, pero sobre algo que AWS y R2 documentan; aquí no hay documento detrás.
+
+Tampoco hay un control posterior que lo sustituya: con lo que queda en los nombres, una carrera normal y una en la que
+falló S1 se ven igual.
+
+### Plan de pruebas
+
+Todo contra un falso servidor en la propia máquina, como [`s3_semantics.rs`](../crates/s3db/tests/s3_semantics.rs), y
+solo por la API pública.
+
+1. **El modelo, en Rust**, junto al de `commit_log_model`, con `cargo test`: exhaustivo para dos escritores y un
+   borrado, y al azar para más. Cada regla se quita con un interruptor, y tiene que fallar.
+2. **El falso servidor** necesita: condiciones que se solapan (ya existe, `TakesOverlapping`), `PUT` que llega tarde o
+   se contesta y se corta, página de listado pequeña, listados atrasados y `CopyObject`. Con subidas, además, su ciclo
+   entero con las muertes medidas.
+3. **Corte en cada petición.** Para cada método, se corta en la petición `k` de todas, antes y después de aplicarla, y
+   se comprueba lo que ven otro lector y otro escritor.
+4. **Atrasados.** Un `p` y un `a` que se sueltan tras otra escritura, tras un borrado y tras borrar del todo.
+5. **Listados atrasados**: el sondeo los rechaza. Y otra prueba que deje escrito que, pasado el sondeo, se pierde una
+   escritura (B1): documenta el límite.
+6. **Cada fila de la sección 10**, y nombres con todos los caracteres hasta `"`.
+7. **Las pruebas que ya hay de `Backend`** (`delete_cas`, `transactions`, `spool_*`, `retry_in_doubt`, `unanswered`,
+   `lsm_*`, `db/`) con el modo activado sobre el falso servidor.
+8. **Servidor real**, `real_s3_measure` con el modo, y una prueba de horas en `rtx` con dos máquinas y, a poder ser,
+   desde otra red.
+
+## 12. Coste
+
+Papeletas, sin disputa. «Antes» es lo que hace el driver en un servidor con condiciones.
+
+| Operación | Antes | Papeletas | Subidas (cálculo, `m` = 3) |
+|---|---|---|---|
+| Leer | 1 `GET` | 1 `LIST` y 1 `GET` | Igual |
+| Leer una clave ausente | 1 `GET` | 1 `LIST` | Igual |
+| Sustituir | 1 `PUT` | 3 `LIST`, 2 `PUT`, y 1 `DeleteObjects` después | 1 `LIST`, abrir 3, 3 `ListParts`, 1 parte, 3 `PUT`, y después abortar 3, comprobar 3 y 1 borrado |
+| Crear | 1 `PUT` | Lo mismo que sustituir | El doble |
+| `Conflict` conocido | 1 `PUT` | 1 `LIST` | 1 `LIST` |
+| Borrar | 1 `DELETE` | 3 `LIST`, 2 `PUT`, 2 `DeleteObjects` | Como sustituir, y la clave conserva sus subidas |
+| Listar 1 000 claves | 1 página | 2 páginas | 1 página o más |
+| En reposo, por clave | 1 objeto | 2 objetos, uno vacío | 2 objetos y 3 subidas sin terminar |
+
+El `PUT` de MEGA tiene una cola de unos 3 s en alrededor de una de cada veinte, y aquí hay dos seguidos: con un solo
+escritor, el p95 medido es de 3,4 s. No se sabe cómo cobra MEGA las peticiones, los objetos vacíos ni las subidas sin
+terminar.
+
+## 13. Decisiones del dueño
+
+| # | Decisión | Opciones | Recomendación |
+|---|---|---|---|
+| D1 | ¿Se hace? | a) No, y se sigue rechazando MEGA S4. b) Papeletas. c) Subidas, como se aceptó | **b)** si se quiere usar MEGA S4 y se acepta que depende de una consistencia sin documentar; si no, **a)**. **No c)**: necesita b) para crear y recuperar claves. Antes de decidir conviene preguntar a MEGA si los listados son consistentes: es barato, y cambia la respuesta |
+| D2 | API pública | a) `S3Params::arbitration: Option<Arbitration>`, con `Arbitration` `#[non_exhaustive]`. b) Un driver aparte. c) Una *feature* de Cargo | **a)**, solo en `s3`, con un nombre que avise: `experimental_arbitration = "ballots"`. `S3Params` ya es `#[non_exhaustive]`, así que no rompe. Una versión anterior rechaza la configuración, por `deny_unknown_fields`, que es lo que interesa. Nunca se activa sola |
+| D3 | Si el servidor sí cumple las condiciones | a) Usar el modo igualmente. b) Negarse | **a)**. La disposición no puede depender de lo que diga un sondeo ese día |
+| D4 | Bucket con la marca y modo sin activar | a) Fallar solo al escribir y al abrir una base. b) También en la primera lectura, un `GET` más por backend para todos | **a)** |
+| D5 | Formato | a) Raíz propia y bucket vacío para empezar. b) Convivir con objetos normales | **a)**. Queda fuera de la promesa de compatibilidad mientras sea experimental, con versión en la marca |
+| D6 | Alcance | a) Todo `Backend`. b) Solo lo que el motor de `db` necesita | **a)**, pero sin la mejora de `delete_many`, que va aparte. Un `Backend` a medias es una trampa |
+| D7 | Versión | a) 0.9.0. b) Después, en una 0.9.z | **b)**: es una función nueva que no rompe nada, y no debe retrasar el motor |
+| D8 | Qué se promete | a) «Experimental, no lo uses como única copia». b) Lo mismo que en los demás | **a)**, en la documentación y con un aviso en el registro cada vez que se abre |
+
+## 14. Pasos
+
+Cada uno se puede integrar solo, y nada se puede activar hasta el 6.
+
+1. El modelo en Rust, con las reglas V y R y el borrado completo. **Si encuentra algo, se para aquí.**
+2. Los nombres: papeletas, escapado y su lectura estricta. Funciones puras, con pruebas por la API que se decida.
+3. El falso servidor: `PUT` tardíos, listados atrasados y `CopyObject`.
+4. Decidir sobre una clave: listar, dejar firme, proponer, limpiar. Sin conectar.
+5. `get`, `get_range`, `put_cas`, `delete_cas` y `delete`, con el error de duda y su paso por `RetryBackend`.
+6. La opción pública, la marca del modo y el sondeo.
+7. `list_page`, `list_prefix` y `delete_many`.
+8. `put_stream` y las descargas.
+9. Spool, `forget_key`, reloj y `sweep`.
+10. Las pruebas que ya hay, con el modo. Después, el servidor real, en `rtx` y durante horas.
+11. Documentación: la guía de configuración, `measurements-s3.md` y las notas de versión.
+
+## 15. Lo que no se ha comprobado
+
+- S1 y S2 desde redes o regiones distintas, durante horas o con el servidor degradado. **Es de lo que depende todo.**
+- Si una página de un listado es de verdad un instante mientras otros escriben y borran en ese prefijo.
+- `CopyObject` con objetos grandes, y si es todo o nada.
+- Qué esperas dan un ritmo aceptable con más de dos escritores por clave.
+- Límites de ritmo: el prototipo no pasó de unas pocas peticiones por segundo y clave.
+- Cuánto dura una subida sin terminar, cuántas puede haber y qué cuestan.
+- Que MEGA no cambie nada de esto. Que una parte no se repite está escrito; la consistencia, no.
