@@ -29,14 +29,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Where [`crate::txn`] and [`crate::txn_update`] keep their records and locks.
-/// Not what the latter sets aside: nothing recognises that by its exact bytes,
-/// so it is rewritten like any other object.
+/// Not what the latter sets aside, nor its copies of what it replaced: nothing
+/// recognises those by their exact bytes, so they are rewritten like any other object.
 const TXN_PREFIXES: [&str; 2] = [".conf/txn/", ".conf/txn-update/"];
 /// What this crate keeps under `.conf/`. A collection may be there too, so the rest
 /// of it doesn't count.
-const NOT_ENTRIES_PREFIXES: [&str; 6] = [
+const NOT_ENTRIES_PREFIXES: [&str; 7] = [
     ".conf/txn-aborted/",
     ".conf/txn-update-aborted/",
+    ".conf/txn-update-replaced/",
     ".conf/backups/",
     ".conf/snapshots/",
     ".conf/snapshots-unreadable/",

@@ -82,7 +82,7 @@ async fn the_lock_of_a_rolled_back_update_does_not_come_back() {
     assert!(run_update(&s.backend, &s.cipher, vec![op.clone()]).await.is_err());
     tokio::time::sleep(Duration::from_millis(5)).await;
     let recovered = recover_stale_updates(&s.backend, &s.cipher, Duration::ZERO).await;
-    assert_eq!(recovered.unwrap(), 1);
+    assert_eq!(recovered.unwrap().recovered, 1);
 
     assert_nothing_left(&s).await;
     assert!(

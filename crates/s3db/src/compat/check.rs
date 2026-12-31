@@ -32,6 +32,7 @@ const TXN_ABORTED_PREFIX: &str = ".conf/txn-aborted/";
 const UPDATE_PREFIX: &str = ".conf/txn-update/";
 const UPDATE_LOCKS_PREFIX: &str = ".conf/txn-update/.locks/";
 const UPDATE_SET_ASIDE_PREFIX: &str = ".conf/txn-update-aborted/";
+const UPDATE_REPLACED_PREFIX: &str = ".conf/txn-update-replaced/";
 pub(super) const WAL_PREFIX: &str = ".conf/wal/";
 const SNAPSHOTS_PREFIX: &str = ".conf/snapshots/";
 const REENCRYPTED_PREFIX: &str = ".conf/reencrypted/";
@@ -39,10 +40,11 @@ const DELETE_PROBES_PREFIX: &str = ".conf/s3-delete-probe/";
 /// Every prefix under `.conf/` that some release has kept records at. The rest of
 /// it belongs to the application, apart from single objects of this crate whose
 /// keys look like no record of a collection. The first that matches counts.
-const OWN_PREFIXES: [&str; 11] = [
+const OWN_PREFIXES: [&str; 12] = [
     BACKUPS_PREFIX,
     UPDATE_LOCKS_PREFIX,
     UPDATE_SET_ASIDE_PREFIX,
+    UPDATE_REPLACED_PREFIX,
     UPDATE_PREFIX,
     TXN_ABORTED_PREFIX,
     TXN_PREFIX,
@@ -135,6 +137,9 @@ pub enum Issue {
     /// Values a committed `run_update` could never write, kept under
     /// `.conf/txn-update-aborted/` for a person to resolve.
     SetAsideValues,
+    /// Values that a plain write stored while a `run_update` was writing their key, and that
+    /// it replaced: the copies it kept under `.conf/txn-update-replaced/`.
+    ReplacedValues,
     /// Entries an expiry sweep was deleting when it stopped.
     ClaimedExpiries,
     /// Archived versions without the record of when they were archived, which
@@ -636,6 +641,10 @@ impl Scan {
                 self.find(Issue::SetAsideValues, "", key);
                 return Ok(());
             }
+            Kind::Replaced => {
+                self.find(Issue::ReplacedValues, "", key);
+                return Ok(());
+            }
             Kind::HashedIndexEntry => {
                 // What a sharded index keeps of its own there, whether or not it holds any entry.
                 if key.ends_with("/.shard-epoch.json") {
@@ -846,6 +855,7 @@ impl Scan {
             | Kind::WriteAhead
             | Kind::UpdateLock
             | Kind::SetAside
+            | Kind::Replaced
             | Kind::HashedIndexEntry
             | Kind::RewriteRecord
             | Kind::UnreadableLease
@@ -1015,6 +1025,12 @@ fn triage(issue: Issue) -> (Severity, Option<Step>, &'static str) {
             "each holds a committed value that couldn't be written to its key: read it with \
              `s3db-inspect get`, store it where it belongs and delete the object",
         ),
+        Issue::ReplacedValues => (
+            Action,
+            None,
+            "each is a copy of a value that a plain write stored and a transaction then replaced: read it with \
+             `s3db-inspect get`, store again what is still needed and delete the object",
+        ),
         Issue::ClaimedExpiries => (
             Action,
             None,
@@ -1086,6 +1102,7 @@ pub(super) enum Kind<'a> {
     Update,
     UpdateLock,
     SetAside,
+    Replaced,
     WriteAhead,
     HashedIndexEntry,
     RewriteRecord,
@@ -1111,6 +1128,7 @@ impl<'a> Kind<'a> {
                 BACKUPS_PREFIX => key.ends_with(".manifest.json").then_some(Kind::BackupManifest),
                 UPDATE_LOCKS_PREFIX => Some(Kind::UpdateLock),
                 UPDATE_SET_ASIDE_PREFIX => Some(Kind::SetAside),
+                UPDATE_REPLACED_PREFIX => Some(Kind::Replaced),
                 UPDATE_PREFIX => Some(Kind::Update),
                 TXN_PREFIX => Some(Kind::Transaction),
                 WAL_PREFIX => Some(Kind::WriteAhead),

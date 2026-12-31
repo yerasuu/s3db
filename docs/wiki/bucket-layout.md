@@ -77,6 +77,7 @@ when they were stored are visible.
 | `.conf/txn/`, `.conf/txn-aborted/` | `txn::run` records |
 | `.conf/txn-update/` | `run_update` records and locks |
 | `.conf/txn-update-aborted/` | committed values that couldn't be written; resolve by hand |
+| `.conf/txn-update-replaced/` | [copies of the values](transactions.md#values-that-a-transaction-replaced) that plain writes stored and a `run_update` replaced; yours to delete |
 | `.conf/snapshots/`, `.conf/snapshots-unreadable/` | read snapshot leases |
 | `.conf/backups/<id>/` | backups |
 | `.conf/reencrypted/` | records of `reencrypt` |

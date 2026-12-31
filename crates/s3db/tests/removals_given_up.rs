@@ -279,7 +279,7 @@ fn the_locks_of_a_transaction_go_though_another_one_was_cut_off_at_them() {
         assert_eq!(left().await.len(), 1);
         tokio::time::sleep(Duration::from_millis(5)).await;
         let recovered = recover_stale_updates(backend.as_ref(), &Cipher::disabled(), Duration::ZERO).await;
-        assert_eq!(recovered.unwrap(), 1);
+        assert_eq!(recovered.unwrap().recovered, 1);
         assert_eq!(left().await, []);
     });
 }

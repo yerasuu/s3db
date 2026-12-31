@@ -144,14 +144,15 @@
   somebody else replaced the value before it was sent again, they took that for a lost race and ran the closure once more:
   a counter went up by two, and a deleted entry came back. `put`, also of an entity, returned `Cas::Conflict` for a value
   that had been stored. They now look for that value in the history of the entry: if it is there, the write is done. That
-  takes one or two reads, and only in that case. Conflicts that the history explains are retried as before.
+  takes one to three reads, and only in that case. Conflicts that the history explains are retried as before.
   - **They fail with `ErrorKind::Unconfirmed`, new in that case, where the history can't tell**: `without_history`, etags
     that aren't the MD5 of the body (SSE-KMS, SSE-C, the `local` engines), an entry that is gone with no copy of the
     value, or a history that can't be read. The change may have been made: look before calling again.
   - `Singleton::put` and `update`, which have no history, and `WriteCoalescer::write_confirmed`, which said that nothing
     was stored, always fail with it in that case.
-  - `run_update` and an overwriting restore keep no copy of what they replace. If one of them replaces the value at that
-    moment, the change can still be made twice.
+  - They also find a value that a `run_update` overwrote as it landed, by the copy that it now keeps, with any etags and
+    without history too. If a `run_update` whose caller had read the value replaces it at that moment, the
+    change can still be made twice: that leaves no trace.
   - `Backend::put_cas`, `put_json` and `SecondaryIndex::put_raw` still return `Cas::Conflict`.
 - **A `delete` without an answer keeps its key from being written for up to 31 minutes, with the `s3` and `r2` drivers**
   (CWE-367). A `delete` or `delete_many` that timed out or lost its connection may still be carried out by the store, also
@@ -299,6 +300,19 @@
   for up to 31 minutes.
 - Other processes, other backend objects and restarts don't know of requests without an answer. The wiki has
   [the whole table](docs/wiki/configuration-and-backends.md#requests-without-an-answer).
+- **`run_update` no longer loses the value of a plain write that it overwrites.** A `put` that landed on a key of a committed
+  transaction was told that it was stored, and was then replaced. The transaction still wins, but first it stores a
+  copy of that value under `.conf/txn-update-replaced/`. If the copy can't be confirmed the key isn't written, and the
+  transaction is `Unfinished` until `recover_stale_updates` can. **Nothing deletes the copies but you**: the new
+  `UpdateReport::kept_copies` has their keys, and `compat::check` reports them as `Issue::ReplacedValues`. A batch that meets
+  no such write makes the same requests as before. See
+  [Values that a transaction replaced](docs/wiki/transactions.md#values-that-a-transaction-replaced).
+  - **What was overwritten by 0.8.x is gone**; `overwrote_unlocked` was the only sign, and there was none if a recovery did it.
+- **`recover_stale_updates` returns an `UpdateRecoveryReport` instead of a number**, with what it overwrote: `overwrote_unlocked`
+  and `kept_copies`. It said nothing of it. Replace the number by `report.recovered`. Every overwrite is also a warning in
+  the log, of `run_update` too.
+- **`run_update` unlocks each key once it is written**, not all of them at the end. If it died in between, the recovery
+  wrote the finished keys again, over what plain writes had stored in them since.
 
 ### Security
 

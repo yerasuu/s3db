@@ -31,8 +31,8 @@ formats that are still read but weaker than the current ones, and leftovers noth
 
    Collections under `.conf/` are checked and upgraded like any other, except under the prefixes this crate keeps
    its own records at (`.conf/backups/`, `.conf/txn/`, `.conf/txn-aborted/`, `.conf/txn-update/`,
-   `.conf/txn-update-aborted/`, `.conf/wal/`, `.conf/snapshots/`, `.conf/snapshots-unreadable/`,
-   `.conf/reencrypted/`, `.conf/s3-delete-probe/`): what is there can't be told from its own and is left as it is.
+   `.conf/txn-update-aborted/`, `.conf/txn-update-replaced/`, `.conf/wal/`, `.conf/snapshots/`,
+   `.conf/snapshots-unreadable/`, `.conf/reencrypted/`, `.conf/s3-delete-probe/`): what is there can't be told from its own and is left as it is.
 
    If v0.6.3 or older may have been migrating a collection when it died, give that collection in
    `CheckOptions::collections` (`--collections` in the shell): see below.

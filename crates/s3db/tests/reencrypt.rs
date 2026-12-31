@@ -560,7 +560,7 @@ async fn a_value_set_aside_moves_to_the_new_key() {
     );
     assert_eq!(put_json(b, &lock_key, &lock, None, &old_cipher).await.unwrap(), Cas::Ok);
     let swept = s3db::recover_stale_updates(b, &old_cipher, Duration::ZERO).await;
-    assert_eq!(swept.unwrap(), 1);
+    assert_eq!(swept.unwrap().recovered, 1);
 
     let old = ring.active_key_id().to_string();
     rotate(b, &mut ring, "p2").await.unwrap();

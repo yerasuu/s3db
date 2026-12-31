@@ -205,9 +205,9 @@ async fn commit_unapplied(backend: &dyn Backend, cipher: &Cipher) {
 
 async fn assert_recovered(backend: &dyn Backend, cipher: &Cipher) {
     let recovered = recover_stale_updates(backend, cipher, Duration::ZERO).await.unwrap();
-    assert_eq!(recovered, 1);
+    assert_eq!(recovered.recovered, 1);
     assert_eq!(s3db::get_json::<u32>(backend, "a", cipher).await.unwrap().0, 5);
-    assert!(list_all_keys(backend, ".conf/").await.unwrap().is_empty());
+    assert_eq!(recovered.kept_copies, list_all_keys(backend, ".conf/").await.unwrap());
 }
 
 #[tokio::test]
@@ -232,4 +232,10 @@ async fn a_record_is_finished_over_a_value_nested_too_deeply() {
     assert_eq!(backend.put_cas("a", sealed.unwrap(), None).await.unwrap(), Cas::Ok);
     commit_unapplied(&backend, &cipher).await;
     assert_recovered(&backend, &cipher).await;
+    // The copy adds no level to it, or nothing would read that either.
+    let copies = list_all_keys(&backend, ".conf/").await.unwrap();
+    let (copy, _) = s3db::get_json::<serde_json::Value>(&backend, &copies[0], &cipher)
+        .await
+        .unwrap();
+    assert_eq!(copy["raw"], serde_json::json!(plain));
 }

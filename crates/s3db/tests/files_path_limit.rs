@@ -148,7 +148,8 @@ async fn an_update_replacing_a_value_with_no_room_for_a_temporary_file_writes_no
     assert_eq!(
         recover_stale_updates(&*backend, &cipher(), Duration::from_millis(1))
             .await
-            .unwrap(),
+            .unwrap()
+            .recovered,
         1
     );
     assert_eq!(stored(&*backend).await, [(key.clone(), 1)]);

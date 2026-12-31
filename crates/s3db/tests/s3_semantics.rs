@@ -951,7 +951,7 @@ async fn a_dead_transaction_with_a_key_too_long_for_s3_does_not_fail_the_sweeps(
 async fn sweep_updates(s3: &dyn Backend) -> usize {
     tokio::time::sleep(Duration::from_millis(5)).await;
     let swept = recover_stale_updates(s3, &cipher(), Duration::from_millis(1)).await;
-    swept.unwrap()
+    swept.unwrap().recovered
 }
 
 /// S3 takes this key, but would not take a lock holding all of it in base64.

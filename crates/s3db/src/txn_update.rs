@@ -24,8 +24,8 @@
 //! 4. CAS the record to `Committed`. This is the point of no return: past it
 //!    the transaction *has happened* and any interruption is finished by
 //!    recovery, not undone.
-//! 5. Apply every write, CAS the record to `Applied`, release every lock,
-//!    delete the record.
+//! 5. Apply every write, releasing the lock of each key once its write is
+//!    confirmed, CAS the record to `Applied`, delete the record.
 //!
 //! Ordering: ops are sorted by key, so two transactions over overlapping keys
 //! meet at their first shared key in the same order and one of them
@@ -42,8 +42,29 @@
 //! callers never use. So an unlocked writer *can* touch a key mid-transaction.
 //! Since the alternative to resolving that is a half-applied transaction, the
 //! transaction wins: step 5 overwrites, and the keys where that happened come
-//! back in [`UpdateReport::overwrote_unlocked`] rather than being swallowed. A
-//! caller that never mixes the two never sees it.
+//! back in [`UpdateReport::overwrote_unlocked`], or in
+//! [`UpdateRecoveryReport::overwrote_unlocked`] if it was the sweep that wrote them,
+//! and in a warning in the log. A caller that never mixes the two never sees it.
+//!
+//! What the other writer stored, and was told that it was stored, is kept: before
+//! overwriting it, the transaction stores a copy at
+//! `.conf/txn-update-replaced/<hash of the key>-<hash of the object>.json`.
+//! While that can't be confirmed the key isn't written, and the transaction stays
+//! [`UpdateState::Unfinished`]. Nothing in this crate deletes a copy
+//! afterwards, so whoever mixes the two on the same keys has to look at them and
+//! delete them. They are sealed like every other object, and
+//! [`crate::key_rotation::reencrypt`] moves them to a new key. In one:
+//!
+//! - `key` is where the value was, `value` what [`crate::get_json`] gave for it: read
+//!   the copy with that same function, as a type of yours with both fields.
+//! - `txn_id` and `replaced_at_ms` say which transaction replaced it and when.
+//! - `raw` has all of the plaintext in the few cases where `value` isn't enough: the
+//!   entry of a hashed index, or something other than a value of this crate, for which
+//!   `value` is null. `sealed` has the object as it was stored if the cipher of the
+//!   transaction didn't open it. Neither is there otherwise.
+//!
+//! A copy can be of a value that its own writer replaced right after, since a write
+//! that comes between the copy and the transaction's takes another copy.
 //!
 //! **Not isolated from readers.** No read consults the locks or the record either.
 //! Nothing is written before the commit point, so a reader never sees a value of a
@@ -96,9 +117,9 @@
 //! `Committed` record that no longer holds a key's lock has nothing left to
 //! write there. That holds key by key: when the sweep can't write one of them, it
 //! writes and releases the others, and only that one waits, locked, for the next
-//! sweep. What remains is a crash after a write landed but before
-//! `Applied` did: a plain write to that key before the sweep looks the same as
-//! one made mid-transaction, and is overwritten like one.
+//! sweep. What remains is a crash after a write landed but before its lock was
+//! released: a plain write to that key before the sweep looks the same as
+//! one made mid-transaction, and is overwritten like one, with a copy kept.
 //!
 //! **A committed value that can never be written is set aside, not dropped.**
 //! [`run_update`] refuses a key the store can't hold before committing, but
@@ -137,8 +158,10 @@ use crate::backend::{
     Backend, Cas, before_committing, before_creating, finishing, is_clash, is_permanent, is_refused, is_unwritable,
     taking_back,
 };
+use crate::capped::Capped;
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
+use crate::error::ErrorKind;
 use crate::index::Segment;
 use crate::naming::validate_segment;
 use crate::nesting::{key_may_nest, may_create};
@@ -154,6 +177,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::mpsc;
+
+pub(crate) mod replaced;
 
 /// Records and locks live under `.conf/`, alongside every other piece of
 /// server-side bookkeeping, never inside a caller's own prefix.
@@ -286,8 +312,13 @@ pub struct UpdateReport {
     /// Keys where step 5 found an unlocked writer's value instead of the one
     /// step 3 verified, and overwrote it. Empty in every deployment that
     /// doesn't mix plain writes with transactions over the same keys — see the
-    /// module doc. With [`UpdateState::Unfinished`], only those written so far.
+    /// module doc. With [`UpdateState::Unfinished`], only those written so far. One
+    /// that was deleted meanwhile, and is there again, counts too.
     pub overwrote_unlocked: Vec<String>,
+    /// The keys of the copies of the values that were at [`Self::overwrote_unlocked`],
+    /// see the module doc. None for a key that had been deleted, and more than one if
+    /// its value changed again while this was at it.
+    pub kept_copies: Vec<String>,
 }
 
 impl UpdateReport {
@@ -299,7 +330,62 @@ impl UpdateReport {
     fn of(state: UpdateState) -> Self {
         UpdateReport {
             state,
-            overwrote_unlocked: Vec::new(),
+            ..UpdateReport::default()
+        }
+    }
+}
+
+/// What [`recover_stale_updates`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UpdateRecoveryReport {
+    /// How many transactions this call finished or rolled back.
+    pub recovered: usize,
+    /// As [`UpdateReport::overwrote_unlocked`], for the keys that this call wrote. Not
+    /// those that the interrupted [`run_update`] had overwritten: the log and the
+    /// copies are what is left of them.
+    pub overwrote_unlocked: Capped<String>,
+    /// As [`UpdateReport::kept_copies`].
+    pub kept_copies: Capped<String>,
+}
+
+/// What a transaction replaced without having expected it.
+#[derive(Default)]
+struct Overwritten {
+    keys: Vec<String>,
+    copies: Vec<String>,
+}
+
+impl Overwritten {
+    /// Counts the write of `op`, with the copies it took, if it was `unexpected`.
+    fn add(&mut self, unexpected: bool, op: &UpdateOp, copies: Vec<String>) {
+        if unexpected {
+            self.keys.push(op.key.clone());
+            self.copies.extend(copies);
+        }
+    }
+}
+
+/// Why a committed write is still to be made.
+enum Unwritten {
+    /// For the caller to tell whether it ever can be.
+    Value(anyhow::Error),
+    /// What it would replace couldn't be copied. Whatever the error says is of the
+    /// copy, never a reason to give up the write itself.
+    Copy(anyhow::Error),
+}
+
+impl From<anyhow::Error> for Unwritten {
+    fn from(error: anyhow::Error) -> Self {
+        Unwritten::Value(error)
+    }
+}
+
+impl Unwritten {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Unwritten::Value(error) => error,
+            Unwritten::Copy(error) => error.context("keeping a copy of the value to be replaced"),
         }
     }
 }
@@ -586,23 +672,22 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
         }
     }
 
-    // Phase 5: apply, then let go.
-    let mut overwrote_unlocked = Vec::new();
-    if let Err(error) = apply(backend, cipher, &committed, &mut overwrote_unlocked).await {
-        warn_unfinished(&txn_id, &error);
-        return Ok(UpdateReport {
-            state: UpdateState::Unfinished,
-            overwrote_unlocked,
-        });
-    }
-    // Everything is written, so a failure from here on is not the caller's:
-    // the record stays and the sweep finishes the cleanup.
-    if let Err(error) = finish(backend, cipher, &committed).await {
-        warn_unfinished(&txn_id, &error);
-    }
+    // Phase 5: apply, letting go of each key as it is written.
+    let mut overwritten = Overwritten::default();
+    let state = match apply(backend, cipher, &committed, &mut overwritten).await {
+        Ok(released) => {
+            finish(backend, cipher, &committed, released).await;
+            UpdateState::Applied
+        }
+        Err(error) => {
+            warn_unfinished(&txn_id, &error);
+            UpdateState::Unfinished
+        }
+    };
     Ok(UpdateReport {
-        state: UpdateState::Applied,
-        overwrote_unlocked,
+        state,
+        overwrote_unlocked: overwritten.keys,
+        kept_copies: overwritten.copies,
     })
 }
 
@@ -616,39 +701,73 @@ async fn read_target(backend: &dyn Backend, op: &UpdateOp) -> Result<(Vec<u8>, O
     }
 }
 
-/// Writes every op of a record this call has just committed, adding to
-/// `overwrote` the keys whose expected etag had moved and were overwritten anyway.
+/// Whether a finished transaction left any of its locks behind.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Locks {
+    Released,
+    Left,
+}
+
+/// Writes every op of a record this call has just committed, and releases the lock of
+/// each as soon as its write is confirmed. Held for any longer, a crash would have the sweep
+/// write the key again, over whatever a plain write had put there since.
 async fn apply(
     backend: &dyn Backend,
     cipher: &Cipher,
     record: &UpdateRecord,
-    overwrote: &mut Vec<String>,
-) -> Result<()> {
+    overwritten: &mut Overwritten,
+) -> Result<Locks> {
     let keys = record.keys();
-    for op in &record.ops {
-        let sealed = seal_op(cipher, op)?;
-        // Phase 3 verified this etag under the lock, so it normally matches.
-        if backend.put_cas(&op.key, sealed, op.expected_etag.as_deref()).await? == Cas::Conflict
-            && apply_if_locked(backend, cipher, &record.txn_id, op, &keys).await?
-        {
-            overwrote.push(op.key.clone());
+    let (written, mut to_release) = mpsc::unbounded_channel();
+    let write = async move {
+        for (index, op) in record.ops.iter().enumerate() {
+            let sealed = seal_op(cipher, op)?;
+            // Phase 3 verified this etag under the lock, so it normally matches.
+            if backend.put_cas(&op.key, sealed, op.expected_etag.as_deref()).await? == Cas::Conflict {
+                apply_if_locked(backend, cipher, record, index, &keys, overwritten)
+                    .await
+                    .map_err(Unwritten::into_error)?;
+            }
+            // The receiver outlives this future.
+            let _ = written.send(op);
         }
-    }
-    Ok(())
+        anyhow::Ok(())
+    };
+    // At the same time as the writes, and not between them: a reader sees the batch
+    // half written for as long as they take.
+    let release_written = async {
+        let mut locks = Locks::Released;
+        while let Some(op) = to_release.recv().await {
+            if let Err(error) = release(backend, cipher, &record.txn_id, std::slice::from_ref(op)).await {
+                warn_unfinished(&record.txn_id, &error);
+                locks = Locks::Left;
+            }
+        }
+        locks
+    };
+    let (written, locks) = tokio::join!(write, release_written);
+    written.map(|()| locks)
 }
 
-/// Writes one op of a committed record that may already be applied, only
-/// while the op's lock still names `txn_id`. `keys` are those of its batch, in
-/// order. Returns whether it replaced a value other than the one phase 3 verified.
+/// Writes the op at `index` of a committed record that may already be applied, only
+/// while its lock still names the transaction. `keys` are those of its batch, in
+/// order. Adds to `overwritten` if it replaced a value other than the one phase 3 verified,
+/// of which there is a copy by then.
 ///
 /// Idempotent, which is what lets recovery run it again.
 async fn apply_if_locked(
     backend: &dyn Backend,
     cipher: &Cipher,
-    txn_id: &str,
-    op: &UpdateOp,
+    record: &UpdateRecord,
+    index: usize,
     keys: &Arc<[String]>,
-) -> Result<bool> {
+    overwritten: &mut Overwritten,
+) -> Result<(), Unwritten> {
+    let op = &record.ops[index];
+    // Over both attempts: the first may have replaced a value and been told that it lost,
+    // after an answer that didn't arrive. It is better to say so for nothing than not to.
+    let mut unexpected = false;
+    let mut copies = Vec::new();
     for _attempt in 0..2 {
         // Read before checking the lock, never after: another transaction can
         // only write this key once the lock is released, so if the lock is
@@ -659,14 +778,14 @@ async fn apply_if_locked(
         // engine lets through under an alias: that would hit another key.
         let (current_sealed, current_etag) = read_target(backend, op).await?;
         let held = match held_lock(backend, cipher, &op.key).await {
-            Ok((lock, etag)) => etag.is_some() && lock.txn_id == txn_id,
+            Ok((lock, etag)) => etag.is_some() && lock.txn_id == record.txn_id,
             Err(error) if is_refused(&error) => false,
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         };
         if !held {
             // Released, so this write has landed, and what the key holds now
             // is newer.
-            return Ok(false);
+            return Ok(());
         }
         // Ciphertext equality would never match here: `Cipher::seal` issues a
         // fresh random nonce every call, so two seals of the identical
@@ -677,29 +796,54 @@ async fn apply_if_locked(
                 .open(&op.key, &current_sealed)
                 .is_ok_and(|plain| typed_value::is_stored(&plain, &op.value, op.packed.as_ref()));
         if already_ours {
-            return Ok(false);
+            overwritten.add(unexpected, op, copies);
+            return Ok(());
         }
         // Any other value came from a writer that doesn't take locks. The
         // transaction is committed and a half-applied result is not an
-        // option, so it wins -- and says so.
+        // option, so it wins -- and says so. That writer was told that its value was
+        // stored, so it has to be somewhere else before it is gone from here.
+        if current_etag != op.expected_etag {
+            unexpected = true;
+            let copy = match current_etag {
+                Some(_) => Some(
+                    replaced::keep(backend, cipher, &record.txn_id, &op.key, &current_sealed)
+                        .await
+                        .map_err(Unwritten::Copy)?,
+                ),
+                None => None,
+            };
+            // Before the write: a crash right after it would leave no other word of this.
+            tracing::warn!(
+                target: "s3db::txn_update",
+                txn_id = record.txn_id,
+                key = %crate::redact::key(&op.key),
+                copy = copy.as_deref(),
+                "overwriting what a write that ignores transaction locks left at a key of a committed transaction"
+            );
+            copies.extend(copy);
+        }
         let sealed = seal_op(cipher, op)?;
         let write = finishing(
             Arc::clone(keys),
             backend.put_cas(&op.key, sealed, current_etag.as_deref()),
         );
         if write.await? == Cas::Ok {
-            return Ok(current_etag != op.expected_etag);
+            overwritten.add(unexpected, op, copies);
+            return Ok(());
         }
+        // The copy stays, even if that value turns out not to have been overwritten by
+        // this: a conflict can also be the answer to a write that landed.
     }
     // Lost the race twice: whoever is writing this key is doing so
     // continuously, and blindly looping would never terminate. Recovery will
     // finish the job.
-    crate::error::fail!(
-        Conflict,
+    let error = anyhow::anyhow!(
         "txn_update: {} is being written continuously by something that ignores transaction locks; \
          this transaction is committed and will be completed by recover_stale_updates",
         op.key
     );
+    Err(ErrorKind::Conflict.tag(error).into())
 }
 
 /// Stores the op at `index` of a committed record as an [`AbortedOp`], `cause`
@@ -747,18 +891,21 @@ async fn set_aside(
     Ok(())
 }
 
-/// Cleans up after a fully applied record: marks it `Applied`, releases its
-/// locks, deletes it. The mark comes first so that no crash in between leaves
-/// a record the sweep would write again.
-async fn finish(backend: &dyn Backend, cipher: &Cipher, record: &UpdateRecord) -> Result<()> {
+/// Cleans up after a fully applied record, whose locks were released as far as
+/// `locks` says: marks it `Applied` and deletes it, unless one is left that only the
+/// record leads to. The mark keeps a sweep from writing such a key again.
+///
+/// Everything is written by now, so a failure isn't the caller's: the sweep
+/// finishes the cleanup.
+async fn finish(backend: &dyn Backend, cipher: &Cipher, record: &UpdateRecord, locks: Locks) {
     let key = record_key(&record.txn_id);
     if let Err(error) = mark_applied(backend, cipher, &key).await {
-        // Releasing the locks protects newer data just as well.
+        // Without a lock nothing is written either.
         warn_unfinished(&record.txn_id, &error);
     }
-    release(backend, cipher, &record.txn_id, &record.ops).await?;
-    delete_best_effort(backend, &key).await;
-    Ok(())
+    if locks == Locks::Released {
+        delete_best_effort(backend, &key).await;
+    }
 }
 
 async fn mark_applied(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<()> {
@@ -870,7 +1017,8 @@ fn first_duplicate_key(sorted: &[UpdateOp]) -> Option<&str> {
 }
 
 /// Resolves transactions stuck for longer than `max_age`, and releases their
-/// locks. Returns how many records this call finished.
+/// locks. Returns how many records this call finished, and the keys where it wrote over
+/// something that a plain write had left there meanwhile, with the copies it kept.
 ///
 /// A `Preparing` record is rolled back (nothing was applied — the commit point
 /// is what phase 5 waits for). A `Committed` one is rolled *forward*: it
@@ -888,18 +1036,24 @@ fn first_duplicate_key(sorted: &[UpdateOp]) -> Option<&str> {
 ///
 /// A record that couldn't be read or finished doesn't stop the ones after it:
 /// the first failure is returned once the sweep is over, and the next call tries
-/// that record again. Neither does a key that a committed transaction couldn't
+/// that record again. What the call overwrote is then only in the log and in its copies,
+/// under `.conf/txn-update-replaced/`. Neither does a key that a committed transaction couldn't
 /// write stop its other keys: they are written and unlocked, while that one
 /// keeps its lock, and its value in the record, until a later call writes it.
+/// The same goes for a key whose present value has to be kept first, and can't be.
 /// A value that no call could ever write is set aside instead, see the module
 /// doc, and is no failure.
 ///
 /// [`crate::ErrorKind::Corrupt`] for a record that says it is of another
 /// transaction than its key does. Nothing is done with one, in any call: delete it
 /// once you know where it came from.
-pub async fn recover_stale_updates(backend: &dyn Backend, cipher: &Cipher, max_age: Duration) -> Result<usize> {
+pub async fn recover_stale_updates(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    max_age: Duration,
+) -> Result<UpdateRecoveryReport> {
     let cutoff_ms = max_age.as_millis() as u64;
-    let mut recovered = 0;
+    let mut report = UpdateRecoveryReport::default();
     let mut first_failure = None;
 
     // The lock namespace shares this prefix; those are not records.
@@ -910,8 +1064,8 @@ pub async fn recover_stale_updates(backend: &dyn Backend, cipher: &Cipher, max_a
         .partition(|key| key.starts_with(&locks_prefix));
 
     for key in records {
-        match recover_record(backend, cipher, &key, cutoff_ms).await {
-            Ok(finished) => recovered += usize::from(finished),
+        match recover_record(backend, cipher, &key, cutoff_ms, &mut report).await {
+            Ok(finished) => report.recovered += usize::from(finished),
             Err(error) => {
                 warn_skipped(&key, &error);
                 first_failure.get_or_insert(error.context(format!("recovering {key}")));
@@ -930,7 +1084,7 @@ pub async fn recover_stale_updates(backend: &dyn Backend, cipher: &Cipher, max_a
             );
         }
     }
-    first_failure.map_or(Ok(recovered), Err)
+    first_failure.map_or(Ok(report), Err)
 }
 
 /// What follows recovery releases locks and deletes a record by this id. In a bucket
@@ -949,8 +1103,15 @@ pub(crate) fn ensure_recoverable(key: &str, plain: &[u8]) -> Result<()> {
     ensure_own_key(key, &decode_record(key, plain)?)
 }
 
-/// [`recover_stale_updates`] for one record. Returns whether it was finished.
-async fn recover_record(backend: &dyn Backend, cipher: &Cipher, key: &str, max_age_ms: u64) -> Result<bool> {
+/// [`recover_stale_updates`] for one record. Returns whether it was finished, and adds
+/// to `report` what it overwrote.
+async fn recover_record(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    key: &str,
+    max_age_ms: u64,
+    report: &mut UpdateRecoveryReport,
+) -> Result<bool> {
     let (record, etag) = get_record_or_default::<UpdateRecord>(backend, key, cipher).await?;
     let Some(etag) = etag else { return Ok(false) };
     ensure_own_key(key, &record)?;
@@ -959,44 +1120,59 @@ async fn recover_record(backend: &dyn Backend, cipher: &Cipher, key: &str, max_a
     }
     match record.status {
         UpdateStatus::Committed => {
-            let mut settled = Vec::with_capacity(record.ops.len());
-            let mut first_failure = None;
+            let mut first_owed = None;
+            let mut first_unreleased = None;
+            let mut overwritten = Overwritten::default();
             let keys = record.keys();
             for (index, op) in record.ops.iter().enumerate() {
-                let outcome = match apply_if_locked(backend, cipher, &record.txn_id, op, &keys).await {
+                let outcome = match apply_if_locked(backend, cipher, &record, index, &keys, &mut overwritten).await {
                     // Committed by a version that didn't check, or a key that
                     // was deleted since. No sweep will ever get to write it,
                     // and stopping here would keep the rest from being written.
-                    Err(error) if is_unwritable(&error) => set_aside(backend, cipher, &record, index, &error).await,
-                    applied => applied.map(drop),
-                };
-                match outcome {
-                    Ok(()) => settled.push(op),
-                    Err(error) => {
-                        tracing::warn!(
-                            target: "s3db::txn_update",
-                            txn_id = record.txn_id,
-                            key = %crate::redact::key(&op.key),
-                            cause = %crate::redact::cause(error.as_ref()),
-                            "couldn't finish a committed write, its key stays locked until the next sweep"
-                        );
-                        first_failure.get_or_insert(error);
+                    Err(Unwritten::Value(error)) if is_unwritable(&error) => {
+                        set_aside(backend, cipher, &record, index, &error).await
                     }
+                    applied => applied.map_err(Unwritten::into_error),
+                };
+                if let Err(error) = outcome {
+                    tracing::warn!(
+                        target: "s3db::txn_update",
+                        txn_id = record.txn_id,
+                        key = %crate::redact::key(&op.key),
+                        cause = %crate::redact::cause(error.as_ref()),
+                        "couldn't finish a committed write, its key stays locked until the next sweep"
+                    );
+                    first_owed.get_or_insert(error);
+                    continue;
+                }
+                // At once, for the same reason as in `apply`. And if another key is still
+                // owed, the next sweep goes through all of them again: without its lock
+                // this one is skipped there.
+                if let Err(error) = release(backend, cipher, &record.txn_id, std::slice::from_ref(op)).await {
+                    warn_unfinished(&record.txn_id, &error);
+                    first_unreleased.get_or_insert(error);
                 }
             }
-            if let Some(error) = first_failure {
-                // The record stays `Committed` for the keys still owed, and the
-                // next sweep goes through all of them again. Without its lock a
-                // settled key is skipped there; with it, whatever replaced this
-                // value in the meantime would be overwritten.
-                for op in settled {
-                    if let Err(error) = release(backend, cipher, &record.txn_id, std::slice::from_ref(op)).await {
-                        warn_unfinished(&record.txn_id, &error);
-                    }
-                }
+            overwritten
+                .keys
+                .into_iter()
+                .for_each(|key| report.overwrote_unlocked.push(key));
+            overwritten
+                .copies
+                .into_iter()
+                .for_each(|copy| report.kept_copies.push(copy));
+            if let Some(error) = first_owed {
+                // The record stays `Committed` for the keys still owed.
                 return Err(error);
             }
-            finish(backend, cipher, &record).await?;
+            let locks = match first_unreleased {
+                Some(_) => Locks::Left,
+                None => Locks::Released,
+            };
+            finish(backend, cipher, &record, locks).await;
+            if let Some(error) = first_unreleased {
+                return Err(error);
+            }
         }
         UpdateStatus::Preparing => {
             let aborting = UpdateRecord {
