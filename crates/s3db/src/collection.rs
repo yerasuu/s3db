@@ -724,11 +724,12 @@ impl Collection {
     /// [`ErrorKind::Unconfirmed`] when an attempt got no answer, the next one found another
     /// value there, and it can't be told whether this one was stored in between. The history
     /// tells where the etags are the MD5 of the body, as on S3 and R2: `Ok` if this value
-    /// was stored and replaced or deleted since, and `Conflict` if not. That takes one or
-    /// two reads, only then. It can't tell [`Self::without_history`], with S3 encrypting by
-    /// SSE-KMS or SSE-C, or if the entry is gone and no copy of this value was kept. And it
-    /// goes by every writer keeping the history: one that doesn't, as [`crate::run_update`],
-    /// can replace this value and have it end as a `Conflict`.
+    /// was stored and replaced or deleted since, and `Conflict` if not. That takes one to
+    /// three reads, only then. It can't tell [`Self::without_history`], with S3 encrypting by
+    /// SSE-KMS or SSE-C, or if the entry is gone and no copy of this value was kept. A
+    /// [`crate::run_update`] that overwrites this value as it lands keeps a copy that tells
+    /// too, everywhere. But one that had read it, and replaces it as the version it expects,
+    /// leaves no trace: it can then end as a `Conflict`.
     pub async fn put<T: Serialize>(
         &self,
         backend: &dyn Backend,
@@ -2879,7 +2880,7 @@ impl Singleton {
     ///
     /// Besides a failed write, [`ErrorKind::Unconfirmed`] when an attempt got no answer and the
     /// next one found another value there: with no history, nothing tells whether this one was
-    /// stored in between.
+    /// stored in between, unless a [`crate::run_update`] overwrote it and kept a copy.
     pub async fn put<T: Serialize>(
         &self,
         backend: &dyn Backend,

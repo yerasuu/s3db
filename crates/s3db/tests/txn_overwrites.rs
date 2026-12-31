@@ -104,7 +104,7 @@ async fn a_confirmed_write_that_a_transaction_replaces_is_kept() {
     let copy = b.copy::<u32>(&report.kept_copies[0]).await;
     assert_eq!((copy.key.as_str(), copy.value), (A, 99));
     assert!(copy.replaced_at_ms > 0);
-    assert!(report.kept_copies[0].contains(&copy.txn_id));
+    assert_eq!(copy.txn_id.len(), 32);
     assert!(copy.raw.is_none() && copy.sealed.is_none());
     assert_eq!(b.list(".conf/").await, report.kept_copies, "nothing else is left");
 

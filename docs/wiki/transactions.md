@@ -96,6 +96,8 @@ for copy in &report.kept_copies {
 - A copy also has `txn_id` and `replaced_at_ms`. That of the entry of a hashed index has all of it in `raw`, for
   `HashedEntry::parse`. An object that wasn't a value has a null `value`, and is in `raw`, or in `sealed` if the
   cipher didn't open it.
+- `Collection::put` and `update` look for a copy when an attempt of theirs
+  [got no answer](entities-and-collections.md#create-read-compare-and-swap). Delete one only once the write of that value has returned.
 - A key deleted meanwhile is written again, and listed without a copy.
 
 ## What readers see meanwhile

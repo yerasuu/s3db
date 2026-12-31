@@ -38,11 +38,22 @@ struct Replaced<'a> {
     value: (),
 }
 
-/// Stores a copy of `stored`, the body that the op at `index` of the transaction is about
-/// to replace at `key`, and returns the key of the copy.
-///
-/// The same body always goes to the same copy, so that a sweep that repeats this after a
-/// failed write doesn't add another.
+/// Where the copy of `stored` goes, a body that was at `key`. A sealed body has a nonce of its
+/// own, so this is of that one write, whoever replaced it: a sweep that repeats [`keep`] after
+/// a failed write doesn't add another copy, and [`was_kept`] finds it with no more than the body.
+fn copy_key(key: &str, stored: &[u8]) -> String {
+    let hex = |bytes: &[u8]| -> String { Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect() };
+    format!("{PREFIX}/{}-{}.json", hex(key.as_bytes()), hex(stored))
+}
+
+/// Whether a transaction found `stored` at `key` and kept a copy, which proves that the write
+/// of it landed. For whoever sent it and got no answer.
+pub(crate) async fn was_kept(backend: &dyn Backend, key: &str, stored: &[u8]) -> Result<bool> {
+    Ok(backend.get_uncached(&copy_key(key, stored)).await?.1.is_some())
+}
+
+/// Stores a copy of `stored`, the body that the transaction is about to replace at `key`,
+/// and returns the key of the copy.
 ///
 /// # Errors
 ///
@@ -51,18 +62,13 @@ pub(super) async fn keep(
     backend: &dyn Backend,
     cipher: &Cipher,
     txn_id: &str,
-    index: usize,
     key: &str,
     stored: &[u8],
 ) -> Result<String> {
-    let hash: String = Sha256::digest(stored)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let copy = format!("{PREFIX}/{txn_id}-{index}-{hash}.json");
+    let copy = copy_key(key, stored);
     let plain = encode(cipher, txn_id, key, stored)?;
     let sealed = cipher.seal(&copy, &plain, CompressionStrategy::None)?;
-    // Either answer means that it is there: the name is of this transaction and this body.
+    // Either answer means that it is there: the name is of this key and this body.
     let _ = backend.put_cas(&copy, sealed, None).await?;
     Ok(copy)
 }

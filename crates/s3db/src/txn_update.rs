@@ -48,9 +48,9 @@
 //!
 //! What the other writer stored, and was told that it was stored, is kept: before
 //! overwriting it, the transaction stores a copy at
-//! `.conf/txn-update-replaced/<transaction id>-<position in the batch>-<hash>.json`.
+//! `.conf/txn-update-replaced/<hash of the key>-<hash of the object>.json`.
 //! While that can't be confirmed the key isn't written, and the transaction stays
-//! [`UpdateState::Unfinished`]. Nothing in this crate reads or deletes a copy
+//! [`UpdateState::Unfinished`]. Nothing in this crate deletes a copy
 //! afterwards, so whoever mixes the two on the same keys has to look at them and
 //! delete them. They are sealed like every other object, and
 //! [`crate::key_rotation::reencrypt`] moves them to a new key. In one:
@@ -179,7 +179,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-mod replaced;
+pub(crate) mod replaced;
 
 /// Records and locks live under `.conf/`, alongside every other piece of
 /// server-side bookkeeping, never inside a caller's own prefix.
@@ -807,7 +807,7 @@ async fn apply_if_locked(
             unexpected = true;
             let copy = match current_etag {
                 Some(_) => Some(
-                    replaced::keep(backend, cipher, &record.txn_id, index, &op.key, &current_sealed)
+                    replaced::keep(backend, cipher, &record.txn_id, &op.key, &current_sealed)
                         .await
                         .map_err(Unwritten::Copy)?,
                 ),

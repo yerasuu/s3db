@@ -5,7 +5,7 @@ use futures::future::BoxFuture;
 use md5::{Digest, Md5};
 use s3db::{
     Backend, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, ErrorKind, ResilienceConfig, RetryBackend,
-    Singleton, Update, WriteCoalescer, build_resilient_backend,
+    Singleton, Update, UpdateOp, WriteCoalescer, build_resilient_backend, run_update,
 };
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -445,6 +445,111 @@ async fn a_singleton_in_doubt_is_unconfirmed() {
         assert_unconfirmed(TOTAL.put(&*s.backend, &s.cipher, &1u32, etag.as_deref()).await);
         assert_eq!(s.total().await, 7);
     }
+}
+
+/// A transaction that replaces `key` by 100, and finds there what lands while it is writing.
+async fn overwritten_by_a_transaction(s: &Setup, key: &'static str) {
+    let expected = s.bucket.get(key).await.unwrap().1.unwrap();
+    s.lose(key, true, move |bucket| async move {
+        // What landed is on top of the version that the transaction checks: it is as if it had
+        // come after that check.
+        let landed = bucket.objects.lock().unwrap().get(key).cloned().unwrap();
+        let late = Arc::new(Late {
+            bucket: Arc::clone(&bucket),
+            key,
+            expected: expected.clone(),
+            hidden: AtomicBool::new(true),
+        });
+        let op = UpdateOp::update(key.into(), &100u32, &expected).unwrap();
+        let report = run_update(&*late, &cipher(), vec![op]).await.unwrap();
+        assert_eq!(report.overwrote_unlocked, [key]);
+        assert_eq!(report.kept_copies.len(), 1);
+        assert_ne!(bucket.objects.lock().unwrap().get(key), Some(&landed));
+    });
+}
+
+/// `key` has the version `expected` until somebody writes it.
+#[derive(Debug)]
+struct Late {
+    bucket: Arc<Bucket>,
+    key: &'static str,
+    expected: String,
+    hidden: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl Backend for Late {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        if key == self.key && self.hidden.load(Ordering::SeqCst) {
+            return Ok((Vec::new(), Some(self.expected.clone())));
+        }
+        self.bucket.get(key).await
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        if key == self.key {
+            self.hidden.store(false, Ordering::SeqCst);
+        }
+        self.bucket.put_cas(key, body, expected_etag).await
+    }
+    async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        self.bucket.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        self.bucket.delete_many(keys).await
+    }
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        self.bucket.delete_cas(key, expected_etag).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.bucket.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.bucket.get_range(key, offset, len).await
+    }
+}
+
+/// It isn't in the history, which would look as if it had never been stored.
+#[tokio::test]
+async fn a_change_that_a_transaction_overwrote_is_not_made_twice() {
+    for has_other_etags in [false, true] {
+        for collection in [&COUNTERS, &PLAIN] {
+            let s = setup_with(Bucket {
+                has_other_etags,
+                ..Bucket::default()
+            })
+            .await;
+            overwritten_by_a_transaction(&s, "counters/c.json").await;
+
+            let mut runs = 0;
+            let added = collection.update(&*s.backend, &s.cipher, "c", |n: &mut u32| {
+                runs += 1;
+                *n += 1;
+                Ok(Update::Write)
+            });
+
+            assert_eq!(added.await.unwrap(), 11);
+            assert_eq!((s.stored().await, runs), (Some(100), 1));
+        }
+    }
+}
+
+#[tokio::test]
+async fn nor_is_one_of_a_singleton() {
+    let s = setup().await;
+    overwritten_by_a_transaction(&s, "total.json").await;
+
+    let mut runs = 0;
+    let added = TOTAL.update(&*s.backend, &s.cipher, |n: &mut u32| {
+        runs += 1;
+        *n += 1;
+        Ok(Update::Write)
+    });
+
+    assert_eq!(added.await.unwrap(), 11);
+    assert_eq!((s.total().await, runs), (100, 1));
 }
 
 /// It says of a conflict that nothing was stored.

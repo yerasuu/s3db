@@ -144,14 +144,15 @@
   somebody else replaced the value before it was sent again, they took that for a lost race and ran the closure once more:
   a counter went up by two, and a deleted entry came back. `put`, also of an entity, returned `Cas::Conflict` for a value
   that had been stored. They now look for that value in the history of the entry: if it is there, the write is done. That
-  takes one or two reads, and only in that case. Conflicts that the history explains are retried as before.
+  takes one to three reads, and only in that case. Conflicts that the history explains are retried as before.
   - **They fail with `ErrorKind::Unconfirmed`, new in that case, where the history can't tell**: `without_history`, etags
     that aren't the MD5 of the body (SSE-KMS, SSE-C, the `local` engines), an entry that is gone with no copy of the
     value, or a history that can't be read. The change may have been made: look before calling again.
   - `Singleton::put` and `update`, which have no history, and `WriteCoalescer::write_confirmed`, which said that nothing
     was stored, always fail with it in that case.
-  - `run_update` and an overwriting restore keep no copy of what they replace. If one of them replaces the value at that
-    moment, the change can still be made twice.
+  - They also find a value that a `run_update` overwrote as it landed, by the copy that it now keeps, with any etags and
+    without history too. If a `run_update` whose caller had read the value replaces it at that moment, the
+    change can still be made twice: that leaves no trace.
   - `Backend::put_cas`, `put_json` and `SecondaryIndex::put_raw` still return `Cas::Conflict`.
 - **A `delete` without an answer keeps its key from being written for up to 31 minutes, with the `s3` and `r2` drivers**
   (CWE-367). A `delete` or `delete_many` that timed out or lost its connection may still be carried out by the store, also

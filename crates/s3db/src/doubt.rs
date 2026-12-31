@@ -7,11 +7,15 @@
 //! An entry of a [`Collection`] has a history: its value is archived before it is replaced or deleted, under the etag it
 //! had. Where the etags are the MD5 of the body, that of the write is known without the store having told it, and no
 //! other write has the same, as each sealed body has a nonce of its own.
+//!
+//! [`crate::run_update`] archives nothing: it only knows keys, and one doesn't tell the collection nor the name. But what
+//! it replaces without having expected it goes to a copy that is found by the key and the body, history or not.
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::collection::Collection;
 use crate::resilience::in_doubt;
+use crate::txn_update::replaced::was_kept;
 use anyhow::{Result, anyhow};
 use md5::{Digest, Md5};
 use std::cell::RefCell;
@@ -48,8 +52,8 @@ pub(crate) fn md5_etag(body: &[u8]) -> String {
     format!("\"{digest}\"")
 }
 
-/// [`Backend::put_cas`] of a key without history. A conflict means that nothing was written: where that can't be told,
-/// it is [`crate::ErrorKind::Unconfirmed`].
+/// [`Backend::put_cas`] of a key without history. [`Cas::Ok`] also if it was written and a transaction replaced it since.
+/// A conflict means that nothing was written: where that can't be told, it is [`crate::ErrorKind::Unconfirmed`].
 pub(crate) async fn put_for_sure(
     backend: &dyn Backend,
     key: &str,
@@ -57,7 +61,11 @@ pub(crate) async fn put_for_sure(
     expected_etag: Option<&str>,
 ) -> Result<Cas> {
     match noticing_doubt(backend.put_cas(key, body, expected_etag)).await {
-        (Ok(Cas::Conflict), Some(_)) => Err(unknown(key, &anyhow!("the key keeps no history"))),
+        (Ok(Cas::Conflict), Some(sealed)) => match was_kept(backend, key, &sealed).await {
+            Ok(true) => Ok(Cas::Ok),
+            Ok(false) => Err(unknown(key, &anyhow!("the key keeps no history"))),
+            Err(error) => Err(unknown(key, &error)),
+        },
         (written, _) => written,
     }
 }
@@ -98,6 +106,9 @@ async fn settle(
         .1
         .is_some()
     {
+        return Ok(Cas::Ok);
+    }
+    if was_kept(backend, key, sealed).await? {
         return Ok(Cas::Ok);
     }
     anyhow::ensure!(collection.keeps_history(), "the collection keeps no history");

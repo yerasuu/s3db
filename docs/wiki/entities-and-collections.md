@@ -49,7 +49,7 @@ error, when the etag no longer matches.
 
 An `Err` from a write may mean it was applied and only the reply was lost. `Cas::Conflict` from the `put` of a collection
 or a singleton means that it wasn't, also when a retry layer repeated the write. If an attempt got no answer and the next
-one found another value there, `put` looks for its own in the history of the entry, one or two reads more: it returns
+one found another value there, `put` looks for its own in the history of the entry, one to three reads more: it returns
 `Cas::Ok` if it was stored and replaced or deleted since, and `Cas::Conflict` if not. **Where the history can't tell, it is `ErrorKind::Unconfirmed`**:
 
 - `without_history()`, and a `Singleton`, which has none;
@@ -57,8 +57,10 @@ one found another value there, `put` looks for its own in the history of the ent
 - an entry that is gone by then, with no copy of what was written;
 - a history that can't be read.
 
-It relies on every writer keeping the history. `run_update` and an overwriting restore don't: if one of them replaces the
-value at that very moment, a write that was stored can still end as a `Cas::Conflict`.
+A `run_update` archives nothing, but a value that it overwrites without having expected it goes to
+[a copy](transactions.md#values-that-a-transaction-replaced), and `put` looks there too: it is then `Cas::Ok`, also in the
+cases above. One that replaces the value at that very moment because its caller had already read it and passed its etag
+leaves no trace, and the write that was stored can then end as a `Cas::Conflict`.
 
 ## Read-modify-write
 
