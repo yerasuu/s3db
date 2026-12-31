@@ -120,22 +120,27 @@ pub(super) async fn archive_found(
 /// An entry that a transaction created, and a moment before that.
 pub(super) struct Creation {
     entry: Entry,
+    key: String,
     at_ms: u64,
 }
 
 impl Creation {
     /// `None` if `op` doesn't tell its entry.
     pub(super) fn of(op: &UpdateOp, at_ms: u64) -> Option<Self> {
-        op.entry().cloned().map(|entry| Creation { entry, at_ms })
+        op.entry().cloned().map(|entry| Creation {
+            entry,
+            key: op.key.clone(),
+            at_ms,
+        })
     }
 }
 
 /// Best-effort, as for a [`Collection::put`]. Once the locks are released, for nobody to wait for it.
 pub(super) async fn record_creations(backend: &dyn Backend, cipher: &Cipher, created: Vec<Creation>) {
-    let records = created.into_iter().map(|Creation { entry, at_ms }| async move {
+    let records = created.into_iter().map(|Creation { entry, key, at_ms }| async move {
         entry
             .collection()
-            .record_creation(backend, cipher, &entry.name, at_ms)
+            .record_creation(backend, cipher, (&entry.name, &key), at_ms)
             .await;
     });
     futures::stream::iter(records)

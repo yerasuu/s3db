@@ -6,6 +6,7 @@
 use crate::backend::{Backend, Cas, before_removing, delete_marking, is_permanent};
 use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
+use crate::creation_times::EntryKeys;
 use crate::doubt::{put_entry, put_for_sure};
 use crate::error::{ErrorKind, UnreadableObject, is_corrupt, of_record, unreadable_record};
 use crate::gathered::Gathered;
@@ -270,7 +271,7 @@ pub(crate) struct HistoryObject<'a> {
 
 /// Companion record under `{prefix}/.created/` -- see [`crate::record_keys`] and
 /// [`Collection::put`]/[`Collection::created_at`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct CreatedAt {
     /// See [`crate::RecordFormat`].
     #[serde(default)]
@@ -280,6 +281,9 @@ pub(crate) struct CreatedAt {
     /// The last time, once the entry has been deleted and created again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_created_at_ms: Option<u64>,
+    /// Where the entry is. A release that doesn't know them leaves them out of a record it writes again.
+    #[serde(default, skip_serializing_if = "EntryKeys::is_unsaid")]
+    pub(crate) keys: EntryKeys,
 }
 
 impl CreatedAt {
@@ -289,6 +293,7 @@ impl CreatedAt {
             format: RecordFormat::CURRENT,
             created_at_ms: self.created_at_ms.min(latest_ms),
             last_created_at_ms: self.last_created_at_ms.map(|last| last.min(latest_ms)),
+            keys: self.keys,
         }
     }
 
@@ -301,14 +306,15 @@ impl CreatedAt {
     }
 
     /// What two records of one entry say together. Whatever happened to either since they
-    /// were one is in it, and doing it again changes nothing.
-    pub(crate) fn merged(self, other: CreatedAt) -> CreatedAt {
+    /// were one is in it, and doing it again changes nothing. `usual_key` as in [`EntryKeys::and`].
+    pub(crate) fn merged(&self, other: &CreatedAt, usual_key: &str) -> CreatedAt {
         let created_at_ms = self.created_at_ms.min(other.created_at_ms);
         let last = self.last().max(other.last());
         CreatedAt {
             format: RecordFormat::CURRENT,
             created_at_ms,
             last_created_at_ms: (last > created_at_ms).then_some(last),
+            keys: self.keys.and(&other.keys, usual_key),
         }
     }
 }
@@ -791,7 +797,7 @@ impl Collection {
         let written_at_ms = now_ms(backend).await;
         let cas = put_entry(backend, cipher, (self, name, &key), sealed, expected_etag).await?;
         if expected_etag.is_none() && cas == Cas::Ok {
-            self.record_creation(backend, cipher, name, written_at_ms).await;
+            self.record_creation(backend, cipher, (name, &key), written_at_ms).await;
         }
         Ok(cas)
     }
@@ -919,14 +925,20 @@ impl Collection {
         Ok(true)
     }
 
-    /// Records that `name` was created at `at_ms`, now that it is stored. Does
-    /// nothing [`Self::without_history`].
+    /// Records that `name`, whose key is `key`, was created at `at_ms`, now that it is
+    /// stored. Does nothing [`Self::without_history`].
     ///
     /// Without it an entry created after a snapshot, and with no archived version
     /// to rule that out, would pass for one that already existed. `at_ms` is
     /// taken before the entry is written, so no version of it is older than that.
     /// Best-effort, since the entry is stored by now.
-    pub(crate) async fn record_creation(&self, backend: &dyn Backend, cipher: &Cipher, name: &str, at_ms: u64) {
+    pub(crate) async fn record_creation(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        (name, key): (&str, &str),
+        at_ms: u64,
+    ) {
         if !self.keeps_history {
             return;
         }
@@ -935,11 +947,12 @@ impl Collection {
                 format: RecordFormat::CURRENT,
                 created_at_ms: at_ms,
                 last_created_at_ms: None,
+                keys: EntryKeys::only(key, &self.usual_key(name)),
             };
             self.store_creation(backend, cipher, name, &record).await
         };
         if !matches!(recorded.await, Ok(Cas::Ok)) {
-            self.record_created_at(backend, cipher, name, at_ms).await;
+            self.record_created_at(backend, cipher, (name, key), at_ms).await;
         }
     }
 
@@ -947,16 +960,24 @@ impl Collection {
     /// at `at_ms`, taken before the entry was written. Best-effort, as
     /// [`Self::record_creation`]: without this record `ReadSnapshot::get` takes
     /// the entry for the one before it.
-    async fn record_created_at(&self, backend: &dyn Backend, cipher: &Cipher, name: &str, at_ms: u64) {
+    async fn record_created_at(&self, backend: &dyn Backend, cipher: &Cipher, (name, key): (&str, &str), at_ms: u64) {
+        let usual_key = self.usual_key(name);
         let recorded = async {
             for attempt in 0..MAX_UPDATE_ATTEMPTS {
                 let Found { at, sealed, etag } = self.find_creation(backend, name).await?;
                 let (record, etag) = open_record::<CreatedAt>(&at.key, (sealed, etag), cipher)?;
-                if etag.is_none() || record.last() >= at_ms {
+                let is_later = at_ms > record.last();
+                // Another collection with this prefix may have created its own entry of this name, elsewhere.
+                if etag.is_none() || (!is_later && record.keys.has(key, &usual_key)) {
                     return Ok(());
                 }
                 let record = CreatedAt {
-                    last_created_at_ms: Some(at_ms),
+                    last_created_at_ms: if is_later {
+                        Some(at_ms)
+                    } else {
+                        record.last_created_at_ms
+                    },
+                    keys: record.keys.and(&EntryKeys::only(key, &usual_key), &usual_key),
                     ..record
                 };
                 if at.put(backend, cipher, &record, etag.as_deref()).await? == Cas::Ok {
@@ -1024,14 +1045,18 @@ impl Collection {
         backed_up: Option<CreatedAt>,
         came_back_at: Option<u64>,
     ) -> Result<()> {
+        let usual_key = self.usual_key(name);
+        // Not those in the backup: that may be of a collection with another prefix or layout.
+        let own_keys = self.entry_keys(name)?;
         for attempt in 0..MAX_UPDATE_ATTEMPTS {
             let (stored, found) = self.readable_creation(backend, cipher, name).await?;
-            let Some(first) = backed_up.or(stored) else {
+            let Some(first) = backed_up.as_ref().or(stored.as_ref()) else {
                 return Ok(());
             };
             // The bucket's own, not the backup's: when an entry was last created
             // is asked about snapshots of this bucket.
             let last = stored
+                .as_ref()
                 .unwrap_or(first)
                 .last()
                 .max(first.created_at_ms)
@@ -1040,8 +1065,12 @@ impl Collection {
                 format: RecordFormat::CURRENT,
                 created_at_ms: first.created_at_ms,
                 last_created_at_ms: (last > first.created_at_ms).then_some(last),
+                keys: match &stored {
+                    Some(stored) => stored.keys.and(&own_keys, &usual_key),
+                    None => own_keys.clone(),
+                },
             };
-            if stored == Some(record) {
+            if stored.as_ref() == Some(&record) {
                 return Ok(());
             }
             let written = match &found.etag {
@@ -1934,7 +1963,8 @@ impl Collection {
             let written_at_ms = now_ms(backend).await;
             if backend.put_cas(&key, resealed, live_etag.as_deref()).await? == Cas::Ok {
                 if live_etag.is_none() {
-                    self.record_created_at(backend, cipher, name, written_at_ms).await;
+                    self.record_created_at(backend, cipher, (name, &key), written_at_ms)
+                        .await;
                 }
                 return Ok(());
             }

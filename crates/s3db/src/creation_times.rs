@@ -5,11 +5,73 @@ use crate::backend::{Backend, Cas, delete_marking};
 use crate::cipher::Cipher;
 use crate::collection::{Collection, CreatedAt, MAX_UPDATE_ATTEMPTS};
 use crate::naming::validate_path;
+use crate::nesting::ENTRY_SUFFIX;
 use crate::payload::get_record;
 use crate::record_keys::{self, Found, Layout, Read, RecordKey, may_lack_room, needs_hashed};
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+/// The keys that the entry of a creation record has been created at, for [`crate::run_update`] to tell them from an object
+/// of the application. The place of the record only has its prefix and its name.
+///
+/// More than one if collections with the same prefix and different layouts have an entry of that name: they share the
+/// record. None if it doesn't say, as in every record up to 0.8. It is taken to be of `<prefix>/<name>.json` then, so
+/// one of an entry that is there, as most are, needs to say nothing.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct EntryKeys(Vec<String>);
+
+impl EntryKeys {
+    /// `usual` is the [`Collection::usual_key`] of the entry, here and below.
+    pub(crate) fn only(key: &str, usual: &str) -> Self {
+        EntryKeys(if key == usual {
+            Vec::new()
+        } else {
+            vec![key.to_string()]
+        })
+    }
+
+    pub(crate) fn is_unsaid(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn has(&self, key: &str, usual: &str) -> bool {
+        match self.0.as_slice() {
+            [] => key == usual,
+            keys => keys.iter().any(|known| known == key),
+        }
+    }
+
+    /// Those of both. One that doesn't say may be of an entry at the usual key, which has to stay known.
+    pub(crate) fn and(&self, other: &EntryKeys, usual: &str) -> Self {
+        if self.is_unsaid() && other.is_unsaid() {
+            return EntryKeys::default();
+        }
+        let said = |keys: &EntryKeys| match keys.is_unsaid() {
+            true => vec![usual.to_string()],
+            false => keys.0.clone(),
+        };
+        let mut keys = said(self);
+        for key in said(other) {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        EntryKeys(keys)
+    }
+}
 
 impl Collection {
+    /// The key that `name` has in a collection with this prefix and the default layout.
+    pub(crate) fn usual_key(&self, name: &str) -> String {
+        format!("{}/{name}{ENTRY_SUFFIX}", self.prefix)
+    }
+
+    /// The key that `name` has in this one, to be stored.
+    pub(crate) fn entry_keys(&self, name: &str) -> Result<EntryKeys> {
+        Ok(EntryKeys::only(&self.key(name)?, &self.usual_key(name)))
+    }
+
     /// Where every creation time is.
     pub(crate) fn created_prefix(&self) -> String {
         format!("{}/.created/", self.prefix)
@@ -67,7 +129,10 @@ impl Collection {
                 return Ok(());
             };
             let stored = get_record::<CreatedAt>(backend, &usual.key, cipher).await?;
-            let merged = stored.as_ref().map_or(times, |(stored, _)| stored.merged(times));
+            let merged = match &stored {
+                Some((stored, _)) => stored.merged(&times, &self.usual_key(name)),
+                None => times,
+            };
             if stored.as_ref().is_none_or(|(stored, _)| *stored != merged) {
                 let stored_etag = stored.as_ref().map(|(_, etag)| etag.as_str());
                 if usual.put_here(backend, cipher, &merged, stored_etag).await? == Cas::Conflict {

@@ -345,7 +345,8 @@ async fn restore_creation_of_absent(ctx: &RestoreCtx<'_>, key: &str, name: &str)
     if !is_free(ctx, &ctx.collection.key(name)?).await? {
         return Ok(());
     }
-    let creation = backed_up_creation(ctx, name).await?.ok_or_else(|| vanished(ctx, key))?;
+    let mut creation = backed_up_creation(ctx, name).await?.ok_or_else(|| vanished(ctx, key))?;
+    creation.keys = ctx.collection.entry_keys(name)?;
     // A `Conflict` is a time the destination has already.
     let _ = ctx
         .collection

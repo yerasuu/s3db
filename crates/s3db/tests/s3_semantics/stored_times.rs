@@ -314,7 +314,7 @@ async fn what_somebody_else_is_at_is_left() {
 
 /// Where the name leaves no room for `.json`, only the record says it, and it has to go on doing so.
 #[tokio::test]
-async fn a_record_that_says_its_name_keeps_it() {
+async fn a_record_that_says_its_name_and_its_key_keeps_them() {
     const REPOS: Collection = Collection::new_with_suffix("repos", "/.conf/config.json");
     let dir = tempfile::tempdir().unwrap();
     let config: BackendConfig = toml::from_str(&format!(
@@ -345,6 +345,12 @@ async fn a_record_that_says_its_name_keeps_it() {
     let deadline = expiry_of(&*s3, &cipher(), &REPOS, &name).await.unwrap().unwrap();
     // By the clock of this machine, which is ahead of the store.
     assert_near(to_ms(deadline), to_ms(SystemTime::now()) + 24 * HOUR_MS);
+    // So does the key of the entry, by which this is refused.
+    let key = REPOS.key(&name).unwrap();
+    let etag = s3.get(&key).await.unwrap().1.unwrap();
+    let raw = vec![UpdateOp::update(key, &2u32, &etag).unwrap()];
+    let refused = run_update(&*s3, &cipher(), raw).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&refused), ErrorKind::InvalidInput, "{refused:#}");
 }
 
 #[tokio::test]

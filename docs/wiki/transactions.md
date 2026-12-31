@@ -86,14 +86,20 @@ transaction read it and replaced it before the retry. A recovery keeps the same 
 - **`UpdateOp::update` on the key of an entry is refused** with `ErrorKind::InvalidInput`, and nothing of the batch is
   written: it would keep none, and [a write without an answer](entities-and-collections.md#create-read-compare-and-swap)
   could be made twice. `op.key` changed afterwards has the same effect. The record of when the entry was created
-  (`<prefix>/.created/`) is what tells, so each `UpdateOp::update` with a key that ends in `.json` takes a read more
-  per `/` in the key. No other op does.
-- **Some entries can't be told from other objects, and there it still goes ahead and keeps nothing**: those of a
-  collection with a hash prefix or another suffix than `.json`, and those without that record (created
-  `without_history()`, by `txn::run` or `UpdateOp::create`, or by `put` or `update` before 0.8.0). Use `put_op` for
-  them too.
-- If a collection with a hash prefix or another suffix has created an entry `x`, a key `<prefix>/x.json` of your own is
-  refused as well: write it with `Collection::new("<prefix>").without_history().put_op("x", ..)`, or use another key.
+  (`<prefix>/.created/`), which says its key, is what tells. It is looked for under every prefix and name that the key can
+  be made of, so each `UpdateOp::update` takes some reads more: two for `notes/a.json`, five for `app/notes/a.json`, 20 for
+  one with five `/`. More dots, and a part that looks like a hash prefix, add some. No other op does.
+- **Some entries can't be told from other objects, and there it still goes ahead and keeps nothing.** Use `put_op` for
+  them too:
+  - those without that record: created `without_history()`, by `txn::run` or `UpdateOp::create`, or by `put` or `update`
+    before 0.8.0;
+  - in a collection with a hash prefix or another suffix than `.json`, those that a release before 0.9 created, until
+    they are deleted and created again or restored, and those whose record such a release has written again since;
+  - those with a suffix that begins with neither `.` nor `/`, such as `-v2.json`;
+  - in a collection with a hash prefix or another suffix, those with a key of more than some twenty `/`.
+- If a release before 0.9 created an entry `x` in a collection with a hash prefix or another suffix, a key
+  `<prefix>/x.json` of your own is refused as well: write it with
+  `Collection::new("<prefix>").without_history().put_op("x", ..)`, or use another key.
 - An op of a collection `without_history()` that was serialized and read back is judged by its key too. Build it
   where you run it if other handles of the collection keep history.
 - `UpdateOp::create` and `txn::run`, which replace nothing, don't record when they create an entry.

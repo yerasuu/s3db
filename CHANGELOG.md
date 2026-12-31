@@ -9,11 +9,14 @@
   couldn't find out that it had been stored, and **its change was made twice**. **To upgrade**, build the op with the
   collection: `USERS.put_op(name, &value, Some(&etag))` instead of `UpdateOp::update(USERS.key(name)?, &value, &etag)`. With
   `without_history()` on the collection it writes the same as before.
-  - What tells is the record of when the entry was created, so an `UpdateOp::update` with a key that ends in `.json` takes a
-    read more per `/` in the key. Other ops make the same requests as before.
-  - **It can't tell every entry**: not those of a collection with a hash prefix or another suffix, nor those created without
-    that record. There it goes ahead as before: look for `UpdateOp::update` in your code. [The
-    list](docs/wiki/transactions.md#history).
+  - What tells is the record of when the entry was created, `<prefix>/.created/<name>.json`. For a collection with a hash
+    prefix or another suffix than `.json` it now has the key of the entry too, in the new optional field `keys`. Older
+    releases ignore it, and leave it out if they write the record again.
+  - An `UpdateOp::update` takes some reads more to look for it: two for `notes/a.json`, five for `app/notes/a.json`. Other
+    ops make the same requests as before.
+  - **It can't tell every entry**: not those that a release before 0.9 created in a collection with a hash prefix or another
+    suffix, nor those created without that record. There it goes ahead as before: look for `UpdateOp::update` in your
+    code. [The list](docs/wiki/transactions.md#history).
 - **`txn::run` and `run_update` refuse a `Backend` of your own whose `delete_cas` always refuses**, with
   `ErrorKind::Refused` and nothing written. `run_update` **returned success and left its keys locked for good**, and a `txn::run`
   that failed stayed half applied. A decorator that forwards `delete_cas` to `s3` or `r2` from another task is one of those

@@ -93,11 +93,14 @@
 //! [`crate::ErrorKind::InvalidInput`] and nothing written. The value it replaces would be gone, and
 //! a `put` that got no answer couldn't find out that it had been stored: it would end as a
 //! [`Cas::Conflict`], for which [`crate::Collection::update`] makes its change again. What tells is
-//! the record of when the entry was created, under `<prefix>/.created/`, so each such op with a key
-//! that ends in `.json` takes one read more for each `/` in the key, up to eight of the batch at a
-//! time. Not refused, since nothing tells them from other objects, are the entries
+//! the record of when the entry was created, under `<prefix>/.created/`, which says its key. It is
+//! looked for under each name and prefix that the key could be made of, so each such op takes some
+//! reads more, up to eight of the batch at a time: two for `notes/a.json`, five for `app/notes/a.json`.
+//! Not refused, since nothing tells them from other objects, are the entries
 //!
-//! - of a collection with a hash prefix or another suffix than `.json`;
+//! - of a collection with a hash prefix or another suffix than `.json`, if a release before 0.9
+//!   created them, or if the suffix begins with neither `.` nor `/`;
+//! - of one of those, if its key has more than some twenty `/`;
 //! - without that record: created [`without_history`](crate::Collection::without_history), by
 //!   [`crate::txn::run`] or an [`UpdateOp::create`], or before 0.8.0 with `put` or `update`.
 //!
@@ -601,7 +604,7 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
     for op in &ops {
         ensure_storable(&op.key, &typed_value::plaintext(&op.value, op.packed.as_ref())?)?;
     }
-    raw_keys::ensure_none_of_a_collection(backend, &ops).await?;
+    raw_keys::ensure_none_of_a_collection(backend, cipher, &ops).await?;
     for op in &ops {
         if op.expected_etag.is_none() && op.may_nest() && may_create(backend, &op.key).await? == Cas::Conflict {
             return Ok(UpdateReport::default());

@@ -232,7 +232,7 @@ pub async fn put_with_index<T: Serialize, P: Serialize>(
     let outcome = atomic
         .commit_batch(vec![
             BatchOp::Put {
-                key: row_key,
+                key: row_key.clone(),
                 body: row_sealed,
                 expected_etag: row.expected_etag.map(str::to_string),
             },
@@ -245,7 +245,7 @@ pub async fn put_with_index<T: Serialize, P: Serialize>(
         .await?;
     if row.expected_etag.is_none() && outcome == BatchOutcome::Applied {
         row.collection
-            .record_creation(backend, cipher, row.name, written_at_ms)
+            .record_creation(backend, cipher, (row.name, &row_key), written_at_ms)
             .await;
     }
     Ok(outcome)

@@ -18,7 +18,7 @@ SHA-256 of an entry name.
 | `<prefix>/<hhhh>/<name><suffix>` | the entry, with a hash prefix |
 | `<prefix>/.history/<name>/<etag>.json` | archived version |
 | `<prefix>/.history/<name>/<etag>.meta.json` (or `.time`) | when it was archived |
-| `<prefix>/.created/<name>.json` | creation time |
+| `<prefix>/.created/<name>.json` | creation time, and the key of the entry if it isn't `<prefix>/<name>.json` |
 | `<prefix>/.deleted/.by-hash/<hash>/<order>-<random>.json` | tombstone, one per delete |
 | `<prefix>/.expiry/<deadline>/.by-hash/<hash>-<id>.json` | due marker of a deadline |
 | `<prefix>/.expiry-at/<name>.json` | the entry's current deadline |
