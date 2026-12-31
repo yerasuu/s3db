@@ -166,6 +166,7 @@ mod listing;
 mod marker;
 mod probing;
 mod resolver;
+mod store_time;
 mod unanswered;
 #[cfg(feature = "streaming")]
 mod upload;
@@ -421,7 +422,10 @@ impl S3Backend {
 
     async fn send_listing(&self, prefix: &str, req: ListObjectsV2FluentBuilder) -> Result<ListObjectsV2Output> {
         let first_page = req.get_continuation_token().is_none();
-        let mut req = req.encoding_type(EncodingType::Url).customize();
+        let mut req = req
+            .encoding_type(EncodingType::Url)
+            .customize()
+            .interceptor(store_time::StoreTime);
         // A retry from above starts again from the first page: without the
         // SDK's own, a long listing would need every page to work first time.
         if first_page {

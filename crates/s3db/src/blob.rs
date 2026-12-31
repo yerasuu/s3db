@@ -75,6 +75,7 @@ use crate::payload::{
 use crate::queued_at::{Look, before_removing_key, is_queued};
 use crate::record_format::{RecordFormat, open_readable};
 use crate::record_keys::stored_as;
+use crate::store_clock::not_ahead;
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -933,6 +934,9 @@ impl Blob {
     /// The parts of a write that was cut off right as it was replacing a blob stay until
     /// that blob is next written or deleted: until then, its manifest might still land.
     ///
+    /// [`ErrorKind::Config`], with nothing deleted, if this machine's clock is more than five minutes ahead of the
+    /// store's, as in [`crate::gc::sweep`].
+    ///
     /// Also an error if the blob's manifest can't be read, since only it says which parts
     /// are in use. If it is the mark of a write that can't be read, the parts of that write
     /// are kept and the mark is in [`SweepReport::unreadable`].
@@ -962,10 +966,9 @@ impl Blob {
         live: &str,
         min_age_ms: u64,
     ) -> Result<SweepReport> {
+        let generations = not_ahead(self.generations(backend, name)).await?;
         let now = now_ms();
-        let orphans = self
-            .generations(backend, name)
-            .await?
+        let orphans = generations
             .into_iter()
             .filter(|generation| generation != live)
             // A generation id this version didn't write (`None`) is left
@@ -1059,8 +1062,8 @@ impl Blob {
     ///
     /// # Errors
     ///
-    /// When `min_age` is below [`MIN_ORPHAN_PART_AGE`], or the store fails to list, give
-    /// or delete something.
+    /// When `min_age` is below [`MIN_ORPHAN_PART_AGE`], this machine's clock is ahead of the store's as in
+    /// [`Self::sweep_orphan_parts`], or the store fails to list, give or delete something.
     pub async fn sweep_all_orphan_parts(
         &self,
         backend: &dyn Backend,

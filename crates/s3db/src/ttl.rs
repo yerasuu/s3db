@@ -76,6 +76,7 @@ use crate::payload::{
 use crate::queued_at::{Look, before_removing_key, noticing_queued};
 use crate::record_format::{RecordFormat, open_readable};
 use crate::record_keys::{self, Found, Layout, Read, RecordKey, Whose, needs_hashed};
+use crate::store_clock::not_ahead;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -989,6 +990,10 @@ pub(crate) async fn has_expiry_record(
 ///
 /// When the due markers can't be listed. The entries that were listed before that
 /// have been expired; the next sweep goes on with the rest.
+///
+/// [`ErrorKind::Config`] if this machine's clock is more than five minutes ahead of the
+/// store's, as in [`crate::gc::sweep`], soft or not and whatever `now` is: it usually comes from that clock. `now` itself
+/// isn't compared with anything.
 pub async fn expire_due(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -1008,7 +1013,7 @@ pub async fn expire_due(
     };
     let mut after: Option<String> = None;
     let last_page = 'pages: loop {
-        let page = backend.list_page(&prefix, after.as_deref(), EXPIRY_PAGE).await?;
+        let page = not_ahead(backend.list_page(&prefix, after.as_deref(), EXPIRY_PAGE)).await?;
         for (key, _size) in &page.entries {
             let Some(due) = DueKey::parse(key, &prefix) else {
                 // A key under `.expiry/` this module didn't write. Left alone

@@ -647,7 +647,9 @@ pool are 16 pieces of work or more that can't go on by themselves, such as files
 Tag errors no retry can fix with `s3db::backend::permanent`. A decorator should forward `evict`, `get_uncached`,
 `as_atomic`, `as_range`, `max_list_bytes` and above all `as_spool`, or [key rotation](encryption-and-key-rotation.md) will
 not see the spool underneath. `list_prefix` and `list_page` must give no key that doesn't start with the prefix, whatever
-the store answers, since s3db deletes what is listed. See the trait's rustdoc for the contract of each method.
+the store answers, since s3db deletes what is listed. A backend can't say what time its store has, so sweeps don't
+notice there that [the machine's clock is ahead](history-ttl-gc.md#a-clock-that-is-ahead). If a decorator lists from
+another task, they don't either. See the trait's rustdoc for the contract of each method.
 
 ## Testing against your server
 

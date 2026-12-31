@@ -133,6 +133,24 @@ snapshot leases. What it couldn't read or finish is no error: check `is_complete
 
 If you also queue writes with [`enqueue`](cache-and-spool.md#write-spool), keep `history_max_age` longer than writes can stay queued.
 
+## A clock that is ahead
+
+Ages and deadlines go by the clock of the machine that sweeps, and what it deletes for them may be gone for good. So a
+sweep compares that clock with the store's, which comes in the `Date` of the listing that it makes anyway. If the machine
+is **more than five minutes ahead**, `expire_due` (soft or not), `gc::sweep`, `MaintenanceScanner::run`,
+`forget_unreadable_leases` and the orphan sweeps of [blobs](blobs-and-streaming.md) fail with `ErrorKind::Config`. Set the
+clock and run them again: nothing was deleted, unless the clock changed while `expire_due` was running.
+
+- A clock that is behind isn't an error: everything is deleted later.
+- The `now` given to `expire_due` isn't compared with anything. A wrong one of your own expires entries too early.
+- It only looks at the machine that sweeps. **One that writes with its clock behind** gives a time in the
+  past to what it deletes or replaces, and to the deadlines of `set_ttl`, so a sweep elsewhere deletes them too early.
+  Keep every machine's clock in time (NTP).
+- With a `local` engine there is no other clock to compare with, and a [backend of your
+  own](configuration-and-backends.md#writing-your-own-backend) can't say its time: the machine's clock is trusted.
+- A compaction of an [LSM table](lsm-tables.md) and `reencrypt` do their work all the same, and leave their old leftovers
+  for another time, with a warning in the log.
+
 ## Maintenance
 
 One call for both passes over every collection you register:

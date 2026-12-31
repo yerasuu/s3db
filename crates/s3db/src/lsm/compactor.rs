@@ -32,6 +32,7 @@ use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::lsm::manifest::{Manifest, ManifestEntry};
 use crate::record_format::RecordFormat;
+use crate::store_clock::not_ahead;
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 
@@ -325,9 +326,9 @@ async fn swap(
 
 /// SSTables under `root` that `is_known` doesn't recognise and are older than
 /// [`ORPHAN_GRACE_MS`]. Best-effort: without a listing the compaction still does
-/// its job, and the next one looks again.
+/// its job, and the next one looks again. Nor does it need a clock that is right.
 async fn find_orphans(backend: &dyn Backend, root: &str, is_known: impl Fn(&String) -> bool) -> Vec<String> {
-    let listed = match backend.list_prefix(&sstable::object_prefix(root)).await {
+    let listed = match not_ahead(backend.list_prefix(&sstable::object_prefix(root))).await {
         Ok(listed) => listed,
         Err(error) => {
             tracing::warn!(

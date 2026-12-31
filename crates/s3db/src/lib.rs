@@ -99,6 +99,7 @@ mod shard;
 pub mod sharded_index;
 pub mod snapshot;
 pub mod spool;
+mod store_clock;
 mod tombstones;
 pub mod ttl;
 pub mod txn;

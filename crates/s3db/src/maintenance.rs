@@ -79,7 +79,8 @@ impl MaintenanceScanner {
     ///
     /// # Errors
     ///
-    /// When the store fails: the passes that were left are not run. To have the reports of
+    /// When the store fails, or this machine's clock is ahead of the store's as in
+    /// [`gc::sweep`]: the passes that were left are not run. To have the reports of
     /// those that were, call [`ttl::expire_due`] and [`gc::sweep`] for each collection
     /// instead.
     pub async fn run(

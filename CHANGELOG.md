@@ -313,6 +313,15 @@
   the log, of `run_update` too.
 - **`run_update` unlocks each key once it is written**, not all of them at the end. If it died in between, the recovery
   wrote the finished keys again, over what plain writes had stored in them since.
+- **No sweep deletes by a machine clock that is more than five minutes ahead of the store's.** By a clock that was a month
+  ahead, a hard expiry (`soft: false`) and the pruning of history and tombstones deleted for good, a month too early, and
+  nothing told: the SDK makes up for a wrong clock when it signs. `expire_due` (soft or not), `gc::sweep`,
+  `MaintenanceScanner::run`, `forget_unreadable_leases`, `sweep_orphan_parts` and `sweep_all_orphan_parts` now fail with
+  `ErrorKind::Config`: **set the clock and run them again.** So does the `SettleDeletes` step of `compat::apply`, and
+  compactions and `reencrypt` go on without deleting old leftovers, with a warning. The time comes with the listing that
+  each one makes anyway, so it takes no request. The `now` that you give `expire_due` isn't compared. With the `local`
+  engines, and backends from outside this crate, there is no other clock to look at and nothing changes. [More in the
+  wiki](docs/wiki/history-ttl-gc.md#a-clock-that-is-ahead).
 
 ### Security
 

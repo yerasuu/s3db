@@ -32,6 +32,7 @@ use crate::error::{ErrorKind, UnreadableObject, is_corrupt, unreadable_record};
 use crate::history_times::{ForgottenTimes, TimeRecord};
 use crate::migrate::rewrites::prune;
 use crate::snapshot;
+use crate::store_clock::not_ahead;
 use crate::tombstones::{self, Filed, Filings};
 use anyhow::Result;
 use sha2::{Digest, Sha256};
@@ -302,6 +303,10 @@ impl Unreadable {
 ///
 /// # Errors
 ///
+/// [`ErrorKind::Config`], with nothing deleted, if this machine's clock is more than five minutes ahead of the
+/// store's: what isn't old enough yet would go for good. The `s3` and `r2` drivers tell. With a `local` engine there
+/// is no other clock, and a backend from outside this crate has no way to say its time: the machine's is trusted there.
+///
 /// When the store fails to list or to give something. A tombstone it doesn't give
 /// doesn't stop the rest of the sweep, nor does failing to tell whether the time of a
 /// version that is gone can go: the first such failure is returned once it is over.
@@ -322,12 +327,14 @@ pub async fn sweep(
     config: &GcConfig,
 ) -> Result<GcReport> {
     let mut report = GcReport::default();
+    // Before anything goes for its age. The time is taken after it, by a clock that has been looked at.
+    let deleted = not_ahead(tombstones::list_by_name(backend, collection)).await?;
     let now = now_ms();
 
     let mut first_failure = None;
     let mut unreadable = Unreadable::default();
     // One name at a time: a collection may have any number of them, damaged ones included.
-    for listed in tombstones::list_by_name(backend, collection).await? {
+    for listed in deleted {
         let mut filings = match listed.load(backend, cipher).await {
             Ok(filings) => filings,
             // Nothing of a name is deleted without all its tombstones.

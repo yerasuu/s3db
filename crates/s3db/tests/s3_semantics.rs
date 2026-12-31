@@ -24,6 +24,8 @@ use tokio::net::{TcpListener, TcpStream};
 
 #[path = "s3_semantics/batch_deletes.rs"]
 mod batch_deletes;
+#[path = "s3_semantics/clock_ahead.rs"]
+mod clock_ahead;
 #[path = "s3_semantics/conditional_delete.rs"]
 mod conditional_delete;
 #[path = "s3_semantics/conditional_put.rs"]
@@ -186,6 +188,8 @@ struct Fake {
     writes: AtomicUsize,
     /// Keys with a `PUT` under way.
     writing: Mutex<HashSet<String>>,
+    /// What every answer has as its `Date`, if any.
+    date: Mutex<Option<String>>,
     /// `METHOD key` of every request, in order.
     seen: Mutex<Vec<String>>,
 }
@@ -209,6 +213,7 @@ impl Fake {
             objects: Mutex::default(),
             writes: AtomicUsize::new(1),
             writing: Mutex::default(),
+            date: Mutex::default(),
             seen: Mutex::default(),
         });
         let accepting = Arc::clone(&fake);
@@ -348,6 +353,9 @@ impl Fake {
             let mut out = format!("HTTP/1.1 {} X\r\n", response.status);
             if let Some(etag) = response.etag {
                 out.push_str(&format!("ETag: {etag}\r\n"));
+            }
+            if let Some(date) = &*self.date.lock().unwrap() {
+                out.push_str(&format!("Date: {date}\r\n"));
             }
             if let Some(range) = response.content_range {
                 out.push_str(&format!("Content-Range: {range}\r\n"));

@@ -43,6 +43,7 @@ use crate::payload::{
     list_all_keys, open_json, put_json,
 };
 use crate::record_format::{RecordFormat, ensure_known};
+use crate::store_clock::not_ahead;
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -493,16 +494,20 @@ async fn record_first_seen(backend: &dyn Backend, cipher: &Cipher, lease: &str, 
 ///
 /// # Errors
 ///
+/// [`ErrorKind::Config`], with nothing deleted, if this machine's clock is more than five minutes ahead of the store's,
+/// as in [`crate::gc::sweep`].
+///
 /// When the backend fails, or doesn't confirm a delete. The other leases are gone
 /// through anyway, and calling this again goes on with what is left.
 pub async fn forget_unreadable_leases(backend: &dyn Backend, cipher: &Cipher, config: &GcConfig) -> Result<usize> {
     let max_age_ms = u64::try_from(config.unreadable_lease_max_age.as_millis()).unwrap_or(u64::MAX);
     let lease_prefix = format!("{SNAPSHOT_PREFIX}/");
     let first_seen = list_first_seen(backend).await?;
+    let leases = not_ahead(list_all_keys(backend, &lease_prefix)).await?;
     let now = now_ms();
     let mut forgotten = 0;
     let mut first_failure = None;
-    for key in list_all_keys(backend, &lease_prefix).await? {
+    for key in leases {
         let window = window_in_key(&key);
         let is_over = match window {
             // Not the configured age: a sweep that can read it goes by the duration.

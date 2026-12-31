@@ -13,6 +13,7 @@ use crate::clock::now_ms;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, Tombstone};
 use crate::payload::{get_named_record_or_default, get_record_or_default, list_all_keys, put_json};
 use crate::record_format::RecordFormat;
+use crate::store_clock::not_ahead;
 use crate::tombstones;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -155,7 +156,7 @@ async fn oldest_owed_ms(backend: &dyn Backend, cipher: &Cipher) -> Result<Option
 }
 
 async fn old_reencrypted(backend: &dyn Backend, now_ms: u64) -> Result<Vec<String>> {
-    let mut old = list_all_keys(backend, REENCRYPTED_PREFIX).await?;
+    let mut old = not_ahead(list_all_keys(backend, REENCRYPTED_PREFIX)).await?;
     old.retain(|key| stored_at_ms(REENCRYPTED_PREFIX, key).is_some_and(|at| is_old(now_ms, at)));
     Ok(old)
 }
