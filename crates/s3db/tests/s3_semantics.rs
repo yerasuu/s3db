@@ -24,8 +24,6 @@ use tokio::net::{TcpListener, TcpStream};
 
 #[path = "s3_semantics/batch_deletes.rs"]
 mod batch_deletes;
-#[path = "s3_semantics/clock_ahead.rs"]
-mod clock_ahead;
 #[path = "s3_semantics/conditional_delete.rs"]
 mod conditional_delete;
 #[path = "s3_semantics/conditional_put.rs"]
@@ -59,6 +57,8 @@ mod object_cas;
 mod verify_reads;
 #[path = "s3_semantics/verify_tail.rs"]
 mod verify_tail;
+#[path = "s3_semantics/wrong_clock.rs"]
+mod wrong_clock;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Endpoint {
@@ -188,8 +188,8 @@ struct Fake {
     writes: AtomicUsize,
     /// Keys with a `PUT` under way.
     writing: Mutex<HashSet<String>>,
-    /// What every answer has as its `Date`, if any.
-    date: Mutex<Option<String>>,
+    /// What time it is here.
+    clock: Mutex<wrong_clock::Clock>,
     /// `METHOD key` of every request, in order.
     seen: Mutex<Vec<String>>,
 }
@@ -213,7 +213,7 @@ impl Fake {
             objects: Mutex::default(),
             writes: AtomicUsize::new(1),
             writing: Mutex::default(),
-            date: Mutex::default(),
+            clock: Mutex::default(),
             seen: Mutex::default(),
         });
         let accepting = Arc::clone(&fake);
@@ -341,6 +341,7 @@ impl Fake {
             let mut response = match mishap {
                 Some(Mishap::Fail) => error(500, "InternalError"),
                 Some(Mishap::Answer(status, code)) => error(status, code),
+                _ if self.clock.lock().unwrap().refuses(&request) => error(403, "RequestTimeTooSkewed"),
                 _ => self.answer_in_time(&request).await,
             };
             if matches!(mishap, Some(Mishap::LoseReply)) {
@@ -354,9 +355,7 @@ impl Fake {
             if let Some(etag) = response.etag {
                 out.push_str(&format!("ETag: {etag}\r\n"));
             }
-            if let Some(date) = &*self.date.lock().unwrap() {
-                out.push_str(&format!("Date: {date}\r\n"));
-            }
+            out.push_str(&self.clock.lock().unwrap().headers());
             if let Some(range) = response.content_range {
                 out.push_str(&format!("Content-Range: {range}\r\n"));
             }

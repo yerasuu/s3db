@@ -222,7 +222,7 @@ async fn recovery_leaves_a_young_transaction_alone() {
         format: crate::RecordFormat::CURRENT,
         txn_id: "live".into(),
         status: UpdateStatus::Preparing,
-        started_at_ms: crate::txn_update::now_ms(),
+        started_at_ms: crate::clock::now_ms(),
         ops: vec![UpdateOp::create("a".into(), &1i64).unwrap()],
     };
     assert_eq!(

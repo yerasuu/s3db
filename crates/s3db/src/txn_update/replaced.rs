@@ -1,7 +1,6 @@
 //! Copies of the values that a committed transaction writes over without having
 //! expected them, see [`super`].
 
-use super::now_ms;
 use crate::backend::Backend;
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::error::ErrorKind;
@@ -9,6 +8,7 @@ use crate::index_hash::HashedEntry;
 use crate::msgpack::from_slice_up_to;
 use crate::payload::MAX_DEPTH;
 use crate::record_format::RecordFormat;
+use crate::store_clock::now_ms;
 use anyhow::Result;
 use serde::Serialize;
 use serde::de::IgnoredAny;
@@ -66,7 +66,7 @@ pub(super) async fn keep(
     stored: &[u8],
 ) -> Result<String> {
     let copy = copy_key(key, stored);
-    let plain = encode(cipher, txn_id, key, stored)?;
+    let plain = encode(cipher, (txn_id, now_ms(backend).await), key, stored)?;
     let sealed = cipher.seal(&copy, &plain, CompressionStrategy::None)?;
     // Either answer means that it is there: the name is of this key and this body.
     let _ = backend.put_cas(&copy, sealed, None).await?;
@@ -75,7 +75,7 @@ pub(super) async fn keep(
 
 /// Not through [`crate::payload::encode`]: the copy is larger than the value, which can be
 /// as large as that takes, and one that couldn't be kept would hold the transaction up for good.
-fn encode(cipher: &Cipher, txn_id: &str, key: &str, stored: &[u8]) -> Result<Vec<u8>> {
+fn encode(cipher: &Cipher, (txn_id, replaced_at_ms): (&str, u64), key: &str, stored: &[u8]) -> Result<Vec<u8>> {
     let opened = cipher.open(key, stored).ok();
     let entry = opened.as_deref().and_then(|plain| HashedEntry::parse(plain).ok());
     // A level below the limit, since the copy adds one. Anything but exactly one value would
@@ -87,7 +87,7 @@ fn encode(cipher: &Cipher, txn_id: &str, key: &str, stored: &[u8]) -> Result<Vec
         format: RecordFormat::CURRENT,
         txn_id,
         key,
-        replaced_at_ms: now_ms(),
+        replaced_at_ms,
         raw: opened.as_deref().filter(|plain| value != Some(*plain)),
         sealed: opened.is_none().then_some(stored),
         value: (),

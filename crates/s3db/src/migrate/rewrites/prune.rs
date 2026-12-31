@@ -9,11 +9,10 @@
 use super::{KEEP_MS, REENCRYPTED_PREFIX, may_need, migration_records, rewrites_prefix, stored_at_ms};
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
-use crate::clock::now_ms;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, Tombstone};
 use crate::payload::{get_named_record_or_default, get_record_or_default, list_all_keys, put_json};
 use crate::record_format::RecordFormat;
-use crate::store_clock::not_ahead;
+use crate::store_clock::{SweepTime, listed};
 use crate::tombstones;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -56,8 +55,8 @@ pub(crate) async fn prune_migrated(backend: &dyn Backend, cipher: &Cipher, colle
 
 async fn try_prune_migrated(backend: &dyn Backend, cipher: &Cipher, collection: &Collection) -> Result<()> {
     let prefix = rewrites_prefix(collection);
-    let now = now_ms();
-    let mut old = migration_records(backend, collection).await?;
+    let (mut old, time) = listed(backend, migration_records(backend, collection)).await?;
+    let now = time.now_ms();
     old.retain(|key| stored_at_ms(&prefix, key).is_some_and(|at| is_old(now, at)));
     if old.is_empty() {
         return Ok(());
@@ -86,7 +85,7 @@ pub(crate) async fn prune_reencrypted(
     oldest_owed_ms: Option<u64>,
 ) {
     let pruned = async {
-        let old = old_reencrypted(backend, listed_at_ms).await?;
+        let (old, _) = old_reencrypted(backend, listed_at_ms).await?;
         delete_not_owed(backend, cipher, old, oldest_owed_ms).await
     };
     warn_of_reencrypted(pruned.await);
@@ -100,11 +99,11 @@ pub(crate) async fn sweep_reencrypted(backend: &dyn Backend, cipher: &Cipher) {
 }
 
 async fn try_sweep_reencrypted(backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
-    let now = now_ms();
-    let old = old_reencrypted(backend, now).await?;
+    let (old, time) = old_reencrypted(backend, u64::MAX).await?;
     if old.is_empty() {
         return Ok(());
     }
+    let now = time.now_ms();
     let key = pruned_key(REENCRYPTED_PREFIX);
     let (pruned, etag) = get_record_or_default::<Pruned>(backend, &key, cipher).await?;
     // Either way, or a clock that was ahead once would put this off until then.
@@ -155,10 +154,12 @@ async fn oldest_owed_ms(backend: &dyn Backend, cipher: &Cipher) -> Result<Option
     Ok(oldest)
 }
 
-async fn old_reencrypted(backend: &dyn Backend, now_ms: u64) -> Result<Vec<String>> {
-    let mut old = not_ahead(list_all_keys(backend, REENCRYPTED_PREFIX)).await?;
+/// Those that are old by now, and were at `at_ms` if that is earlier.
+async fn old_reencrypted(backend: &dyn Backend, at_ms: u64) -> Result<(Vec<String>, SweepTime)> {
+    let (mut old, time) = listed(backend, list_all_keys(backend, REENCRYPTED_PREFIX)).await?;
+    let now_ms = at_ms.min(time.now_ms());
     old.retain(|key| stored_at_ms(REENCRYPTED_PREFIX, key).is_some_and(|at| is_old(now_ms, at)));
-    Ok(old)
+    Ok((old, time))
 }
 
 async fn delete_not_owed(

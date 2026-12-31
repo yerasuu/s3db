@@ -8,12 +8,12 @@ use super::{backup_collection, restore_collection, write_over};
 use crate::backend::{Backend, Cas};
 use crate::blob::{Blob, Held};
 use crate::cipher::Cipher;
-use crate::clock::now_ms;
 use crate::index::Segment;
 use crate::nesting::{ENTRY_SUFFIX, may_create, may_nest, warn_if_hidden};
 use crate::payload::{get_record, put_json};
 use crate::queued_at::queued_under;
 use crate::spool::Wanted;
+use crate::store_clock::now_ms;
 use anyhow::{Context, Result};
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -130,7 +130,7 @@ pub async fn backup_blobs(
     backup_id: &str,
 ) -> Result<BackupManifest> {
     let (dest_backend, dest_cipher) = (destination.backend, destination.cipher);
-    let started_at_ms = now_ms();
+    let started_at_ms = now_ms(source.backend.as_ref()).await;
     let view = backup_view_of(blobs, backup_id)?;
     let manifest_key = manifest_key(view.prefix());
     // Uncached, or one another process has finished since would be written over.
@@ -166,7 +166,7 @@ pub async fn backup_blobs(
         kind: Some(BackupKind::Blobs),
         collection_prefix: blobs.prefix().to_string(),
         started_at_ms,
-        finished_at_ms: now_ms(),
+        finished_at_ms: now_ms(source.backend.as_ref()).await,
         entity_count: written.len(),
         ..BackupManifest::default()
     };

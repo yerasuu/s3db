@@ -119,7 +119,7 @@ let report = restore_collection(
   | Deleted since the restore began | Stays deleted: `report.left_deleted` | The same |
 
   Each list has up to 1000 names (fewer if they are very long) and counts the rest: see `omitted()`. "Since the
-  restore began" goes by the clocks of the two machines. A delete that leaves no
+  restore began" goes by the clocks of the two machines, or [the store's](history-ttl-gc.md#a-wrong-clock) for one that is wrong. A delete that leaves no
   tombstone, as one by raw key (`Backend::delete`, `BatchOp::delete`), can't be told: the entry may come back if the
   restore is interrupted and run again.
 - Keep writers out until it returns all the same if entries have to agree with each other: some would be of the backup

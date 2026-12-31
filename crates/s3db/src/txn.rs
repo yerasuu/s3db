@@ -94,12 +94,12 @@
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome, as_atomic};
 use crate::backend::{Backend, Cas, is_permanent, is_refused, taking_back};
 use crate::cipher::{Cipher, CompressionStrategy};
-use crate::clock::now_ms;
 use crate::nesting::{key_may_nest, may_create};
 use crate::payload::{
     delete_best_effort, delete_unchanged, ensure_storable, get_record_or_default, list_all_keys, put_json,
 };
 use crate::record_format::RecordFormat;
+use crate::store_clock::{now_ms, now_to_compare_ms};
 use crate::typed_value::{self, Packed};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -553,7 +553,7 @@ pub async fn run_with_publisher(
         format: RecordFormat::CURRENT,
         txn_id: txn_id.clone(),
         status: TxnStatus::Preparing,
-        started_at_ms: now_ms(),
+        started_at_ms: now_ms(backend).await,
         ops,
         sealed_hashes: sealed.iter().map(|body| sealed_hash(body)).collect(),
         swept_at_ms: None,
@@ -808,7 +808,7 @@ async fn retire_record(backend: &dyn Backend, cipher: &Cipher, key: &str, record
 /// [`recover_stale`] for one record. Returns whether it was rolled back.
 async fn recover_record(backend: &dyn Backend, cipher: &Cipher, key: &str, max_age: Duration) -> Result<bool> {
     let cutoff_ms = max_age.as_millis() as u64;
-    let now = now_ms();
+    let now = now_to_compare_ms(backend).await;
     let (record, etag) = get_record_or_default::<TxnRecord>(backend, key, cipher).await?;
     let Some(etag) = etag else { return Ok(false) };
     if now.saturating_sub(record.started_at_ms) <= cutoff_ms {

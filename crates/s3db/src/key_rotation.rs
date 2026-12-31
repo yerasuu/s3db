@@ -77,7 +77,6 @@
 use crate::backend::{Backend, Cas, before_forgetting};
 use crate::capped::Capped;
 use crate::cipher::{Cipher, CipherAlgorithm, CompressionStrategy, KDF_VERSION, KEY_LEN, SALT_LEN};
-use crate::clock::now_ms;
 use crate::db::{find_database, hidden_objects};
 use crate::encryption_conf::{
     BootstrapPolicy, CONFIG_FORMAT, Initialization, authenticator, ensure_known_format, ensure_passphrase_not_empty,
@@ -87,6 +86,7 @@ use crate::error::ErrorKind;
 use crate::fingerprint::{BucketFingerprint, KeyDigest};
 use crate::nesting::warn_if_hidden;
 use crate::payload::{StoredObject, get_json_plain, put_json_plain, read_object};
+use crate::store_clock::now_ms;
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -657,7 +657,7 @@ pub async fn rotate(backend: &dyn Backend, ring: &mut KeyRing, new_passphrase: &
 
         for existing in &mut config.keys {
             if existing.key_id == config.active_key_id {
-                existing.retired_at_ms = Some(now_ms());
+                existing.retired_at_ms = Some(now_ms(backend).await);
             }
         }
         config.active_key_id = material.key_id.clone();

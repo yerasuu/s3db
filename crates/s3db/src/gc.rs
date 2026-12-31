@@ -26,13 +26,12 @@
 use crate::backend::{Backend, Cas};
 use crate::capped::Capped;
 use crate::cipher::Cipher;
-use crate::clock::now_ms;
 use crate::collection::{Collection, HistoryTimestamp, Retried, StoredTimes, Unsettled};
 use crate::error::{ErrorKind, UnreadableObject, is_corrupt, unreadable_record};
 use crate::history_times::{ForgottenTimes, TimeRecord};
 use crate::migrate::rewrites::prune;
 use crate::snapshot;
-use crate::store_clock::not_ahead;
+use crate::store_clock::{listed, now_ms};
 use crate::tombstones::{self, Filed, Filings};
 use anyhow::Result;
 use sha2::{Digest, Sha256};
@@ -297,15 +296,16 @@ impl Unreadable {
 /// `Collection` itself already exposes, just driven periodically instead of
 /// only at the moment of the original `delete`/`put` call.
 ///
+/// Ages go by the clock of the store if this machine's is more than five minutes off, with the `s3` and `r2` drivers. If
+/// their store doesn't say its time, or never twice the same, nothing is deleted for its age, and a warning is logged.
+/// With a `local` engine there is no other clock, and a backend from outside this crate has no way to say its time: the
+/// machine's is trusted there.
+///
 /// The first sweep more than a day after a [`crate::key_rotation::reencrypt`] lists the
 /// whole bucket and reads every tombstone in it, to delete the records that no pending
 /// delete needs. While one does, that happens once a day.
 ///
 /// # Errors
-///
-/// [`ErrorKind::Config`], with nothing deleted, if this machine's clock is more than five minutes ahead of the
-/// store's: what isn't old enough yet would go for good. The `s3` and `r2` drivers tell. With a `local` engine there
-/// is no other clock, and a backend from outside this crate has no way to say its time: the machine's is trusted there.
 ///
 /// When the store fails to list or to give something. A tombstone it doesn't give
 /// doesn't stop the rest of the sweep, nor does failing to tell whether the time of a
@@ -328,8 +328,8 @@ pub async fn sweep(
 ) -> Result<GcReport> {
     let mut report = GcReport::default();
     // Before anything goes for its age. The time is taken after it, by a clock that has been looked at.
-    let deleted = not_ahead(tombstones::list_by_name(backend, collection)).await?;
-    let now = now_ms();
+    let (deleted, time) = listed(backend, tombstones::list_by_name(backend, collection)).await?;
+    let now = time.now_ms();
 
     let mut first_failure = None;
     let mut unreadable = Unreadable::default();
@@ -348,7 +348,7 @@ pub async fn sweep(
             backend,
             cipher,
             collection,
-            config,
+            (config, now),
             &filings,
             &mut report,
             &mut unreadable,
@@ -482,7 +482,7 @@ pub async fn sweep(
                     // of another machine: a writer leaves such a one as it is.
                     // That of the live version is the next one to be moved up.
                     Ok(StoredTimes::Found { times, record })
-                        if now_ms().saturating_sub(times.aged_from_ms()) > max_age_ms
+                        if now.saturating_sub(times.aged_from_ms()) > max_age_ms
                             && live_etag.as_ref() != Some(&version) =>
                     {
                         let is_twice_dated = history.twice_dated.binary_search(&version).is_ok();
@@ -606,7 +606,7 @@ async fn sweep_tombstones(
     backend: &dyn Backend,
     cipher: &Cipher,
     collection: &Collection,
-    config: &GcConfig,
+    (config, now): (&GcConfig, u64),
     filings: &Filings,
     report: &mut GcReport,
     unreadable: &mut Unreadable,
@@ -620,7 +620,7 @@ async fn sweep_tombstones(
         }
         return Ok(());
     };
-    let is_older = |deleted_at_ms: u64, age: Duration| now_ms().saturating_sub(deleted_at_ms) > age.as_millis() as u64;
+    let is_older = |deleted_at_ms: u64, age: Duration| now.saturating_sub(deleted_at_ms) > age.as_millis() as u64;
     let mut is_last_settled = false;
     let mut first_failure = None;
     // The last first, so those that wait for it come after.
@@ -794,7 +794,7 @@ async fn date_version(
     if !collection.is_archived(backend, name, version).await? {
         return Ok(false);
     }
-    let first_seen = HistoryTimestamp::first_seen(now_ms());
+    let first_seen = HistoryTimestamp::first_seen(now_ms(backend).await);
     let stored = collection
         .store_times(backend, cipher, (name, version), &first_seen, None)
         .await?;

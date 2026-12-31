@@ -65,11 +65,9 @@ const MAX_BLOCK_BYTES: usize = 1024 * 1024;
 /// separately-taken timestamp that could disagree with it. Shared by
 /// [`super::Table::flush`] and the phase-3 compactor -- both name a new
 /// SSTable object the same way.
-pub(crate) fn new_object_key(root: &str) -> Result<(String, u64)> {
-    let millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .context("system clock before unix epoch")?
-        .as_millis() as u64;
+pub(crate) fn new_object_key(root: &str, millis: u64) -> Result<(String, u64)> {
+    // It would be an orphan at once to every other machine.
+    anyhow::ensure!(millis > 0, "system clock before unix epoch");
     let mut suffix = [0u8; 8];
     getrandom::fill(&mut suffix).context("generating SSTable key suffix")?;
     let suffix = suffix.iter().map(|b| format!("{b:02x}")).collect::<String>();

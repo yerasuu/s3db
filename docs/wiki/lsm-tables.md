@@ -36,7 +36,8 @@ table.release_lease().await;
 ```
 
 - `WriterAccess::Leased` takes a lease in the bucket, which keeps a second writer out across machines. Give each
-  process its own holder id. Expiry goes by each machine's clock, so a wrong one can let a second writer in early.
+  process its own holder id. Expiry goes by [the clock of the store](history-ttl-gc.md#a-wrong-clock) if the machine's is
+  wrong. Where the store has none, a wrong one can let a second writer in early.
 - `WriterAccess::SingleProcess` is for a table no other process ever writes, and needs no renewal. Opening with it
   fails while the table has a live lease, or one that can't be read. It doesn't keep a later writer out.
 - Every other process reads through `Table::open_read_only`.

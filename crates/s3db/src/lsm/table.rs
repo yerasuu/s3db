@@ -24,6 +24,7 @@ use crate::error::ErrorKind;
 use crate::naming::validate_table_root;
 use crate::permits::Permits;
 use crate::pulse::{GivenUp, Pulse};
+use crate::store_clock::now_ms;
 use anyhow::{Context, Result};
 use futures::FutureExt;
 use std::collections::BTreeMap;
@@ -1593,7 +1594,7 @@ impl Table {
             // Decided before building: every block and the footer bind this
             // key into their own AAD (see `sstable`'s module doc), so `build`
             // needs to know it up front, not after sealing.
-            let (key, flushed_at_ms) = sstable::new_object_key(&self.root)?;
+            let (key, flushed_at_ms) = sstable::new_object_key(&self.root, now_ms(self.backend.as_ref()).await)?;
             let (object, meta) = sstable::build(
                 &self.cipher,
                 &key,

@@ -1,10 +1,10 @@
-//! The one reading of the wall clock every timestamp in this crate comes from.
+//! The wall clock of this machine.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Milliseconds since the Unix epoch. A clock set before it reads as `0`
-/// instead of panicking: ages are computed with saturating subtraction, so a
-/// sweep running on such a clock finds nothing old enough to remove.
+/// Milliseconds since the Unix epoch, only to be compared with another reading of this in the same process. Whatever is
+/// stored, or compared with what is, goes by [`crate::store_clock`]: this clock may be wrong. One set before 1970 reads as
+/// `0` instead of panicking: ages are computed with saturating subtraction, so none is found old by it.
 pub(crate) fn now_ms() -> u64 {
     to_ms(SystemTime::now())
 }

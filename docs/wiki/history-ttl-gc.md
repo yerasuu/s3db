@@ -134,23 +134,49 @@ snapshot leases. What it couldn't read or finish is no error: check `is_complete
 
 If you also queue writes with [`enqueue`](cache-and-spool.md#write-spool), keep `history_max_age` longer than writes can stay queued.
 
-## A clock that is ahead
+## A wrong clock
 
-Ages and deadlines go by the clock of the machine that sweeps, and what it deletes for them may be gone for good. So a
-sweep compares that clock with the store's, which comes in the `Date` of the listing that it makes anyway. If the machine
-is **more than five minutes ahead**, `expire_due` (soft or not), `gc::sweep`, `MaintenanceScanner::run`,
-`forget_unreadable_leases` and the orphan sweeps of [blobs](blobs-and-streaming.md) fail with `ErrorKind::Config`. Set the
-clock and run them again: nothing was deleted, unless the clock changed while `expire_due` was running.
+Ages and deadlines are shared by every machine that uses the bucket. With the `s3` and `r2` drivers s3db compares the
+machine's clock with the store's, which comes in the `Date` of every answer. **If they are more than five minutes apart it
+goes by the store's**, for all it writes and compares: history, tombstones, `set_ttl`, expiry, snapshots, writer leases,
+transactions, backups and the ages of every sweep. The log has one warning (target `s3db::clock`) that says by how much
+the machine is off. Set its clock all the same: s3db doesn't touch the clock of the system, and the rest of your application uses
+it.
 
-- A clock that is behind isn't an error: everything is deleted later.
-- The `now` given to `expire_due` isn't compared with anything. A wrong one of your own expires entries too early.
-- It only looks at the machine that sweeps. **One that writes with its clock behind** gives a time in the
-  past to what it deletes or replaces, and to the deadlines of `set_ttl`, so a sweep elsewhere deletes them too early.
-  Keep every machine's clock in time (NTP).
+- **Give deadlines as a duration, with `set_ttl`.** `set_expiry` stores the date it is given, as it may come from
+  elsewhere, so one made of `SystemTime::now()` is as wrong as the clock. With that behind, the entry goes too early.
+- The `now` given to `expire_due` is taken back by as much as the machine is ahead, whatever it is. It is never moved
+  forward: with a clock that is behind, entries expire later. `MaintenanceScanner` goes by the store in both cases.
+- The time is learned from the requests there are anyway. If s3db needs it before the first of them, it makes one `GET` of
+  `.conf/clock`, an object that is never there, or two if the first doesn't settle it. If the machine's clock is set
+  meanwhile, or the machine was suspended, it learns it again.
+- The times that a corrected machine writes are right to about a second, and a snapshot or a history that spans several
+  machines is no more exact than that.
+- Up to five minutes nothing is corrected: keep every machine's clock in time (NTP).
 - With a `local` engine there is no other clock to compare with, and a [backend of your
-  own](configuration-and-backends.md#writing-your-own-backend) can't say its time: the machine's clock is trusted.
-- A compaction of an [LSM table](lsm-tables.md) and `reencrypt` do their work all the same, and leave their old leftovers
-  for another time, with a warning in the log.
+  own](configuration-and-backends.md#writing-your-own-backend) can't say its time: the machine's clock is trusted. The
+  ages of the files in the [spool](cache-and-spool.md#write-spool) go by the machine's too, which is the one that dates them.
+- 0.8.x writes the time of its machine. Until every one is updated, what one with a wrong clock writes is still wrong,
+  and so is what was written before.
+
+### Which answers count
+
+A proxy on the way may have a clock of its own. So a `Date` only counts if:
+
+- the answer is a success, a `404` or a `412`, doesn't come from a cache (`Age`), and took less than a minute;
+- it is between 2026 and 2100;
+- it is within five minutes of the time that the request was signed with. S3, R2 and MinIO refuse a signature that is a
+  quarter of an hour off, so there the store has confirmed it. The SDK signs with the last `Date` it saw, so with a store that
+  takes any signature it takes two answers in a row that agree. **A proxy that always gives the same wrong time to such a
+  store can't be told from it.**
+
+When in doubt, less is deleted:
+
+- If answers that count contradict each other, as those of several servers with a clock each, sweeps go by the earlier time
+  and what is written gets the later one, for an hour since the last contradiction.
+- If none counts, sweeps delete nothing for its age, with one warning in the log, and what is written has the machine's
+  time. Transactions that nobody finishes and leases of writers that are gone go by the machine's as well, or they would
+  block their keys for good.
 
 ## Maintenance
 

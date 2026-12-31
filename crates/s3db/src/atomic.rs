@@ -15,12 +15,12 @@
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
-use crate::clock::now_ms;
 use crate::collection::Collection;
 use crate::index::SecondaryIndex;
 use crate::naming::ensure_creatable;
 use crate::nesting::may_create;
 use crate::payload::encode;
+use crate::store_clock::now_ms;
 use anyhow::Result;
 use serde::Serialize;
 
@@ -228,7 +228,7 @@ pub async fn put_with_index<T: Serialize, P: Serialize>(
     {
         return Ok(BatchOutcome::Conflict);
     }
-    let written_at_ms = now_ms();
+    let written_at_ms = now_ms(backend).await;
     let outcome = atomic
         .commit_batch(vec![
             BatchOp::Put {

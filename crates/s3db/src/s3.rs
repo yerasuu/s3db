@@ -185,6 +185,7 @@ use crate::config::{
     MIN_MAX_GET_BYTES, MIN_MAX_LIST_BYTES, R2Params, S3Params, ensure_max_get_bytes, ensure_max_list_bytes,
 };
 use crate::error::ErrorKind;
+use crate::store_clock::{Readings, StoreClock};
 use anyhow::{Context, Result};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::client::customize::CustomizableOperation;
@@ -267,7 +268,8 @@ const DELETE_PROBE_PREFIX: &str = ".conf/s3-delete-probe";
 const WRONG_ETAG: &str = "\"00000000000000000000000000000000\"";
 
 pub struct S3Backend {
-    clients: clients::Clients,
+    clients: Arc<clients::Clients>,
+    clock: StoreClock,
     bucket: String,
     /// See [`S3Backend::spool_owner`].
     spool_owner: String,
@@ -422,10 +424,8 @@ impl S3Backend {
 
     async fn send_listing(&self, prefix: &str, req: ListObjectsV2FluentBuilder) -> Result<ListObjectsV2Output> {
         let first_page = req.get_continuation_token().is_none();
-        let mut req = req
-            .encoding_type(EncodingType::Url)
-            .customize()
-            .interceptor(store_time::StoreTime);
+        let mut req = req.encoding_type(EncodingType::Url).customize();
+        self.clock.tell();
         // A retry from above starts again from the first page: without the
         // SDK's own, a long listing would need every page to work first time.
         if first_page {
@@ -474,13 +474,17 @@ impl S3Backend {
             .retry_config(RetryConfig::standard().with_max_attempts(MAX_RETRY_ATTEMPTS))
             .timeout_config(call_timeouts(0, MAX_RETRY_ATTEMPTS))
             .interceptor(answer_limit::AnswerLimit);
+        let readings = Arc::<Readings>::default();
+        builder = builder.interceptor(store_time::StoreTime(Arc::clone(&readings)));
 
         if let Some(endpoint) = endpoint_url {
             builder = builder.endpoint_url(endpoint);
         }
 
+        let clients = Arc::new(clients::Clients::new(builder.build()));
         Ok(S3Backend {
-            clients: clients::Clients::new(builder.build()),
+            clock: store_time::clock(readings, Arc::clone(&clients), bucket.to_string()),
+            clients,
             bucket: bucket.to_string(),
             spool_owner: spool_owner(endpoint_url, bucket),
             conditional_put: conditional_put::ConditionalPut::default(),
@@ -1104,6 +1108,7 @@ impl Backend for S3Backend {
     }
 
     fn max_list_bytes(&self) -> u64 {
+        self.clock.tell();
         self.max_list_bytes
     }
 

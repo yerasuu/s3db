@@ -865,7 +865,9 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     ///
     /// The drivers of this crate give what their config sets, as
     /// [`max_list_bytes`](crate::S3Params::max_list_bytes) of `s3`. The provided body gives 1 GiB. A
-    /// decorator has to forward it, or the limit that the application has set isn't the one used.
+    /// decorator has to forward it, or the limit that the application has set isn't the one used. It is
+    /// also how the `s3` and `r2` drivers let this crate know the time of the store, see
+    /// [`crate::ttl::set_ttl`]: without it, what is written has that of this machine, however wrong.
     fn max_list_bytes(&self) -> u64 {
         crate::config::DEFAULT_MAX_LIST_BYTES
     }

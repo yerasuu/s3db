@@ -64,7 +64,6 @@ use move_deadline::{give_up_original, replace_damaged_copy, what_counts};
 use crate::backend::{Backend, Cas, delete_marking, is_permanent, noticing_late};
 use crate::capped::Capped;
 use crate::cipher::Cipher;
-use crate::clock;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, SoftPurge, UPDATE_BASE_BACKOFF};
 use crate::error::{ErrorKind, is_corrupt};
 use crate::migrate::digest;
@@ -76,7 +75,7 @@ use crate::payload::{
 use crate::queued_at::{Look, before_removing_key, noticing_queued};
 use crate::record_format::{RecordFormat, open_readable};
 use crate::record_keys::{self, Found, Layout, Read, RecordKey, Whose, needs_hashed};
-use crate::store_clock::not_ahead;
+use crate::store_clock::{self, SweepTime, listed};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -379,6 +378,10 @@ fn is_unreadable(error: &anyhow::Error) -> bool {
 
 /// Schedules `name` for removal at or after `expires_at`.
 ///
+/// `expires_at` is stored as it is, because it may be a date from elsewhere. One counted from [`SystemTime::now`] is
+/// wrong by as much as this machine's clock, and with that behind the entry is removed too early: that is what [`set_ttl`]
+/// is for.
+///
 /// Re-scheduling is supported: the deadline this replaces no longer counts, and its
 /// due marker is dropped. Nothing here changes the entry itself, so scheduling an
 /// expiry for a name that doesn't exist yet is allowed — [`expire_due`] will simply
@@ -625,8 +628,10 @@ async fn is_over(backend: &dyn Backend, entry_key: &str, claim: Option<&Claim>) 
     Ok(etag.is_none() || etag != claim.entry_etag)
 }
 
-/// Convenience over [`set_expiry`]: a deadline `ttl` from now. With
-/// [`Duration::MAX`], one that never comes.
+/// [`set_expiry`] for a deadline `ttl` from now. With [`Duration::MAX`], one that never comes.
+///
+/// "Now" is by the clock of the store with the `s3` and `r2` drivers, if this machine's is more than five minutes
+/// off. So prefer this to [`set_expiry`] with a time counted from [`SystemTime::now`], which is as wrong as that clock.
 pub async fn set_ttl(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -636,7 +641,10 @@ pub async fn set_ttl(
 ) -> Result<()> {
     // Added as durations: a `SystemTime` that far ahead can't be computed on every
     // platform.
-    let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let since_epoch = store_clock::now(backend)
+        .await
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
     let expires_at_ms = whole_ms(since_epoch.saturating_add(ttl));
     set_expiry_ms(backend, cipher, collection, name, expires_at_ms).await
 }
@@ -728,7 +736,7 @@ pub(crate) async fn expiry_to_back_up(
         Deadline::None => None,
         Deadline::At(expires_at_ms) => Some(ExpiryAt { expires_at_ms }),
         Deadline::Passed => Some(ExpiryAt {
-            expires_at_ms: clock::now_ms(),
+            expires_at_ms: store_clock::now_ms(backend).await,
         }),
     })
 }
@@ -978,6 +986,10 @@ pub(crate) async fn has_expiry_record(
 /// replaced as [`clear_expiry`] does it: a small object stays for each until the name is given
 /// a deadline again.
 ///
+/// If this machine's clock is more than five minutes ahead of the store's, as in [`crate::gc::sweep`], `now` is taken
+/// back by as much, whatever it is: it usually comes from that clock. It is never moved forward, so with a clock that is
+/// behind entries expire later. If the store doesn't say its time, nothing expires.
+///
 /// An entry with a deadline that is only [queued](crate::SpooledBackend::enqueue) expires as well: the write is dropped,
 /// and a soft expiry has no copy of it to keep.
 ///
@@ -990,10 +1002,6 @@ pub(crate) async fn has_expiry_record(
 ///
 /// When the due markers can't be listed. The entries that were listed before that
 /// have been expired; the next sweep goes on with the rest.
-///
-/// [`ErrorKind::Config`] if this machine's clock is more than five minutes ahead of the
-/// store's, as in [`crate::gc::sweep`], soft or not and whatever `now` is: it usually comes from that clock. `now` itself
-/// isn't compared with anything.
 pub async fn expire_due(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -1001,8 +1009,27 @@ pub async fn expire_due(
     now: SystemTime,
     config: &ExpiryConfig,
 ) -> Result<ExpiryReport> {
+    expire_due_at(backend, cipher, collection, |time| time.given_ms(now), config).await
+}
+
+/// [`expire_due`] at this moment.
+pub(crate) async fn expire_due_now(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    config: &ExpiryConfig,
+) -> Result<ExpiryReport> {
+    expire_due_at(backend, cipher, collection, SweepTime::now_ms, config).await
+}
+
+async fn expire_due_at(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    now_ms: impl Fn(SweepTime) -> u64 + Send,
+    config: &ExpiryConfig,
+) -> Result<ExpiryReport> {
     let prefix = due_prefix(collection);
-    let now_ms = clock::to_ms(now);
     let mut sweep = Sweep {
         backend,
         cipher,
@@ -1013,7 +1040,8 @@ pub async fn expire_due(
     };
     let mut after: Option<String> = None;
     let last_page = 'pages: loop {
-        let page = not_ahead(backend.list_page(&prefix, after.as_deref(), EXPIRY_PAGE)).await?;
+        let (page, time) = listed(backend, backend.list_page(&prefix, after.as_deref(), EXPIRY_PAGE)).await?;
+        let now_ms = now_ms(time);
         for (key, _size) in &page.entries {
             let Some(due) = DueKey::parse(key, &prefix) else {
                 // A key under `.expiry/` this module didn't write. Left alone

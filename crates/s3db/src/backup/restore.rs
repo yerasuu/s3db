@@ -14,7 +14,6 @@ use super::{BackupManifest, Destination, OnExisting, RestoreOptions, Source, fin
 use crate::backend::{Backend, Cas, before_removing, is_permanent};
 use crate::capped::Capped;
 use crate::cipher::Cipher;
-use crate::clock::now_ms;
 use crate::collection::Collection;
 #[cfg(test)]
 use crate::collection::Tombstone;
@@ -23,6 +22,7 @@ use crate::queued_at::queued_under;
 use crate::record_format::RecordFormat;
 use crate::record_keys::hashed_prefix;
 use crate::spool::Wanted;
+use crate::store_clock::now_ms;
 use crate::ttl;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -421,7 +421,7 @@ pub async fn restore_collection(
         includes_times: manifest.includes_times,
         started_at_ms: manifest.started_at_ms,
         // Before the checks, so that a delete made during them counts.
-        restoring_since_ms: now_ms(),
+        restoring_since_ms: now_ms(dest_backend).await,
         on_existing: options.on_existing,
         keeps_times: false,
         hashed_times: HashSet::new(),
