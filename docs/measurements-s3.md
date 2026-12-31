@@ -106,7 +106,8 @@ pasa a un ritmo mayor.
   lo que creó (462 y 522 claves; el listado de su prefijo quedó vacío).
 - Los escritores de las carreras comparten proceso y cliente, con conexiones distintas. No se ha probado desde varias
   máquinas, ni con escrituras separadas por un retardo conocido (cuánto dura la ventana), ni con borrado condicional
-  simultáneo, ni con subidas por partes.
+  simultáneo, ni con subidas por partes. De esto último, y de dos máquinas, hay
+  [medidas posteriores](#qué-otras-operaciones-sirven-para-arbitrar).
 - No se ha medido AWS S3 (no hay bucket y no se va a medir) ni R2.
 
 ## La comprobación nueva
@@ -125,6 +126,90 @@ Los 80 backends rechazaron escribir. Bastaban dos escritores y no hacía falta a
 cuatro y las abre por si otro servidor es más rápido o más desigual. La sustitución y las variantes de N y conexiones se
 midieron con una versión modificada del driver que no está en el repositorio, porque la normal para al fallar la primera
 carrera.
+
+## Qué otras operaciones sirven para arbitrar
+
+Fecha: 2026-12-31. Mismo servidor y mismo bucket. Medido con guiones de Python que firman las peticiones a mano, sin el
+SDK ni sus reintentos; no están en el repositorio. Donde pone «dos máquinas», son este equipo y otro, casi seguro con la
+misma conexión doméstica: distinto sistema y distintas conexiones, pero **no otra red**.
+
+### No sirven: terminar una subida por partes y copiar
+
+Con `If-None-Match: *` y las peticiones a la vez, ganan todas, como con `PutObject`. Cuando la clave ya existe,
+`CompleteMultipartUpload` contesta `412`, también como `PutObject`; con la copia eso no se probó.
+
+| Operación | N | Rondas | Ganadores por ronda |
+|---|---|---|---|
+| `CompleteMultipartUpload` | 2 / 4 / 16 | 20 / 20 / 5 | 2 / 4 / 16 en todas |
+| `CopyObject` | 2 / 4 | 20 / 10 | 2 / 4 en todas |
+
+### Sí elige a uno: subir la parte 1 de una misma subida
+
+La segunda subida de una parte se rechaza con `400 InvalidPart`. Que no se puede repetir una parte está en la
+[especificación de MEGA](https://github.com/meganz/s4-specs); que sea atómico entre peticiones simultáneas no lo dice, y
+es lo que se midió. Cada ronda usa una subida nueva, y `ListParts` enseñó siempre el MD5 del ganador.
+
+| Quién | N | Rondas | Rondas con un solo ganador |
+|---|---|---|---|
+| Un proceso | 2 / 8 / 32 / 64 | 100 / 60 / 20 / 10 | todas |
+| 8 procesos | 8 | 15 | todas |
+| Dos máquinas, 4 + 4, solapadas en las 40 rondas | 8 | 40 | todas (36 las ganó este equipo y 4 el otro) |
+
+Lo que pasa alrededor:
+
+| Situación | Resultado |
+|---|---|
+| Se mandan las cabeceras, y el cuerpo más tarde (64 B, 1 MiB, 6 MiB; 8 veces cada uno) | La parte queda reservada desde las cabeceras: quien llega entre medias recibe `InvalidPart`, y gana el primero |
+| El primero en llegar a una subida vacía corta la conexión (0 o 10 de 64 B, 1 000 B de 1 MiB, 5 de 6 MiB) | **La subida entera desaparece**: `404 NoSuchUpload` para todos, todas las veces, también desde la otra máquina |
+| El primero se queda conectado y callado | Los demás reciben `InvalidPart` y `ListParts` no enseña nada, a los 70 s todavía; a los 130 s la subida ya no existe |
+| La parte ya está ganada y alguien que pierde corta la conexión | El ganador se conserva, también tras 20 seguidos y desde la otra máquina |
+| El ganador aún está enviando y otro corta | El ganador se conserva (10 de 10) |
+| Subir la parte después de terminar o de abortar la subida | `404 NoSuchUpload` |
+| Abortar a la vez que otro sube la parte | La subida desaparece (20 de 20) |
+| Subir otra parte cuando hay una de menos de 5 MiB | `400 EntityTooSmall`, **y la subida entera desaparece**. Por eso cada subida sirve para una sola elección |
+| Tres subidas sin terminar de una misma clave | Son independientes: cada una tiene su ganador |
+
+Abrir una subida tarda 56 ms (p50; p95 78) y ocupar la parte, 36 ms (p50 y p95), con 100 muestras.
+
+El servidor no tiene reglas de ciclo de vida: pedir las del bucket da `501 NotImplemented`. Su especificación no dice
+cuánto dura una subida sin terminar.
+
+### También: escribir una clave propia y después listar
+
+Si dos escritores guardan cada uno un objeto suyo y después listan, al menos uno tiene que ver al otro, siempre que un
+listado enseñe todo lo que se confirmó antes de pedirlo. La especificación no promete esa consistencia. Se midió:
+
+| Quién | Rondas | Parejas | Parejas en las que ninguno vio al otro |
+|---|---|---|---|
+| Un proceso, de 2 a 32 escritores, con y sin desfase | 390 | 9 410 | 0 |
+| Dos máquinas, 2 + 2 | 150 | 600 (una de cada máquina) | 0 |
+| Dos máquinas, 6 + 6 | 60 | 2 160 (una de cada máquina) | 0 |
+
+En las dos últimas filas todas las parejas de escrituras se solaparon, según los relojes de las dos máquinas, y cada
+escritor vio siempre su propio objeto. El `ETag` de un listado es el MD5 del cuerpo, también el de una copia y el de un
+objeto vacío. En 60 rondas seguidas, el listado enseñó lo recién escrito y dejó de enseñar lo recién borrado.
+
+Con eso basta para sustituir una clave de forma atómica, sin condiciones y sin subidas por partes: ver el
+[diseño](s3db-slot-arbitration.md). Un prototipo de ese protocolo, con cuerpos de 100 B y procesos distintos en este
+equipo:
+
+| Escritores sobre una clave | Aceptadas | Dos aceptadas sobre la misma versión | p50 / p95 por escritura aceptada (ms) | Segundos por aceptada, entre todos | Conflictos | Sin saber |
+|---|---|---|---|---|---|---|
+| 1 | 40 | 0 | 470 / 3444 | sin medir | 0 | 0 |
+| 2 (dos pasadas) | 20 + 20 | 0 | 537 / 2266 y 488 / 1518 | 0,8 | 5 + 3 | 1 + 1 |
+| 4 (dos pasadas) | 20 + 20 | 0 | 596 / 3821 y 1598 / 6993 | 2,9 | 16 + 21 | 9 + 2 |
+| 8 (dos pasadas) | 24 + 24 | 0 | 2413 / 6489 y 1434 / 5982 | 9,1 | 61 + 29 | 11 + 13 |
+| 8, sin espera aleatoria al perder y limpiando antes de contestar (dos pasadas) | 32 + 32 | 0 | 14065 / 46324 y 10307 / 28531 | 4,6 | 46 + 41 | 9 + 6 |
+
+La penúltima columna es la duración de la pasada entre las aceptadas, con las lecturas y las pausas (de hasta 0,4 s) que
+hace cada escritor tras perder. **Con muchos escritores sobre una misma clave el ritmo se hunde**, y las esperas del
+prototipo, que bajan la latencia de quien gana, lo empeoran. No se ha buscado un ajuste mejor.
+
+Las piezas, una petición cada vez y 60 muestras: `PUT` de 100 B, 140 ms (p95 3 058); listado de un prefijo con un
+objeto, 37 ms (p95 38); borrado, 96 ms (p95 1 086).
+
+No se ha probado desde otra red ni otra región, ni durante horas, ni con el servidor degradado. Nada de esto demuestra
+las propiedades: solo que no se han visto fallar.
 
 ## Repetirlo
 
