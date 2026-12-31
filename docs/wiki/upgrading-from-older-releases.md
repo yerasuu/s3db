@@ -13,7 +13,8 @@ formats that are still read but weaker than the current ones, and leftovers noth
    AES-256-GCM, they don't see the lock this one takes on a key over 187 bytes nor the tombstones it stores (their
    `restore` finds nothing to restore), and their `gc::sweep` takes the
    times and records this one keeps for something else (it can prune an archived version at once, or record a
-   pending delete as done).
+   pending delete as done). Once this one has written to a bucket of the `redb` engine, they can't write to it at all:
+   see [what its first write does](configuration-and-backends.md#a-redb-bucket-of-an-older-release).
 2. A bucket created by v0.3.0 or older: keep a copy of `.conf/encryption.json` and run
    `s3db-inspect migrate-bootstrap --apply`. Nothing else is rewritten.
 3. `compat::check(&backend, Some(&cipher), &CheckOptions::default())`, or `s3db-inspect compat check`. It writes

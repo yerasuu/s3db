@@ -17,6 +17,11 @@ pub enum MemValue {
     Tombstone,
 }
 
+/// What a row takes besides the bytes of its key and value, roughly: its slot in the map, whose
+/// nodes are never full, and what the allocator adds to both. Without it, rows of a few bytes
+/// would take many times what is counted.
+const ROW_OVERHEAD_BYTES: usize = 96;
+
 impl MemValue {
     pub(super) fn approx_bytes(&self) -> usize {
         match self {
@@ -44,7 +49,12 @@ impl Memtable {
         self.insert(key, MemValue::Tombstone);
     }
 
-    fn insert(&mut self, key: LsmKey, value: MemValue) {
+    fn insert(&mut self, mut key: LsmKey, mut value: MemValue) {
+        // What a caller reserved and didn't use would be held here without being counted.
+        key.shrink_to_fit();
+        if let MemValue::Put(bytes) = &mut value {
+            bytes.shrink_to_fit();
+        }
         // `key`'s own length is only ever added once, on first insert -- an
         // overwrite reuses the same map entry, so counting `key.len()`
         // again on every rewrite would inflate the estimate (and force
@@ -76,6 +86,11 @@ impl Memtable {
 
     pub fn approx_bytes(&self) -> usize {
         self.approx_bytes
+    }
+
+    /// How much memory the rows take. [`Self::approx_bytes`] is how much there is to flush.
+    pub(super) fn held_bytes(&self) -> usize {
+        self.approx_bytes + self.entries.len() * ROW_OVERHEAD_BYTES
     }
 
     /// Puts back rows a flush took that never actually made it durable (an

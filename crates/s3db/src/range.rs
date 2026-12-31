@@ -39,9 +39,9 @@ pub trait RangeBackend: Backend {
     }
 }
 
-/// What an object takes of [`RangeBackend::max_range_bytes`].
-pub(crate) fn taken_by(key: &str, body: &[u8]) -> u64 {
-    (size_of::<(String, Vec<u8>)>() + key.len() + body.len()) as u64
+/// What an object with a body of `length` bytes takes of [`RangeBackend::max_range_bytes`].
+pub(crate) fn taken_by(key: &str, length: u64) -> u64 {
+    ((size_of::<(String, Vec<u8>)>() + key.len()) as u64).saturating_add(length)
 }
 
 /// This backend chain's [`RangeBackend`], if any — a thin wrapper over

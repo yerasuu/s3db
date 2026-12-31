@@ -4,6 +4,13 @@
 
 ### Breaking changes
 
+- **The first write to a `redb` bucket of an older release reads the whole database once, and from then on 0.7.x and 0.8.x
+  can't write to it.** It records the length of every object in a table of its own (see [Memory](#memory)), and they would
+  leave the wrong one for what they replace. They fail with an error about the type of `s3db_etag_floor`, and can still
+  read. **Stop them before upgrading**, git hooks and sweeps included, and allow for that write to take as long as a
+  listing of the bucket did. Nothing else has to be done: until then the bucket is read as it is. Don't let 0.6.3 or older
+  write to it: nothing stops those. [More in the
+  wiki](docs/wiki/configuration-and-backends.md#a-redb-bucket-of-an-older-release).
 - **The `files` engine follows no symbolic link inside its bucket.** A subdirectory that linked elsewhere was read and
   written through, its keys were left out of a listing of the whole bucket (and so of backups and migrations) without a
   sign, and a download could write over its files under the name they have outside. Now every call on a key that comes
@@ -307,6 +314,12 @@
   `get_stream_to`, as on R2. It was `ErrorKind::Other`.
 
 ### Memory
+
+- **The `redb` engine refuses an object over `max_get_bytes` without reading it** (CWE-770). `redb` only tells how long an
+  object is once it has all of it in memory, so one of any size was taken there first, and so was every object that a
+  listing or a `range` came to. The lengths are now apart, and `list_prefix` and `list_page` read no object: they take as
+  long as there are keys, whatever is stored at them. Nor does reading a small object take a large one into memory that is
+  next to it, unless an older release wrote it. Replacing or deleting an object, and `get_range`, still read it whole.
 
 - **The log that a spool keeps for a key in its `order` directory no longer grows with every write ever queued**
   (CWE-770). It was only removed once no other process had a queue file in the directory, so next to a long-running one
@@ -761,6 +774,14 @@
 
 ### LSM tables
 
+- **The rows of a `lsm::Table` that aren't flushed no longer take any amount of memory** (CWE-770). `flush_threshold_bytes`
+  only said when a flush was due, so writes faster than the flushes, a bucket that turned them down, or a table that
+  nobody flushed used up the memory of the process. Now a write that finds 64 MiB of them, or four times the threshold if
+  that is more, flushes first or waits for the flush under way. **If that fails, the write fails with
+  `ErrorKind::Overloaded`** and nothing logged, also with `Acknowledge::InLocalLog`, which used to go on for as long as
+  there was memory: try it again later. No acknowledged row is lost or changes its place, and deleting one that isn't
+  flushed always works. The new `TableConfig::max_unflushed_bytes` (`with_max_unflushed_bytes`) sets another limit: raise
+  it for a table that has to take writes for long without the bucket.
 - **The log of a table stays locked until the last write to it has ended**, also if that one was cancelled. If a `put`,
   `delete` or `flush` was dropped before the disk was done with it, as by a timeout, and then the `Table` was too, the lock
   was given up with the write still to come. Another handle could open the log in between, and the late write went into
