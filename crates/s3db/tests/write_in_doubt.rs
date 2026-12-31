@@ -448,8 +448,9 @@ async fn a_singleton_in_doubt_is_unconfirmed() {
     }
 }
 
-/// A transaction that replaces `key` by 100, and finds there what lands while it is writing.
-async fn overwritten_by_a_transaction(s: &Setup, key: &'static str) {
+/// A transaction that replaces `key` by 100 with the op that `replacing` makes of the version it expects,
+/// and finds there what lands while it is writing.
+async fn overwritten_by_a_transaction(s: &Setup, key: &'static str, replacing: fn(&str) -> UpdateOp) {
     let expected = s.bucket.get(key).await.unwrap().1.unwrap();
     s.lose(key, true, move |bucket| async move {
         // What landed is on top of the version that the transaction checks: it is as if it had
@@ -461,8 +462,7 @@ async fn overwritten_by_a_transaction(s: &Setup, key: &'static str) {
             expected: expected.clone(),
             hidden: AtomicBool::new(true),
         });
-        let op = UpdateOp::update(key.into(), &100u32, &expected).unwrap();
-        let report = run_update(&*late, &cipher(), vec![op]).await.unwrap();
+        let report = run_update(&*late, &cipher(), vec![replacing(&expected)]).await.unwrap();
         assert_eq!(report.overwrote_unlocked, [key]);
         assert_eq!(report.kept_copies.len(), 1);
         assert_ne!(bucket.objects.lock().unwrap().get(key), Some(&landed));
@@ -522,7 +522,9 @@ async fn a_change_that_a_transaction_overwrote_is_not_made_twice() {
                 ..Bucket::default()
             })
             .await;
-            overwritten_by_a_transaction(&s, "counters/c.json").await;
+            // One that leaves nothing in the history.
+            let replacing = |etag: &str| PLAIN.put_op("c", &100u32, Some(etag)).unwrap();
+            overwritten_by_a_transaction(&s, "counters/c.json", replacing).await;
 
             let mut runs = 0;
             let added = collection.update(&*s.backend, &s.cipher, "c", |n: &mut u32| {
@@ -540,7 +542,8 @@ async fn a_change_that_a_transaction_overwrote_is_not_made_twice() {
 #[tokio::test]
 async fn nor_is_one_of_a_singleton() {
     let s = setup().await;
-    overwritten_by_a_transaction(&s, "total.json").await;
+    let replacing = |etag: &str| UpdateOp::update("total.json".into(), &100u32, etag).unwrap();
+    overwritten_by_a_transaction(&s, "total.json", replacing).await;
 
     let mut runs = 0;
     let added = TOTAL.update(&*s.backend, &s.cipher, |n: &mut u32| {

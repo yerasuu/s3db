@@ -89,12 +89,20 @@
 //! opened between the archive and the write of its key reads the old value and then the
 //! new one, as with a `put`, but here the rest of the batch goes in between.
 //!
-//! With [`UpdateOp::create`] and [`UpdateOp::update`] on the key of an entry, the values
-//! replaced are gone once it commits, and a [`crate::snapshot::ReadSnapshot`] opened
-//! before it answers with the new ones. Nor can a `put` that got no answer find out then
-//! that its value was stored before this replaced it: it can end as a [`Cas::Conflict`],
-//! for which [`crate::Collection::update`] makes its change again. The creation-only
-//! [`crate::txn::run`] records nothing either.
+//! **An [`UpdateOp::update`] on the key of an entry is refused**, with
+//! [`crate::ErrorKind::InvalidInput`] and nothing written. The value it replaces would be gone, and
+//! a `put` that got no answer couldn't find out that it had been stored: it would end as a
+//! [`Cas::Conflict`], for which [`crate::Collection::update`] makes its change again. What tells is
+//! the record of when the entry was created, under `<prefix>/.created/`, so each such op with a key
+//! that ends in `.json` takes one read more for each `/` in the key, up to eight of the batch at a
+//! time. Not refused, since nothing tells them from other objects, are the entries
+//!
+//! - of a collection with a hash prefix or another suffix than `.json`;
+//! - without that record: created [`without_history`](crate::Collection::without_history), by
+//!   [`crate::txn::run`] or an [`UpdateOp::create`], or before 0.8.0 with `put` or `update`.
+//!
+//! An [`UpdateOp::create`] on the key of an entry goes ahead and records nothing, as the creation-only
+//! [`crate::txn::run`].
 //!
 //! The `files` engine of [`crate::LocalBackend`] can't hold both `a` and `a/b`, so
 //! there overwriting isn't enough. A transaction reserves the place of its keys as
@@ -192,6 +200,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 mod history;
+mod raw_keys;
 pub(crate) mod replaced;
 
 /// Records and locks live under `.conf/`, alongside every other piece of
@@ -218,7 +227,8 @@ fn random_txn_id() -> Result<String> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct UpdateOp {
-    /// Changed to that of another entry, the op of a [`Collection::put_op`] keeps no history.
+    /// Changed to that of another entry, the op of a [`Collection::put_op`] keeps no history, and is
+    /// refused as an [`UpdateOp::update`] would be.
     pub key: String,
     /// Already a `serde_json::Value` so one batch can mix ops for different
     /// concrete types — the record has to serialize the whole `Vec` as one
@@ -243,6 +253,10 @@ pub struct UpdateOp {
     /// Releases that don't know it finish the transaction without.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     entry: Option<Entry>,
+    /// The key that a collection or an index of this crate gave it, `None` if its caller did, or if the
+    /// op was serialized since: it is judged by its key then. See [`raw_keys`].
+    #[serde(skip)]
+    built_for: Option<String>,
 }
 
 impl UpdateOp {
@@ -257,15 +271,16 @@ impl UpdateOp {
             packed,
             may_nest: None,
             entry: None,
+            built_for: None,
         })
     }
 
     /// An op that replaces `key`'s current value, failing the transaction if
     /// the key has moved on from `expected_etag`.
     ///
-    /// For keys that aren't of a [`Collection`], such as that of a [`crate::Singleton`]. The value
-    /// of an entry is replaced without a trace, see the module doc: use
-    /// [`Collection::put_op`] for those.
+    /// For keys that aren't of a [`Collection`], such as that of a [`crate::Singleton`]. For an entry use
+    /// [`Collection::put_op`]: this would replace its value without a trace, so [`run_update`] refuses it
+    /// where it can tell, see the module doc.
     pub fn update<T: Serialize>(key: String, value: &T, expected_etag: &str) -> Result<Self> {
         let (value, packed) = typed_value::split(value)?;
         Ok(UpdateOp {
@@ -275,6 +290,7 @@ impl UpdateOp {
             packed,
             may_nest: None,
             entry: None,
+            built_for: None,
         })
     }
 
@@ -290,6 +306,7 @@ impl UpdateOp {
             None => typed_value::split(value)?,
         };
         Ok(UpdateOp {
+            built_for: Some(key.clone()),
             key,
             value,
             expected_etag: expected_etag.map(str::to_string),
@@ -558,7 +575,8 @@ async fn held_lock(backend: &dyn Backend, cipher: &Cipher, data_key: &str) -> Re
 /// write of the commit point fails and the record can't be read back, whether it
 /// happened is unknown, and [`recover_stale_updates`] settles it either way.
 /// If a value that an op of [`Collection::put_op`] replaces can't be archived, that is an
-/// error too, and nothing was written.
+/// error too, and nothing was written. So is an [`UpdateOp::update`] on the key of an entry,
+/// [`crate::ErrorKind::InvalidInput`], see the module doc.
 /// Once it is known to be committed, a failure is reported as
 /// [`UpdateState::Unfinished`], not as an error.
 pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<UpdateOp>) -> Result<UpdateReport> {
@@ -574,6 +592,7 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
     for op in &ops {
         ensure_storable(&op.key, &typed_value::plaintext(&op.value, op.packed.as_ref())?)?;
     }
+    raw_keys::ensure_none_of_a_collection(backend, &ops).await?;
     for op in &ops {
         if op.expected_etag.is_none() && op.may_nest() && may_create(backend, &op.key).await? == Cas::Conflict {
             return Ok(UpdateReport::default());

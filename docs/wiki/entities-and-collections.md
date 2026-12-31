@@ -59,9 +59,10 @@ one found another value there, `put` looks for its own in the history of the ent
 
 A `run_update` archives what the ops of `Collection::put_op` replace, so `put` finds it as after any other write. A value
 that it overwrites without having expected it goes to [a copy](transactions.md#values-that-a-transaction-replaced), and
-`put` looks there too: it is then `Cas::Ok`, also in the cases above. **An op of `UpdateOp::update` on the key of an entry
-leaves no trace** if its caller had read that very value: the write that was stored can then end as a `Cas::Conflict`, and
-`update` makes its change twice. [Use `put_op`](transactions.md#history).
+`put` looks there too: it is then `Cas::Ok`, also in the cases above. An op of `UpdateOp::update` on the key of an entry
+is refused, since it would leave no trace. **[Some entries can't be told](transactions.md#history)**, those of a collection with a
+hash prefix among them. There a write that was stored, and then read and replaced by such an op, can end as a
+`Cas::Conflict`, and `update` makes its change twice: use `put_op`.
 
 ## Read-modify-write
 

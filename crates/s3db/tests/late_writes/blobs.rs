@@ -19,7 +19,10 @@ async fn no_value_of_a_batch() {
         let (key, new) = (NOTES.key("b")?, NOTES.key("new")?);
         let (_, etag) = db.get(&key).await?;
         let etag = etag.ok_or_else(|| anyhow!("no such note"))?;
-        let ops = vec![UpdateOp::create(new, &4_u32)?, UpdateOp::update(key, &5_u32, &etag)?];
+        let ops = vec![
+            UpdateOp::create(new, &4_u32)?,
+            NOTES.clone().without_history().put_op("b", &5_u32, Some(&etag))?,
+        ];
         let report = run_update(db.as_ref(), cipher(), ops).await?;
         // Committed, and for a later recovery to finish.
         anyhow::ensure!(report.state == UpdateState::Applied);

@@ -104,7 +104,7 @@ async fn an_update_stores_what_a_put_would() {
         );
         let (_, etag) = read(&backend, &cipher, "a").await;
         let ops = vec![
-            UpdateOp::update(key("a"), &peer(2), &etag).unwrap(),
+            PEERS.put_op("a", &peer(2), Some(&etag)).unwrap(),
             UpdateOp::create(key("b"), &peer(3)).unwrap(),
         ];
         assert!(run_update(&backend, &cipher, ops).await.unwrap().is_committed());
