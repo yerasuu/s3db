@@ -44,7 +44,10 @@ still ends if that runtime is driven again.
 single attempt. `RetryBackend` (part of the stack above) retries and re-reads to recognise its own write; with the bare
 driver from `build_backend`, re-read before retrying. If an attempt gets no answer and a later one is refused for good
 (a credential revoked in between), `RetryBackend` reads the key back: `Cas::Ok` if the write or delete landed,
-otherwise `ErrorKind::Unconfirmed`, not `Refused`. From it, `Refused` means that nothing was done.
+otherwise `ErrorKind::Unconfirmed`, not `Refused`. From it, `Refused` means that nothing was done. If the later one finds
+another value there, `put_cas` returns `Cas::Conflict`, though the write may have landed and been replaced since.
+`Collection` and `Singleton` [find out or say so](entities-and-collections.md); over `put_cas` itself, `put_json` and
+`SecondaryIndex::put_raw`, look before deriving a change again.
 The same goes for `delete_many`, with the bare driver too. An `Ok` from it isn't enough: when a request fails after
 others of the same call, its keys only count as unconfirmed, so call `ensure_complete` on the outcome.
 `MetricsRecorder` (two methods, `counter` and `gauge`) connects your own metrics system.

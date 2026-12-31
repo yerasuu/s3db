@@ -7,6 +7,7 @@ use crate::backend::{Backend, Cas, before_removing, delete_marking, is_permanent
 use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
+use crate::doubt::{put_entry, put_for_sure};
 use crate::error::{ErrorKind, UnreadableObject, is_corrupt, of_record, unreadable_record};
 use crate::gathered::Gathered;
 use crate::history_times::{TimeRecord, dated_version};
@@ -609,6 +610,10 @@ impl Collection {
         self
     }
 
+    pub(crate) const fn keeps_history(&self) -> bool {
+        self.keeps_history
+    }
+
     /// This collection's object key for `name`.
     ///
     /// Fallible because `name` is caller-controlled and gets interpolated
@@ -715,6 +720,15 @@ impl Collection {
     ///
     /// Also when the value to be replaced can't be archived, one that can't be
     /// decrypted among them: nothing was overwritten then.
+    ///
+    /// [`ErrorKind::Unconfirmed`] when an attempt got no answer, the next one found another
+    /// value there, and it can't be told whether this one was stored in between. The history
+    /// tells where the etags are the MD5 of the body, as on S3 and R2: `Ok` if this value
+    /// was stored and replaced or deleted since, and `Conflict` if not. That takes one or
+    /// two reads, only then. It can't tell [`Self::without_history`], with S3 encrypting by
+    /// SSE-KMS or SSE-C, or if the entry is gone and no copy of this value was kept. And it
+    /// goes by every writer keeping the history: one that doesn't, as [`crate::run_update`],
+    /// can replace this value and have it end as a `Conflict`.
     pub async fn put<T: Serialize>(
         &self,
         backend: &dyn Backend,
@@ -738,7 +752,7 @@ impl Collection {
             return Ok(Cas::Conflict);
         }
         let written_at_ms = now_ms();
-        let cas = backend.put_cas(&key, sealed, expected_etag).await?;
+        let cas = put_entry(backend, cipher, (self, name, &key), sealed, expected_etag).await?;
         if expected_etag.is_none() && cas == Cas::Ok {
             self.record_creation(backend, cipher, name, written_at_ms).await;
         }
@@ -2175,14 +2189,15 @@ impl Collection {
     /// Deriving the new value from its `&mut T` argument alone is always
     /// safe; anything else is the caller's own hazard.
     ///
-    /// **One call can apply its change twice.** If a write lands but its reply is
-    /// lost, and another writer replaces the value before the retry looks, the
-    /// retry can only report [`Cas::Conflict`]. `mutate` then runs again on a
-    /// value that may already include the change: a counter goes up by two.
-    /// Where that matters, keep in the value something that tells a change
-    /// already made (an operation id, say) and answer [`Update::Keep`].
+    /// **[`ErrorKind::Unconfirmed`] means that the change may have been made.** If a write
+    /// gets no answer and another writer has replaced the value by the time of the
+    /// retry, `mutate` only runs again once the history shows that the write wasn't
+    /// stored, and this returns `Ok` if it was. Where neither can be told, see
+    /// [`Self::put`], calling this again could make a counter go up by two. If that
+    /// matters, keep in the value something that tells a change already made (an
+    /// operation id, say) and answer [`Update::Keep`].
     ///
-    /// Returns the value as it now stands: the one written, or the stored
+    /// Returns the value as it stood then: the one written, or the stored
     /// one *as read* if `mutate` answered [`Update::Keep`] -- so a mutator
     /// that modified its buffer and then decided against writing it cannot
     /// hand back a value that was never stored. That guarantee is what the
@@ -2234,7 +2249,7 @@ impl Collection {
     ///
     /// # Errors
     ///
-    /// As [`Self::update`]. What `mutate` returns comes back as it is.
+    /// As [`Self::update`], [`ErrorKind::Unconfirmed`] too. What `mutate` returns comes back as it is.
     pub async fn update_existing<T, F>(
         &self,
         backend: &dyn Backend,
@@ -2815,6 +2830,13 @@ impl Singleton {
         get_json(backend, self.key, cipher).await
     }
 
+    /// Compare-and-swap write. `expected_etag = None` means "must not exist yet".
+    ///
+    /// # Errors
+    ///
+    /// Besides a failed write, [`ErrorKind::Unconfirmed`] when an attempt got no answer and the
+    /// next one found another value there: with no history, nothing tells whether this one was
+    /// stored in between.
     pub async fn put<T: Serialize>(
         &self,
         backend: &dyn Backend,
@@ -2822,12 +2844,14 @@ impl Singleton {
         value: &T,
         expected_etag: Option<&str>,
     ) -> Result<Cas> {
-        put_json(backend, self.key, value, expected_etag, cipher).await
+        let sealed = cipher.seal(self.key, &encode(self.key, value)?, CompressionStrategy::None)?;
+        put_for_sure(backend, self.key, sealed, expected_etag).await
     }
 
     /// [`Collection::update`] against this singleton's one fixed key --
     /// same CAS-retry contract, including the requirement that `mutate` be
-    /// a pure function of the value it's handed.
+    /// a pure function of the value it's handed. With [`ErrorKind::Unconfirmed`] the
+    /// change may have been made, see [`Self::put`].
     pub async fn update<T, F>(&self, backend: &dyn Backend, cipher: &Cipher, mutate: F) -> Result<T>
     where
         T: Clone + Serialize + DeserializeOwned + Default,
@@ -2866,7 +2890,10 @@ where
         }
         let written = match entry {
             Some((collection, name)) => collection.put(backend, cipher, name, &next, etag.as_deref()).await?,
-            None => put_json(backend, key, &next, etag.as_deref(), cipher).await?,
+            None => {
+                let sealed = cipher.seal(key, &encode(key, &next)?, CompressionStrategy::None)?;
+                put_for_sure(backend, key, sealed, etag.as_deref()).await?
+            }
         };
         match written {
             Cas::Ok => return Ok(next),

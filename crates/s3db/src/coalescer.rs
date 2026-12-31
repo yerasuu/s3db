@@ -14,6 +14,7 @@
 //! backups and [`crate::key_rotation::reencrypt`] miss it.
 
 use crate::backend::{Backend, Cas};
+use crate::doubt::put_for_sure;
 use crate::error::ErrorKind;
 use crate::pulse::{self, Pulse, Watched};
 use anyhow::Result;
@@ -146,7 +147,8 @@ impl WriteCoalescer {
     /// before it as well, as if theirs had been stored and replaced at once.
     ///
     /// [`Cas::Conflict`] if somebody else wrote to `key` meanwhile. Theirs stays and
-    /// nothing was stored: read it and decide again.
+    /// nothing was stored: read it and decide again. [`crate::ErrorKind::Unconfirmed`] if that can't be told, as an
+    /// attempt got no answer and may have been stored before theirs.
     ///
     /// ```
     /// use s3db::{Backend, Cas, Cipher, CompressionStrategy, WriteCoalescer};
@@ -256,7 +258,7 @@ impl Storing {
                 Some(batch.value)
             });
             let outcome = match (current, value) {
-                (Ok((_, etag)), Some(value)) => inner.put_cas(&self.key, value, etag.as_deref()).await,
+                (Ok((_, etag)), Some(value)) => put_for_sure(inner.as_ref(), &self.key, value, etag.as_deref()).await,
                 (Err(error), _) => Err(error),
                 (Ok(_), None) => return,
             };

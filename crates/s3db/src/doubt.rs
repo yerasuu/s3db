@@ -1,0 +1,115 @@
+//! What a write that lost its race did, when an attempt of it got no answer.
+//!
+//! [`crate::RetryBackend`] then finds another value at the key, which doesn't tell whether that attempt was carried out
+//! and its value replaced since. It answers [`Cas::Conflict`], as most of this crate recognizes its own writes or
+//! writes them again to no harm. Whoever would derive a change anew on a conflict asks here, or makes it twice.
+//!
+//! An entry of a [`Collection`] has a history: its value is archived before it is replaced or deleted, under the etag it
+//! had. Where the etags are the MD5 of the body, that of the write is known without the store having told it, and no
+//! other write has the same, as each sealed body has a nonce of its own.
+
+use crate::backend::{Backend, Cas};
+use crate::cipher::Cipher;
+use crate::collection::Collection;
+use crate::resilience::in_doubt;
+use anyhow::{Result, anyhow};
+use md5::{Digest, Md5};
+use std::cell::RefCell;
+use std::future::Future;
+
+tokio::task_local! {
+    /// Set while a write is sent by [`noticing_doubt`], to its body once it is in doubt.
+    static IN_DOUBT: RefCell<Option<Vec<u8>>>;
+}
+
+/// Runs `write`, a [`Backend::put_cas`], and also gives back its body if it ended in a conflict that may come from an
+/// attempt of its own. With none of those it costs nothing.
+///
+/// Not a method of [`Backend`]: a decorator from outside this crate wouldn't forward it. If one runs the call in another
+/// task, nothing is noticed.
+async fn noticing_doubt<F: Future>(write: F) -> (F::Output, Option<Vec<u8>>) {
+    IN_DOUBT
+        .scope(RefCell::new(None), async {
+            let written = write.await;
+            (written, IN_DOUBT.with(RefCell::take))
+        })
+        .await
+}
+
+/// Tells [`noticing_doubt`] of such a conflict.
+pub(crate) fn notice_doubt(body: Vec<u8>) {
+    // Nobody is listening for any other write.
+    let _ = IN_DOUBT.try_with(|noticed| noticed.replace(Some(body)));
+}
+
+/// The etag of `body` on a store where it is the MD5 of it, quoted as S3 returns them.
+pub(crate) fn md5_etag(body: &[u8]) -> String {
+    let digest: String = Md5::digest(body).iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("\"{digest}\"")
+}
+
+/// [`Backend::put_cas`] of a key without history. A conflict means that nothing was written: where that can't be told,
+/// it is [`crate::ErrorKind::Unconfirmed`].
+pub(crate) async fn put_for_sure(
+    backend: &dyn Backend,
+    key: &str,
+    body: Vec<u8>,
+    expected_etag: Option<&str>,
+) -> Result<Cas> {
+    match noticing_doubt(backend.put_cas(key, body, expected_etag)).await {
+        (Ok(Cas::Conflict), Some(_)) => Err(unknown(key, &anyhow!("the key keeps no history"))),
+        (written, _) => written,
+    }
+}
+
+/// [`put_for_sure`] of the entry `name` of `collection`, which is at `key`: [`Cas::Ok`] also if it was written and
+/// replaced or deleted since.
+pub(crate) async fn put_entry(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    (collection, name, key): (&Collection, &str, &str),
+    sealed: Vec<u8>,
+    expected_etag: Option<&str>,
+) -> Result<Cas> {
+    match noticing_doubt(backend.put_cas(key, sealed, expected_etag)).await {
+        (Ok(Cas::Conflict), Some(sealed)) => settle(backend, cipher, (collection, name, key), &sealed)
+            .await
+            .map_err(|error| unknown(key, &error)),
+        (written, _) => written,
+    }
+}
+
+fn unknown(key: &str, why: &anyhow::Error) -> anyhow::Error {
+    in_doubt(&format!("the write to {key}, which has another value now,"), why)
+}
+
+/// What became of `sealed`, a write of that entry that is in doubt. An error if there is no telling.
+async fn settle(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    (collection, name, key): (&Collection, &str, &str),
+    sealed: &[u8],
+) -> Result<Cas> {
+    let etag = md5_etag(sealed);
+    // Also without history: a delete archives all the same. Uncached, as what is looked for is of a moment ago.
+    if backend
+        .get_uncached(&collection.history_key(name, &etag)?)
+        .await?
+        .1
+        .is_some()
+    {
+        return Ok(Cas::Ok);
+    }
+    anyhow::ensure!(collection.keeps_history(), "the collection keeps no history");
+    let (live, live_etag) = backend.get_uncached(key).await?;
+    // `reencrypt` and a migration write over a value without archiving it, and leave this trace.
+    if cipher.is_reseal_of_version(key, &live, &etag).unwrap_or(false) {
+        return Ok(Cas::Ok);
+    }
+    // That it isn't in the history only says something if it would be there by that etag.
+    anyhow::ensure!(
+        live_etag.is_some_and(|live_etag| live_etag == md5_etag(&live)),
+        "it isn't in the history, and there is no telling whether it would be there under the MD5 of its body"
+    );
+    Ok(Cas::Conflict)
+}

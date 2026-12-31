@@ -616,6 +616,9 @@ impl RetryBackend {
     /// just wrote. Re-reading and comparing the stored body before
     /// reporting `Conflict` tells the two cases apart.
     ///
+    /// Another body there doesn't prove that this one was never stored: it may have been
+    /// replaced since. The answer is still `Conflict`, and [`crate::doubt`] is told.
+    ///
     /// When that read fails too, its error is the answer: on a `Conflict` a
     /// read-modify-write loop derives its change again, on top of the write
     /// that may have landed.
@@ -646,7 +649,11 @@ impl RetryBackend {
                     // that actually landed.
                     return match self.confirm_own_write(key, &body).await {
                         Ok(true) => Ok(Cas::Ok),
-                        Ok(false) => Ok(Cas::Conflict),
+                        Ok(false) => {
+                            // It may have landed all the same, and been replaced since.
+                            crate::doubt::notice_doubt(body);
+                            Ok(Cas::Conflict)
+                        }
                         // Only the text, as in `in_doubt`: it was the read that failed.
                         Err(err) => {
                             Err(anyhow::anyhow!("{err:#}").context(UnexplainedConflict { key: key.to_string() }))

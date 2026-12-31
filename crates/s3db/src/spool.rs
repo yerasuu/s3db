@@ -249,7 +249,6 @@ use crate::error::{ErrorKind, check};
 use crate::index_hash::INDEX_HASH_KEY;
 use crate::redb_file;
 use anyhow::{Context, Result};
-use md5::{Digest, Md5};
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::Entry;
@@ -821,8 +820,7 @@ async fn restore_modified(path: &Path, modified: SystemTime) {
 /// ends, so there is one for each place it can. A wrong one finds nothing: no
 /// other body has that etag.
 fn archives_of(key: &str, body: &[u8]) -> Vec<String> {
-    let digest: String = Md5::digest(body).iter().map(|byte| format!("{byte:02x}")).collect();
-    let etag = format!("\"{digest}\"");
+    let etag = crate::doubt::md5_etag(body);
     let mut archives = Vec::new();
     for (end, _) in key.match_indices('/') {
         let collection = Collection::new_owned(key[..end].to_string());

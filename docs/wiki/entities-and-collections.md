@@ -47,8 +47,18 @@ let outcome = USERS.put(b, &cipher, "alice", &alice, etag.as_deref()).await?;  /
 `get_or_default` returns `T::default()` instead of `None` for an absent entry. `put` returns `Cas::Conflict`, not an
 error, when the etag no longer matches.
 
-An `Err` from a write may mean it was applied and only the reply was lost. `Cas::Conflict` doesn't prove the opposite
-either when a retry layer repeated the write.
+An `Err` from a write may mean it was applied and only the reply was lost. `Cas::Conflict` from the `put` of a collection
+or a singleton means that it wasn't, also when a retry layer repeated the write. If an attempt got no answer and the next
+one found another value there, `put` looks for its own in the history of the entry, one or two reads more: it returns
+`Cas::Ok` if it was stored and replaced or deleted since, and `Cas::Conflict` if not. **Where the history can't tell, it is `ErrorKind::Unconfirmed`**:
+
+- `without_history()`, and a `Singleton`, which has none;
+- etags that aren't the MD5 of the body: S3 with SSE-KMS or SSE-C, and the `local` engines;
+- an entry that is gone by then, with no copy of what was written;
+- a history that can't be read.
+
+It relies on every writer keeping the history. `run_update` and an overwriting restore don't: if one of them replaces the
+value at that very moment, a write that was stored can still end as a `Cas::Conflict`.
 
 ## Read-modify-write
 
@@ -71,8 +81,9 @@ assert!(missing.is_none());
 
 `update` retries up to `MAX_UPDATE_ATTEMPTS` (8) with jittered backoff, and creates the entry from `T::default()` when
 absent. The closure runs once per attempt, so it must depend only on the value it is given. If a reply is lost and
-another writer gets in, the change can be applied twice: where that matters, store an operation id in the value and
-return `Update::Keep` when it is already there.
+another writer gets in, it only runs again once the history shows that the change wasn't stored. If nothing can tell (see
+above), `update` and `update_existing` fail with `ErrorKind::Unconfirmed`, and **calling them again could apply the change
+twice**. Read the value first, or store an operation id in it and return `Update::Keep` when it is already there.
 
 ## Delete and restore
 
@@ -100,7 +111,8 @@ SETTINGS
     .await?;
 ```
 
-A singleton keeps no history.
+A singleton keeps no history, so both fail with `ErrorKind::Unconfirmed` if an attempt got no answer and the next one
+found another value there.
 
 ## `#[derive(Entity)]`
 

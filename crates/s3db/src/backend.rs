@@ -636,10 +636,11 @@ pub enum Cas {
     /// write never took effect. If the reply to a first attempt was lost and
     /// somebody else replaced the key before [`crate::resilience::RetryBackend`]
     /// repeated it, what is stored now no longer tells that apart from a lost
-    /// race. So a loop that derives its change again on a conflict, as
-    /// [`crate::Collection::update`] does, applies it at least once: where
-    /// twice would be wrong, store an id of the operation along with the value
-    /// and look for it first.
+    /// race. So a loop over [`Backend::put_cas`] that derives its change again on
+    /// a conflict applies it at least once: where twice would be wrong, store an
+    /// id of the operation along with the value and look for it first.
+    /// [`crate::Collection::update`] and [`crate::Collection::put`] find out
+    /// instead, or fail with [`crate::ErrorKind::Unconfirmed`].
     Conflict,
 }
 
