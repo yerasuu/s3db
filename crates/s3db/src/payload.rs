@@ -410,8 +410,8 @@ pub async fn delete_object(backend: &dyn Backend, key: &str) -> Result<DeleteOut
 /// fail with [`ErrorKind::NotFound`], listings and [`object_exists`] leave it out, and a
 /// [`Backend::put_cas`] that expects no object creates it again.
 ///
-/// - The marker stays until the key is written or deleted again, and listings still go
-///   through it. For keys that are never used again and that nobody else can be
+/// - The marker stays until the key is written or deleted again, or [`delete_prefix`] finds it
+///   over 31 minutes old, and listings still go through it. For keys that are never used again and that nobody else can be
 ///   writing, [`delete_object`] leaves nothing behind.
 /// - Other tools, presigned URLs and s3db 0.7.x see an object of 20 bytes.
 /// - Where [`Backend::hides_nested_keys`] is `true`, a marker at `a` keeps `a/b` out of the
@@ -671,6 +671,11 @@ const CONF_PREFIX: &str = ".conf/";
 /// object named `FORMAT` directly under what could be the root of a database counts as one if
 /// it is encrypted, as there is no key here to tell. If it is an entry of the application,
 /// delete it with [`delete_object`] first.
+///
+/// Also [`ErrorKind::Refused`] if the store hides all there is under `prefix` because of what is left of a deleted object
+/// at the directory (`docs` for `docs/`), see [`delete_object_cas`]. Delete that key with [`delete_object`] while nobody
+/// writes it, and call this again. What is left of deleted objects under `prefix` goes too, with what it hides, unless
+/// it is less than 31 minutes old.
 ///
 /// [`ErrorKind::Conflict`] when the store may still apply a creation of a key under `prefix`, which would bring it back
 /// after this: for up to 31 minutes if a runtime was shut down with it on its way through a [`crate::SpooledBackend`].

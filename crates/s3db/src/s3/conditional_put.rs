@@ -51,7 +51,7 @@ pub(super) const PAUSE: Duration = Duration::from_millis(1100);
 
 /// For the whole removal of a probe object, so that an endpoint that stopped answering
 /// doesn't hold the write that is about to fail for much longer.
-const REMOVAL_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const REMOVAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What an endpoint does with the conditions, once a probe has told.
 #[derive(Debug, Clone, Copy)]
@@ -109,6 +109,13 @@ enum Race {
 pub(super) struct ConditionalPut {
     verdict: OnceLock<Verdict>,
     probing: Probing,
+}
+
+impl ConditionalPut {
+    /// Without finding it out.
+    pub(super) fn is_known_to_honour(&self) -> bool {
+        matches!(self.verdict.get(), Some(Verdict::Honours))
+    }
 }
 
 impl S3Backend {

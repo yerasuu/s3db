@@ -20,6 +20,9 @@ use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+#[path = "unanswered/old_markers.rs"]
+mod old_markers;
+
 const MARKER: &[u8] = b"s3db deleted object\n";
 
 /// What becomes of a request.
@@ -58,6 +61,8 @@ struct Request {
 struct Store {
     endpoint: Endpoint,
     objects: Mutex<BTreeMap<String, Vec<u8>>>,
+    /// How many seconds ago some of them were stored, at noon. The rest were right then.
+    ages: Mutex<HashMap<String, u32>>,
     /// For the requests that start with each, `METHOD key`, in order.
     mishaps: Mutex<Vec<(String, Mishap)>>,
     late: Mutex<Vec<Request>>,
@@ -189,6 +194,7 @@ impl Store {
                     request.body.clone()
                 };
                 let etag = etag(&body);
+                self.ages.lock().unwrap().remove(&request.key);
                 objects.insert(request.key.clone(), body);
                 (200, format!("etag: {etag}\r\n"), Vec::new())
             }
@@ -216,13 +222,18 @@ impl Store {
                 for (key, body) in objects.iter() {
                     if key.starts_with(&prefix) && *key > after {
                         let (etag, size) = (etag(body), body.len());
+                        let age = self.ages.lock().unwrap().get(key).copied().unwrap_or_default();
+                        let since = 12 * 60 * 60 - age;
+                        let (hour, minute, second) = (since / 3600, since / 60 % 60, since % 60);
                         listed.push_str(&format!(
-                            "<Contents><Key>{key}</Key><Size>{size}</Size><ETag>{etag}</ETag></Contents>"
+                            "<Contents><Key>{key}</Key><Size>{size}</Size><ETag>{etag}</ETag>\
+                             <LastModified>2026-01-01T{hour:02}:{minute:02}:{second:02}.000Z</LastModified></Contents>"
                         ));
                     }
                 }
                 let answer = format!("<ListBucketResult><IsTruncated>false</IsTruncated>{listed}</ListBucketResult>");
-                (200, String::new(), answer.into_bytes())
+                let date = "date: Thu, 01 Jan 2026 12:00:00 GMT\r\n";
+                (200, date.to_string(), answer.into_bytes())
             }
             "GET" | "HEAD" => match current {
                 Some(body) => (200, format!("etag: {}\r\n", etag(&body)), body),

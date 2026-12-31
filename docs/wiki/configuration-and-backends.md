@@ -539,15 +539,35 @@ AWS S3 general purpose buckets document the condition. Where the check fails:
   read. Two things can still be lost: that time, if the process dies before putting it back, and what a newer version of
   s3db wrote in the record meanwhile. So don't restore a backup, nor run a newer version, while an older one sweeps.
 - What markers cost:
-  - They stay until their key is created again: one small object for each entry deleted, each key released, each
+  - They stay until their key is created or deleted again, or all under a prefix is, as with `delete_prefix`: one small object for each entry deleted, each key released, each
     archived version removed with `forget_history_version` or `forget_deleted_history`, and a lock for every key ever
     given to `run_update`. Such a delete is a `PUT`, and creating over a marker takes two `PUT`s and
     a `HEAD`.
   - A listing still goes through them. With endpoints whose etags aren't the MD5 of the body it also takes a `HEAD` and
     a `GET` for each.
-  - On MinIO, one at `a` keeps `a/b` out of listings, as an object there does.
+  - On MinIO, one at `a` keeps `a/b` out of listings, as an object there does, and no listing can tell. This crate
+    creates no entry, blob or index member below another's key there, so it only happens to keys of your own and to what
+    old versions stored. `Backend::delete` takes the marker away: only call it while nobody can be writing `a`.
   - s3db 0.7.x reads a marker as a damaged object, and other tools list it. To clean up, stop every process that uses
     the bucket and delete the objects with exactly that body.
+
+Where the check passes, as on AWS S3, a marker is only left if a creation of the key [got no answer](#requests-without-an-answer),
+or if the credentials can't finish the check. Those go away by themselves, but for the last ones:
+
+- A listing that comes across one over 31 minutes old, by the clock of the store, puts another kind of marker in its
+  place: 20 bytes that begin with `s3db gone` and a newline and end in random ones. A listing that finds that one as old
+  deletes it. Nothing that was sent before can land by then. Both are conditional, so whatever is written there
+  meanwhile stays.
+- Only a backend object that has already written and deleted on condition does it, so one that only reads sends no writes.
+  If no such backend lists the prefix, the markers stay, and do no harm. Each page of a listing sees to 32 at most, and
+  waits 10 seconds at most for it.
+- **s3db before 0.9 takes the second kind for a damaged object**: reading the key fails and creating it conflicts. Don't
+  use older releases next to 0.9. Before going back to one, stop every process and delete the objects of 20 bytes that
+  begin so.
+
+`delete_prefix`, `MultiIndex::clear` and `delete_backup` take all markers over 31 minutes old under their prefix away, of
+either kind and on any endpoint, and then what they hid on MinIO. If a marker at the directory itself (`a` for `a/`) hides
+all of it there, they fail with `ErrorKind::Refused`: it isn't theirs to delete.
 
 ## Config files
 
