@@ -61,6 +61,8 @@ mod object_cas;
 mod stated_clock;
 #[path = "s3_semantics/stored_times.rs"]
 mod stored_times;
+#[path = "s3_semantics/unruly_store.rs"]
+mod unruly_store;
 #[path = "s3_semantics/verify_reads.rs"]
 mod verify_reads;
 #[path = "s3_semantics/verify_tail.rs"]
@@ -184,6 +186,13 @@ enum Mishap {
     Nothing,
     /// Nothing, and from then on these wait too.
     Then(Vec<(String, Mishap)>),
+    /// It is carried out only once the test lets it go, as a request that was long on its way:
+    /// see [`Fake::hold`].
+    Hold(unruly_store::Hold),
+    /// It is carried out and the connection is closed with no answer.
+    CutReply,
+    /// A listing shows the store as it was then.
+    ListAsOf(unruly_store::Snapshot),
 }
 
 struct Fake {
@@ -284,6 +293,10 @@ impl Fake {
             }
             false => self.writes.fetch_add(1, Ordering::Relaxed),
         };
+        self.store_as(key, body, version)
+    }
+
+    fn store_as(&self, key: &str, body: &[u8], version: usize) -> String {
         self.old.lock().unwrap().remove(key);
         let now = self.clock.lock().unwrap().now();
         self.stored_at.lock().unwrap().insert(key.to_string(), now);
@@ -366,21 +379,38 @@ impl Fake {
             if let Some(Mishap::VanishAt(key)) = &mishap {
                 self.objects.lock().unwrap().remove(key);
             }
+            let mut applied = None;
             let mishap = match mishap {
                 Some(Mishap::Then(following)) => {
                     self.mishaps.lock().unwrap().extend(following);
                     None
                 }
+                Some(Mishap::Hold(hold)) => {
+                    // Dropped by the test, the request is one that never arrives.
+                    let Some(report) = hold.wait().await else { return };
+                    applied = Some(report);
+                    None
+                }
                 mishap => mishap,
             };
-            let mut response = match mishap {
+            let mut response = match &mishap {
                 Some(Mishap::Fail) => error(500, "InternalError"),
-                Some(Mishap::Answer(status, code)) => error(status, code),
+                Some(Mishap::Answer(status, code)) => error(*status, code),
                 _ if self.clock.lock().unwrap().refuses(&request) => error(403, "RequestTimeTooSkewed"),
+                Some(Mishap::ListAsOf(then)) if request.query.contains_key("list-type") => {
+                    self.list(&request.query, then)
+                }
                 _ => self.answer_in_time(&request).await,
             };
             if matches!(mishap, Some(Mishap::LoseReply)) {
                 response = error(500, "InternalError");
+            }
+            if let Some(applied) = applied {
+                // The test may have stopped waiting for it.
+                let _ = applied.send(response.status);
+            }
+            if matches!(mishap, Some(Mishap::CutReply)) {
+                return;
             }
             let content_length = response.body.len();
             if request.method == "HEAD" {
@@ -472,7 +502,8 @@ impl Fake {
             return self.delete_batch(&request.body);
         }
         if request.query.contains_key("list-type") {
-            return self.list(&request.query);
+            let now = self.snapshot();
+            return self.list(&request.query, &now);
         }
         let current = stored.as_ref().map(|(_, version)| etag(*version));
         let if_match = match (self.endpoint, request.method.as_str()) {
@@ -507,6 +538,7 @@ impl Fake {
             "PUT" | "DELETE" if if_match.is_some() && current.is_none() => error(404, "NoSuchKey"),
             "PUT" | "DELETE" if if_match.is_some_and(|named| !is_met(named, current.as_deref())) => failed_condition,
             "PUT" if must_be_absent && current.is_some() => failed_condition,
+            "PUT" if request.headers.contains_key("x-amz-copy-source") => self.copy(request),
             "PUT" => Response {
                 status: 200,
                 etag: Some(self.store(&request.key, &request.body)),
@@ -547,7 +579,7 @@ impl Fake {
     }
 
     /// A continuation token is the key its page starts after, behind a `t`.
-    fn list(&self, query: &BTreeMap<String, String>) -> Response {
+    fn list(&self, query: &BTreeMap<String, String>, objects: &unruly_store::Snapshot) -> Response {
         let token = query.get("continuation-token").map(|token| &token[1..]);
         let after = token
             .or(query.get("start-after").map(String::as_str))
@@ -559,7 +591,7 @@ impl Fake {
             Endpoint::EmptyTruncatedWithoutToken => 0,
             _ => limit,
         };
-        let keys = self.keys();
+        let keys: Vec<String> = objects.keys().cloned().collect();
         let rest: Vec<&String> = keys
             .iter()
             .filter(|key| key.as_str() > after && key.starts_with(prefix))
@@ -574,14 +606,14 @@ impl Fake {
         let contents: String = listed
             .iter()
             .map(|key| {
-                let found = self.objects.lock().unwrap().get(*key).cloned();
-                let (size, version) = found.map_or((0, 0), |(body, version)| (body.len(), version));
+                let (body, version) = &objects[*key];
+                let (size, etag) = (body.len(), etag(*version));
                 let old = (self.old.lock().unwrap().contains(*key)).then(|| "2026-01-01T00:00:00.000Z".to_string());
                 let stored = (self.says_stored_at.load(Ordering::Relaxed)).then(|| self.last_modified(key));
-                let since = old.or(stored).map_or(String::new(), |at| {
-                    format!("<ETag>{}</ETag><LastModified>{at}</LastModified>", etag(version))
-                });
-                format!("<Contents><Key>{key}</Key><Size>{size}</Size>{since}</Contents>")
+                let since = old
+                    .or(stored)
+                    .map_or(String::new(), |at| format!("<LastModified>{at}</LastModified>"));
+                format!("<Contents><Key>{key}</Key><Size>{size}</Size><ETag>{etag}</ETag>{since}</Contents>")
             })
             .collect();
         let next = match self.endpoint {
