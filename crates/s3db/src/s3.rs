@@ -874,7 +874,7 @@ impl Backend for S3Backend {
 
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
         if let Some(ballots) = &self.ballots {
-            return self.get_by_ballots(ballots, key).await;
+            return Box::pin(self.get_by_ballots(ballots, key)).await;
         }
         if crate::backend::is_for_database() {
             self.ensure_plain_bucket().await?;
@@ -918,7 +918,7 @@ impl Backend for S3Backend {
 
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
         if let Some(ballots) = &self.ballots {
-            return self.get_range_by_ballots(ballots, key, offset, len).await;
+            return Box::pin(self.get_range_by_ballots(ballots, key, offset, len)).await;
         }
         if len == 0 {
             return self.empty_range(key, offset).await;
@@ -998,7 +998,7 @@ impl Backend for S3Backend {
 
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         if self.ballots.is_some() {
-            return self.put_by_ballots(key, body, expected_etag).await;
+            return Box::pin(self.put_by_ballots(key, body, expected_etag)).await;
         }
         ensure_fits(key)?;
         match expected_etag {
@@ -1037,7 +1037,7 @@ impl Backend for S3Backend {
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         if self.ballots.is_some() {
-            return self.delete_by_ballots(key).await;
+            return Box::pin(self.delete_by_ballots(key)).await;
         }
         self.unanswered.look().await;
         if self.unanswered.removal(key)? == Removal::LeavingMarker {
@@ -1075,7 +1075,7 @@ impl Backend for S3Backend {
     /// delete is not there either way.
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
         if self.ballots.is_some() {
-            return self.delete_cas_by_ballots(key, expected_etag).await;
+            return Box::pin(self.delete_cas_by_ballots(key, expected_etag)).await;
         }
         let may_mark = crate::backend::may_mark_deleted();
         expected_etag::ensure_one_version(key, expected_etag)?;
