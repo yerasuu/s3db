@@ -70,13 +70,20 @@ pub enum Bug {
     DeletionGoesAfterOnePage,
     /// A key that is split between two pages is put together from both.
     JoinsPagesOfAKey,
+    /// A page without any value is taken for a key without one, and there was more.
+    TakesACutPageForAll,
+    /// The pages after one without any value are listed before its claim is there.
+    GathersBeforeClaiming,
+    /// A write that finds that there is nothing where it expected a value, and has to go over several pages for it, leaves
+    /// a deletion with the name that its own value would have.
+    SettlesAbsenceInItsOwnName,
     /// The store shows what there was before the last request that it answered.
     ListingsLagBehind,
 }
 
 /// Everything that loses, repeats or undoes a write. Of the others, two are in [`NOT_NEEDED`], and
 /// [`Bug::LeavesContentWithoutClaim`] leaves deleted content in the bucket.
-const HARMFUL: [Bug; 21] = [
+const HARMFUL: [Bug; 24] = [
     Bug::ValueCountsWithoutClaim,
     Bug::WritesAgainWithoutLooking,
     Bug::AbsentTakenForSameAbsent,
@@ -97,6 +104,9 @@ const HARMFUL: [Bug; 21] = [
     Bug::DeletionGoesWithTheRest,
     Bug::DeletionGoesAfterOnePage,
     Bug::JoinsPagesOfAKey,
+    Bug::TakesACutPageForAll,
+    Bug::GathersBeforeClaiming,
+    Bug::SettlesAbsenceInItsOwnName,
     Bug::ListingsLagBehind,
 ];
 
@@ -282,6 +292,16 @@ fn small_pages() -> Scenario {
     }
 }
 
+/// Hole B4: the claims of dead processes leave no room for the value in the first page.
+fn buried(tasks: &[(Task, u8)]) -> Scenario {
+    Scenario {
+        page: 2,
+        abandoned: 2,
+        timeouts: 0,
+        ..scenario(A, tasks)
+    }
+}
+
 /// The page ends between the two objects of the second key, that is being written.
 fn listing_keys() -> Scenario {
     let write = Task::Write(1, Expected::Is(A), B);
@@ -443,6 +463,32 @@ fn a_deleted_key_is_swept() {
 #[test]
 fn a_page_is_too_small_for_a_key() {
     holds(small_pages());
+}
+
+#[test]
+fn abandoned_claims_bury_a_value() {
+    holds(buried(&[(replace(A, B), 2), (Task::Read(0), 2)]));
+    holds(buried(&[(replace(A, B), 1), (replace(A, None), 1)]));
+    holds(buried(&[
+        (Task::Write(0, Expected::Any, None), 1),
+        (replace(None, B), 1),
+    ]));
+    holds(buried(&[(Task::Sweep(0), 1), (replace(A, B), 1), (Task::Read(0), 1)]));
+    holds(Scenario {
+        initial: None,
+        ..buried(&[(Task::Read(0), 1), (replace(None, B), 1)])
+    });
+}
+
+#[test]
+fn a_page_without_any_value_is_not_an_absent_key() {
+    breaks(buried(&[(Task::Read(0), 1)]), Bug::TakesACutPageForAll);
+}
+
+#[test]
+fn the_other_pages_are_listed_after_claiming() {
+    let tasks = [(replace(A, B), 1), (replace(A, C), 1)];
+    breaks(buried(&tasks), Bug::GathersBeforeClaiming);
 }
 
 #[test]

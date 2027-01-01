@@ -14,6 +14,8 @@ pub const EXPLAINED: &str = "the answers can be explained";
 pub const SWEPT: &str = "a sweep leaves no content but the last value";
 const INITIAL: CallId = 0;
 const CALLS_PER_PROCESS: usize = 16;
+/// Makes another id of that of a call, for a deletion that isn't the write it was asked for.
+const OF_AN_ABSENCE: CallId = 1 << 7;
 
 pub type KeyIndex = usize;
 
@@ -49,6 +51,8 @@ pub struct Scenario {
     pub fetches: bool,
     /// Whether creating a key skips the first listing, as when its place in a log is known to be free.
     pub creates_blindly: bool,
+    /// Claims of dead processes above the initial value of every key.
+    pub abandoned: u16,
     pub bug: Option<Bug>,
     /// What has to happen in some run, or the scenario proves less than it says.
     pub reaches: Vec<(&'static str, Situation)>,
@@ -66,6 +70,7 @@ impl Default for Scenario {
             crashes: 0,
             fetches: false,
             creates_blindly: false,
+            abandoned: 0,
             bug: None,
             reaches: Vec::new(),
         }
@@ -85,11 +90,12 @@ pub struct Key {
 }
 
 /// Takes a deletion away. Only who wrote it has one: until all that is below has gone, its ballot
-/// stands in the way of every claim that somebody may be deleting.
+/// stands in the way of every claim that somebody may be deleting. A value that had more below than
+/// fits in a page has one too, which leaves the value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Cleaner {
-    deletion: Ballot,
-    /// What has to be gone before the deletion itself goes.
+    last: Ballot,
+    /// What has to be gone before it goes on.
     first: BTreeSet<ObjectId>,
     has_more: bool,
 }
@@ -116,6 +122,11 @@ enum Phase {
         ballot: Ballot,
         then: Answer,
         has_arrived: bool,
+    },
+    /// Has its turn, and there was no value in the first page. It goes over the others until there is.
+    Gather {
+        ballot: Ballot,
+        joined: Objects,
     },
     Fetch(Ballot, Value),
     Scan {
@@ -177,7 +188,7 @@ pub enum Action {
 }
 
 impl Key {
-    fn new(value: Value) -> Self {
+    fn new(value: Value, abandoned: u16) -> Self {
         let mut objects = Objects::default();
         let mut ties = BTreeMap::new();
         if value.is_some() {
@@ -189,6 +200,12 @@ impl Key {
             };
             Request::Write(ballot, written).arrive(&mut objects);
             ties.insert(1, (0, 0));
+        }
+        let first = objects.highest_claim();
+        for counter in (1 + u16::from(first.is_some())..).take(usize::from(abandoned)) {
+            let ballot = Ballot { counter, tie: 0 };
+            Request::Claim(ballot, Claim { firm: first }).arrive(&mut objects);
+            ties.insert(counter, (0, 0));
         }
         Key {
             objects,
@@ -267,10 +284,12 @@ impl Key {
         for id in &below {
             self.send(Request::Delete(*id));
         }
-        if body.is_none() {
+        // Claims above it may take the whole page, and then whoever they are of cleans the rest.
+        let gets_on = !listing.is_cut || !below.is_empty();
+        if gets_on && (body.is_none() || listing.is_cut) {
             let is_careless = bug == Some(Bug::DeletionGoesWithTheRest);
             self.cleaners.insert(Cleaner {
-                deletion: ballot,
+                last: ballot,
                 first: if is_careless { BTreeSet::new() } else { below },
                 has_more: listing.is_cut && bug != Some(Bug::DeletionGoesAfterOnePage),
             });
@@ -362,6 +381,7 @@ impl Scenario {
                     let listing = running.first_listing.take().unwrap_or(listing);
                     self.take_turn(key, &mut running, &listing, ballot)
                 }
+                Phase::Gather { ballot, joined } => self.gather(key, &mut running, joined, ballot),
                 Phase::Wrote { ballot, then, .. } => self.confirm(key, &mut running, &listing, ballot, then),
                 Phase::Fetch(ballot, body) => {
                     running.phase = Phase::Look;
@@ -432,11 +452,11 @@ impl Scenario {
         } else {
             Answer::Failed
         };
-        if listing.is_cut && view.top.is_none() {
-            return Some(Done::Answer(give_up));
-        }
+        // Then nothing is known of the key but that it takes a ballot to find out.
+        let is_unknown = listing.is_cut && view.top.is_none() && self.bug != Some(Bug::TakesACutPageForAll);
         let is_written = view.by() == Some(running.id);
         match (running.call, running.sent) {
+            _ if is_unknown => {}
             (Some(Call::Read), _) if view.is_firm => {
                 let Some((ballot, _)) = view.top.filter(|_| self.fetches) else {
                     return Some(Done::Answer(Answer::Value(view.body())));
@@ -511,6 +531,11 @@ impl Scenario {
             listing.objects.0.entry(ballot).or_default().claim = Some(Claim { firm });
             running.first_listing = Some(listing);
         }
+        if self.bug == Some(Bug::GathersBeforeClaiming) && listing.is_cut && listing.objects.view(None).top.is_none() {
+            let mut objects = key.objects.clone();
+            objects.0.entry(ballot).or_default().claim = Some(Claim { firm });
+            running.first_listing = Some(Listing { objects, is_cut: false });
+        }
     }
 
     fn take_turn(&self, key: &mut Key, running: &mut Running, listing: &Listing, ballot: Ballot) -> Option<Done> {
@@ -520,11 +545,36 @@ impl Scenario {
             running.phase = Phase::Look;
             return None;
         }
-        let view = objects.view(self.bug);
-        if listing.is_cut && view.top.is_none() {
-            running.phase = Phase::Look;
+        if listing.is_cut && objects.view(self.bug).top.is_none() && self.bug != Some(Bug::TakesACutPageForAll) {
+            let joined = objects.clone();
+            running.phase = Phase::Gather { ballot, joined };
             return None;
         }
+        self.propose(key, running, objects, ballot, false)
+    }
+
+    /// One more page, now that the claim of `ballot` is there.
+    fn gather(&self, key: &mut Key, running: &mut Running, mut joined: Objects, ballot: Ballot) -> Option<Done> {
+        let page = key.objects.page(joined.names().last(), self.page);
+        joined.join(&page.objects);
+        if page.is_cut && joined.view(self.bug).top.is_none() {
+            running.phase = Phase::Gather { ballot, joined };
+            return None;
+        }
+        self.propose(key, running, &joined, ballot, true)
+    }
+
+    /// Steps 3 and 4. What was `gathered` from several pages is written again even if it is firm, and so is its absence:
+    /// whoever comes next finds it in the first one.
+    fn propose(
+        &self,
+        key: &mut Key,
+        running: &mut Running,
+        objects: &Objects,
+        ballot: Ballot,
+        gathered: bool,
+    ) -> Option<Done> {
+        let view = objects.view(self.bug);
         let has_sent = running.sent.is_some();
         let (written, then) = match running.call {
             Some(Call::Write { expected, new }) => {
@@ -557,7 +607,7 @@ impl Scenario {
         let written = match (written, view.top) {
             (Some(written), _) => written,
             // Somebody else's value, that this one finishes.
-            (None, Some((_, others))) if !view.is_firm => {
+            (None, Some((_, others))) if gathered || !view.is_firm => {
                 let by = if self.bug == Some(Bug::FinishesInItsOwnName) {
                     running.id
                 } else {
@@ -565,6 +615,14 @@ impl Scenario {
                 };
                 Written { by, ..others }
             }
+            (None, None) if gathered => Written {
+                by: if self.bug == Some(Bug::SettlesAbsenceInItsOwnName) {
+                    running.id
+                } else {
+                    running.id | OF_AN_ABSENCE
+                },
+                body: None,
+            },
             (None, _) => return Some(Done::Answer(then)),
         };
         key.send(Request::Write(ballot, written));
@@ -641,7 +699,7 @@ impl Scenario {
         if !cleaner.has_more {
             for part in [Part::Value, Part::Claim] {
                 key.send(Request::Delete(ObjectId {
-                    ballot: cleaner.deletion,
+                    ballot: cleaner.last,
                     part,
                 }));
             }
@@ -649,7 +707,7 @@ impl Scenario {
         }
         let listing = key.objects.page(None, self.page);
         let view = listing.objects.view(self.bug);
-        if let Some((top, written)) = view.top.filter(|(top, _)| view.is_firm && *top == cleaner.deletion) {
+        if let Some((top, written)) = view.top.filter(|(top, _)| view.is_firm && *top == cleaner.last) {
             key.clean(&listing, top, written.body, self);
         }
     }
@@ -662,7 +720,7 @@ impl Scenario {
             last_answer: None,
         };
         State {
-            keys: vec![Key::new(self.initial); self.keys],
+            keys: vec![Key::new(self.initial, self.abandoned); self.keys],
             processes: vec![process; self.processes.len()],
             timeouts: self.timeouts,
             crashes: self.crashes,
@@ -818,7 +876,7 @@ impl Scenario {
                 self.tell(state, who, id, key, Answer::Failed);
             }
             Phase::Wrote { has_arrived, .. } => *has_arrived = true,
-            Phase::Look | Phase::Fetch(..) | Phase::Scan { .. } => {}
+            Phase::Look | Phase::Gather { .. } | Phase::Fetch(..) | Phase::Scan { .. } => {}
         }
     }
 }

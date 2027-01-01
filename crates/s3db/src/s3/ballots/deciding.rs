@@ -198,7 +198,8 @@ impl Call<'_> {
             if let Some(answer) = self.look(&objects)? {
                 return Ok(answer);
             }
-            if matches!(self.goal, Goal::Read) && looks < PATIENT_LOOKS {
+            let may_end_on_its_own = matches!(self.goal, Goal::Read) && !objects.is_short_of_a_value();
+            if may_end_on_its_own && looks < PATIENT_LOOKS {
                 looks += 1;
                 self.wait().await;
                 continue;
@@ -207,8 +208,8 @@ impl Call<'_> {
                 self.wait().await;
                 continue;
             };
-            let objects = self.list().await?;
-            let turn = self.take_turn(&objects, ballot).await;
+            let mut objects = self.list().await?;
+            let turn = self.take_turn(&mut objects, ballot).await;
             let then = match turn.map_err(|error| self.of_finishing(error))? {
                 Turn::Over(then) => return self.answer(then, objects.view().content()),
                 Turn::Sent(then) => then,
@@ -250,14 +251,10 @@ impl Call<'_> {
 
     /// The answer, if what is listed gives it.
     fn look(&self, objects: &Objects) -> Result<Option<Answer>> {
-        let view = objects.view();
-        let key = self.key;
-        if objects.is_cut && view.top.is_none() {
-            fail!(
-                Unconfirmed,
-                "{key} has more abandoned ballots than a page of a listing takes"
-            );
+        if objects.is_short_of_a_value() {
+            return Ok(None);
         }
+        let view = objects.view();
         let Goal::Write { expected, new } = self.goal else {
             return Ok(view.is_firm.then(|| Answer::Found(view.content().cloned())));
         };
@@ -301,11 +298,15 @@ impl Call<'_> {
 
     /// Sends a value under `ballot`, now that its claim is among the `objects`: its own, or the last one if it isn't firm
     /// and nothing can go over it before it is.
-    async fn take_turn(&mut self, objects: &Objects, ballot: Ballot) -> Result<Turn> {
-        let view = objects.view();
-        if objects.highest_claim() != Some(ballot) || objects.is_cut && view.top.is_none() {
+    async fn take_turn(&mut self, objects: &mut Objects, ballot: Ballot) -> Result<Turn> {
+        if objects.highest_claim() != Some(ballot) {
             return Ok(Turn::Lost);
         }
+        let is_gathered = objects.is_short_of_a_value();
+        if is_gathered {
+            self.gather(objects).await?;
+        }
+        let view = objects.view();
         let then = match self.goal {
             Goal::Read => Then::Read,
             Goal::Write { expected, new } => {
@@ -333,8 +334,14 @@ impl Call<'_> {
                 }
             }
         };
-        let Some((_, last)) = view.top.filter(|_| !view.is_firm) else {
+        if view.is_firm && !is_gathered {
             return Ok(Turn::Over(then));
+        }
+        // What took several pages goes on top also if it is firm, so that whoever comes next finds it in the first.
+        let Some((_, last)) = view.top else {
+            // Not as the write of this call, which may still have another to send.
+            self.send_own(ballot, ballot.random, &New::Nothing).await?;
+            return Ok(Turn::Sent(then));
         };
         // Under the name of who wrote it, who may be looking for it.
         let sent = match &last.content {
@@ -353,6 +360,26 @@ impl Call<'_> {
         };
         self.unless_turned_down(sent)?;
         Ok(Turn::Sent(then))
+    }
+
+    /// Goes over the next pages of a key whose first one only has claims, until there is a value or no more of it.
+    ///
+    /// Only for who has its claim above all of them: what was firm by then is still there, or something that this call
+    /// will notice took its place, and nothing below can become firm. Before that, it could be replaced in between.
+    async fn gather(&self, objects: &mut Objects) -> Result<()> {
+        while objects.is_short_of_a_value() {
+            if self.began.elapsed() > self.max_time() {
+                fail!(
+                    Unconfirmed,
+                    "{} has so many abandoned ballots that its value wasn't found in time",
+                    self.key
+                );
+            }
+            let after = objects.last_name(self.key);
+            let next = self.driver.list_ballots_after(self.key, after, Retries::OfTheSdk);
+            objects.join(self.key, next.await?)?;
+        }
+        Ok(())
     }
 
     /// # Errors
@@ -466,12 +493,15 @@ impl S3Backend {
         let is_deletion = left.is_of_a_deletion();
         let Left { mut objects, ballot } = left;
         loop {
-            self.remove_objects(key, &objects.outdated(key, ballot)).await?;
-            if !is_deletion {
-                return Ok(());
-            }
+            let outdated = objects.outdated(key, ballot);
+            self.remove_objects(key, &outdated).await?;
             if !objects.is_cut {
-                return self.remove_objects(key, &objects.names_of(key, ballot)).await;
+                let own = is_deletion.then(|| objects.names_of(key, ballot));
+                return self.remove_objects(key, &own.unwrap_or_default()).await;
+            }
+            // The claims above take all of the page, and whoever they are of cleans the rest.
+            if outdated.is_empty() {
+                return Ok(());
             }
             objects = self.list_ballots(key, Retries::OfTheSdk).await?;
             let view = objects.view();

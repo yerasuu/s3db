@@ -38,7 +38,8 @@ impl Value {
     }
 }
 
-/// The objects of a key that one page of a listing showed, all of them there at the same time.
+/// The objects of a key that one page of a listing showed, all of them there at the same time. Those of several pages
+/// weren't: [`Objects::join`] says what they are good for.
 pub(super) struct Objects {
     entries: BTreeMap<Ballot, Entry>,
     /// Whether the page had no room for the rest, which are those of the lowest ballots.
@@ -93,6 +94,31 @@ impl Objects {
             check!(Corrupt, !is_repeated, "{key}: one of its ballots was used twice");
         }
         Ok(Objects { entries, is_cut })
+    }
+
+    /// Adds those of the `next` page of the same key. They were there later than these, which only whoever has a claim
+    /// above all of them can take together: nothing that isn't firm yet can become so any more.
+    pub(super) fn join(&mut self, key: &Key, next: Objects) -> Result<()> {
+        for (ballot, Entry { claim, value }) in next.entries {
+            let entry = self.entries.entry(ballot).or_default();
+            let is_repeated = claim.is_some() && entry.claim.is_some() || value.is_some() && entry.value.is_some();
+            check!(Corrupt, !is_repeated, "{key}: one of its ballots was used twice");
+            entry.claim = entry.claim.or(claim);
+            entry.value = entry.value.take().or(value);
+        }
+        self.is_cut = next.is_cut;
+        Ok(())
+    }
+
+    /// The name of the last of them, in the order of a listing.
+    pub(super) fn last_name(&self, key: &Key) -> Option<String> {
+        let (ballot, entry) = self.entries.first_key_value()?;
+        Self::names(key, *ballot, entry).last()
+    }
+
+    /// Whether there may be a value further down than the page goes. Then it says nothing of the key.
+    pub(super) fn is_short_of_a_value(&self) -> bool {
+        self.is_cut && self.view().top.is_none()
     }
 
     pub(super) fn is_empty(&self) -> bool {

@@ -3,6 +3,8 @@
 
 use super::*;
 
+#[path = "ballots/buried.rs"]
+mod buried;
 #[path = "ballots/concurrent.rs"]
 mod concurrent;
 #[path = "ballots/damage.rs"]

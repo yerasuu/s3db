@@ -6,7 +6,7 @@
 use super::*;
 use std::future::Future;
 
-const KEY: &str = "k";
+pub(super) const KEY: &str = "k";
 const OLD: &[u8] = b"old";
 const NEW: &[u8] = b"new";
 
@@ -139,7 +139,7 @@ async fn every_request<K: Copy>(kinds: &[K]) -> Vec<(Change, usize, K)> {
 /// all that is left of it in the end is its last value.
 ///
 /// `allowed` has first what was there before the change. Until `late` lands that can be read, and its value after it.
-async fn is_sound(fake: &Fake, case: &str, allowed: &[Option<&[u8]>], late: impl Future<Output = ()>) {
+pub(super) async fn is_sound(fake: &Fake, case: &str, allowed: &[Option<&[u8]>], late: impl Future<Output = ()>) {
     let other = connect(fake);
     let found = read(&*other, KEY).await;
     assert!(allowed.contains(&found.as_deref()), "{case}: {found:?}");
@@ -167,7 +167,7 @@ async fn is_sound(fake: &Fake, case: &str, allowed: &[Option<&[u8]>], late: impl
 }
 
 /// The next request but `skipped` of them.
-fn nth(fake: &Fake, skipped: usize, mishap: Mishap) {
+pub(super) fn nth(fake: &Fake, skipped: usize, mishap: Mishap) {
     for _ in 0..skipped {
         fake.next("*", Mishap::Nothing);
     }
@@ -307,7 +307,7 @@ async fn a_change_whose_store_stops_answering_says_what_it_knows() {
     .await;
 }
 
-fn cut(is_carried_out: bool) -> Mishap {
+pub(super) fn cut(is_carried_out: bool) -> Mishap {
     match is_carried_out {
         true => Mishap::CutReply,
         false => Mishap::CutRequest,

@@ -74,7 +74,7 @@ pub fn run(seed: u64, bug: Option<Bug>) -> Run {
         }
         walk.go_on(&left, &rates, &mut dice);
     }
-    if walk.state.is_explained() && walk.scenario.page == usize::MAX && bug.is_none() {
+    if walk.state.is_explained() && bug.is_none() {
         walk.go_alone(last);
     }
     Run {
@@ -112,6 +112,7 @@ fn scenario(dice: &mut Dice) -> Scenario {
         crashes: u8::MAX,
         fetches: true,
         creates_blindly,
+        abandoned: dice.pick(&[0, 0, 0, 9]),
         ..Scenario::default()
     }
 }

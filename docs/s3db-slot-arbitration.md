@@ -247,7 +247,7 @@ lo borrado, ni hay que esperar 31 minutos.
 | B1 | S1 falla una vez: un listado no enseña una `p` o un `a` recientes. **Se pierde una escritura confirmada sin aviso** | Nada lo impide. El sondeo solo lo busca al empezar |
 | B2 | Una `p(b)` duplicada por un proxy llega después de que se borre, **y** también llega tarde su `a(b)`, con la clave borrada del todo entre medias. El valor viejo reaparece | Un solo intento por papeleta y no reutilizar ninguna. Queda el duplicado de un tercero |
 | B3 | Escritores que se quitan el turno unos a otros sin acabar. Con 8 y sin esperas, de 10 a 14 s por escritura (p50) | Espera aleatoria creciente: con 8, baja a 1,4 y 2,4 s para quien gana, pero **entre todos sale una escritura cada 9 s**, peor que los 4,6 s sin ella. Con 2, una cada 0,8 s; con 4, cada 2,9 s. No hay cota. Vale para claves con uno o dos escritores a la vez; para más hay que ajustar las esperas o turnarse con un cerrojo, que solo sería una ayuda y no la garantía |
-| B4 | Más de 1 000 objetos por encima del último valor: no caben en la página que se lee | Orden inverso en los nombres, para que lo mayor salga primero. Si aun así no se llega a un `a` válido y la página está cortada, error |
+| B4 | Más de 1 000 objetos por encima del último valor: no caben en la página que se lee | Orden inverso en los nombres, para que lo mayor salga primero. Si aun así no se llega a un `a` válido y la página está cortada, se pide turno y solo después se leen las páginas siguientes. Abajo |
 | B5 | Tras una limpieza que no llegó a hacerse, el contenido anterior o borrado sigue en el bucket | La siguiente escritura lo quita. Si no la hay, `sweep` (sección 9). Un `a` que llega cuando ya se ha borrado su `p` no cuenta, pero si los contadores han vuelto a empezar puede tener una papeleta mayor que las nuevas: por eso los `a` sin su `p` se borran tengan la papeleta que tengan (paso 6). Hasta que alguien limpie, ese contenido sigue ahí |
 | B6 | Más respuestas `Unconfirmed` que con un servidor normal: hasta 13 por cada 24 aceptadas con 8 escritores | Las trata [`doubt.rs`](../crates/s3db/src/doubt.rs). Se pueden reducir añadiendo al nombre de `a` la escritura a la que sustituye; eso no está en el modelo |
 | B7 | Un proceso sin el modo activado, o una versión anterior, escribe en el bucket | Sección 5.2. No se puede impedir a quien tiene credenciales |
@@ -274,6 +274,18 @@ queda en camino un `DELETE` de una papeleta viva cuando desaparece el borrado qu
 La regla Q lo cierra: en el paso 4, `S` propone la ausencia con su papeleta, mayor que la 2, y solo después envía el
 `DELETE` de `p(1w)`. Hasta que ese `DELETE` esté confirmado, `S` no quita su borrado, y `W` ve en el paso 6 una papeleta
 mayor que la suya. Cuesta a `sweep` 2 `PUT` y 2 `LIST` más por cada borrado que encuentre.
+
+**B4, cómo se busca el valor.** Una página sin ningún `a` válido y cortada no dice nada de la clave. Quien sea, también
+quien lee o lista, escribe su `p(b)` y vuelve a listar (pasos 2 y 3). Si `b` es la mayor, recorre las páginas siguientes y
+las junta hasta dar con un `a` válido o acabar la clave, y propone sobre eso. Las páginas son de instantes distintos, pero
+todas posteriores a `p(b)`, y desde entonces nada menor que `b` puede pasar a ser firme. Así que lo que fuera firme
+sigue ahí, o lo ha quitado alguien con una papeleta mayor que `b`, que el paso 5 ve. Un `a` y su `p` en dos páginas
+también valen: el `a` sale primero, y una `p` que se ha borrado no vuelve. Leer esas páginas **antes** de tener `p(b)`
+pierde escrituras (está en el modelo).
+
+Lo encontrado se propone otra vez aunque conste como firme, y si no hay nada, una ausencia con un `o` nuevo, que no es
+el de la escritura que se quería hacer: con el mismo, quien la hizo la tomaría por suya. Así queda en la primera página,
+y se limpia todo lo de debajo, página a página. Sin permiso de escritura, `Unconfirmed`.
 
 ## 5. Disposición en el bucket
 
@@ -434,7 +446,7 @@ del modo es una copia lógica a otro bucket, nunca un cambio en el sitio.
 
 **Papeletas.** Tras cada escritura, lo de papeleta menor. Tras un borrado, lo hace quien lo ha escrito: todo, en dos
 lotes y con el primero confirmado. Aquí no basta una página: si el listado está cortado, hay que seguir hasta que no
-quede nada menor, o al quitar el borrado reaparece un valor viejo. Un `sweep` nuevo, que recorre la raíz, para lo que
+quede nada menor, o al quitar el borrado reaparece un valor viejo. Con un valor también se sigue, por B4. Un `sweep` nuevo, que recorre la raíz, para lo que
 dejen los procesos muertos: papeletas menores que un valor firme, `a` sin su `p`, borrados firmes, siempre con uno
 propio encima (regla Q), y datos de `put_stream` sin usar. Este último es lo único que necesita edad, porque una subida
 lenta puede seguir viva: un día, por la hora del servidor. Una `p` sin valor de una clave ausente se quita proponiendo
@@ -511,7 +523,9 @@ recorren los casos más pequeños en medio minuto; los demás están en las que 
 - Al quitar cualquiera de estas reglas, falla: la V; la R, y cada una de sus condiciones por separado; no reenviar una
   `p`; nombrar en `c` solo lo firme; el listado del paso 3; conservar `o` al terminar lo de otro; el listado del paso 5,
   y mirar en él la propia `p`; limpiar solo tras el paso 5; no borrar las `p` mayores que el último valor; la Q; borrar
-  los `a` sin su `p`; esperar a los borrados menores, los de todas las páginas; volver a listar una clave partida entre
+  los `a` sin su `p`; esperar a los borrados menores, los de todas las páginas; no tomar por ausente una página cortada y
+  sin valor; leer las demás páginas solo después de la propia `p`; dar un `o` nuevo a la ausencia que deja quien no
+  encuentra nada; volver a listar una clave partida entre
   dos páginas; y S1.
 - En la regla R, una clave ausente no es «la misma escritura» que otra ausencia anterior.
 - La comprobación del paso 3 de que no hay papeleta mayor solo ahorra peticiones: el paso 5 ve lo mismo.
