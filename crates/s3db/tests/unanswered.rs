@@ -411,7 +411,17 @@ async fn a_dropped_delete_keeps_its_key_from_being_written() {
     let hung = connect(listener.local_addr().unwrap());
     let accepted = async {
         let (mut socket, _) = listener.accept().await.unwrap();
-        socket.read_u8().await.unwrap();
+        // The bucket is asked first how it is written, and only then is anything deleted.
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        assert!(request.starts_with(b"GET "));
+        let missing = b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        socket.write_all(missing).await.unwrap();
+        drop(socket);
+        let (mut socket, _) = listener.accept().await.unwrap();
+        assert_eq!(socket.read_u8().await.unwrap(), b'D');
         socket
     };
     tokio::select! {

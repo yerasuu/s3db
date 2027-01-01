@@ -372,6 +372,8 @@ impl S3Backend {
     pub(super) async fn before_listing(&self, prefix: &str) -> Result<()> {
         let is_noticing = crate::backend::is_noticing_creations();
         if is_noticing || crate::backend::is_before_removing() {
+            // Or everything under the prefix would be taken for removed.
+            self.ensure_plain_bucket().await?;
             self.unanswered.look().await;
         }
         if is_noticing {

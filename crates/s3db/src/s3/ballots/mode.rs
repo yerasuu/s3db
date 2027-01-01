@@ -153,8 +153,9 @@ impl S3Backend {
         }
     }
 
-    /// For a backend without ballots, before the first write of each kind and before a database is opened: it would take
-    /// the bucket for an empty one, and nobody with ballots would see what it writes.
+    /// For a backend without ballots, before the first write of each kind, before what a removal goes by is read and
+    /// before a database is opened: it would take the bucket for an empty one, and say that what is there is deleted, and
+    /// nobody with ballots would see what it writes.
     ///
     /// # Errors
     ///

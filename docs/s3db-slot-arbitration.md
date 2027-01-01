@@ -1,7 +1,7 @@
 # Escribir en un servidor sin condiciones atómicas: diseño
 
-> **Estado: a medias.** Están hechos los pasos 1 a 6 de la [sección 14](#14-pasos), con papeletas: leer, escribir y borrar
-> una clave. Lo demás se rechaza sin tocar nada. Para servidores como MEGA S4, que aceptan todas las escrituras condicionales que
+> **Estado: a medias.** Están hechos los pasos 1 a 7 de la [sección 14](#14-pasos), con papeletas: leer, escribir, borrar
+> y listar claves. Lo demás se rechaza sin tocar nada. Para servidores como MEGA S4, que aceptan todas las escrituras condicionales que
 > llegan a la vez ([medidas](measurements-s3.md)) y en los que hoy el driver `s3` se niega a escribir. Lo que falta por
 > decidir está en la [sección 13](#13-decisiones-del-dueño).
 
@@ -308,8 +308,10 @@ bytes, así que da igual quién gane.
 - Si no está y el bucket tiene cualquier otro objeto que no sea de un sondeo, `Refused`: hay datos que este modo no
   vería.
 - Si está y el modo **no** está activado, también las lecturas tienen que fallar. Si no, el bucket parece vacío. Eso
-  cuesta un `GET` por backend y afecta a quien no usa el modo, así que solo se hace donde ya se paga un sondeo, y al
-  abrir una base. Es una decisión (D4).
+  cuesta un `GET` por backend y afecta a quien no usa el modo, así que solo se hace donde ya se paga un sondeo, antes de
+  borrar y al abrir una base. Es una decisión (D4). Un borrado es una escritura: sin esto, confirmaría que ya no está lo
+  que sigue en las papeletas. Por lo mismo se comprueba antes de la lectura o el listado del que parte un borrado, y
+  al olvidar una clave de datos: ahí «no hay nada» se toma por «ya está hecho».
 - Las versiones ya publicadas no la conocen. Leen el bucket como vacío y, hasta la 0.8.1, **escriben en él**.
 
 ## 6. Cada método
@@ -324,10 +326,10 @@ En los dos protocolos, `L` es el listado de una clave. Lo que hace hoy el driver
 | `put_cas` | Sección 4.2 (o 3.2). `None` es «ausente». `expected_etag::ensure_one_version` sigue delante. Los de un ETag igual por tener el mismo cuerpo se comportan como en S3 |
 | `delete_cas` | Lo mismo, proponiendo la ausencia, y después quien lo ha escrito lo quita del todo (4.3, regla Q). No usa `marker.rs`, y vale para todos, no solo para `delete_marking` |
 | `delete` | Un borrado sin condición: propone la ausencia sobre lo que haya. Sin objetos, no hace nada más. Si solo hay una `p` de alguien, propone igual: así su valor ya no puede aparecer después |
-| `delete_many` | `delete` de cada clave, con hasta 16 a la vez, y los borrados físicos juntos en `DeleteObjects`. **Mucho más caro que hoy**: unas 6 peticiones por clave en vez de una por cada 1 000. Para lo que tiene nombre propio y nunca se reescribe (`sst/`, `blob/`, `ckpt/`, trozos) valdría borrar los objetos listados sin más, con un aviso interno como `never_deleted`. Es una mejora aparte |
+| `delete_many` | `delete` de cada clave, con hasta 16 a la vez, y los borrados físicos de cada 100 claves juntos: un `DeleteObjects` para lo de debajo de todas y, solo con ese confirmado entero, otro para los borrados firmes. **Mucho más caro que hoy**: 5 peticiones por clave en vez de una por cada 1 000. Si de 100 claves no se puede borrar ninguna, el resto no se intenta. Para lo que tiene nombre propio y nunca se reescribe (`sst/`, `blob/`, `ckpt/`, trozos) valdría borrar los objetos listados sin más, con un aviso interno como `never_deleted`. Es una mejora aparte |
 | `put_stream` | Se sube a `.s3db-ballots-data/<azar>`, y con eso hecho se pide turno y se copia con `CopyObject` a `a(b)`: durante una subida de minutos cualquiera quitaría el turno. Luego se borra. Sin condición: sustituye a lo que haya. Copiar objetos grandes no está medido; si no vale, el valor sería una referencia, y entonces cambian la limpieza y `get` |
 | `get_stream`, `get_stream_to` | `L` y la descarga de hoy del objeto que diga |
-| `list_prefix`, `list_page` | Listado de la raíz más el prefijo escapado, agrupado por clave. Dos objetos por clave, así que el doble de páginas. Una clave partida entre dos páginas se vuelve a listar sola: la regla V necesita un solo listado. Lo que no sea firme se resuelve como al leer. Los borrados no salen. `next_after` es la clave de verdad, y el siguiente listado empieza tras todos sus objetos |
+| `list_prefix`, `list_page` | Listado de la raíz más el prefijo escapado, agrupado por clave. Dos objetos por clave, así que el doble de páginas. La regla V necesita un solo listado, así que de la última clave de una página cortada no se lee nada: la página siguiente empieza por ella, o se lista sola si llena la página. Lo que no sea firme se resuelve como al leer. Los borrados no salen. Un nombre que no es de ninguna clave hace fallar el listado entero, con `Corrupt`. `next_after` es la clave de verdad, y el siguiente listado empieza tras todos sus objetos |
 | `max_list_bytes` | Sin cambios; cuenta las claves de verdad |
 | `hides_nested_keys` | `false` sin sondear |
 | `evict`, `as_any`, `as_atomic`, `as_range`, `as_spool` | Sin cambios. No hay transacciones de varias claves |
@@ -336,7 +338,7 @@ Las marcas locales a la tarea de `backend.rs`:
 
 | Marca | En este modo |
 |---|---|
-| `is_before_removing`, `creations_ended`, `is_removing_all` | Si `L` enseña una `p` sin valor, se propone la ausencia. Lo que estuviera en camino deja de contar, venga de la máquina que venga. Hoy eso solo se sabe de esta máquina |
+| `is_before_removing`, `creations_ended`, `is_removing_all` | Si `L` enseña una `p` sin valor, se propone la ausencia. Lo que estuviera en camino deja de contar, venga de la máquina que venga. Hoy eso solo se sabe de esta máquina. Para `creations_ended` hay que recorrer todo el prefijo, en vez de una página |
 | `is_noticing_late` | `true` si queda una `p` mayor que el último valor |
 | `is_never_deleted` | Sin efecto: no hay marcas que mirar |
 | `may_mark_deleted` | Sin efecto |
@@ -575,7 +577,8 @@ Papeletas, sin disputa. «Antes» es lo que hace el driver en un servidor con co
 | Crear | 1 `PUT` | Lo mismo que sustituir | El doble |
 | `Conflict` conocido | 1 `PUT` | 1 `LIST` | 1 `LIST` |
 | Borrar | 1 `DELETE` | 3 `LIST`, 2 `PUT`, 2 `DeleteObjects` | Como sustituir, y la clave conserva sus subidas |
-| Listar 1 000 claves | 1 página | 2 páginas | 1 página o más |
+| Borrar 100 claves juntas | 1 `DeleteObjects` | 300 `LIST`, 200 `PUT`, 2 `DeleteObjects` | Como borrarlas una a una |
+| Listar 1 000 claves | 1 página | 3 páginas, de 499 claves | 1 página o más |
 | En reposo, por clave | 1 objeto | 2 objetos, uno vacío | 2 objetos y 3 subidas sin terminar |
 
 El `PUT` de MEGA tiene una cola de unos 3 s en alrededor de una de cada veinte, y aquí hay dos seguidos: con un solo
@@ -601,14 +604,14 @@ terminar.
 Cada uno se puede integrar solo, y nada se puede activar hasta el 6.
 
 1. El modelo en Rust, con las reglas V, R y Q y el borrado completo. Hecho: encontró B9, y la regla Q lo cierra.
-2. Los nombres: papeletas, escapado y su lectura estricta. Hecho, en `s3/ballots/names.rs` y `objects.rs`. Leer la clave
-   desde el nombre, que es donde cabe un escapado que no sea el único posible, llega con el paso 7.
+2. Los nombres: papeletas, escapado y su lectura estricta. Hecho, en `s3/ballots/names.rs` y `objects.rs`.
 3. El falso servidor: `PUT` tardíos, listados atrasados y `CopyObject`. Hecho.
 4. Decidir sobre una clave: listar, dejar firme, proponer, limpiar. Hecho, en `s3/ballots/deciding.rs`. El valor de otro se
    termina con `CopyObject`.
 5. `get`, `get_range`, `put_cas`, `delete_cas` y `delete`, con el error de duda y su paso por `RetryBackend`. Hecho.
 6. La opción pública, la marca del modo y el sondeo. Hecho. Con el modo, la marca también se comprueba al leer.
-7. `list_page`, `list_prefix` y `delete_many`.
+7. `list_page`, `list_prefix` y `delete_many`. Hecho, en `s3/ballots/listing.rs` y `batch.rs`. Con ellos se crea un llavero
+   y se abre una base. De cuándo se guardó cada clave los listados no dicen nada todavía (8.4, paso 9).
 8. `put_stream` y las descargas.
 9. Spool, `forget_key`, reloj y `sweep`.
 10. Las pruebas que ya hay, con el modo. Después, el servidor real, en `rtx` y durante horas.

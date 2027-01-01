@@ -12,6 +12,7 @@ use crate::error::{ErrorKind, fail, is_corrupt};
 use crate::resilience::full_jitter_backoff;
 use anyhow::Result;
 use bytes::Bytes;
+use std::fmt::Display;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -33,6 +34,16 @@ pub(super) enum Goal<'a> {
         /// `None` to delete the key.
         new: Option<Bytes>,
     },
+}
+
+impl Goal<'_> {
+    /// Of a delete of whatever there is.
+    pub(super) fn deletion() -> Self {
+        Goal::Write {
+            expected: Expected::Anything,
+            new: None,
+        }
+    }
 }
 
 pub(super) enum Expected<'a> {
@@ -101,6 +112,21 @@ enum Turn {
     Lost,
 }
 
+/// What a call that is over has to take away: see [`S3Backend::clean`].
+pub(super) struct Left {
+    /// Those of its key when its value was seen to be firm.
+    objects: Objects,
+    /// Of the call itself.
+    ballot: Ballot,
+}
+
+impl Left {
+    fn is_of_a_deletion(&self) -> bool {
+        let settled = self.objects.settled(self.ballot);
+        settled.is_some_and(|value| value.content.is_none())
+    }
+}
+
 struct Call<'a> {
     driver: &'a S3Backend,
     key: &'a Key,
@@ -109,6 +135,7 @@ struct Call<'a> {
     ballots_left: u32,
     waits: u32,
     began: Instant,
+    left: Option<Left>,
 }
 
 impl S3Backend {
@@ -117,6 +144,15 @@ impl S3Backend {
     /// For a write, one that [`undecided`] made if it may have been carried out. After any other nothing was written,
     /// and nothing of it can land any more.
     pub(super) async fn decide(&self, key: &Key, goal: &Goal<'_>) -> Result<Answer> {
+        let (decided, left) = self.decide_leaving(key, goal).await;
+        if let Some(left) = left {
+            self.clean(key, left).await;
+        }
+        decided
+    }
+
+    /// [`Self::decide`] for a caller that sees to what is left.
+    pub(super) async fn decide_leaving(&self, key: &Key, goal: &Goal<'_>) -> (Result<Answer>, Option<Left>) {
         let mut call = Call {
             driver: self,
             key,
@@ -125,12 +161,14 @@ impl S3Backend {
             ballots_left: MAX_BALLOTS,
             waits: 0,
             began: Instant::now(),
+            left: None,
         };
         let decided = call.run().await;
-        decided.map_err(|error| match call.sent {
+        let decided = decided.map_err(|error| match call.sent {
             Some(_) => undecided(&format!("the change of {key}"), &error),
             None => error,
-        })
+        });
+        (decided, call.left)
     }
 }
 
@@ -164,7 +202,7 @@ impl Call<'_> {
             let objects = self.list().await?;
             if let Some(value) = objects.settled(ballot) {
                 let content = value.content.clone();
-                self.driver.clean(self.key, objects, ballot).await;
+                self.left = Some(Left { objects, ballot });
                 return self.answer(then, content.as_ref());
             }
             if objects.highest_claim().is_some_and(|highest| highest > ballot) {
@@ -343,29 +381,42 @@ impl Call<'_> {
 }
 
 impl S3Backend {
-    /// Removes what the value of `ballot`, which this call has just seen to be firm in `objects`, leaves without use.
-    /// Nobody depends on it, so a failure is only logged.
+    /// Removes what the value of `left`, which its call has just seen to be firm, leaves without use. Nobody depends on
+    /// it, so a failure is only logged.
     ///
-    /// Only whoever wrote a deletion takes it away, which is why `ballot` has to be of this call: until all the deletes
+    /// Only whoever wrote a deletion takes it away, which is why its ballot has to be of this call: until all the deletes
     /// that it sent are confirmed it covers the claims they name, one of which may be of somebody about to write. Nobody
     /// knows that of the deletes of others.
-    async fn clean(&self, key: &Key, objects: Objects, ballot: Ballot) {
-        let cleaning = tokio::time::timeout(super::super::REMOVAL_TIMEOUT, self.try_clean(key, objects, ballot));
-        let error = match cleaning.await {
-            Ok(Ok(())) => return,
-            Ok(Err(error)) => error,
-            Err(late) => anyhow::Error::new(late),
-        };
-        tracing::warn!(
-            target: "s3db::s3",
-            %key,
-            cause = %crate::redact::cause(error.as_ref()),
-            "couldn't remove what a write replaced or a deletion left, which stays in the bucket until the next write"
-        );
+    async fn clean(&self, key: &Key, left: Left) {
+        in_time(key, self.try_clean(key, left)).await;
     }
 
-    async fn try_clean(&self, key: &Key, mut objects: Objects, ballot: Ballot) -> Result<()> {
-        let is_deletion = objects.settled(ballot).is_some_and(|value| value.content.is_none());
+    /// [`Self::clean`] of several keys with the same requests.
+    pub(super) async fn clean_together(&self, left: Vec<(&Key, Left)>) {
+        let (cut, whole): (Vec<_>, Vec<_>) = left.into_iter().partition(|(_, left)| left.objects.is_cut);
+        in_time(&format!("{} keys", whole.len()), self.try_clean_together(&whole)).await;
+        // These take more listings, each of its own.
+        for (key, left) in cut {
+            self.clean(key, left).await;
+        }
+    }
+
+    /// For keys that had no more objects than those in `left`.
+    async fn try_clean_together(&self, left: &[(&Key, Left)]) -> Result<()> {
+        let what = format!("{} keys", left.len());
+        let below = left
+            .iter()
+            .flat_map(|(key, left)| left.objects.outdated(key, left.ballot));
+        // All of them confirmed before any deletion goes, as for a single key.
+        self.remove_objects(&what, &below.collect::<Vec<_>>()).await?;
+        let deletions = left.iter().filter(|(_, left)| left.is_of_a_deletion());
+        let own = deletions.flat_map(|(key, left)| left.objects.names_of(key, left.ballot));
+        self.remove_objects(&what, &own.collect::<Vec<_>>()).await
+    }
+
+    async fn try_clean(&self, key: &Key, left: Left) -> Result<()> {
+        let is_deletion = left.is_of_a_deletion();
+        let Left { mut objects, ballot } = left;
         loop {
             self.remove_objects(key, &objects.outdated(key, ballot)).await?;
             if !is_deletion {
@@ -381,4 +432,19 @@ impl S3Backend {
             }
         }
     }
+}
+
+/// Runs `cleaning`, which is to remove what is left of `what`, for as long as its caller can wait.
+async fn in_time(what: &impl Display, cleaning: impl Future<Output = Result<()>>) {
+    let error = match tokio::time::timeout(super::super::REMOVAL_TIMEOUT, cleaning).await {
+        Ok(Ok(())) => return,
+        Ok(Err(error)) => error,
+        Err(late) => anyhow::Error::new(late),
+    };
+    tracing::warn!(
+        target: "s3db::s3",
+        key = %what,
+        cause = %crate::redact::cause(error.as_ref()),
+        "couldn't remove what a write replaced or a deletion left, which stays in the bucket until the next write"
+    );
 }

@@ -18,10 +18,14 @@
 //! | replace | the same and 1 batch delete |
 //! | delete | 3 listings, 2 `PUT` and 2 batch deletes |
 //! | a conflict that is there already | 1 listing |
+//! | delete many | for each key 3 listings and 2 `PUT`, and for every 100 of them 2 batch deletes |
+//! | list | 1 listing for every 499 keys |
 //!
 //! What isn't here yet is refused, and nothing is sent: see [`unavailable`].
 
+mod batch;
 mod deciding;
+mod listing;
 mod mode;
 mod names;
 mod objects;
@@ -60,6 +64,20 @@ pub(super) fn unavailable(what: &str) -> anyhow::Error {
     permanent(anyhow::anyhow!(
         "{what} can't be done yet with `experimental_arbitration`. Nothing was done"
     ))
+}
+
+/// Whether nothing was done, and doing it again would end the same.
+fn is_turned_down(error: &anyhow::Error) -> bool {
+    is_permanent(error) || is_corrupt(error)
+}
+
+/// Of a delete that only its outcome tells of.
+fn note_failed_delete(name: &str, key: &Key, error: &anyhow::Error) {
+    // To delete again what may be deleted already could take what somebody has written since.
+    if !is_turned_down(error) && !is_undecided(error) {
+        crate::backend::report_transient_delete(name);
+    }
+    tracing::warn!(target: "s3db::s3", %key, cause = %crate::redact::cause(error.as_ref()), "couldn't delete object from S3");
 }
 
 impl S3Backend {
@@ -179,7 +197,7 @@ impl S3Backend {
                 return error;
             }
             // Whoever sends it again needn't look for what came of this one.
-            match is_permanent(&error) || is_corrupt(&error) {
+            match is_turned_down(&error) {
                 true => error,
                 false => unsent(format!("{error:#}")),
             }
@@ -202,21 +220,13 @@ impl S3Backend {
     pub(super) async fn delete_by_ballots(&self, name: &str) -> Result<DeleteOutcome> {
         let key = Key::new(name)?;
         self.prepare_to_write().await?;
-        let goal = Goal::Write {
-            expected: Expected::Anything,
-            new: None,
-        };
-        let Err(error) = self.decide(&key, &goal).await else {
+        let Err(error) = self.decide(&key, &Goal::deletion()).await else {
             return Ok(DeleteOutcome::new(1, 1));
         };
-        if is_permanent(&error) || is_corrupt(&error) {
+        if is_turned_down(&error) {
             return Err(error);
         }
-        // To delete again what may be deleted already could take what somebody has written since.
-        if !is_undecided(&error) {
-            crate::backend::report_transient_delete(name);
-        }
-        tracing::warn!(target: "s3db::s3", %key, cause = %crate::redact::cause(error.as_ref()), "couldn't delete object from S3");
+        note_failed_delete(name, &key, &error);
         Ok(DeleteOutcome::new(1, 0))
     }
 

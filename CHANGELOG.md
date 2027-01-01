@@ -839,16 +839,18 @@
   servers such as MEGA S4, which store all the conditional writes that arrive at the same moment, and which the driver
   refuses to write to. It decides with listings instead of conditions: see
   [the design](docs/s3db-slot-arbitration.md). It is never turned on by itself.
-  - **It isn't finished.** `get`, `get_range`, `put_cas`, `delete` and `delete_cas` work. Listings, `delete_many`,
-    streamed uploads and downloads, the write queue and `forget_key` fail with `ErrorKind::Refused` and do nothing, and with
-    them whatever needs them, such as creating a keyring or opening a database.
+  - **It isn't finished.** `get`, `get_range`, `put_cas`, deletes and listings work, and with them collections, keyrings and
+    databases. Streamed uploads and downloads, the write queue and `forget_key` fail with `ErrorKind::Refused` and do
+    nothing. What a process that dies leaves of a key stays until the key is written again.
+  - Everything takes more requests: 5 to write or delete a key, also in `delete_many`, and a listing has 499 keys in each.
   - **It loses writes without a sign if the server ever lists less than it has stored**, which MEGA doesn't promise
     that it never does. Don't keep there the only copy of anything. Each backend that is opened says so in the log.
   - It needs a bucket of its own, empty to begin with, which it marks with `.conf/s3-arbitration.json`. Everything that uses
     the bucket has to turn it on and go through the same endpoint. Without it this release doesn't write to such a
-    bucket nor opens a database there (`ErrorKind::Config`); **older releases see it empty and do write**.
-  - Without the mode nothing else changes, but for one `GET` of that mark before the first write of each backend, and
-    before a database is opened.
+    bucket, delete anything there, forget a data key nor open a database (`ErrorKind::Config`); **older releases see it
+    empty and do write**.
+  - Without the mode nothing else changes, but for one `GET` of that mark before the first write or delete of each backend,
+    and before a database is opened.
 
 ### Migrating from `files`
 

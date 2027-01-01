@@ -74,7 +74,7 @@
 //! access to the bucket. That is also why [`rotate`] and [`forget_key`] take
 //! a [`KeyRing`]: they rewrite that file and have to re-sign what they wrote.
 
-use crate::backend::{Backend, Cas, before_forgetting};
+use crate::backend::{Backend, Cas, before_forgetting, before_removing};
 use crate::capped::Capped;
 use crate::cipher::{Cipher, CipherAlgorithm, CompressionStrategy, KDF_VERSION, KEY_LEN, SALT_LEN};
 use crate::db::{find_database, hidden_objects};
@@ -926,7 +926,10 @@ pub(crate) async fn stream_start(backend: &dyn Backend, key: &str) -> Option<Vec
 /// go later, but it may be gone already if only the answer was lost: call this again.
 pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> Result<()> {
     let (config, etag) = read_config(backend).await?;
-    if etag.is_none() || without_key(ring, config, key_id)?.is_none() {
+    if etag.is_none() {
+        return ensure_no_config(backend).await;
+    }
+    if without_key(ring, config, key_id)?.is_none() {
         return Ok(());
     }
     queue::ensure_empty(backend, key_id).await?;
@@ -1026,7 +1029,9 @@ async fn ensure_none_on_its_way(backend: &dyn Backend, key_id: &str) -> Result<(
 pub async fn forget_key_unchecked(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> Result<()> {
     for _ in 0..MAX_BOOTSTRAP_RETRIES {
         let (config, etag) = read_config(backend).await?;
-        let Some(etag) = etag else { return Ok(()) };
+        let Some(etag) = etag else {
+            return ensure_no_config(backend).await;
+        };
         let Some(mut config) = without_key(ring, config, key_id)? else {
             return Ok(());
         };
@@ -1044,6 +1049,13 @@ pub async fn forget_key_unchecked(backend: &dyn Backend, ring: &KeyRing, key_id:
         Conflict,
         "couldn't forget key {key_id} after several attempts (high contention)"
     )
+}
+
+/// For a caller that found no list of keys, and so none to forget. Fails if that is because this backend can't see what
+/// the bucket has.
+async fn ensure_no_config(backend: &dyn Backend) -> Result<()> {
+    before_removing(backend.get_uncached(ENCRYPTION_CONFIG_KEY)).await?;
+    Ok(())
 }
 
 /// `config`, once checked, without the retired key `key_id`. `None` if it isn't

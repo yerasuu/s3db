@@ -61,6 +61,32 @@ impl Key {
         Ok(Key { prefix, shown })
     }
 
+    /// The key that the object `name` of any is of, and how its callers know it.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ErrorKind::Corrupt`] if this crate wouldn't have given any key a name that begins like that.
+    pub(super) fn of_object(name: &str) -> Result<(String, Self)> {
+        let escaped = name.strip_prefix(ROOT).and_then(|rest| rest.split_once(SEPARATOR));
+        let known = escaped.and_then(|(escaped, _)| unescaped(escaped));
+        let Some(known) = known else {
+            fail!(
+                Corrupt,
+                "{}: an object of ballots isn't of any key",
+                crate::redact::key(name)
+            );
+        };
+        // Nothing is ever stored for one that doesn't fit.
+        let Ok(key) = Key::new(&known) else {
+            fail!(
+                Corrupt,
+                "{}: an object of ballots is of a key that is too long",
+                crate::redact::key(name)
+            );
+        };
+        Ok((known, key))
+    }
+
     pub(super) fn name(&self, ballot: Ballot, part: &Part) -> String {
         format!("{}{ballot}{part}", self.prefix)
     }
@@ -74,6 +100,38 @@ fn escape_into(escaped: &mut String, key: &str) {
             _ => escaped.push(c),
         }
     }
+}
+
+/// What [`escape_into`] made `escaped` from. `None` for anything that it wouldn't have made: read as a key all the same,
+/// it would be one whose objects are elsewhere.
+fn unescaped(escaped: &str) -> Option<String> {
+    let mut key = String::with_capacity(escaped.len());
+    let mut chars = escaped.chars();
+    while let Some(c) = chars.next() {
+        key.push(match c {
+            ESCAPE => {
+                let low = u32::from(chars.next()?).checked_sub(u32::from(b'0'))?;
+                char::from_u32(low).filter(|low| *low <= ESCAPE)?
+            }
+            c if c < ESCAPE => return None,
+            c => c,
+        });
+    }
+    Some(key)
+}
+
+/// What the names of the objects of all the keys under `prefix` begin with, and no others.
+pub(super) fn before_objects(prefix: &str) -> String {
+    let mut root = String::with_capacity(ROOT.len() + prefix.len());
+    root.push_str(ROOT);
+    escape_into(&mut root, prefix);
+    root
+}
+
+/// What comes after the names of all the objects of `key`, and before those of the next.
+pub(super) fn past_objects(key: &str) -> String {
+    // Ballots begin with a digit or a letter.
+    format!("{}{SEPARATOR}~", before_objects(key))
 }
 
 /// Taken by one attempt to write a key, and never again.

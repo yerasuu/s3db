@@ -1,8 +1,8 @@
 //! The requests that the ballots take. None has a condition, and no object is written twice.
 
 use super::super::{
-    Retries, S3Backend, body, is_not_found, listed_entries, listing, no_such_object, past_the_end, raw_status,
-    rejects_key, status_is_permanent, tag_if,
+    DELETE_BATCH_SIZE, Retries, S3Backend, body, is_not_found, listed_entries, listing, no_such_object, past_the_end,
+    raw_status, rejects_key, status_is_permanent, tag_if,
 };
 use super::deciding::bare;
 use super::names::Key;
@@ -146,9 +146,13 @@ impl S3Backend {
 
     /// `Ok` only once the store has said of each of `names` that it is gone.
     pub(super) async fn remove_objects(&self, key: &impl Display, names: &[String]) -> Result<()> {
-        if names.is_empty() {
-            return Ok(());
+        for names in names.chunks(DELETE_BATCH_SIZE) {
+            self.remove_batch(key, names).await?;
         }
+        Ok(())
+    }
+
+    async fn remove_batch(&self, key: &impl Display, names: &[String]) -> Result<()> {
         let objects = names.iter().map(|name| ObjectIdentifier::builder().key(name).build());
         let objects = objects
             .collect::<Result<Vec<_>, _>>()
