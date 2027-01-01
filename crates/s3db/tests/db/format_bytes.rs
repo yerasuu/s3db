@@ -1,13 +1,13 @@
 //! The bytes of a record, both ways: those the crate writes, and what it makes of others that
 //! `docs/s3db-commit-log.md` allows or forbids.
 
-use crate::commit::{WAIT, read, with_table};
-use crate::log::{
+use super::commit::{WAIT, read, with_table};
+use super::log::{
     Data, Edit, IdempotencyKey, Record, Sst, Txn, append, create_table, key, next, opened, records, sealed,
     sealed_bytes, txn,
 };
-use crate::open::{open, stored_id};
-use crate::store::{cipher, put, redb};
+use super::open::{open, stored_id};
+use super::store::{cipher, put, redb};
 use s3db::db::{Batch, Database, NewDatabase, Options};
 use s3db::{Backend, ErrorKind};
 use serde::Serialize;

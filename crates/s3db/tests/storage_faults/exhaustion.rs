@@ -1,7 +1,7 @@
 //! A call that loses every attempt at a conditional write gives up with a class
 //! of its own: the caller has to know that reading again and retrying may work.
 
-use crate::faulty::Faulty;
+use super::faulty::Faulty;
 use anyhow::Result;
 use s3db::backup::{BackupOptions, BlobSource, Destination, RestoreOptions, Source, backup_blobs, restore_blobs};
 use s3db::bootstrap::{change_passphrase, get_or_create_cipher};

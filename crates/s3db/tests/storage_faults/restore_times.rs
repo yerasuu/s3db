@@ -2,8 +2,8 @@
 //! read: a damaged one costs that time and nothing else, one of a newer version
 //! stops the restore.
 
-use crate::faulty::{Fault, Faulty, Op};
-use crate::history_undated::{
+use super::faulty::{Fault, Faulty, Op};
+use super::history_undated::{
     HOUR, UNREADABLE, WIDGETS, back_up, overwrite, overwritten, remove, sweep_older_than, time_key, time_of,
     unreadable, value_key,
 };

@@ -1,8 +1,8 @@
 //! A version with a time under both keys one can have, of which the usual one can't
 //! be read.
 
-use crate::faulty::{Fault, Faulty, Marking, Op};
-use crate::history_undated::{
+use super::faulty::{Fault, Faulty, Marking, Op};
+use super::history_undated::{
     HOUR, UNREADABLE, WIDGETS, back_up, exists, overwrite, overwritten, put, remove, seen, sweep_older_than, tick,
     time_key, time_of, unreadable, value_key,
 };

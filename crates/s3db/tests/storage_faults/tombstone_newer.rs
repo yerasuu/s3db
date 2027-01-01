@@ -2,9 +2,9 @@
 //! or during it. Only that version can tell what they say, so they stay, and never as the
 //! last: whatever goes by the last tombstone would fail then.
 
-use crate::faulty::{Fault, Faulty, Op};
-use crate::tombstone_forgets::store;
-use crate::tombstone_races::{
+use super::faulty::{Fault, Faulty, Op};
+use super::tombstone_forgets::store;
+use super::tombstone_races::{
     ENTRY, HOUR, OWN, SHARED, USERS, back_up, bring_back, deleted_by_v0_7_1, dies, keys, move_tombstones, record,
     sweep_with, value, write,
 };

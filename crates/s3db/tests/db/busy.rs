@@ -1,8 +1,8 @@
 //! Following a log that others never stop writing to.
 
-use crate::bucket::Memory;
-use crate::commit::{WAIT, one, read};
-use crate::open::{create, open, open_with};
+use super::bucket::Memory;
+use super::commit::{WAIT, one, read};
+use super::open::{create, open, open_with};
 use anyhow::Result;
 use s3db::db::{Database, Options};
 use s3db::{Backend, Cas, DeleteOutcome, ErrorKind};
@@ -176,7 +176,7 @@ async fn a_listing_without_records_hides_no_commit() {
 async fn a_lost_record_is_found_while_others_write() {
     let (backend, database) = with_records(40).await;
     let busy = Busy::over(&backend, 0, 0, false).await;
-    let _ = backend.delete(&crate::log::key(30)).await.unwrap();
+    let _ = backend.delete(&super::log::key(30)).await.unwrap();
     *busy.before_listing.lock().unwrap() = Some(Box::pin(async move {
         for _ in 0..5 {
             database.commit(one("t", "k", "w"), WAIT).await.unwrap();
@@ -184,6 +184,6 @@ async fn a_lost_record_is_found_while_others_write() {
     }));
     let error = open(busy.clone()).await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
-    assert!(format!("{error:#}").contains(&crate::log::key(30)), "{error:#}");
+    assert!(format!("{error:#}").contains(&super::log::key(30)), "{error:#}");
     assert!(busy.before_listing.lock().unwrap().is_none());
 }

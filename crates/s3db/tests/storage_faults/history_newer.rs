@@ -2,12 +2,12 @@
 //! removing them, or that can't be read by then. They stay, and the sweep can't claim that
 //! it finished.
 
-use crate::faulty::{Fault, Faulty, Op};
-use crate::history_undated::{
+use super::faulty::{Fault, Faulty, Op};
+use super::history_undated::{
     WIDGETS, exists, overwrite, overwritten, remove, sweep_older_than, time_key, unreadable, value_key,
 };
-use crate::tombstone_forgets::store;
-use crate::tombstone_races::record;
+use super::tombstone_forgets::store;
+use super::tombstone_races::record;
 use futures::future::BoxFuture;
 use s3db::{Backend, Cas, Cipher, GcReport, put_json};
 use serde_json::json;

@@ -1,10 +1,10 @@
 //! Callers that take up all the threads that a runtime has for what blocks, waiting there for a database.
 
-use crate::checkpoint::{has_all, put_row, with_checkpoint};
-use crate::commit::{WAIT, read, with_table};
-use crate::log::{append, create_table};
-use crate::open::open;
-use crate::sst::{blocks, named};
+use super::checkpoint::{has_all, put_row, with_checkpoint};
+use super::commit::{WAIT, read, with_table};
+use super::log::{append, create_table};
+use super::open::open;
+use super::sst::{blocks, named};
 use anyhow::Result;
 use s3db::db::{Batch, Database};
 use s3db::{Backend, Cas, DeleteOutcome, ListPage};

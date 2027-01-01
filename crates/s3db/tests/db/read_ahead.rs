@@ -1,12 +1,12 @@
 //! Records are read several at once, and applied one by one in their order.
 
-use crate::bucket::{Link, Mishap};
-use crate::busy::with_records;
-use crate::checkpoint::overwrite;
-use crate::commit::{WAIT, one, read};
-use crate::log::key;
-use crate::open::open;
-use crate::store::{Fault, Op, Store};
+use super::bucket::{Link, Mishap};
+use super::busy::with_records;
+use super::checkpoint::overwrite;
+use super::commit::{WAIT, one, read};
+use super::log::key;
+use super::open::open;
+use super::store::{Fault, Op, Store};
 use anyhow::Result;
 use s3db::{Backend, Cas, DeleteOutcome, ErrorKind};
 use std::sync::Arc;
@@ -165,7 +165,7 @@ async fn a_gap_or_an_error_ends_it_at_its_place() {
 #[tokio::test(start_paused = true)]
 async fn records_that_arrive_out_of_order_are_applied_in_it() {
     let (backend, database) = with_records(2).await;
-    let mut random = crate::bucket::Random::new(698, 1);
+    let mut random = super::bucket::Random::new(698, 1);
     let link = Link::new(backend, move |_, _| {
         (Duration::from_millis(random.below(200)), Mishap::None)
     });

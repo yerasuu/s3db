@@ -1,10 +1,10 @@
 //! For how long a database keeps an object that isn't needed any more, whatever its records have.
 
-use crate::checkpoint::stored;
-use crate::commit::WAIT;
-use crate::large::large;
-use crate::log::{Edit, Txn, append};
-use crate::store::{cipher, redb};
+use super::checkpoint::stored;
+use super::commit::WAIT;
+use super::large::large;
+use super::log::{Edit, Txn, append};
+use super::store::{cipher, redb};
 use s3db::Backend;
 use s3db::db::{Database, NewDatabase, Options};
 use std::sync::Arc;

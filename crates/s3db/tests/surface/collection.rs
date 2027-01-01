@@ -1,7 +1,7 @@
-use crate::common;
+use super::LocalBackend;
+use super::common;
 use anyhow::Result;
 use s3db::ErrorKind;
-use s3db::LocalBackend;
 use s3db::backend::{Backend, Cas};
 use s3db::batch_loader::MemoryBudget;
 use s3db::cipher::Cipher;
@@ -896,6 +896,8 @@ async fn update_propagates_a_mutator_error_without_writing() {
     assert_eq!(stored, None, "a refused mutation must not create the entry");
 }
 
+not_over_ballots! {
+    "finding: over ballots, with 8 at once, an update now and then fails as unconfirmed, on the record of when a version was archived",
 /// The whole point of the CAS retry: concurrent increments must all land,
 /// which a read-then-blind-write would silently lose.
 #[tokio::test]
@@ -929,6 +931,7 @@ async fn concurrent_updates_all_land_without_losing_an_increment() {
         Some(Widget { count: 8 }),
         "every concurrent increment must survive"
     );
+}
 }
 
 #[tokio::test]

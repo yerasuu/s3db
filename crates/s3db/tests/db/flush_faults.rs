@@ -1,15 +1,15 @@
 //! Flushing, and reading what was flushed, on a store that fails, and a process that dies on the
 //! way. The clock is paused.
 
-use crate::commit::{WAIT, one, read, with_table};
-use crate::commit_faults::{rival, through_store};
-use crate::flush::{insert, replace};
-use crate::large::large;
-use crate::log::{key, records};
-use crate::open::open;
-use crate::outcomes::{assert_not_stored, hold, unknown};
-use crate::sst::{key as sst_key, named};
-use crate::store::{Dying, Fault, Op, Store};
+use super::commit::{WAIT, one, read, with_table};
+use super::commit_faults::{rival, through_store};
+use super::flush::{insert, replace};
+use super::large::large;
+use super::log::{key, records};
+use super::open::open;
+use super::outcomes::{assert_not_stored, hold, unknown};
+use super::sst::{key as sst_key, named};
+use super::store::{Dying, Fault, Op, Store};
 use anyhow::Result;
 use s3db::db::Batch;
 use s3db::{Backend, Cas, DeleteOutcome, ErrorKind, ListPage};

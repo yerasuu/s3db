@@ -1,7 +1,8 @@
+use super::LocalBackend;
 use anyhow::Result;
 use futures::future::BoxFuture;
 use s3db::atomic::{AtomicBackend, BatchOp, BatchOutcome};
-use s3db::{Backend, Cas, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, RequestCache};
+use s3db::{Backend, Cas, DeleteOutcome, LocalEngine, LocalParams, RequestCache};
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
@@ -93,6 +94,8 @@ async fn read_after(write: Write) -> Option<Vec<u8>> {
     etag.map(|_| body)
 }
 
+not_over_ballots! {
+    "S3 has no native transaction",
 #[tokio::test]
 async fn a_read_overtaken_by_a_write_is_not_remembered() {
     let new = Some(b"new".to_vec());
@@ -137,6 +140,7 @@ async fn a_read_overtaken_by_a_write_is_not_remembered() {
         })
     });
     assert_eq!(after_delete_cas.await, None, "delete_cas");
+}
 }
 
 #[cfg(feature = "streaming")]
@@ -318,6 +322,8 @@ async fn read_after_unanswered(write: Write, ending: Ending, lands: Lands) -> Op
     etag.map(|_| body)
 }
 
+not_over_ballots! {
+    "S3 has no native transaction",
 #[tokio::test]
 async fn an_unanswered_write_leaves_no_old_value_behind() {
     let new = Some(&b"new"[..]);
@@ -363,6 +369,7 @@ async fn an_unanswered_write_leaves_no_old_value_behind() {
             }
         }
     }
+}
 }
 
 #[cfg(feature = "streaming")]

@@ -1,13 +1,13 @@
 //! The three ways a commit ends: stored, not stored and never to be, and not known, which can
 //! be found out later. The clock is paused but where threads or the circuit breaker need it.
 
-use crate::checkpoint::overwrite;
-use crate::commit::{WAIT, one, read, with_table};
-use crate::commit_faults::{rival, through_store};
-use crate::log::{Edit, Record, create_table, digested, key, next, opened, records, sealed};
-use crate::open::open;
-use crate::store::{Dying, Fault, Op, Store, put, redb};
-use crate::trim::maintain;
+use super::checkpoint::overwrite;
+use super::commit::{WAIT, one, read, with_table};
+use super::commit_faults::{rival, through_store};
+use super::log::{Edit, Record, create_table, digested, key, next, opened, records, sealed};
+use super::open::open;
+use super::store::{Dying, Fault, Op, Store, put, redb};
+use super::trim::maintain;
 use anyhow::{Error, Result};
 use s3db::backend::is_permanent;
 use s3db::db::{Batch, Database, NewDatabase, Options, Unknown, Version};

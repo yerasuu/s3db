@@ -2,11 +2,11 @@
 //! and trims, some of it at once. Others go on from there, what it had sent arrives when they are done,
 //! and then it comes back. Then [`History::check`] goes over all that each of them was told.
 
-use crate::bucket::{Link, Memory, Mishap, Witness};
-use crate::checker::{End, History, Place, TABLES, Tally, Who, Wish, assert_only_the_store_failed, maintenance};
-use crate::commit::WAIT;
-use crate::open::{create, open};
-use crate::store::redb;
+use super::bucket::{Link, Memory, Mishap, Witness};
+use super::checker::{End, History, Place, TABLES, Tally, Who, Wish, assert_only_the_store_failed, maintenance};
+use super::commit::WAIT;
+use super::open::{create, open};
+use super::store::{peer_of, redb};
 use s3db::Backend;
 use s3db::db::{Batch, Database};
 use std::io::Write;
@@ -327,7 +327,7 @@ async fn peer_process() {
 
 fn peer(root: &Path, name: &str) -> Child {
     Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "death_matrix::peer_process", "--ignored", "--nocapture"])
+        .args(["--exact", &peer_of(module_path!()), "--ignored", "--nocapture"])
         .env(ROOT_VAR, root)
         .env(NAME_VAR, name)
         .stdin(Stdio::null())

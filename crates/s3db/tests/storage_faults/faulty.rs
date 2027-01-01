@@ -1,9 +1,10 @@
 //! A local backend whose next request on a chosen key misbehaves.
 
+use super::LocalBackend;
 use anyhow::{Result, bail};
 use futures::future::BoxFuture;
 use s3db::cipher::SALT_LEN;
-use s3db::{Backend, Cas, Cipher, DeleteOutcome, ErrorKind, LocalBackend, LocalEngine, LocalParams};
+use s3db::{Backend, Cas, Cipher, DeleteOutcome, ErrorKind, LocalEngine, LocalParams};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 

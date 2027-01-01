@@ -1,15 +1,15 @@
 //! The blocks of SSTs that a handle keeps in memory: what they save, and what they must not hide. The
 //! clock is paused.
 
-use crate::checkpoint::{another_checkpoint, forged, key as checkpoint_key, put_row, stored};
-use crate::commit::{WAIT, one, read};
-use crate::commit_faults::through_store;
-use crate::flush::{insert, overwrite, replace};
-use crate::large::{data, large};
-use crate::open::{open, open_with};
-use crate::outcomes::assert_not_stored;
-use crate::sst::{key as sst_key, named};
-use crate::store::Store;
+use super::checkpoint::{another_checkpoint, forged, key as checkpoint_key, put_row, stored};
+use super::commit::{WAIT, one, read};
+use super::commit_faults::through_store;
+use super::flush::{insert, overwrite, replace};
+use super::large::{data, large};
+use super::open::{open, open_with};
+use super::outcomes::assert_not_stored;
+use super::sst::{key as sst_key, named};
+use super::store::Store;
 use futures::future::join_all;
 use s3db::db::{Batch, Database, Options};
 use s3db::{Backend, ErrorKind};

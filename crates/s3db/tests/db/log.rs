@@ -1,7 +1,7 @@
 //! The records of a log as `docs/s3db-commit-log.md` describes them, to read those that the
 //! crate writes and to write those that it can't.
 
-use crate::store::{cipher, put};
+use super::store::{cipher, put};
 use s3db::{Backend, CompressionStrategy};
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;

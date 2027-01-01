@@ -1,7 +1,7 @@
 //! An index claim and the entry it points to are two objects: `confirm_claim` and
 //! `release_if_unused` keep them together whatever happens between two requests.
 
-use crate::faulty::{Fault, Faulty, Marking, Op};
+use super::faulty::{Fault, Faulty, Marking, Op};
 use s3db::{Backend, Cas, Cipher, Collection, ErrorKind, IndexHasher, SecondaryIndex, Segment, get_json_uncached};
 use std::sync::Arc;
 

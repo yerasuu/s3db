@@ -1,4 +1,4 @@
-use crate::faulty::{Fault, Faulty, Op};
+use super::faulty::{Fault, Faulty, Op};
 use s3db::ErrorKind;
 use s3db::MIN_ORPHAN_PART_AGE;
 use s3db::{Backend, Blob, BlobManifest, Cas, Cipher, list_all_keys, put_json};

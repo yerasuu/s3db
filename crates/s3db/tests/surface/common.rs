@@ -1,6 +1,6 @@
 //! Helpers shared by the public-surface tests.
 
-use s3db::LocalBackend;
+use super::LocalBackend;
 use s3db::config::{LocalEngine, LocalParams};
 use s3db::metrics::MetricsRecorder;
 use std::sync::Mutex;

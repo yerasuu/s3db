@@ -1,14 +1,14 @@
 //! For how long a handle keeps the thread of its runtime from everything else, with many rows in memory.
 
-use crate::bucket::Memory;
-use crate::checkpoint::another_checkpoint;
-use crate::commit::{WAIT, one, read, with_table};
-use crate::flush::has;
-use crate::log::{Edit, append, txn};
-use crate::many_rows::{all_but, fill, name, with_room};
-use crate::open::{create, open, open_with};
-use crate::sst::named;
-use crate::trim::trimmed;
+use super::bucket::Memory;
+use super::checkpoint::another_checkpoint;
+use super::commit::{WAIT, one, read, with_table};
+use super::flush::has;
+use super::log::{Edit, append, txn};
+use super::many_rows::{all_but, fill, name, with_room};
+use super::open::{create, open, open_with};
+use super::sst::named;
+use super::trim::trimmed;
 use futures::future::join_all;
 use s3db::db::{Batch, Database, Options, Snapshot, Version};
 use s3db::{Backend, ErrorKind};

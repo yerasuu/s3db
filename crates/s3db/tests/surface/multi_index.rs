@@ -6,7 +6,7 @@ use s3db::cipher::{Cipher, CompressionStrategy};
 use s3db::index::Segment;
 use s3db::multi_index::*;
 
-use crate::common;
+use super::common;
 use std::sync::Arc;
 
 fn test_backend_and_cipher(root: &std::path::Path) -> (Arc<dyn Backend>, Arc<Cipher>) {

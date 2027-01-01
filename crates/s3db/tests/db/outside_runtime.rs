@@ -1,11 +1,11 @@
 //! Calls that are polled where there is no runtime of tokio. They end with an error, and those of others go on.
 
-use crate::bucket::Memory;
-use crate::commit::{WAIT, one};
-use crate::log::key;
-use crate::open::{create, open};
-use crate::outcomes::{assert_not_stored, hold, unknown};
-use crate::store::{Dying, Op, Store, cipher, objects, redb};
+use super::bucket::Memory;
+use super::commit::{WAIT, one};
+use super::log::key;
+use super::open::{create, open};
+use super::outcomes::{assert_not_stored, hold, unknown};
+use super::store::{Dying, Op, Store, cipher, objects, redb};
 use anyhow::Result;
 use futures::executor::block_on;
 use s3db::db::{Database, DatabaseId, Unknown, Version};

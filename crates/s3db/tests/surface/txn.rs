@@ -1,4 +1,4 @@
-use s3db::LocalBackend;
+use super::LocalBackend;
 use s3db::backend::{Backend, Cas};
 use s3db::cipher::Cipher;
 use s3db::payload::{MAX_OBJECT_BYTES, get_json, list_all_keys, put_json};
@@ -164,6 +164,8 @@ async fn two_overlapping_transactions_exactly_one_wins() {
     assert!(list_all_keys(&backend, ".conf/txn/").await.unwrap().is_empty());
 }
 
+not_over_ballots! {
+    "S3 has no native transaction",
 #[test]
 fn as_atomic_finds_it_only_on_the_redb_engine() {
     let dir = tempfile::tempdir().unwrap();
@@ -173,6 +175,7 @@ fn as_atomic_finds_it_only_on_the_redb_engine() {
     let dir = tempfile::tempdir().unwrap();
     let (redb, _) = test_backend_and_cipher_with(dir.path(), s3db::config::LocalEngine::Redb);
     assert!(redb.as_atomic().is_some());
+}
 }
 
 /// Same observable behavior as `happy_path_creates_all_keys_and_no_leftover_record`,

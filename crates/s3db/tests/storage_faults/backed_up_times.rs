@@ -1,8 +1,8 @@
 //! Taking a backup of a collection in which the record of when a version was archived
 //! can't be read.
 
-use crate::faulty::Faulty;
-use crate::history_undated::{UNREADABLE, WIDGETS, overwrite, overwritten, time_key, time_of, unreadable};
+use super::faulty::Faulty;
+use super::history_undated::{UNREADABLE, WIDGETS, overwrite, overwritten, time_key, time_of, unreadable};
 use anyhow::Result;
 use s3db::backup::{BackupOptions, Destination, RestoreOptions, Source, backup_collection, restore_collection};
 use s3db::{Backend, BackupManifest, Cas, Cipher, ErrorKind, get_json, put_json};

@@ -64,6 +64,8 @@ mod object_cas;
 mod stated_clock;
 #[path = "s3_semantics/stored_times.rs"]
 mod stored_times;
+#[path = "s3_semantics/suites.rs"]
+mod suites;
 #[path = "s3_semantics/unruly_store.rs"]
 mod unruly_store;
 #[path = "s3_semantics/verify_reads.rs"]
@@ -229,6 +231,16 @@ enum Mishap {
     PauseBody(unruly_store::Hold),
 }
 
+/// [`Fake::config`] where the fake is in another process.
+fn config_at(addr: SocketAddr, time_servers: &[String], more: &str) -> BackendConfig {
+    toml::from_str(&format!(
+        "driver = 's3'\nbucket = 'b'\naccess_key_id = 'AKIDEXAMPLE'\nsecret_access_key = 'secret'\n\
+         endpoint_url = 'http://{addr}'\npath_style = true\nallow_insecure_http = true\n\
+         time_servers = {time_servers:?}\n{more}"
+    ))
+    .unwrap()
+}
+
 struct Fake {
     addr: SocketAddr,
     endpoint: Endpoint,
@@ -306,14 +318,7 @@ impl Fake {
 
     /// For a backend of this store, with `more` in its configuration.
     fn config(&self, more: &str) -> BackendConfig {
-        let addr = self.addr;
-        toml::from_str(&format!(
-            "driver = 's3'\nbucket = 'b'\naccess_key_id = 'AKIDEXAMPLE'\nsecret_access_key = 'secret'\n\
-             endpoint_url = 'http://{addr}'\npath_style = true\nallow_insecure_http = true\n\
-             time_servers = {servers:?}\n{more}",
-            servers = self.time_servers.lock().unwrap(),
-        ))
-        .unwrap()
+        config_at(self.addr, &self.time_servers.lock().unwrap(), more)
     }
 
     fn next(&self, request: &str, mishap: Mishap) {

@@ -8,13 +8,13 @@
 //! Two runs of a seed aren't equal to the last request: the engine waits for random times between
 //! attempts, and seals large objects in threads of their own.
 
-use crate::bucket::{Link, Memory, Mishap, Random, Witness};
-use crate::checker::{
+use super::bucket::{Link, Memory, Mishap, Random, Witness};
+use super::checker::{
     End, History, Place, TABLES, Tally, Watched, Who, Wish, assert_only_the_store_failed, maintenance, marker,
 };
-use crate::commit::WAIT;
-use crate::open::{create, open};
-use crate::store::{Op, redb};
+use super::commit::WAIT;
+use super::open::{create, open};
+use super::store::{Op, redb};
 use futures::future::join_all;
 use s3db::db::Database;
 use s3db::{Backend, CacheConfig, CachedBackend, RetryBackend};

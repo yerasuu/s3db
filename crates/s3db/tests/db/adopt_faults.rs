@@ -1,14 +1,14 @@
 //! What becomes of making a database out of a copy if whoever does it dies, isn't alone, or isn't answered: section 9.2
 //! of `docs/s3db-commit-log.md`. The clock is paused.
 
-use crate::adopt::{
+use super::adopt::{
     COPY, Contents, EACH, Has, NEW, ORIGINAL, adopt, contents, copied, copy, open_at, original, others,
 };
-use crate::bucket::{Link, Memory, Mishap};
-use crate::checkpoint::hiding_ssts;
-use crate::commit::{WAIT, one};
-use crate::large::large;
-use crate::store::{Dying, Op, Store, cipher, objects};
+use super::bucket::{Link, Memory, Mishap};
+use super::checkpoint::hiding_ssts;
+use super::commit::{WAIT, one};
+use super::large::large;
+use super::store::{Dying, Op, Store, cipher, objects};
 use futures::future::join_all;
 use s3db::db::{Database, DatabaseId};
 use s3db::{Backend, Cipher, ErrorKind};
@@ -278,7 +278,7 @@ async fn a_copy_that_changed_since_is_not_gone_on_with() {
     let error = open_at(&backend, &cipher, NEW).await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
     // The copy is of the moment that it was begun at.
-    assert_eq!(crate::adopt::adopt(&backend, &cipher).await.unwrap(), half);
+    assert_eq!(super::adopt::adopt(&backend, &cipher).await.unwrap(), half);
 }
 
 /// Or a long log would never get to its end, with a process that is always stopped too soon.

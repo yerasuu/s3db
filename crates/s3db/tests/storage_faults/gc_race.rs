@@ -1,4 +1,4 @@
-use crate::faulty::{Fault, Faulty, Op};
+use super::faulty::{Fault, Faulty, Op};
 use s3db::gc::sweep;
 use s3db::{Backend, Cas, Collection, GcConfig};
 use std::time::Duration;

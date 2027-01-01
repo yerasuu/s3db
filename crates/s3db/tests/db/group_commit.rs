@@ -1,12 +1,12 @@
 //! Commits that share a record, their conditions, and the queue where they wait. The clock is
 //! paused but where several handles race.
 
-use crate::commit::{WAIT, one, read, with_table};
-use crate::commit_faults::{rival, through_store};
-use crate::log::{key, records};
-use crate::open::{create, open, open_with};
-use crate::outcomes::{assert_not_stored, hold, unknown, values};
-use crate::store::{Dying, Fault, Op, Store, redb};
+use super::commit::{WAIT, one, read, with_table};
+use super::commit_faults::{rival, through_store};
+use super::log::{key, records};
+use super::open::{create, open, open_with};
+use super::outcomes::{assert_not_stored, hold, unknown, values};
+use super::store::{Dying, Fault, Op, Store, redb};
 use anyhow::Result;
 use futures::future::join_all;
 use s3db::backend::is_permanent;

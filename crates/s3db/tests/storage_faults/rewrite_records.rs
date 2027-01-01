@@ -1,8 +1,8 @@
 //! What sweeps do about a delete when the records of the rewrites it needs are gone
 //! or were never stored, and how long those records stay.
 
-use crate::faulty::{Fault, Op};
-use crate::migrate_deletes::{Bucket, New, Old, PLAIN, REENCRYPTED, Step, delete_during, records_at, with_keyring};
+use super::faulty::{Fault, Op};
+use super::migrate_deletes::{Bucket, New, Old, PLAIN, REENCRYPTED, Step, delete_during, records_at, with_keyring};
 use s3db::ErrorKind;
 use s3db::compat::{self, ApplyOptions, Step as Upgrade};
 use s3db::gc::sweep;

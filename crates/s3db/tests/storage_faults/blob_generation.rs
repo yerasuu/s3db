@@ -1,7 +1,7 @@
 //! Blob manifests and parts that this crate didn't write, in a bucket without encryption:
 //! what they name must never reach the parts of another blob.
 
-use crate::faulty::Faulty;
+use super::faulty::Faulty;
 use s3db::backup::{BlobSource, Destination, OnExisting, RestoreOptions, backup_blobs, restore_blobs};
 use s3db::{
     Backend, Blob, BlobManifest, Cas, Cipher, ErrorKind, MIN_ORPHAN_PART_AGE, get_json, list_all_keys, put_json,

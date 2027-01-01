@@ -1,7 +1,7 @@
 //! Two runs of one migration at once: whichever entry they meet at, it goes
 //! through the transform a single time.
 
-use crate::faulty::{Fault, Faulty, Op};
+use super::faulty::{Fault, Faulty, Op};
 use anyhow::Result;
 use s3db::ErrorKind;
 use s3db::migrate::{InProgress, migrate_entries, schema_state};

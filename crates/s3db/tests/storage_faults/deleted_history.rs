@@ -1,7 +1,7 @@
 //! `Collection::forget_deleted_history` leaves nothing of the entries that are gone and
 //! touches nothing of those that are there.
 
-use crate::faulty::{Fault, Faulty, Op};
+use super::faulty::{Fault, Faulty, Op};
 use s3db::{Backend, Cas, Cipher, Collection, list_all_keys};
 use std::sync::Arc;
 

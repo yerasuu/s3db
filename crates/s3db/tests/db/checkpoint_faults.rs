@@ -1,12 +1,12 @@
 //! Storing a checkpoint, and opening from one, on a store that fails, and a process that dies on
 //! the way. The clock is paused.
 
-use crate::checkpoint::{PREFIX, key, listed, stored, trim};
-use crate::commit::{WAIT, one, read, with_table};
-use crate::commit_faults::through_store;
-use crate::log::key as log_key;
-use crate::open::open;
-use crate::store::{Dying, Fault, Op, Store, objects};
+use super::checkpoint::{PREFIX, key, listed, stored, trim};
+use super::commit::{WAIT, one, read, with_table};
+use super::commit_faults::through_store;
+use super::log::key as log_key;
+use super::open::open;
+use super::store::{Dying, Fault, Op, Store, objects};
 use s3db::{Cas, ErrorKind};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

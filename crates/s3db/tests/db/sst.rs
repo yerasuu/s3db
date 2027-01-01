@@ -1,10 +1,10 @@
 //! An SST as section 4.7 of `docs/s3db-commit-log.md` describes it, to read those that the crate
 //! writes and to write those that it can't.
 
-use crate::commit::{WAIT, read, with_table};
-use crate::log::{Edit, Sst, append, records, txn};
-use crate::open::{open, stored_id};
-use crate::store::{cipher, put};
+use super::commit::{WAIT, read, with_table};
+use super::log::{Edit, Sst, append, records, txn};
+use super::open::{open, stored_id};
+use super::store::{cipher, put};
 use s3db::db::{Batch, Database};
 use s3db::{Backend, CompressionStrategy, ErrorKind};
 use serde::{Deserialize, Serialize};

@@ -1,11 +1,11 @@
 //! What overwriting an entry leaves of the value that was there.
 
-use crate::faulty::{Fault, Faulty, Op};
+use super::LocalBackend;
+use super::faulty::{Fault, Faulty, Op};
 use s3db::gc::sweep;
 use s3db::{
-    Backend, BatchOutcome, Cas, Cipher, CipherAlgorithm, Collection, GcConfig, LocalBackend, LocalEngine, LocalParams,
-    PointerPut, ReadSnapshot, RowPut, SecondaryIndex, Segment, Singleton, Update, list_all_keys, put_json,
-    put_with_index,
+    Backend, BatchOutcome, Cas, Cipher, CipherAlgorithm, Collection, GcConfig, LocalEngine, LocalParams, PointerPut,
+    ReadSnapshot, RowPut, SecondaryIndex, Segment, Singleton, Update, list_all_keys, put_json, put_with_index,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -72,6 +72,8 @@ async fn values(backend: &Faulty, cipher: &Cipher) -> Vec<u32> {
     values
 }
 
+not_over_ballots! {
+    "S3 has no native transaction",
 #[tokio::test]
 async fn a_snapshot_sees_what_an_update_and_an_indexed_write_replaced() {
     let dir = tempfile::tempdir().unwrap();
@@ -92,7 +94,10 @@ async fn a_snapshot_sees_what_an_update_and_an_indexed_write_replaced() {
         assert_eq!(seen.unwrap(), *expected);
     }
 }
+}
 
+not_over_ballots! {
+    "S3 has no native transaction",
 #[tokio::test]
 async fn an_entry_created_by_an_indexed_write_is_not_in_an_earlier_snapshot() {
     let dir = tempfile::tempdir().unwrap();
@@ -103,7 +108,10 @@ async fn an_entry_created_by_an_indexed_write_is_not_in_an_earlier_snapshot() {
     let seen = before.get::<u32>(&backend, &cipher, &COUNTERS, "a").await;
     assert_eq!(seen.unwrap(), None);
 }
+}
 
+not_over_ballots! {
+    "S3 has no native transaction",
 #[tokio::test]
 async fn a_collection_without_history_leaves_nothing_but_its_entries() {
     const PLAIN: Collection = Collection::new("counters").without_history();
@@ -124,6 +132,7 @@ async fn a_collection_without_history_leaves_nothing_but_its_entries() {
     PLAIN.restore::<u32>(&backend, &cipher, "a").await.unwrap();
     let (restored, _) = PLAIN.get::<u32>(&backend, &cipher, "a").await.unwrap();
     assert_eq!(restored, Some(4));
+}
 }
 
 #[tokio::test]

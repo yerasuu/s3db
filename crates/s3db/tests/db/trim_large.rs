@@ -1,16 +1,16 @@
 //! Trimming a log with large transactions, whose rows are in objects of their own.
 
-use crate::checkpoint::{another_checkpoint, listed, put_row};
-use crate::commit::{WAIT, one, read};
-use crate::commit_faults::through_store;
-use crate::flush::insert;
-use crate::large::{data, large, padded, stored, with_checkpoint};
-use crate::log::{Edit, append, key};
-use crate::open::open;
-use crate::outcomes::assert_not_stored;
-use crate::sst::key as sst_key;
-use crate::store::{Fault, Op};
-use crate::trim::{maintain, maintained, trimmed};
+use super::checkpoint::{another_checkpoint, listed, put_row};
+use super::commit::{WAIT, one, read};
+use super::commit_faults::through_store;
+use super::flush::insert;
+use super::large::{data, large, padded, stored, with_checkpoint};
+use super::log::{Edit, append, key};
+use super::open::open;
+use super::outcomes::assert_not_stored;
+use super::sst::key as sst_key;
+use super::store::{Fault, Op};
+use super::trim::{maintain, maintained, trimmed};
 use s3db::ErrorKind;
 use std::sync::Arc;
 

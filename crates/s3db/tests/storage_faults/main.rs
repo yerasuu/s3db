@@ -1,6 +1,17 @@
 //! What the layers above `Backend` keep, lose or report when one storage
 //! request fails or another writer lands in the middle of an operation.
 
+#[allow(unused_imports)] // the local engine that the modules are written against
+use s3db::LocalBackend;
+
+/// `not_over_ballots!(why, test)`: a test that says something of the local engine, or of what ballots can't do yet. It
+/// runs here, and is ignored where these modules are mounted over ballots.
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+
 mod backed_up_times;
 mod blob;
 mod blob_generation;

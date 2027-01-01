@@ -1,7 +1,7 @@
-use crate::common;
+use super::LocalBackend;
+use super::common;
 use anyhow::Result;
 use s3db::ErrorKind;
-use s3db::LocalBackend;
 use s3db::backend::{Backend, Cas};
 use s3db::cipher::Cipher;
 use s3db::payload::*;
@@ -387,6 +387,8 @@ async fn delete_prefix_and_count_prefix_go_through_pages_not_one_big_listing() {
     );
 }
 
+not_over_ballots! {
+    "a key with \"..\" is refused by the local engine, and is one like any other on S3",
 #[tokio::test]
 async fn delete_object_tells_a_delete_that_landed_from_one_that_did_not() {
     let dir = tempfile::tempdir().unwrap();
@@ -405,6 +407,7 @@ async fn delete_object_tells_a_delete_that_landed_from_one_that_did_not() {
         passes: Default::default(),
     };
     assert_eq!(delete_object(&refusing, "k").await.unwrap(), outcome(0));
+}
 }
 
 #[test]

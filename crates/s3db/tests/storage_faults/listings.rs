@@ -1,7 +1,7 @@
 //! A listing that couldn't read an entry says so. One entry less looks like a
 //! complete answer, down to an empty collection when no entry can be read.
 
-use crate::faulty::{Fault, Faulty, Op};
+use super::faulty::{Fault, Faulty, Op};
 use s3db::batch_loader::MemoryBudget;
 use s3db::cipher::SALT_LEN;
 use s3db::{Backend, CacheConfig, CachedBackend, Cas, Cipher, Collection, MultiIndex, RequestCache, Segment};

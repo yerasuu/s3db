@@ -1,7 +1,7 @@
 //! What `gc::sweep` counts and leaves to the next one when the store refuses a
 //! request, or somebody else gets there first.
 
-use crate::faulty::{Fault, Faulty, Op};
+use super::faulty::{Fault, Faulty, Op};
 use s3db::gc::sweep;
 use s3db::snapshot::forget_unreadable_leases;
 use s3db::{

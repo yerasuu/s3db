@@ -1,15 +1,16 @@
 //! One tombstone per delete: which one counts, that none can take another's with
 //! it, and that those of older releases, which shared a key, still work.
 
-use crate::faulty::{Fault, Faulty, Op, Unconditional};
+use super::LocalBackend;
+use super::faulty::{Fault, Faulty, Op, Unconditional};
 use s3db::backup::{
     BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,
 };
 use s3db::gc::sweep;
 use s3db::ttl::{expire_due, set_expiry};
 use s3db::{
-    Backend, Cas, Cipher, Collection, ExpiryConfig, GcConfig, GcReport, LocalBackend, LocalEngine, LocalParams,
-    PurgeState, Rewrite, get_json, put_json,
+    Backend, Cas, Cipher, Collection, ExpiryConfig, GcConfig, GcReport, LocalEngine, LocalParams, PurgeState, Rewrite,
+    get_json, put_json,
 };
 use serde_json::Value;
 use std::sync::Arc;

@@ -1,9 +1,9 @@
 //! How many idempotency keys a database remembers, however many transactions its records have.
 
-use crate::checkpoint::{Remembered, forged, key, keyed, overwrite, own, stored, trim};
-use crate::commit::WAIT;
-use crate::log::{Edit, IdempotencyKey, append};
-use crate::store::{cipher, redb};
+use super::checkpoint::{Remembered, forged, key, keyed, overwrite, own, stored, trim};
+use super::commit::WAIT;
+use super::log::{Edit, IdempotencyKey, append};
+use super::store::{cipher, redb};
 use s3db::db::{Database, NewDatabase, Options};
 use s3db::{Backend, ErrorKind};
 use serde_bytes::ByteBuf;

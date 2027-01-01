@@ -1,8 +1,9 @@
 //! [`Step::MoveTimes`] cut off at each of its writes, and with other calls in between.
 #![allow(deprecated)]
 
-use crate::faulty::{Fault, Faulty, Marking, Op};
-use crate::history_undated::{UNREADABLE, overwrite, unreadable};
+use super::LocalBackend;
+use super::faulty::{Fault, Faulty, Marking, Op};
+use super::history_undated::{UNREADABLE, overwrite, unreadable};
 use anyhow::{Result, bail};
 use s3db::backup::{
     BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,
@@ -11,7 +12,7 @@ use s3db::compat::{ApplyOptions, ApplyReport, CheckOptions, Issue, Step, StepOut
 use s3db::ttl::{clear_expiry, expire_due, expiry_of, set_expiry};
 use s3db::{
     Backend, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, ErrorKind, ExpiryConfig, ExpiryReport,
-    LocalBackend, LocalEngine, LocalParams, get_json, list_all_keys, put_json,
+    LocalEngine, LocalParams, get_json, list_all_keys, put_json,
 };
 use serde_json::{Map, Value};
 use std::path::Path;

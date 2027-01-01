@@ -1,7 +1,7 @@
 //! What copies or rewrites the entries of a collection leaves alone a database below it, which
 //! it would take for more entries when their keys end in nothing of their own.
 
-use crate::store::{Store, cipher, objects, put, redb};
+use super::store::{Store, cipher, objects, put, redb};
 use s3db::backup::{
     BackupOptions, Destination, OnExisting, RestoreOptions, RestoreProgress, Source, backup_collection,
     restore_collection,

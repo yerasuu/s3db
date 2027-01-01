@@ -1,5 +1,7 @@
 //! Transactions on a backend from outside the crate, by whether its `delete_cas` works.
 
+use s3db::LocalBackend;
+
 #[path = "storage_faults/faulty.rs"]
 #[allow(dead_code)]
 mod faulty;

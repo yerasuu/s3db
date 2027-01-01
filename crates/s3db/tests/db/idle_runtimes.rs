@@ -1,14 +1,14 @@
 //! Handles that are used from several runtimes, one of which stops being driven with work halfway. A runtime
 //! like that is alive, so nothing in it ends or fails: it just doesn't go on.
 
-use crate::bucket::Memory;
-use crate::commit::{WAIT, one, read};
-use crate::flush::{insert, replace};
-use crate::large::large;
-use crate::log::{key, records};
-use crate::open::{create, open, open_with};
-use crate::outcomes::{hold, unknown};
-use crate::store::{Fault, Op, Store};
+use super::bucket::Memory;
+use super::commit::{WAIT, one, read};
+use super::flush::{insert, replace};
+use super::large::large;
+use super::log::{key, records};
+use super::open::{create, open, open_with};
+use super::outcomes::{hold, unknown};
+use super::store::{Fault, Op, Store};
 use anyhow::Result;
 use s3db::db::{Database, Options, Version};
 use s3db::{Backend, Cas, DeleteOutcome, ErrorKind, ListPage};

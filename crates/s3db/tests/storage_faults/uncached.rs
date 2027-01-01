@@ -1,7 +1,7 @@
 //! What another process wrote after this one cached the key, on the stack
 //! `build_resilient_backend` composes with a request cache on top.
 
-use crate::faulty::{Fault, Faulty, Op};
+use super::faulty::{Fault, Faulty, Op};
 use s3db::MIN_ORPHAN_PART_AGE;
 use s3db::backup::{
     BackupOptions, BlobSource, Destination, OnExisting, RestoreOptions, Source, backup_blobs, backup_collection,

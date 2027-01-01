@@ -1,6 +1,17 @@
 //! Tests that need nothing but what the crates export, one module per source
 //! module they cover.
 
+#[allow(unused_imports)] // the local engine that the modules are written against
+use s3db::LocalBackend;
+
+/// `not_over_ballots!(why, test)`: a test that says something of the local engine, or of what ballots can't do yet. It
+/// runs here, and is ignored where these modules are mounted over ballots.
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+
 #[allow(deprecated)] // exercises both engines deliberately (as_atomic differs between them)
 mod atomic;
 mod backup;

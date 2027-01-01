@@ -1,17 +1,17 @@
 //! Creating and opening a database: what is stored, what is refused, and who else may be
 //! doing it at the same time.
 
-use crate::checkpoint::another_checkpoint;
-use crate::commit::{WAIT, one, read, with_table};
-use crate::log;
-use crate::store::{Fault, Op, Store, cipher, objects, put, redb};
+use super::LocalBackend;
+use super::checkpoint::another_checkpoint;
+use super::commit::{WAIT, one, read, with_table};
+use super::log;
+use super::store::{Fault, Op, Store, cipher, objects, peer_of, put, redb};
 use s3db::cipher::SALT_LEN;
 use s3db::db::{Database, NewDatabase, Options};
 use s3db::metrics::NoopMetrics;
 use s3db::{
-    Backend, CacheConfig, CachedBackend, Cipher, ErrorKind, FilesBackend, LocalBackend, LocalEngine, LocalParams,
-    MeteredBackend, RequestCache, ResilienceConfig, RetryBackend, SpooledBackend, ThrottledBackend,
-    build_resilient_backend,
+    Backend, CacheConfig, CachedBackend, Cipher, ErrorKind, FilesBackend, LocalEngine, LocalParams, MeteredBackend,
+    RequestCache, ResilienceConfig, RetryBackend, SpooledBackend, ThrottledBackend, build_resilient_backend,
 };
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
@@ -423,6 +423,8 @@ async fn a_newer_format_is_told_from_a_damaged_one() {
     assert_eq!(id(&open(backend).await.unwrap()), "03".repeat(16));
 }
 
+not_over_ballots! {
+    "about the files engine",
 #[tokio::test]
 #[allow(deprecated)]
 async fn the_files_engine_is_refused_under_every_decorator() {
@@ -469,6 +471,7 @@ async fn the_files_engine_is_refused_under_every_decorator() {
         }
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "{name}");
     }
+}
 }
 
 #[tokio::test]
@@ -529,10 +532,12 @@ async fn peer_process() {
 async fn processes_creating_at_once_end_up_with_the_same_database() {
     for _ in 0..3 {
         let dir = tempfile::tempdir().unwrap();
+        // Before the others: over ballots this starts the server that they are to share.
+        drop(redb(dir.path()));
         let peers: Vec<_> = (0..4)
             .map(|_| {
                 Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "open::peer_process", "--ignored", "--nocapture"])
+                    .args(["--exact", &peer_of(module_path!()), "--ignored", "--nocapture"])
                     .env(ROOT_VAR, dir.path())
                     .stdout(Stdio::piped())
                     .spawn()

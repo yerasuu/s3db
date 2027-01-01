@@ -2,10 +2,10 @@
 //! once, or with an error that says what is known. The clock is paused, so that the waits
 //! between attempts take no time.
 
-use crate::commit::{WAIT, one, read, with_table};
-use crate::log::{key, records};
-use crate::open::{create, open};
-use crate::store::{Dying, Fault, Op, Store, redb};
+use super::commit::{WAIT, one, read, with_table};
+use super::log::{key, records};
+use super::open::{create, open};
+use super::store::{Dying, Fault, Op, Store, redb};
 use s3db::db::Database;
 use s3db::{Backend, CacheConfig, CachedBackend, Cas, ErrorKind, RetryBackend};
 use std::sync::Arc;

@@ -1,13 +1,13 @@
 //! That trimming reads the blocks of the SSTs that are about to be the only ones with their rows, and how much of
 //! them at a time.
 
-use crate::bucket::{Memory, Random};
-use crate::checkpoint::{another_checkpoint, overwrite};
-use crate::commit::WAIT;
-use crate::open::{create, open};
-use crate::sst::{key as sst_key, named};
-use crate::store::{Fault, Op, Store, objects};
-use crate::trim::maintain;
+use super::bucket::{Memory, Random};
+use super::checkpoint::{another_checkpoint, overwrite};
+use super::commit::WAIT;
+use super::open::{create, open};
+use super::sst::{key as sst_key, named};
+use super::store::{Fault, Op, Store, objects};
+use super::trim::maintain;
 use anyhow::Result;
 use s3db::db::{Batch, Database};
 use s3db::{Backend, Cas, DeleteOutcome, ErrorKind, ListPage};

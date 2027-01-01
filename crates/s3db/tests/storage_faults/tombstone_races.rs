@@ -1,6 +1,6 @@
 //! Tombstones that two calls are at, or that a call left behind when it died.
 
-use crate::faulty::{Fault, Faulty, Marking, Op, Unconditional};
+use super::faulty::{Fault, Faulty, Marking, Op, Unconditional};
 use futures::future::BoxFuture;
 use s3db::backup::{
     BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,

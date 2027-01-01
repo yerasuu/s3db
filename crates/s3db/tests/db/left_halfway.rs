@@ -1,10 +1,10 @@
 //! What a commit with an object of its own leaves behind in a runtime that nobody drives any more: uploads that
 //! ended, and others that were being polled.
 
-use crate::commit::{WAIT, read};
-use crate::idle_runtimes::runtime;
-use crate::large::large;
-use crate::open::{create, open_with};
+use super::commit::{WAIT, read};
+use super::idle_runtimes::runtime;
+use super::large::large;
+use super::open::{create, open_with};
 use anyhow::Result;
 use s3db::db::{Database, Options};
 use s3db::{Backend, Cas, DeleteOutcome, ListPage};
@@ -119,7 +119,7 @@ impl Backend for First {
 }
 
 async fn with_first(root: &Path, how: How) -> (Arc<First>, Database) {
-    let inner = crate::store::redb(root);
+    let inner = super::store::redb(root);
     create(Arc::clone(&inner))
         .await
         .unwrap()

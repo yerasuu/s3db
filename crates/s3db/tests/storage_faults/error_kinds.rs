@@ -1,6 +1,6 @@
 //! The class of what a call gives up on when the store gets in its way.
 
-use crate::faulty::{Fault, Faulty, Op};
+use super::faulty::{Fault, Faulty, Op};
 use futures::FutureExt;
 use s3db::key_rotation::{forget_key, forget_key_unchecked, get_or_create_keyring, rotate};
 use s3db::{
@@ -31,6 +31,8 @@ fn contend(backend: &Arc<Faulty>, key: &'static str, times: usize) {
 
 const CONFIG: &str = ".conf/encryption.json";
 
+not_over_ballots! {
+    "forget_key can't be done yet over ballots (docs/s3db-slot-arbitration.md, step 9)",
 #[tokio::test]
 async fn a_key_that_cannot_be_forgotten_yet_is_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
@@ -67,7 +69,10 @@ async fn a_key_that_cannot_be_forgotten_yet_is_a_conflict() {
     assert!(!backend.has_faults());
     assert_kind(&error, ErrorKind::Conflict);
 }
+}
 
+not_over_ballots! {
+    "its rival rewrites the same bytes: an etag of S3 is their MD5, so nothing changes for the write",
 #[tokio::test]
 async fn a_rehash_that_loses_every_write_is_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
@@ -90,6 +95,7 @@ async fn a_rehash_that_loses_every_write_is_a_conflict() {
         .unwrap_err();
     assert_kind(&error, ErrorKind::Conflict);
     assert!(!backend.has_faults());
+}
 }
 
 #[tokio::test]
@@ -139,6 +145,8 @@ async fn a_secret_created_and_used_meanwhile_is_not_taken_for_lost() {
     assert_eq!(found.0, Some(1));
 }
 
+not_over_ballots! {
+    "its rival rewrites the same bytes: an etag of S3 is their MD5, so nothing changes for the write",
 #[tokio::test]
 async fn a_renewal_that_loses_every_write_is_unconfirmed() {
     let dir = tempfile::tempdir().unwrap();
@@ -152,7 +160,10 @@ async fn a_renewal_that_loses_every_write_is_unconfirmed() {
     assert!(!backend.has_faults());
     assert_kind(&error, ErrorKind::Unconfirmed);
 }
+}
 
+not_over_ballots! {
+    "its rival rewrites the same bytes: an etag of S3 is their MD5, so nothing changes for the write",
 /// It already happened, so the sweep that can't finish it is one to call again.
 #[tokio::test]
 async fn a_committed_write_that_keeps_being_overtaken_is_a_conflict() {
@@ -177,4 +188,5 @@ async fn a_committed_write_that_keeps_being_overtaken_is_a_conflict() {
 
     assert!(!backend.has_faults());
     assert_kind(&error, ErrorKind::Conflict);
+}
 }

@@ -1,7 +1,7 @@
 //! Giving something up whose delete doesn't land is an error, and trying again
 //! finishes the job.
 
-use crate::faulty::{Fault, Faulty, Op, Unconditional};
+use super::faulty::{Fault, Faulty, Op, Unconditional};
 use s3db::backup::{
     BackupOptions, Destination, OnExisting, RestoreOptions, Source, abandon_restore, backup_collection,
     restore_collection,
@@ -229,6 +229,8 @@ async fn a_restore_whose_progress_went_without_a_reply_is_complete() {
     assert_eq!(USERS.get::<u32>(backend, &cipher, "a").await.unwrap().0, Some(1));
 }
 
+not_over_ballots! {
+    "its rival rewrites the same bytes: an etag of S3 is their MD5, so nothing changes for the write",
 /// Whoever wrote it goes on from it.
 #[tokio::test]
 async fn a_restore_leaves_a_cursor_that_another_runner_wrote() {
@@ -256,6 +258,7 @@ async fn a_restore_leaves_a_cursor_that_another_runner_wrote() {
     assert_eq!(ErrorKind::of(&error), ErrorKind::Conflict, "{error:#}");
     assert!(!backend.has_faults());
     assert!(store.get(CURSOR).await.unwrap().1.is_some());
+}
 }
 
 const CURSOR: &str = "users/.restore.json";
@@ -331,6 +334,8 @@ async fn no_cursor_is_deleted_without_conditional_deletes() {
     assert_eq!(restored, Some(1));
 }
 
+not_over_ballots! {
+    "its rival rewrites the same bytes: an etag of S3 is their MD5, so nothing changes for the write",
 #[tokio::test]
 async fn a_restore_that_went_on_is_not_abandoned() {
     let dir = tempfile::tempdir().unwrap();
@@ -353,6 +358,7 @@ async fn a_restore_that_went_on_is_not_abandoned() {
     faulty.next(Op::DeleteCas, CURSOR, Fault::Fail);
     assert!(abandon_restore(backend, &cipher, &USERS).await.is_err());
     abandon_restore(backend, &cipher, &USERS).await.unwrap();
+}
 }
 
 /// The restore that was given up finds out at its next checkpoint.

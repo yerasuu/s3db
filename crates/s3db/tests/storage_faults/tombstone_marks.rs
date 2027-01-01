@@ -1,9 +1,9 @@
 //! What a tombstone says of itself: where the store has no conditional delete, who is
 //! removing it, and on any store, that it is a copy nobody has checked yet.
 
-use crate::faulty::{Fault, Faulty, Op, Unconditional};
-use crate::tombstone_forgets::store;
-use crate::tombstone_races::{
+use super::faulty::{Fault, Faulty, Op, Unconditional};
+use super::tombstone_forgets::store;
+use super::tombstone_races::{
     ENTRY, HOUR, OWN, SHARED, UNDOING, USERS, back_up, backed_up_and_deleted, deleted_by_v0_7_1, dies, keys,
     move_tombstones, record, sweep_with, undo, value, write,
 };

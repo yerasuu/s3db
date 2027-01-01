@@ -1,8 +1,8 @@
 //! Committing and reading back, with one handle and with several.
 
-use crate::log::{Edit, append, create_table, records};
-use crate::open::{create, open};
-use crate::store::{Store, objects, redb};
+use super::log::{Edit, append, create_table, records};
+use super::open::{create, open};
+use super::store::{Store, objects, redb};
 use s3db::db::{Batch, Database, Snapshot, Version};
 use s3db::{Backend, ErrorKind};
 use std::sync::Arc;

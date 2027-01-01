@@ -1,6 +1,6 @@
 //! `Collection::update_existing` never creates what it was to change.
 
-use crate::faulty::{Fault, Faulty, Op};
+use super::faulty::{Fault, Faulty, Op};
 use s3db::{Backend, CacheConfig, CachedBackend, Cas, Cipher, Collection, ErrorKind, MAX_UPDATE_ATTEMPTS, Update};
 use std::sync::Arc;
 

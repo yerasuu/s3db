@@ -1,15 +1,16 @@
 //! Destroying a database: what it takes to do it, what is left, and what the handles that are open
 //! are told.
 
-use crate::checkpoint::{
+use super::LocalBackend;
+use super::checkpoint::{
     PREFIX, another_checkpoint, forged, has_all, key as checkpoint_key, put_row, stored, with_checkpoint,
 };
-use crate::commit::{WAIT, one, read, with_table};
-use crate::large::large;
-use crate::log::{Edit, HEADER, Record, key, next, opened, sealed};
-use crate::open::{create, id, open};
-use crate::outcomes::assert_not_stored;
-use crate::store::{Store, cipher, objects, put, redb};
+use super::commit::{WAIT, one, read, with_table};
+use super::large::large;
+use super::log::{Edit, HEADER, Record, key, next, opened, sealed};
+use super::open::{create, id, open};
+use super::outcomes::assert_not_stored;
+use super::store::{Store, cipher, objects, put, redb};
 use s3db::cipher::SALT_LEN;
 use s3db::db::{Database, DatabaseId, NewDatabase, Options};
 use s3db::{Backend, Cipher, ErrorKind, delete_prefix};
@@ -653,13 +654,16 @@ async fn what_arrives_late_goes_with_another_call() {
     assert_eq!(fenced(backend.as_ref()).await, (7, 8));
 }
 
+not_over_ballots! {
+    "about the files engine",
 #[tokio::test]
 #[allow(deprecated)]
 async fn the_files_engine_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let params = s3db::LocalParams::new(dir.path().to_string_lossy().into_owned(), s3db::LocalEngine::Files);
-    let backend: Arc<dyn Backend> = Arc::new(s3db::LocalBackend::new(&params));
+    let backend: Arc<dyn Backend> = Arc::new(LocalBackend::new(&params));
     let id = DatabaseId::from_text("00112233445566778899aabbccddeeff");
     let error = destroy(&backend, id, Remains::Fence).await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Config, "{error:#}");
+}
 }

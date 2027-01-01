@@ -1,7 +1,7 @@
 //! What `gc::sweep` makes of an archived version without its time and of a time
 //! without its version, also when either is only half written or can't be read.
 
-use crate::faulty::{Fault, Faulty, Op, Unconditional};
+use super::faulty::{Fault, Faulty, Op, Unconditional};
 use anyhow::Result;
 use futures::future::BoxFuture;
 use s3db::backup::{

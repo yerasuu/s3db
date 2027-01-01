@@ -12,8 +12,8 @@ use std::sync::atomic::Ordering;
 
 use std::time::Duration;
 
-use crate::common;
-use crate::common::RecordingMetrics;
+use super::common;
+use super::common::RecordingMetrics;
 use std::sync::atomic::AtomicUsize;
 
 fn local(root: &std::path::Path) -> Arc<dyn Backend> {
@@ -446,6 +446,8 @@ async fn a_cached_read_is_served_while_the_circuit_breaker_is_open() {
     assert_eq!(bytes, b"v1");
 }
 
+not_over_ballots! {
+    "a local inner is never spooled, and this one is the S3 driver",
 #[tokio::test]
 async fn build_resilient_backend_roundtrips_through_the_whole_stack() {
     let dir = tempfile::tempdir().unwrap();
@@ -459,6 +461,7 @@ async fn build_resilient_backend_roundtrips_through_the_whole_stack() {
     let (bytes, etag) = stack.get("k").await.unwrap();
     assert_eq!(bytes, b"v1");
     assert!(etag.is_some());
+}
 }
 
 /// Forwards every method to `inner` -- stands in for "a real remote driver"
@@ -505,6 +508,8 @@ impl Backend for PassThroughBackend {
     }
 }
 
+not_over_ballots! {
+    "a local inner is never spooled, and this one is the S3 driver",
 #[tokio::test]
 async fn a_local_inner_never_gets_spooled() {
     let dir = tempfile::tempdir().unwrap();
@@ -525,6 +530,7 @@ async fn a_local_inner_never_gets_spooled() {
         !local_dir.join("spool").exists(),
         "a local inner must never be wrapped in SpooledBackend"
     );
+}
 }
 
 #[tokio::test]

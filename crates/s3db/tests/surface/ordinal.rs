@@ -1,7 +1,7 @@
 use s3db::Cas;
 use s3db::ordinal::*;
 
-use crate::common;
+use super::common;
 
 #[test]
 fn every_value_encodes_to_the_same_width() {

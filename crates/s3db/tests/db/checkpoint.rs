@@ -1,17 +1,17 @@
 //! Checkpoints: what is stored, that opening from one is like reading the whole log, and what
 //! becomes of a handle, or of a listing, that is behind a log that was trimmed.
 
-use crate::bucket::Memory;
-use crate::commit::{WAIT, one, read, with_table};
-use crate::flush::{insert, replace};
-use crate::log::{
+use super::bucket::Memory;
+use super::commit::{WAIT, one, read, with_table};
+use super::flush::{insert, replace};
+use super::log::{
     Edit, HEADER, IdempotencyKey, Record, Sst, Txn, append, create_table, digested, key as log_key, next, opened,
     records, sealed, sealed_bytes, txn, undigested,
 };
-use crate::open::{create, open};
-use crate::outcomes::{assert_not_stored, hold};
-use crate::sst::named;
-use crate::store::{Fault, Op, Store, objects, put, redb};
+use super::open::{create, open};
+use super::outcomes::{assert_not_stored, hold};
+use super::sst::named;
+use super::store::{Fault, Op, Store, objects, put, redb};
 use anyhow::Result;
 use s3db::db::{Batch, Database};
 use s3db::{Backend, Cas, DeleteOutcome, ErrorKind};

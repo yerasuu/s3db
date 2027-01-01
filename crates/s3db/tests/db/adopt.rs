@@ -1,11 +1,11 @@
 //! Making a database of its own out of a copy, section 9.2 of `docs/s3db-commit-log.md`: what it has, and that neither
 //! the copy nor its original has anything to do with it. The clock is paused.
 
-use crate::bucket::Memory;
-use crate::checkpoint::overwrite;
-use crate::commit::{WAIT, one};
-use crate::large::large;
-use crate::store::{cipher, objects, put};
+use super::bucket::Memory;
+use super::checkpoint::overwrite;
+use super::commit::{WAIT, one};
+use super::large::large;
+use super::store::{cipher, objects, put};
 use s3db::cipher::SALT_LEN;
 use s3db::db::{Batch, Database, DatabaseId, NewDatabase, Options, Unknown, Version};
 use s3db::{Backend, Cipher, ErrorKind};
@@ -368,7 +368,7 @@ async fn what_became_of_a_commit_of_the_original_is_still_known() {
     for lsn in 1..=3 {
         let key = format!("{ORIGINAL}/log/{:016}/{lsn:04}", 0);
         let (stored, _) = backend.get(&key).await.unwrap();
-        let plain = cipher.open(&key, crate::log::undigested(&stored)).unwrap();
+        let plain = cipher.open(&key, super::log::undigested(&stored)).unwrap();
         let Named { id } = rmp_serde::from_slice(&plain).unwrap();
         sent.push(Unknown::new(
             lsn,
@@ -428,7 +428,7 @@ async fn format_says_what_it_was_made_of() {
     let key = format!("{NEW}/FORMAT");
     adopt(&backend, &cipher).await.unwrap();
     let (stored, etag) = backend.get(&key).await.unwrap();
-    let plain = cipher.open(&key, crate::log::undigested(&stored)).unwrap();
+    let plain = cipher.open(&key, super::log::undigested(&stored)).unwrap();
     let mut format: Format = rmp_serde::from_slice(&plain).unwrap();
     assert_eq!(plain, rmp_serde::to_vec_named(&format).unwrap());
     assert_eq!((format.format, format.root.as_str()), (1, NEW));
@@ -447,7 +447,7 @@ async fn format_says_what_it_was_made_of() {
         &rmp_serde::to_vec_named(&format).unwrap(),
         s3db::CompressionStrategy::None,
     );
-    let body = crate::log::digested(sealed.unwrap());
+    let body = super::log::digested(sealed.unwrap());
     let put = backend.put_cas(&key, body, etag.as_deref());
     assert_eq!(put.await.unwrap(), s3db::Cas::Ok);
     let id = Database::id_at(backend.as_ref(), &cipher, NEW).await.unwrap();

@@ -4,8 +4,8 @@
 //! The truth is the log as the bucket got it, read by [`Witness`] and not through the engine. The
 //! database after each position follows from it and from what each batch was asked to write.
 
-use crate::bucket::{Moments, Witness};
-use crate::log::{Edit, Txn};
+use super::bucket::{Moments, Witness};
+use super::log::{Edit, Txn};
 use anyhow::Result;
 use s3db::ErrorKind;
 use s3db::db::{Batch, Database, Snapshot, Unknown, Version};

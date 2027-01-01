@@ -1,4 +1,4 @@
-use crate::faulty::{Fault, Faulty, Op};
+use super::faulty::{Fault, Faulty, Op};
 use s3db::backup::{BackupOptions, Destination, RestoreOptions, Source, backup_collection, restore_collection};
 use s3db::gc::{GcConfig, sweep};
 use s3db::{Backend, Cas, Cipher, Collection, ReadSnapshot, get_json, put_json};

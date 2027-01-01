@@ -1,9 +1,10 @@
 //! A store whose requests fail when they are told to, or all of them from one on.
 
+use super::LocalBackend;
 use anyhow::{Result, bail};
 use futures::future::BoxFuture;
 use s3db::cipher::SALT_LEN;
-use s3db::{Backend, Cas, Cipher, DeleteOutcome, ListPage, LocalBackend, LocalEngine, LocalParams};
+use s3db::{Backend, Cas, Cipher, DeleteOutcome, ListPage, LocalEngine, LocalParams};
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -93,6 +94,12 @@ pub async fn put(backend: &dyn Backend, key: &str, body: &[u8]) {
         Cas::Ok,
         "{key}"
     );
+}
+
+/// The name that `--exact` takes for the `peer_process` of the module at `path`, wherever these modules are mounted.
+pub fn peer_of(path: &str) -> String {
+    let (_, within) = path.split_once("::").unwrap();
+    format!("{within}::peer_process")
 }
 
 /// Every object of the store, with its etag.

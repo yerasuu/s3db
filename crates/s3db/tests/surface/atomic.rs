@@ -1,6 +1,6 @@
+use super::LocalBackend;
 use s3db::Cas;
 use s3db::ErrorKind;
-use s3db::LocalBackend;
 use s3db::atomic::*;
 use s3db::backend::Backend;
 use s3db::cipher::Cipher;
@@ -34,6 +34,8 @@ fn by_owner() -> SecondaryIndex {
     SecondaryIndex::new(".conf/index", "widget-owner", Segment::Raw)
 }
 
+not_over_ballots! {
+    "S3 has no native transaction",
 #[tokio::test]
 async fn put_with_index_creates_both_the_row_and_the_pointer() {
     let dir = tempfile::tempdir().unwrap();
@@ -58,7 +60,10 @@ async fn put_with_index_creates_both_the_row_and_the_pointer() {
     assert_eq!(pointer, Some(Pointer { name: "gadget".into() }));
     assert!(etag.is_some());
 }
+}
 
+not_over_ballots! {
+    "S3 has no native transaction",
 /// The whole point of this function: a reader must never see the row
 /// without its pointer, or the pointer without its row.
 #[tokio::test]
@@ -106,7 +111,10 @@ async fn a_conflict_on_either_side_leaves_neither_write_applied() {
         "the pre-existing pointer must be untouched"
     );
 }
+}
 
+not_over_ballots! {
+    "S3 has no native transaction",
 #[tokio::test]
 async fn put_with_index_supports_updating_both_together() {
     let dir = tempfile::tempdir().unwrap();
@@ -163,6 +171,7 @@ async fn put_with_index_supports_updating_both_together() {
         })
     );
 }
+}
 
 #[tokio::test]
 async fn put_with_index_on_files_reports_no_native_capability() {
@@ -182,13 +191,15 @@ async fn put_with_index_on_files_reports_no_native_capability() {
     assert!(err.contains("native transaction capability"), "got: {err}");
 }
 
+not_over_ballots! {
+    "S3 has no native transaction",
 /// Capability discovery used to be a downcast that could only see the type at
 /// the top of the chain, so a driver behind the resilience stack silently lost
 /// its transaction. This is the regression test for that.
 #[tokio::test]
 async fn the_transaction_survives_the_whole_resilience_stack() {
     let dir = tempfile::tempdir().unwrap();
-    let raw: Arc<dyn Backend> = Arc::new(s3db::LocalBackend::new(&s3db::config::LocalParams::new(
+    let raw: Arc<dyn Backend> = Arc::new(LocalBackend::new(&s3db::config::LocalParams::new(
         dir.path().to_string_lossy().to_string(),
         s3db::config::LocalEngine::Redb,
     )));
@@ -214,13 +225,16 @@ async fn the_transaction_survives_the_whole_resilience_stack() {
     assert_eq!(stacked.get("a").await.unwrap().0, b"1".to_vec());
     assert_eq!(stacked.get("b").await.unwrap().0, b"2".to_vec());
 }
+}
 
+not_over_ballots! {
+    "S3 has no native transaction",
 /// The reason the caches claim the capability instead of forwarding it: a
 /// batch that bypassed them would leave stale entries for keys it changed.
 #[tokio::test]
 async fn a_batch_through_a_cache_invalidates_what_it_touched() {
     let dir = tempfile::tempdir().unwrap();
-    let raw: Arc<dyn Backend> = Arc::new(s3db::LocalBackend::new(&s3db::config::LocalParams::new(
+    let raw: Arc<dyn Backend> = Arc::new(LocalBackend::new(&s3db::config::LocalParams::new(
         dir.path().to_string_lossy().to_string(),
         s3db::config::LocalEngine::Redb,
     )));
@@ -246,11 +260,12 @@ async fn a_batch_through_a_cache_invalidates_what_it_touched() {
         "the cache must have dropped its entry for the batched key"
     );
 }
+}
 
 #[tokio::test]
 async fn a_backend_without_the_capability_still_answers_none() {
     let dir = tempfile::tempdir().unwrap();
-    let files: Arc<dyn Backend> = Arc::new(s3db::LocalBackend::new(&s3db::config::LocalParams::new(
+    let files: Arc<dyn Backend> = Arc::new(LocalBackend::new(&s3db::config::LocalParams::new(
         dir.path().to_string_lossy().to_string(),
         s3db::config::LocalEngine::Files,
     )));
@@ -272,6 +287,8 @@ async fn a_backend_without_the_capability_still_answers_none() {
     );
 }
 
+not_over_ballots! {
+    "S3 has no native transaction",
 #[tokio::test]
 async fn put_with_index_refuses_a_row_or_pointer_over_the_object_limit() {
     let dir = tempfile::tempdir().unwrap();
@@ -292,4 +309,5 @@ async fn put_with_index_refuses_a_row_or_pointer_over_the_object_limit() {
         assert!(error.contains("limit for a single object"), "{error:.300}");
         assert!(backend.list_prefix("").await.unwrap().is_empty());
     }
+}
 }

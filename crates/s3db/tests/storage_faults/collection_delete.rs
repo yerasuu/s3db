@@ -1,4 +1,4 @@
-use crate::faulty::{Fault, Faulty, Op};
+use super::faulty::{Fault, Faulty, Op};
 use s3db::ErrorKind;
 use s3db::cipher::SALT_LEN;
 use s3db::gc::sweep;

@@ -1,15 +1,15 @@
 //! That a trimmed database gets two good checkpoints back with nobody committing to it. The clock is paused.
 
-use crate::bucket::Memory;
-use crate::checkpoint::{
+use super::bucket::Memory;
+use super::checkpoint::{
     DAMAGES, another_checkpoint, damage, forged, has_all, key, listed, overwrite, stored, with_two_checkpoints,
     write_checkpoint,
 };
-use crate::commit::WAIT;
-use crate::damaged_checkpoints::open_unencrypted;
-use crate::log::{Edit, digested, key as log_key, records};
-use crate::open::open;
-use crate::store::{Dying, Fault, Op, Store, objects};
+use super::commit::WAIT;
+use super::damaged_checkpoints::open_unencrypted;
+use super::log::{Edit, digested, key as log_key, records};
+use super::open::open;
+use super::store::{Dying, Fault, Op, Store, objects};
 use s3db::cipher::SALT_LEN;
 use s3db::db::{Database, Unknown};
 use s3db::{Backend, Cipher, CompressionStrategy, ErrorKind};
@@ -141,7 +141,7 @@ async fn one_that_needs_what_was_trimmed_does_not_count() {
         panic!("there have to be two");
     };
     damage(backend.as_ref(), older, |_| None).await;
-    crate::store::put(backend.as_ref(), &key(7), &old).await;
+    super::store::put(backend.as_ref(), &key(7), &old).await;
     assert_eq!(database.checkpoint().await.unwrap(), newest + 1);
     let _ = backend.delete(&key(newest)).await.unwrap();
     has_all(&open(backend).await.unwrap()).await;

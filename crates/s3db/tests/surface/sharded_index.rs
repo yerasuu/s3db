@@ -4,11 +4,12 @@ use s3db::index::Segment;
 use s3db::payload::get_json;
 use s3db::sharded_index::*;
 
-use crate::common;
+use super::LocalBackend;
+use super::common;
+use s3db::Backend;
 use s3db::backend::{Cas, DeleteOutcome};
 use s3db::metrics::NoopMetrics;
 use s3db::resilience::RetryBackend;
-use s3db::{Backend, LocalBackend};
 
 use std::sync::Arc;
 

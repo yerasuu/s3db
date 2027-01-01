@@ -1,7 +1,8 @@
 //! `object_exists` and `get_json_uncached` answer with what the store holds now.
 
-use crate::faulty::{Fault, Faulty, Op};
-use s3db::{Backend, LocalBackend};
+use super::LocalBackend;
+use super::faulty::{Fault, Faulty, Op};
+use s3db::Backend;
 use s3db::{
     CacheConfig, CachedBackend, Cas, LocalEngine, LocalParams, RequestCache, delete_object, get_json,
     get_json_uncached, object_exists, put_json,

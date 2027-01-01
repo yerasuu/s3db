@@ -1,10 +1,10 @@
 //! Flushing and dropping snapshots with more rows in memory than are gone over at once.
 
-use crate::commit::{WAIT, one, read, with_table};
-use crate::flush::has;
-use crate::log::{Edit, Sst, append, create_table, txn};
-use crate::open::{open, open_with};
-use crate::sst::{blocks, named};
+use super::commit::{WAIT, one, read, with_table};
+use super::flush::has;
+use super::log::{Edit, Sst, append, create_table, txn};
+use super::open::{open, open_with};
+use super::sst::{blocks, named};
 use futures::future::join_all;
 use s3db::db::{Batch, Database, Options};
 use s3db::{Backend, ErrorKind};

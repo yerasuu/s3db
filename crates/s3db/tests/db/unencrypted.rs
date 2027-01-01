@@ -1,13 +1,13 @@
 //! Without encryption any byte opens, so only the digest that an object ends with tells that one of it changed.
 //! What it says of a checkpoint is in `damaged_checkpoints`. The clock is paused.
 
-use crate::bucket::Memory;
-use crate::checkpoint::{has_all, overwrite, write_checkpoint};
-use crate::commit::{WAIT, one};
-use crate::damaged_checkpoints::open_unencrypted;
-use crate::flush::insert;
-use crate::log::{HEADER, Record, key, undigested};
-use crate::store::{objects, put};
+use super::bucket::Memory;
+use super::checkpoint::{has_all, overwrite, write_checkpoint};
+use super::commit::{WAIT, one};
+use super::damaged_checkpoints::open_unencrypted;
+use super::flush::insert;
+use super::log::{HEADER, Record, key, undigested};
+use super::store::{objects, put};
 use s3db::db::{Database, NewDatabase, Options, Unknown};
 use s3db::{Backend, Cipher, ErrorKind};
 use sha2::{Digest, Sha256};

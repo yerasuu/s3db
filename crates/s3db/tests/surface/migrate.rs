@@ -4,7 +4,7 @@ use s3db::backend::Backend;
 use s3db::cipher::Cipher;
 use s3db::migrate::*;
 
-use crate::common;
+use super::common;
 use s3db::collection::Collection;
 use std::sync::Arc;
 

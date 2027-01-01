@@ -1,7 +1,7 @@
 //! Every due marker has a key of its own, so that whatever is cut halfway, and
 //! whoever gets in between, the next sweep finishes with it.
 
-use crate::faulty::{Faulty, Unconditional};
+use super::faulty::{Faulty, Unconditional};
 use anyhow::{Result, bail};
 use futures::future::BoxFuture;
 use s3db::ttl::{clear_expiry, expire_due, expiry_of, set_expiry};

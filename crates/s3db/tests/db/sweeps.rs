@@ -1,9 +1,9 @@
 //! Freeing the rows that nobody needs in memory any more, which nobody waits for.
 
-use crate::commit::{WAIT, one, read, with_table};
-use crate::many_rows::{fill, name};
-use crate::open::open;
-use crate::stalls::{leave_behind, polls_of};
+use super::commit::{WAIT, one, read, with_table};
+use super::many_rows::{fill, name};
+use super::open::open;
+use super::stalls::{leave_behind, polls_of};
 use s3db::db::{Database, Snapshot};
 use std::sync::Arc;
 use std::time::{Duration, Instant};

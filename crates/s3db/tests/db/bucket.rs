@@ -4,8 +4,8 @@
 //! In memory, so that with the clock paused a run has the same order of requests each time, but for
 //! the waits that the engine takes at random.
 
-use crate::log::{HEADER, Record, key as log_key, opened, undigested};
-use crate::store::{Op, cipher};
+use super::log::{HEADER, Record, key as log_key, opened, undigested};
+use super::store::{Op, cipher};
 use anyhow::{Result, bail};
 use futures::future::BoxFuture;
 use s3db::{Backend, Cas, DeleteOutcome};

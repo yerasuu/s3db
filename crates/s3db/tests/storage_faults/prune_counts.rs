@@ -1,12 +1,12 @@
 //! That each archived version is counted by one `gc::sweep`, whatever other sweeps,
 //! failures and restores there are meanwhile, and dated by none once it is gone.
 
-use crate::faulty::{Fault, Faulty, Op};
-use crate::history_undated::{
+use super::faulty::{Fault, Faulty, Op};
+use super::history_undated::{
     HOUR, WIDGETS, back_up, exists, overwrite, overwritten, remove, sweep_older_than, time_key, time_of, value_key,
 };
-use crate::tombstone_forgets::store;
-use crate::tombstone_races::dies;
+use super::tombstone_forgets::store;
+use super::tombstone_races::dies;
 use s3db::{Backend, Cas, Cipher, GcReport, get_json, list_all_keys, put_json};
 use serde_json::{Value, json};
 use std::path::Path;

@@ -1,6 +1,6 @@
 //! What deletes everything under a prefix leaves a database whole.
 
-use crate::store::{Store, cipher, objects, put, redb};
+use super::store::{Store, cipher, objects, put, redb};
 use s3db::db::{Database, NewDatabase, Options};
 use s3db::{
     Backend, Cas, Cipher, Collection, CompressionStrategy, ErrorKind, MultiIndex, Segment, SweepReport, delete_object,

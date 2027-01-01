@@ -1,4 +1,4 @@
-use crate::faulty::Faulty;
+use super::faulty::Faulty;
 use s3db::ErrorKind;
 use s3db::gc::sweep;
 use s3db::{Cas, Collection, GcConfig};

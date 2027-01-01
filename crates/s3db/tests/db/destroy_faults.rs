@@ -1,13 +1,13 @@
 //! Destroying a database on a store that fails, by somebody who dies halfway, and while others write.
 //! The clock is paused.
 
-use crate::checkpoint::{has_all, key as checkpoint_key, overwrite, put_row, with_checkpoint_in_memory};
-use crate::commit::{WAIT, one, read, with_table};
-use crate::destroy::{BOTH, Remains, assert_destroyed, destroy, fenced, id_there, is_fence};
-use crate::log::{HEADER, key};
-use crate::open::{create, open};
-use crate::outcomes::unknown;
-use crate::store::{Dying, Fault, Op, Store, objects, put};
+use super::checkpoint::{has_all, key as checkpoint_key, overwrite, put_row, with_checkpoint_in_memory};
+use super::commit::{WAIT, one, read, with_table};
+use super::destroy::{BOTH, Remains, assert_destroyed, destroy, fenced, id_there, is_fence};
+use super::log::{HEADER, key};
+use super::open::{create, open};
+use super::outcomes::unknown;
+use super::store::{Dying, Fault, Op, Store, objects, put};
 use s3db::db::Database;
 use s3db::{Backend, Cas, ErrorKind};
 use std::sync::Arc;
@@ -302,7 +302,7 @@ async fn one_that_goes_while_it_is_opened_does_not_open_empty() {
                 destroy(&backend, id, Remains::Nothing).await.unwrap();
                 create(Arc::clone(&backend)).await.unwrap();
             }
-            let id = Database::id_at(backend.as_ref(), &crate::store::cipher(), "app/main")
+            let id = Database::id_at(backend.as_ref(), &super::store::cipher(), "app/main")
                 .await
                 .unwrap();
             let store = Store::over(&backend);

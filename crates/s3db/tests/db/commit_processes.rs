@@ -2,10 +2,10 @@
 //! stored, or was read by another one, stays. Each is this same test binary, run again as
 //! [`peer_process`].
 
-use crate::commit::{WAIT, one, with_table};
-use crate::log::records;
-use crate::open::open;
-use crate::store::redb;
+use super::commit::{WAIT, one, with_table};
+use super::log::records;
+use super::open::open;
+use super::store::{peer_of, redb};
 use s3db::db::Snapshot;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -38,7 +38,7 @@ async fn peer_process() {
 
 fn writer(root: &Path, name: &str) -> Child {
     Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "commit_processes::peer_process", "--ignored", "--nocapture"])
+        .args(["--exact", &peer_of(module_path!()), "--ignored", "--nocapture"])
         .env(ROOT_VAR, root)
         .env(NAME_VAR, name)
         .stdout(Stdio::piped())

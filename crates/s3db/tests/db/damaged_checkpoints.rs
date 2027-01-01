@@ -1,14 +1,14 @@
 //! What tells a checkpoint that was altered from a sound one, and that storing it again replaces nothing else.
 //! The clock is paused.
 
-use crate::bucket::Memory;
-use crate::checkpoint::{
+use super::bucket::Memory;
+use super::checkpoint::{
     DAMAGES, damage, forged, has_all, key, listed, overwrite, stored, with_two_checkpoints, write_checkpoint,
 };
-use crate::commit::WAIT;
-use crate::log::digested;
-use crate::open::{create, open};
-use crate::store::{Dying, Fault, Op, Store, put};
+use super::commit::WAIT;
+use super::log::digested;
+use super::open::{create, open};
+use super::store::{Dying, Fault, Op, Store, put};
 use s3db::cipher::SALT_LEN;
 use s3db::db::{Database, NewDatabase, Options};
 use s3db::{Backend, Cas, Cipher, CompressionStrategy, ErrorKind};
@@ -156,7 +156,7 @@ async fn a_damaged_checkpoint_is_replaced_once_whatever_happens_to_the_requests(
 async fn a_damaged_checkpoint_of_the_database_that_came_after_is_not_replaced() {
     let (_dir, backend, old) = with_two_checkpoints().await;
     let destroyed =
-        Database::destroy_leaving_nothing(Arc::clone(&backend), crate::store::cipher(), "app/main", old.id());
+        Database::destroy_leaving_nothing(Arc::clone(&backend), super::store::cipher(), "app/main", old.id());
     destroyed.await.unwrap();
     let new = create(Arc::clone(&backend)).await.unwrap();
     assert_ne!(new.id(), old.id());

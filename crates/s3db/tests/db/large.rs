@@ -1,16 +1,16 @@
 //! Transactions whose rows go in an object of their own, sections 4.2, 4.7 and 9 of
 //! `docs/s3db-commit-log.md`. The clock is paused but where threads race.
 
-use crate::checkpoint;
-use crate::commit::{WAIT, one, read, with_table};
-use crate::commit_faults::{rival, through_store};
-use crate::flush::{has, insert, overwrite, replace};
-use crate::flush_faults::{Upload, Uploads};
-use crate::log::{Data, Edit, Sst, Txn, append, key, records};
-use crate::open::open;
-use crate::outcomes::{assert_not_stored, hold, unknown};
-use crate::sst::{Row, TAIL, Wrong, blocks, forged, key as sst_key, named, row};
-use crate::store::{Dying, Fault, Op, Store, put, redb};
+use super::checkpoint;
+use super::commit::{WAIT, one, read, with_table};
+use super::commit_faults::{rival, through_store};
+use super::flush::{has, insert, overwrite, replace};
+use super::flush_faults::{Upload, Uploads};
+use super::log::{Data, Edit, Sst, Txn, append, key, records};
+use super::open::open;
+use super::outcomes::{assert_not_stored, hold, unknown};
+use super::sst::{Row, TAIL, Wrong, blocks, forged, key as sst_key, named, row};
+use super::store::{Dying, Fault, Op, Store, put, redb};
 use futures::future::join_all;
 use s3db::cipher::SALT_LEN;
 use s3db::db::{Batch, Database, NewDatabase, Options, Version};

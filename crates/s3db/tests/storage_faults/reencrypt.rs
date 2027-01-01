@@ -1,7 +1,7 @@
 //! Deletes that aren't confirmed while `reencrypt` rewrites their entries: the
 //! sweep has to finish them all the same, and nothing else.
 
-use crate::faulty::{Fault, Faulty, Op, Unconditional};
+use super::faulty::{Fault, Faulty, Op, Unconditional};
 use s3db::gc::sweep;
 use s3db::key_rotation::{KeyRing, ReencryptReport, SkipReason, get_or_create_keyring, reencrypt, rotate};
 use s3db::lsm::WriterLease;
@@ -235,6 +235,8 @@ async fn a_delete_recorded_as_done_by_an_older_sweep_is_owed_under_another_key()
     assert_eq!(value(&backend, &ring, &PLAIN, "a").await, None);
 }
 
+not_over_ballots! {
+    "loads a redb bucket with etags of its own",
 /// Up to v0.6.3 the `local` engines numbered every entry from 1, so these two
 /// have the same etag, and the same value. The delete of "a" did land.
 #[tokio::test]
@@ -264,6 +266,7 @@ async fn the_delete_of_one_entry_is_not_passed_on_to_another() {
     );
     sweep_now(&backend, ring.active_only(), &PLAIN).await;
     assert_eq!(value(&backend, &ring, &PLAIN, "a.b").await, Some(1));
+}
 }
 
 /// Written after the delete, by somebody who wants it to stay.

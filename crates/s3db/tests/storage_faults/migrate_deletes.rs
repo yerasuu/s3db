@@ -1,7 +1,7 @@
 //! Deletes that aren't confirmed when a migration rewrites their entries: the
 //! sweep has to finish them all the same, and nothing else.
 
-use crate::faulty::{Fault, Faulty, Op};
+use super::faulty::{Fault, Faulty, Op};
 use anyhow::Result;
 use s3db::gc::sweep;
 use s3db::key_rotation::{KeyRing, SkipReason, get_or_create_keyring, reencrypt, rotate};

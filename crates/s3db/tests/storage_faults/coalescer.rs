@@ -1,4 +1,4 @@
-use crate::faulty::{Fault, Faulty, Op};
+use super::faulty::{Fault, Faulty, Op};
 use s3db::{Backend, Cas, ErrorKind, WriteCoalescer};
 use std::sync::Arc;
 use std::time::Duration;

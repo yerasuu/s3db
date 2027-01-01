@@ -1,4 +1,4 @@
-use crate::faulty::{Fault, Faulty, Marking, Op};
+use super::faulty::{Fault, Faulty, Marking, Op};
 use s3db::ErrorKind;
 use s3db::backup::{
     BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,

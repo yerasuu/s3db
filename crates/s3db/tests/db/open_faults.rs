@@ -1,8 +1,8 @@
 //! Creating and opening a database on a store that fails, and a process that dies on the
 //! way. The clock is paused, so that the waits between attempts take no time.
 
-use crate::open::{create, id, open, stored_id};
-use crate::store::{Dying, Fault, Op, Store, objects, put, redb};
+use super::open::{create, id, open, stored_id};
+use super::store::{Dying, Fault, Op, Store, objects, put, redb};
 use s3db::ErrorKind;
 use std::sync::Arc;
 

@@ -1,6 +1,17 @@
 //! The new engine, `s3db::db`, through its public surface. What it stores is read here with
 //! structures of these tests, from `docs/s3db-commit-log.md` and not from the crate.
 
+#[allow(unused_imports)] // the local engine that the modules are written against
+use s3db::LocalBackend;
+
+/// `not_over_ballots!(why, test)`: a test that says something of the local engine, or of what ballots can't do yet. It
+/// runs here, and is ignored where these modules are mounted over ballots.
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+
 mod adopt;
 mod adopt_faults;
 mod blocked_pool;

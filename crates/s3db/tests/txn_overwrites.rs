@@ -1,6 +1,8 @@
 //! What becomes of a value that a plain write stored, and was told that it had, while a `run_update`
 //! was writing the same key.
 
+use s3db::LocalBackend;
+
 #[path = "storage_faults/faulty.rs"]
 #[allow(dead_code)]
 mod faulty;

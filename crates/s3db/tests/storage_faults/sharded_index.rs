@@ -1,6 +1,6 @@
 //! Rebalancing where the store can't delete conditionally, which moving an entry takes.
 
-use crate::faulty::{Fault, Faulty, Op, Unconditional};
+use super::faulty::{Fault, Faulty, Op, Unconditional};
 use s3db::{Backend, Cipher, ErrorKind, NoopMetrics, Segment, ShardedIndex, list_all_keys};
 
 const NAMES: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"];

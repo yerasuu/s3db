@@ -1,14 +1,14 @@
 //! The limit on the memory of the rows that nobody has flushed: commits wait for a flush, and nothing else does.
 //! The clock is paused but where several runtimes take part, so a wait that ends doesn't tell how long it took.
 
-use crate::commit::{WAIT, one, read, with_table};
-use crate::commit_faults::rival;
-use crate::flush::{insert, replace};
-use crate::idle_runtimes::runtime;
-use crate::log::{append, create_table, key, records, txn};
-use crate::open::{create, open, open_with};
-use crate::outcomes::{assert_not_stored, unknown};
-use crate::store::{Dying, Fault, Op, Store, redb};
+use super::commit::{WAIT, one, read, with_table};
+use super::commit_faults::rival;
+use super::flush::{insert, replace};
+use super::idle_runtimes::runtime;
+use super::log::{append, create_table, key, records, txn};
+use super::open::{create, open, open_with};
+use super::outcomes::{assert_not_stored, unknown};
+use super::store::{Dying, Fault, Op, Store, redb};
 use futures::future::join_all;
 use s3db::db::{Batch, Database, Options};
 use s3db::{Backend, ErrorKind};

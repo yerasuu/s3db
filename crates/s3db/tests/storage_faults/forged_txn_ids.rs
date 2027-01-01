@@ -1,11 +1,12 @@
 //! A transaction record that names another as its own. Without encryption anyone
 //! who can write to the bucket can store one, and a sweep acts on what it says.
 
-use crate::faulty::{Fault, Faulty, Op};
+use super::LocalBackend;
+use super::faulty::{Fault, Faulty, Op};
 use base64::Engine;
 use s3db::{
-    Backend, Cas, Cipher, ErrorKind, LocalBackend, LocalEngine, LocalParams, UpdateOp, UpdateState, get_json,
-    list_all_keys, put_json, recover_stale_updates, run_update, txn,
+    Backend, Cas, Cipher, ErrorKind, LocalEngine, LocalParams, UpdateOp, UpdateState, get_json, list_all_keys,
+    put_json, recover_stale_updates, run_update, txn,
 };
 use serde_json::json;
 use std::path::Path;

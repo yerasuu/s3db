@@ -1,18 +1,18 @@
 //! Trimming the log: what it leaves, what it needs before it destroys anything, and what becomes of
 //! whoever is behind.
 
-use crate::checkpoint::{
+use super::checkpoint::{
     another_checkpoint, forged, has_all, hiding_ssts, key as checkpoint_key, listed, overwrite, put_row, remnant,
     stored, with_two_checkpoints,
 };
-use crate::commit::{WAIT, one, read, with_table};
-use crate::flush::{insert, replace};
-use crate::large::padded;
-use crate::log::{Edit, HEADER, digested, key, next, records, sealed, undigested};
-use crate::open::open;
-use crate::outcomes::{assert_not_stored, hold, unknown};
-use crate::sst::{TAIL, key as sst_key, named};
-use crate::store::{Fault, Op, Store, cipher, objects, put};
+use super::commit::{WAIT, one, read, with_table};
+use super::flush::{insert, replace};
+use super::large::padded;
+use super::log::{Edit, HEADER, digested, key, next, records, sealed, undigested};
+use super::open::open;
+use super::outcomes::{assert_not_stored, hold, unknown};
+use super::sst::{TAIL, key as sst_key, named};
+use super::store::{Fault, Op, Store, cipher, objects, put};
 use s3db::db::{Batch, Database, Unknown};
 use s3db::{Backend, Cas, ErrorKind};
 use serde::{Deserialize, Serialize};
@@ -732,7 +732,7 @@ async fn a_trimmed_database_that_lost_its_format_is_not_created_again() {
     let _ = backend.delete("app/main/FORMAT").await.unwrap();
     for opened in [
         open(Arc::clone(&backend)).await,
-        crate::open::create(Arc::clone(&backend)).await,
+        super::open::create(Arc::clone(&backend)).await,
     ] {
         let error = opened.unwrap_err();
         assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
@@ -814,7 +814,7 @@ async fn a_counter_loses_nothing_while_the_log_is_trimmed() {
 #[tokio::test]
 async fn a_record_is_trimmed_by_its_header() {
     let (_dir, backend, database) = with_table().await;
-    let edits = vec![crate::log::Edit::Noop];
+    let edits = vec![super::log::Edit::Noop];
     let record = next(backend.as_ref(), Vec::new(), edits).await;
     put(backend.as_ref(), &key(2), &sealed(&key(2), &record)).await;
     put_row(&database, "k", "v").await;

@@ -1,9 +1,9 @@
 //! Following the log: what a handle sees of others, and a log that is damaged or can't be read.
 
-use crate::commit::{WAIT, one, read, with_table};
-use crate::log::{append, create_table, key, next, records, sealed, txn};
-use crate::open::open;
-use crate::store::{Dying, Fault, Op, Store, put};
+use super::commit::{WAIT, one, read, with_table};
+use super::log::{append, create_table, key, next, records, sealed, txn};
+use super::open::open;
+use super::store::{Dying, Fault, Op, Store, put};
 use s3db::db::Database;
 use s3db::{Backend, CacheConfig, CachedBackend, Cas, ErrorKind};
 use std::sync::Arc;

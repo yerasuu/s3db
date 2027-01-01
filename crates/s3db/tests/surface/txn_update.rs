@@ -1,6 +1,6 @@
+use super::LocalBackend;
 use s3db::Cas;
 use s3db::ErrorKind;
-use s3db::LocalBackend;
 use s3db::backend::Backend;
 use s3db::cipher::Cipher;
 use s3db::config::{LocalEngine, LocalParams};

@@ -1,16 +1,16 @@
 //! Trimming on a store that fails, and a process that dies on the way. The clock is paused.
 
-use crate::checkpoint::{
+use super::checkpoint::{
     PREFIX, another_checkpoint, has_all, key as checkpoint_key, listed, put_row, with_two_checkpoints,
 };
-use crate::commit::{WAIT, one, read, with_table};
-use crate::flush::insert;
-use crate::large::large;
-use crate::log::{HEADER, key};
-use crate::open::open;
-use crate::outcomes::{assert_not_stored, hold};
-use crate::store::{Dying, Fault, Op, Store, objects};
-use crate::trim::{maintain, maintained, trimmed};
+use super::commit::{WAIT, one, read, with_table};
+use super::flush::insert;
+use super::large::large;
+use super::log::{HEADER, key};
+use super::open::open;
+use super::outcomes::{assert_not_stored, hold};
+use super::store::{Dying, Fault, Op, Store, objects};
+use super::trim::{maintain, maintained, trimmed};
 use s3db::{Backend, CacheConfig, CachedBackend, Cas, ErrorKind, RetryBackend};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -72,7 +72,7 @@ async fn a_record_is_trimmed_once_whatever_happens_to_its_requests() {
     for (name, decorate) in decorators {
         for (what, faults) in cases {
             let what = format!("{name}, {what}");
-            let (_dir, backend, first) = crate::checkpoint::with_checkpoint().await;
+            let (_dir, backend, first) = super::checkpoint::with_checkpoint().await;
             put_row(&first, "more", "5").await;
             assert!(first.flush(WAIT).await.unwrap());
             assert_eq!(first.checkpoint().await.unwrap(), 9);

@@ -2,7 +2,8 @@ use s3db::ErrorKind;
 use s3db::cipher::Cipher;
 use s3db::index::*;
 
-use s3db::{Backend, Cas, DeleteOutcome, LocalBackend};
+use super::LocalBackend;
+use s3db::{Backend, Cas, DeleteOutcome};
 
 fn test_backend_and_cipher(root: &std::path::Path) -> (LocalBackend, Cipher) {
     test_backend_and_cipher_with(root, s3db::config::LocalEngine::Files)
@@ -273,6 +274,8 @@ async fn resolve_range_on_files_reports_no_native_capability() {
     assert!(err.contains("native range capability"), "got: {err}");
 }
 
+not_over_ballots! {
+    "S3 has no native range reads of keys",
 #[tokio::test]
 async fn resolve_range_on_redb_returns_the_bounded_slice_in_order() {
     let dir = tempfile::tempdir().unwrap();
@@ -299,7 +302,10 @@ async fn resolve_range_on_redb_returns_the_bounded_slice_in_order() {
         "upper bound must be exclusive, lower bound inclusive"
     );
 }
+}
 
+not_over_ballots! {
+    "S3 has no native range reads of keys",
 #[tokio::test]
 async fn resolve_range_refuses_a_stored_value_nested_too_deeply() {
     let dir = tempfile::tempdir().unwrap();
@@ -322,7 +328,10 @@ async fn resolve_range_refuses_a_stored_value_nested_too_deeply() {
     let error = found.unwrap_err().to_string();
     assert!(error.contains("nests"), "{error}");
 }
+}
 
+not_over_ballots! {
+    "S3 has no native range reads of keys",
 #[tokio::test]
 async fn resolve_range_on_redb_is_empty_for_a_bound_with_no_matches() {
     let dir = tempfile::tempdir().unwrap();
@@ -337,7 +346,10 @@ async fn resolve_range_on_redb_is_empty_for_a_bound_with_no_matches() {
         .unwrap();
     assert!(found.is_empty());
 }
+}
 
+not_over_ballots! {
+    "S3 has no native range reads of keys",
 /// The exact edge case `segment_prefix`'s own doc comment reasons
 /// through: one `raw` value that's a proper prefix of another. A naive
 /// bound built from `key()` (which appends `.json` before comparing)
@@ -372,6 +384,7 @@ async fn resolve_range_handles_a_raw_value_that_prefixes_another() {
             ("ac".to_string(), Pointer { owner: "ac".into() }),
         ]
     );
+}
 }
 
 #[tokio::test]

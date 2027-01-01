@@ -1,6 +1,6 @@
 //! `Collection::get_many` answers for each name on its own.
 
-use crate::faulty::{Fault, Faulty, Op};
+use super::faulty::{Fault, Faulty, Op};
 use s3db::error::is_undecodable;
 use s3db::{
     Backend, CacheConfig, CachedBackend, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, ErrorKind,
