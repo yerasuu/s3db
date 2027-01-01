@@ -124,7 +124,7 @@ pub use coalescer::WriteCoalescer;
 pub use collection::{
     Collection, KeyEntropy, MAX_UPDATE_ATTEMPTS, PurgeState, Singleton, Tombstone, Update, cas_backoff,
 };
-pub use config::{BackendConfig, LocalEngine, LocalParams, R2Params, S3Params};
+pub use config::{Arbitration, BackendConfig, LocalEngine, LocalParams, R2Params, S3Params};
 pub use error::{ErrorKind, UnreadableObject};
 pub use fingerprint::BucketFingerprint;
 pub use gc::{GcConfig, GcReport};

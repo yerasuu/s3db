@@ -446,7 +446,9 @@ such a server** when writers meet at a key.
 The `s3`/`r2` drivers check both on the first conditional write or `put_stream` of each backend. They create a small object under
 `.conf/s3-delete-probe/`, try to create it again and to replace it under a wrong etag; then four writers at once try to
 create another object, and four to replace the first one. Both objects are removed. That is 17 requests (11 `PUT`, 4
-`HEAD`, 2 `DELETE`), about eight round trips, once per backend; writes that come meanwhile wait for it.
+`HEAD`, 2 `DELETE`), about eight round trips, once per backend; writes that come meanwhile wait for it. One `GET` before
+them looks for `.conf/s3-arbitration.json`, the mark of a bucket that is written in
+[another way](../s3db-slot-arbitration.md), which fails with `ErrorKind::Config`.
 
 - **If either attempt is accepted, or more than one of the four writers**, every conditional write of that backend
   fails with `ErrorKind::Refused` and writes nothing. There is no setting to go on regardless. Use a server, or a

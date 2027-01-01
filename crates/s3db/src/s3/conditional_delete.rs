@@ -117,6 +117,7 @@ impl S3Backend {
         if let Some(&known) = state.verdict.get() {
             return Ok(known);
         }
+        self.ensure_plain_bucket().await?;
         let verdict = self.probe_conditional_delete().await?;
         if state.verdict.set(verdict).is_ok() {
             match verdict {

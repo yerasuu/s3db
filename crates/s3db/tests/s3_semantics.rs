@@ -3,6 +3,7 @@
 //! machine.
 
 use base64::Engine;
+use md5::Digest;
 use s3db::key_rotation::{KeyRing, forget_key, get_or_create_keyring, reencrypt, rotate, scan_key_usage};
 use s3db::ttl::{expire_due, set_expiry};
 use s3db::txn::{self, TxnOp};
@@ -22,6 +23,8 @@ use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+#[path = "s3_semantics/ballots.rs"]
+mod ballots;
 #[path = "s3_semantics/batch_deletes.rs"]
 mod batch_deletes;
 #[path = "s3_semantics/clock_verdict.rs"]
@@ -113,7 +116,7 @@ enum Endpoint {
     /// Every request fails with this status and code.
     Fails(u16, &'static str),
     /// The first request fails with this status and code, the rest are
-    /// answered as AWS does. The driver's check for conditional writes doesn't count.
+    /// answered as AWS does. The driver's checks of how it can write don't count.
     FailsOnce(u16, &'static str),
     /// Requests for a key with more than 255 bytes between slashes, as on
     /// RustFS and MinIO, or with "rejected" in it, fail with this status and code.
@@ -131,6 +134,14 @@ enum Endpoint {
     ListsNothing,
     /// Every key of a batch delete fails with this code.
     KeyErrors(&'static str),
+    /// Listings show what there was before the last change.
+    ListsLate,
+    /// Listings still show what was deleted last.
+    ListsDeleted,
+    /// Listings begin at the first key, whatever they are asked.
+    IgnoresStartAfter,
+    /// Listings aren't in the order of the bytes of the keys.
+    ListsUnordered,
 }
 
 /// What the keys start with that the driver tries anything out at.
@@ -138,6 +149,9 @@ const PROBE: &str = ".conf/s3-delete-probe/";
 
 /// What they start with where it is conditional writes.
 const PUT_PROBE: &str = ".conf/s3-delete-probe/put-";
+
+/// What says that a bucket is written with `experimental_arbitration`.
+const MARK: &str = ".conf/s3-arbitration.json";
 
 /// How long a write is under way where that matters: enough for others sent at the same
 /// time to arrive meanwhile, also on a busy machine.
@@ -191,8 +205,16 @@ enum Mishap {
     Hold(unruly_store::Hold),
     /// It is carried out and the connection is closed with no answer.
     CutReply,
+    /// The connection is closed, and it isn't carried out.
+    CutRequest,
+    /// The connection is closed, and it is carried out once the test lets it go.
+    CutAndHold(unruly_store::Hold),
     /// A listing shows the store as it was then.
     ListAsOf(unruly_store::Snapshot),
+    /// A batch delete is answered with a `200` that says of each key that it wasn't deleted.
+    KeepKeys,
+    /// A listing leaves these out.
+    ListWithout(Vec<String>),
 }
 
 struct Fake {
@@ -201,7 +223,13 @@ struct Fake {
     /// The next one of each request, once.
     mishaps: Mutex<Vec<(String, Mishap)>>,
     /// Key to body and version, the version being its etag.
-    objects: Mutex<BTreeMap<String, (Vec<u8>, usize)>>,
+    objects: Mutex<unruly_store::Snapshot>,
+    /// What there was before the last change.
+    before: Mutex<unruly_store::Snapshot>,
+    /// Whether etags are the MD5 of what is stored, as on S3, and not a version that tests can count on.
+    gives_md5: AtomicBool,
+    /// Keys in one page of a listing.
+    page: AtomicUsize,
     /// Those that listings say were stored at midnight, when it is noon. They say nothing of the rest.
     old: Mutex<HashSet<String>>,
     /// When each was stored, by the clock of here, which listings only say if this is on.
@@ -235,6 +263,9 @@ impl Fake {
             endpoint,
             mishaps: Mutex::default(),
             objects: Mutex::default(),
+            before: Mutex::default(),
+            gives_md5: AtomicBool::new(false),
+            page: AtomicUsize::new(PAGE),
             old: Mutex::default(),
             stored_at: Mutex::default(),
             says_stored_at: AtomicBool::new(false),
@@ -255,15 +286,19 @@ impl Fake {
     }
 
     fn connect(&self) -> Arc<dyn Backend> {
+        build_backend(&self.config("")).unwrap()
+    }
+
+    /// For a backend of this store, with `more` in its configuration.
+    fn config(&self, more: &str) -> BackendConfig {
         let addr = self.addr;
-        let config: BackendConfig = toml::from_str(&format!(
+        toml::from_str(&format!(
             "driver = 's3'\nbucket = 'b'\naccess_key_id = 'AKIDEXAMPLE'\nsecret_access_key = 'secret'\n\
              endpoint_url = 'http://{addr}'\npath_style = true\nallow_insecure_http = true\n\
-             time_servers = {servers:?}",
+             time_servers = {servers:?}\n{more}",
             servers = self.time_servers.lock().unwrap(),
         ))
-        .unwrap();
-        build_backend(&config).unwrap()
+        .unwrap()
     }
 
     fn next(&self, request: &str, mishap: Mishap) {
@@ -286,17 +321,20 @@ impl Fake {
         // The driver's own must not move the etags that tests count on. As on S3, theirs is a
         // digest of the body, so one written over with the same keeps it.
         let version = match key.starts_with(PROBE) {
+            _ if self.gives_md5.load(Ordering::Relaxed) => {
+                u128::from_be_bytes(md5::Md5::digest(body).as_slice().try_into().unwrap())
+            }
             true => {
                 let mut digest = DefaultHasher::new();
                 body.hash(&mut digest);
-                digest.finish() as usize
+                u128::from(digest.finish())
             }
-            false => self.writes.fetch_add(1, Ordering::Relaxed),
+            false => self.writes.fetch_add(1, Ordering::Relaxed) as u128,
         };
         self.store_as(key, body, version)
     }
 
-    fn store_as(&self, key: &str, body: &[u8], version: usize) -> String {
+    fn store_as(&self, key: &str, body: &[u8], version: u128) -> String {
         self.old.lock().unwrap().remove(key);
         let now = self.clock.lock().unwrap().now();
         self.stored_at.lock().unwrap().insert(key.to_string(), now);
@@ -345,11 +383,11 @@ impl Fake {
             .count()
     }
 
-    /// Whether the request being answered is the first, but for the driver's check for
-    /// conditional writes.
-    fn is_first(&self) -> bool {
+    /// Whether `request` is the first, but for the driver's checks of how it can write.
+    fn is_first(&self, request: &Request) -> bool {
+        let is_check = |request: &str| request.contains(PUT_PROBE) || request.contains(MARK);
         let seen = self.seen.lock().unwrap();
-        seen.iter().filter(|request| !request.contains(PUT_PROBE)).count() == 1
+        !is_check(&request.key) && seen.iter().filter(|request| !is_check(request)).count() == 1
     }
 
     async fn serve(self: Arc<Self>, mut socket: TcpStream) {
@@ -385,6 +423,14 @@ impl Fake {
                     self.mishaps.lock().unwrap().extend(following);
                     None
                 }
+                Some(Mishap::CutRequest) => return,
+                Some(Mishap::CutAndHold(hold)) => {
+                    drop(socket);
+                    if let Some(report) = hold.wait().await {
+                        let _ = report.send(self.answer_in_time(&request).await.status);
+                    }
+                    return;
+                }
                 Some(Mishap::Hold(hold)) => {
                     // Dropped by the test, the request is one that never arrives.
                     let Some(report) = hold.wait().await else { return };
@@ -399,6 +445,14 @@ impl Fake {
                 _ if self.clock.lock().unwrap().refuses(&request) => error(403, "RequestTimeTooSkewed"),
                 Some(Mishap::ListAsOf(then)) if request.query.contains_key("list-type") => {
                     self.list(&request.query, then)
+                }
+                Some(Mishap::KeepKeys) => delete_answer(&request.body, |key| {
+                    format!("<Error><Key>{key}</Key><Code>AccessDenied</Code></Error>")
+                }),
+                Some(Mishap::ListWithout(names)) => {
+                    let mut shown = self.snapshot();
+                    shown.retain(|key, _| !names.contains(key));
+                    self.list(&request.query, &shown)
                 }
                 _ => self.answer_in_time(&request).await,
             };
@@ -442,6 +496,9 @@ impl Fake {
     }
 
     async fn answer_in_time(&self, request: &Request) -> Response {
+        if matches!(request.method.as_str(), "PUT" | "POST" | "DELETE") {
+            *self.before.lock().unwrap() = self.snapshot();
+        }
         let found = self.objects.lock().unwrap().get(&request.key).cloned();
         match self.endpoint {
             Endpoint::TakesOverlapping(header) if request.method == "PUT" && request.headers.contains_key(header) => {
@@ -468,7 +525,7 @@ impl Fake {
     }
 
     /// `stored` is what the conditions of `request` are checked against.
-    fn answer(&self, request: &Request, stored: Option<(Vec<u8>, usize)>) -> Response {
+    fn answer(&self, request: &Request, stored: Option<(Vec<u8>, u128)>) -> Response {
         if self.endpoint == Endpoint::NoSuchBucket {
             return error(404, "NoSuchBucket");
         }
@@ -489,7 +546,7 @@ impl Fake {
             Endpoint::DeniesDeletingProbes if request.method == "DELETE" && request.key.contains("s3-delete-probe") => {
                 return error(403, "AccessDenied");
             }
-            Endpoint::FailsOnce(status, code) if !request.key.starts_with(PUT_PROBE) && self.is_first() => {
+            Endpoint::FailsOnce(status, code) if self.is_first(request) => {
                 return error(status, code);
             }
             _ => {}
@@ -502,8 +559,13 @@ impl Fake {
             return self.delete_batch(&request.body);
         }
         if request.query.contains_key("list-type") {
-            let now = self.snapshot();
-            return self.list(&request.query, &now);
+            let mut shown = self.snapshot();
+            match self.endpoint {
+                Endpoint::ListsLate => shown = self.before.lock().unwrap().clone(),
+                Endpoint::ListsDeleted => shown.extend(self.before.lock().unwrap().clone()),
+                _ => {}
+            }
+            return self.list(&request.query, &shown);
         }
         let current = stored.as_ref().map(|(_, version)| etag(*version));
         let if_match = match (self.endpoint, request.method.as_str()) {
@@ -519,7 +581,7 @@ impl Fake {
             _ => error(412, "PreconditionFailed"),
         };
         match request.method.as_str() {
-            _ if self.endpoint == Endpoint::DeniesFirstRequest && self.count("") == 1 => error(403, "AccessDenied"),
+            _ if self.endpoint == Endpoint::DeniesFirstRequest && self.is_first(request) => error(403, "AccessDenied"),
             "DELETE" if self.endpoint == Endpoint::RefusesConditionalDelete && if_match.is_some() => {
                 error(501, "NotImplemented")
             }
@@ -559,33 +621,25 @@ impl Fake {
     }
 
     fn delete_batch(&self, body: &[u8]) -> Response {
-        let body = String::from_utf8_lossy(body);
-        let mut deleted = String::new();
-        for part in body.split("<Key>").skip(1) {
-            let key = part.split("</Key>").next().unwrap();
+        delete_answer(body, |key| {
             if let Endpoint::KeyErrors(code) = self.endpoint {
-                deleted.push_str(&format!("<Error><Key>{key}</Key><Code>{code}</Code></Error>"));
-                continue;
+                return format!("<Error><Key>{key}</Key><Code>{code}</Code></Error>");
             }
-            self.objects.lock().unwrap().remove(key);
-            deleted.push_str(&format!("<Deleted><Key>{key}</Key></Deleted>"));
-        }
-        Response {
-            status: 200,
-            etag: None,
-            content_range: None,
-            body: format!("<?xml version=\"1.0\"?><DeleteResult>{deleted}</DeleteResult>").into_bytes(),
-        }
+            self.objects.lock().unwrap().remove(&from_xml(key));
+            format!("<Deleted><Key>{key}</Key></Deleted>")
+        })
     }
 
     /// A continuation token is the key its page starts after, behind a `t`.
     fn list(&self, query: &BTreeMap<String, String>, objects: &unruly_store::Snapshot) -> Response {
         let token = query.get("continuation-token").map(|token| &token[1..]);
+        let start = query.get("start-after").map(String::as_str);
         let after = token
-            .or(query.get("start-after").map(String::as_str))
+            .or(start.filter(|_| self.endpoint != Endpoint::IgnoresStartAfter))
             .unwrap_or_default();
         let prefix = query.get("prefix").map(String::as_str).unwrap_or_default();
-        let limit = query.get("max-keys").map_or(PAGE, |max| PAGE.min(max.parse().unwrap()));
+        let most = self.page.load(Ordering::Relaxed);
+        let limit = query.get("max-keys").map_or(most, |max| most.min(max.parse().unwrap()));
         let page = match self.endpoint {
             Endpoint::EmptyFirstPage if token.is_none() => 0,
             Endpoint::EmptyTruncatedWithoutToken => 0,
@@ -601,6 +655,10 @@ impl Fake {
                 _ => true,
             })
             .collect();
+        let mut rest = rest;
+        if self.endpoint == Endpoint::ListsUnordered {
+            rest.sort_by_key(|key| key.replace('!', "~"));
+        }
         let listed = &rest[..page.min(rest.len())];
         let truncated = listed.len() < rest.len();
         let contents: String = listed
@@ -613,6 +671,7 @@ impl Fake {
                 let since = old
                     .or(stored)
                     .map_or(String::new(), |at| format!("<LastModified>{at}</LastModified>"));
+                let key = to_xml(key);
                 format!("<Contents><Key>{key}</Key><Size>{size}</Size><ETag>{etag}</ETag>{since}</Contents>")
             })
             .collect();
@@ -622,7 +681,7 @@ impl Fake {
             _ => truncated.then(|| listed.last().map_or(after, |key| key.as_str())),
         };
         let next = next.map_or(String::new(), |key| {
-            format!("<NextContinuationToken>t{key}</NextContinuationToken>")
+            format!("<NextContinuationToken>t{}</NextContinuationToken>", to_xml(key))
         });
         let body = format!(
             "<?xml version=\"1.0\"?><ListBucketResult><IsTruncated>{truncated}</IsTruncated>{contents}{next}</ListBucketResult>"
@@ -633,6 +692,22 @@ impl Fake {
             content_range: None,
             body: body.into_bytes(),
         }
+    }
+}
+
+/// With what `of_key` says of each key of a `DeleteObjects`, which it is given as it is in the XML.
+fn delete_answer(body: &[u8], of_key: impl Fn(&str) -> String) -> Response {
+    let body = String::from_utf8_lossy(body);
+    let keys = body
+        .split("<Key>")
+        .skip(1)
+        .map(|part| part.split("</Key>").next().unwrap());
+    let said: String = keys.map(of_key).collect();
+    Response {
+        status: 200,
+        etag: None,
+        content_range: None,
+        body: format!("<?xml version=\"1.0\"?><DeleteResult>{said}</DeleteResult>").into_bytes(),
     }
 }
 
@@ -647,7 +722,7 @@ fn is_hidden(keys: &[String], key: &str, prefix: &str) -> bool {
 
 /// `bytes=first-last` as S3 answers it: cut at the end of the object, and a
 /// `416` for one that starts at or past it.
-fn ranged(body: &[u8], version: usize, range: &str) -> Response {
+fn ranged(body: &[u8], version: u128, range: &str) -> Response {
     let (first, last) = range.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
     let (first, last): (usize, usize) = (first.parse().unwrap(), last.parse().unwrap());
     if first >= body.len() {
@@ -662,8 +737,21 @@ fn ranged(body: &[u8], version: usize, range: &str) -> Response {
     }
 }
 
-fn etag(version: usize) -> String {
-    format!("\"v{version}\"")
+/// A version is a count, or a digest if it takes more than half of it.
+fn etag(version: u128) -> String {
+    match u64::try_from(version) {
+        Ok(version) => format!("\"v{version}\""),
+        Err(_) => format!("\"{version:032x}\""),
+    }
+}
+
+fn to_xml(key: &str) -> String {
+    key.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;")
+}
+
+fn from_xml(text: &str) -> String {
+    let text = text.replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">");
+    text.replace("&amp;", "&")
 }
 
 fn error(status: u16, code: &str) -> Response {

@@ -18,6 +18,8 @@ const MAX_EMPTY_PAGES: u32 = 1000;
 pub(super) struct Listing<'a> {
     bucket: &'a str,
     prefix: &'a str,
+    /// What errors call it, if not by the prefix.
+    shown: &'a str,
     /// The last key so far, or the one that the listing begins after.
     last: Option<String>,
     empty_pages: u32,
@@ -29,10 +31,15 @@ impl<'a> Listing<'a> {
         Listing {
             bucket,
             prefix,
+            shown: prefix,
             last: after.map(str::to_string),
             empty_pages: 0,
             token: None,
         }
+    }
+
+    pub(super) fn shown_as(self, shown: &'a str) -> Self {
+        Listing { shown, ..self }
     }
 
     /// What asks for the next page. `None` for the first one.
@@ -80,7 +87,7 @@ impl<'a> Listing<'a> {
     fn broken(&self, what: &str) -> anyhow::Error {
         crate::backend::permanent(anyhow::anyhow!(
             "listing {} in {}: {what} (check the S3 endpoint/proxy)",
-            self.prefix,
+            self.shown,
             self.bucket
         ))
     }

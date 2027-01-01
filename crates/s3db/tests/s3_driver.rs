@@ -126,6 +126,12 @@ impl Stub {
                 socket.write_all(reply.as_bytes()).await.unwrap();
                 continue;
             }
+            // Nor its look at whether the bucket is written in another way.
+            if request.head.contains("/.conf/s3-arbitration.json") {
+                let reply = status(404, "Not Found", "NoSuchKey");
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                continue;
+            }
             let earlier_writes = self.count("PUT") + self.count("DELETE");
             self.seen.lock().unwrap().push(request.clone());
             if self.behaviour == Behaviour::NeverReply && request.method != "HEAD" {

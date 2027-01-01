@@ -120,6 +120,32 @@ pub struct S3Params {
     /// bucket the same ones.**
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub time_servers: Vec<String>,
+    /// **Experimental, and not for the only copy of anything.** For a server that takes all the conditional writes made at
+    /// the same time, as MEGA S4 does, to which nothing is written otherwise. It is never turned on by itself.
+    ///
+    /// The bucket is then written in a layout of its own, which nothing else reads, not even this crate without this field.
+    /// So it has to be empty to begin with, **every process that uses it needs the same value**, and to begin or to stop
+    /// using it is to copy the data to another bucket. That layout may change in any release. All of them have to have the
+    /// same [`Self::endpoint_url`] too.
+    ///
+    /// **A confirmed write is lost without a sign if a listing of the server ever lacks what was stored before it.** That
+    /// is tried out before the first write, and the server is turned down if it happens then, but no more than that can
+    /// be found out. A server with conditional writes, as AWS S3, R2 or MinIO, needs none of this.
+    ///
+    /// Each operation takes several requests, and reading may have to write. Listings, batch deletes, streams and the
+    /// queue of [`crate::SpooledBackend::enqueue`] can't be used with it yet: they fail with [`crate::ErrorKind::Refused`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experimental_arbitration: Option<Arbitration>,
+}
+
+/// [`S3Params::experimental_arbitration`]: how writers of the same key are kept from losing each other's writes where the
+/// server doesn't.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Arbitration {
+    /// Every writer leaves a claim of its own and lists the key, which tells who goes first. In a config, `"ballots"`.
+    Ballots,
 }
 
 impl S3Params {
@@ -137,6 +163,7 @@ impl S3Params {
             max_get_bytes: DEFAULT_MAX_GET_BYTES,
             max_list_bytes: DEFAULT_MAX_LIST_BYTES,
             time_servers: Vec::new(),
+            experimental_arbitration: None,
         }
     }
 }
@@ -154,6 +181,7 @@ impl std::fmt::Debug for S3Params {
             .field("max_get_bytes", &self.max_get_bytes)
             .field("max_list_bytes", &self.max_list_bytes)
             .field("time_servers", &self.time_servers)
+            .field("experimental_arbitration", &self.experimental_arbitration)
             .finish()
     }
 }

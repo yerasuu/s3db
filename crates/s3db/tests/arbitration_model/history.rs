@@ -4,7 +4,7 @@
 //! It follows every explanation at once as the calls go on, instead of searching for one at the end:
 //! that makes it part of the state, so that runs with the same explanations left are the same run.
 
-use crate::store::{CallId, Value};
+use super::store::{CallId, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

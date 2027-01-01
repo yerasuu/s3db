@@ -1,6 +1,7 @@
 # Escribir en un servidor sin condiciones atómicas: diseño
 
-> **Estado: diseño, sin código.** Para servidores como MEGA S4, que aceptan todas las escrituras condicionales que
+> **Estado: a medias.** Están hechos los pasos 1 a 6 de la [sección 14](#14-pasos), con papeletas: leer, escribir y borrar
+> una clave. Lo demás se rechaza sin tocar nada. Para servidores como MEGA S4, que aceptan todas las escrituras condicionales que
 > llegan a la vez ([medidas](measurements-s3.md)) y en los que hoy el driver `s3` se niega a escribir. Lo que falta por
 > decidir está en la [sección 13](#13-decisiones-del-dueño).
 
@@ -175,7 +176,7 @@ Si no hay ningún `a` válido, la clave está ausente, y eso también es firme.
 ### 4.2 Sustituir la clave si es la versión `e`
 
 1. **Listar.** Si el último valor es firme y no es `e`, `Conflict`. Es una sola petición.
-2. **Escribir `p(b, c)`**, con `b` mayor que todas las vistas y `c` el último valor si es firme. Un solo intento, sin
+2. **Escribir `p(b, c)`**, con `b` mayor que todas las `p` vistas y `c` el último valor si es firme. Un solo intento, sin
    los reintentos del SDK. Si no hay respuesta, esa papeleta se abandona y se empieza con otra.
 3. **Listar.** Si hay alguna papeleta mayor que `b`, o ya no está `p(b)`, se ha perdido el turno: espera aleatoria y
    paso 1.
@@ -186,9 +187,10 @@ Si no hay ningún `a` válido, la clave está ausente, y eso también es firme.
 4. **Escribir `a(b, o)`.** Sin respuesta, se sigue igual: el listado dirá si está.
 5. **Listar.** Si `a(b)` y `p(b)` están y no hay papeleta mayor, está hecho: `Ok`. Si no, no se sabe todavía: paso 1,
    con la regla R.
-6. **Limpiar**, después de contestar: borrar todo lo de papeleta menor que `b`, y **todo `a` sin su `p` en ese mismo
+6. **Limpiar**: borrar todo lo de papeleta menor que `b`, y **todo `a` sin su `p` en ese mismo
    listado, tenga la papeleta que tenga**. Ese no cuenta ni puede volver a contar, así que borrarlo no quita nada a
-   nadie. Si se deja, puede quedarse para siempre (B5).
+   nadie. Si se deja, puede quedarse para siempre (B5). El driver lo hace antes de contestar, con un tope de tiempo, y si
+   falla solo lo anota: un programa que termina enseguida dejaría siempre en el bucket lo que acaba de borrar.
 
 **Regla R** (contra A3). Quien ya ha enviado algún `a` propio solo puede volver a proponer su cambio si se cumple una de
 estas; si no, `Unconfirmed`:
@@ -599,11 +601,13 @@ terminar.
 Cada uno se puede integrar solo, y nada se puede activar hasta el 6.
 
 1. El modelo en Rust, con las reglas V, R y Q y el borrado completo. Hecho: encontró B9, y la regla Q lo cierra.
-2. Los nombres: papeletas, escapado y su lectura estricta. Funciones puras, con pruebas por la API que se decida.
-3. El falso servidor: `PUT` tardíos, listados atrasados y `CopyObject`.
-4. Decidir sobre una clave: listar, dejar firme, proponer, limpiar. Sin conectar.
-5. `get`, `get_range`, `put_cas`, `delete_cas` y `delete`, con el error de duda y su paso por `RetryBackend`.
-6. La opción pública, la marca del modo y el sondeo.
+2. Los nombres: papeletas, escapado y su lectura estricta. Hecho, en `s3/ballots/names.rs` y `objects.rs`. Leer la clave
+   desde el nombre, que es donde cabe un escapado que no sea el único posible, llega con el paso 7.
+3. El falso servidor: `PUT` tardíos, listados atrasados y `CopyObject`. Hecho.
+4. Decidir sobre una clave: listar, dejar firme, proponer, limpiar. Hecho, en `s3/ballots/deciding.rs`. El valor de otro se
+   termina con `CopyObject`.
+5. `get`, `get_range`, `put_cas`, `delete_cas` y `delete`, con el error de duda y su paso por `RetryBackend`. Hecho.
+6. La opción pública, la marca del modo y el sondeo. Hecho. Con el modo, la marca también se comprueba al leer.
 7. `list_page`, `list_prefix` y `delete_many`.
 8. `put_stream` y las descargas.
 9. Spool, `forget_key`, reloj y `sweep`.

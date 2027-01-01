@@ -1,0 +1,179 @@
+//! What one listing of a key says of it.
+
+use super::super::Listed;
+use super::names::{Ballot, Key, Origin, Part, parse};
+use crate::error::check;
+use anyhow::Result;
+use std::collections::BTreeMap;
+
+/// What is stored under one ballot.
+#[derive(Debug, Clone, Default)]
+struct Entry {
+    /// With the ballot that it names as firm.
+    claim: Option<Option<Ballot>>,
+    value: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Value {
+    pub(super) origin: Origin,
+    /// `None` for a deletion.
+    pub(super) content: Option<Content>,
+}
+
+/// The object that holds a value. What is under its name never changes.
+#[derive(Debug, Clone)]
+pub(super) struct Content {
+    pub(super) name: String,
+    pub(super) size: u64,
+    pub(super) etag: String,
+}
+
+impl Value {
+    fn part(&self) -> Part {
+        match self.content {
+            Some(_) => Part::Value(self.origin),
+            None => Part::Deletion(self.origin),
+        }
+    }
+}
+
+/// The objects of a key that one page of a listing showed, all of them there at the same time.
+pub(super) struct Objects {
+    entries: BTreeMap<Ballot, Entry>,
+    /// Whether the page had no room for the rest, which are those of the lowest ballots.
+    pub(super) is_cut: bool,
+}
+
+pub(super) struct View<'a> {
+    /// The last value that counts.
+    pub(super) top: Option<(Ballot, &'a Value)>,
+    /// Whether nothing can come to take its place without having seen it. So is a key without any value.
+    pub(super) is_firm: bool,
+}
+
+impl<'a> View<'a> {
+    pub(super) fn content(&self) -> Option<&'a Content> {
+        self.top.and_then(|(_, value)| value.content.as_ref())
+    }
+
+    pub(super) fn origin(&self) -> Option<Origin> {
+        self.top.map(|(_, value)| value.origin)
+    }
+
+    pub(super) fn ballot(&self) -> Option<Ballot> {
+        self.top.map(|(ballot, _)| ballot)
+    }
+}
+
+impl Objects {
+    /// The one place where what is listed of a key is checked.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ErrorKind::Corrupt`] if this crate wouldn't have left it like that.
+    pub(super) fn read(key: &Key, listed: Vec<Listed>, is_cut: bool) -> Result<Self> {
+        let mut entries = BTreeMap::<Ballot, Entry>::new();
+        for object in listed {
+            let (ballot, part) = parse(key, &object.key)?;
+            check!(
+                Corrupt,
+                object.size == 0 || matches!(part, Part::Value(_)),
+                "{key}: one of its claims or deletions isn't empty"
+            );
+            let entry = entries.entry(ballot).or_default();
+            let is_repeated = match part {
+                Part::Claim(firm) => entry.claim.replace(firm).is_some(),
+                Part::Deletion(origin) => entry.value.replace(Value { origin, content: None }).is_some(),
+                Part::Value(origin) => {
+                    let content = Some(content(key, object)?);
+                    entry.value.replace(Value { origin, content }).is_some()
+                }
+            };
+            check!(Corrupt, !is_repeated, "{key}: one of its ballots was used twice");
+        }
+        Ok(Objects { entries, is_cut })
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// A value only counts if its claim is there. That is what makes one that lands late harmless.
+    pub(super) fn view(&self) -> View<'_> {
+        let claimed = self.entries.iter().rev().filter(|(_, entry)| entry.claim.is_some());
+        let top = claimed
+            .filter_map(|(ballot, entry)| Some((*ballot, entry.value.as_ref()?)))
+            .next();
+        let is_firm = top.is_none_or(|(top, _)| {
+            let above = self.claims().take_while(|(ballot, _)| *ballot > top);
+            let mut named = above.map(|(_, firm)| firm == Some(top)).peekable();
+            named.peek().is_none() || named.any(|is_it| is_it)
+        });
+        View { top, is_firm }
+    }
+
+    /// Each with the ballot that it names as firm, from the highest.
+    fn claims(&self) -> impl Iterator<Item = (Ballot, Option<Ballot>)> {
+        let entries = self.entries.iter().rev();
+        entries.filter_map(|(ballot, entry)| entry.claim.map(|firm| (*ballot, firm)))
+    }
+
+    pub(super) fn highest_claim(&self) -> Option<Ballot> {
+        self.claims().next().map(|(ballot, _)| ballot)
+    }
+
+    pub(super) fn has_claim(&self, ballot: Ballot) -> bool {
+        self.entries.get(&ballot).is_some_and(|entry| entry.claim.is_some())
+    }
+
+    /// Whether somebody may still send a value that would count.
+    pub(super) fn has_open_claim(&self) -> bool {
+        let mut entries = self.entries.values();
+        entries.any(|entry| entry.claim.is_some() && entry.value.is_none())
+    }
+
+    /// The value of `ballot`, if it counts and nobody has taken a higher one.
+    pub(super) fn settled(&self, ballot: Ballot) -> Option<&Value> {
+        let value = self.entries.get(&ballot)?.value.as_ref()?;
+        (self.highest_claim() == Some(ballot)).then_some(value)
+    }
+
+    /// What nobody needs any more once the value of `ballot` is firm: all that is below, and every value without its
+    /// claim. Nobody can take such a value for anything, but if it stayed, and the counters began again once the key is
+    /// gone, its ballot could be above all the new ones and nothing would ever take it away.
+    ///
+    /// Claims above may be of somebody who is about to write.
+    pub(super) fn outdated(&self, key: &Key, ballot: Ballot) -> Vec<String> {
+        let entries = self.entries.iter();
+        entries
+            .filter(|(other, entry)| **other < ballot || entry.claim.is_none())
+            .flat_map(|(other, entry)| Self::names(key, *other, entry))
+            .collect()
+    }
+
+    pub(super) fn names_of(&self, key: &Key, ballot: Ballot) -> Vec<String> {
+        let entry = self.entries.get(&ballot);
+        entry.map_or_else(Vec::new, |entry| Self::names(key, ballot, entry).collect())
+    }
+
+    fn names(key: &Key, ballot: Ballot, entry: &Entry) -> impl Iterator<Item = String> {
+        let claim = entry.claim.map(Part::Claim);
+        let value = entry.value.as_ref().map(Value::part);
+        value.into_iter().chain(claim).map(move |part| key.name(ballot, &part))
+    }
+}
+
+fn content(key: &Key, object: Listed) -> Result<Content> {
+    let Some(etag) = object.etag else {
+        // As for a read without one: whoever writes next would have nothing to go by.
+        return Err(crate::backend::permanent(anyhow::anyhow!(
+            "S3 listed the value of {key} with no ETag, which conditional writes depend on (check the S3 endpoint/proxy)"
+        )));
+    };
+    Ok(Content {
+        name: object.key,
+        size: u64::try_from(object.size).unwrap_or(0),
+        etag,
+    })
+}

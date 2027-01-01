@@ -24,7 +24,7 @@ use std::time::Duration;
 const BODY: &[u8] = b"s3db conditional write probe";
 
 /// What a writer of a race stores.
-fn race_body(writer: usize, round: u32) -> String {
+pub(super) fn race_body(writer: usize, round: u32) -> String {
     format!("s3db conditional write probe, writer {writer} of round {round}")
 }
 
@@ -157,6 +157,7 @@ impl S3Backend {
         if state.verdict.get().is_some() {
             return Ok(());
         }
+        self.ensure_plain_bucket().await?;
         let verdict = self.probe_conditional_put().await.context(
             "couldn't check that this S3 endpoint honours conditional writes, so nothing was written \
              (the credentials need write and delete access to .conf/s3-delete-probe/)",

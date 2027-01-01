@@ -1,0 +1,189 @@
+//! The names of the objects that a key is made of, which say all there is to know of it but the value itself.
+//!
+//! ```text
+//! .s3db-ballots/<escaped key>!<counter>-<random>.p<ballot named as firm, or ->    a claim, empty
+//! .s3db-ballots/<escaped key>!<counter>-<random>.a<origin>                         a value, as it was given
+//! .s3db-ballots/<escaped key>!<counter>-<random>.d<origin>                         a deletion, empty
+//! ```
+//!
+//! The counter is inverted, so that the highest ballot is listed first and one page is enough.
+
+use super::super::MAX_KEY_BYTES;
+use crate::error::{check, fail};
+use anyhow::{Context, Result};
+use std::cmp::Reverse;
+use std::fmt::{self, Display, Formatter};
+
+pub(super) const ROOT: &str = ".s3db-ballots/";
+/// Comes after every key. Nothing up to [`ESCAPE`] is left as it is in one, so keys are listed in their own order.
+const SEPARATOR: char = '!';
+const ESCAPE: char = '"';
+/// Far more than there can ever be. One that somebody made up must not leave a key without any higher ballot.
+const MAX_COUNTER: u64 = 1 << 48;
+const COUNTER_DIGITS: usize = 16;
+const RANDOM_DIGITS: usize = 32;
+const BALLOT_LEN: usize = COUNTER_DIGITS + 1 + RANDOM_DIGITS;
+/// That of a claim which names a ballot, from the ballot on.
+const LONGEST_END: usize = BALLOT_LEN + ".p".len() + BALLOT_LEN;
+
+/// A key as its caller knows it, and where its objects are.
+pub(in crate::s3) struct Key {
+    /// What the names of all its objects begin with, and no other.
+    pub(super) prefix: String,
+    /// For messages: a key can be personal data.
+    shown: String,
+}
+
+impl Display for Key {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.shown)
+    }
+}
+
+impl Key {
+    /// # Errors
+    ///
+    /// A [`crate::backend::refused`] one if the names would be longer than the store takes, so that nothing was ever
+    /// stored there.
+    pub(in crate::s3) fn new(key: &str) -> Result<Self> {
+        let mut prefix = String::with_capacity(ROOT.len() + key.len() + 1);
+        prefix.push_str(ROOT);
+        escape_into(&mut prefix, key);
+        prefix.push(SEPARATOR);
+        let shown = crate::redact::key(key);
+        let longest = prefix.len() + LONGEST_END;
+        if longest > MAX_KEY_BYTES {
+            return Err(crate::backend::refused(anyhow::anyhow!(
+                "{shown}: the key takes up to {longest} bytes in the names of its ballots, and S3 takes at most \
+                 {MAX_KEY_BYTES}"
+            )));
+        }
+        Ok(Key { prefix, shown })
+    }
+
+    pub(super) fn name(&self, ballot: Ballot, part: &Part) -> String {
+        format!("{}{ballot}{part}", self.prefix)
+    }
+}
+
+/// Each character up to [`ESCAPE`] becomes that one and another, in the same order.
+fn escape_into(escaped: &mut String, key: &str) {
+    for c in key.chars() {
+        match u8::try_from(c) {
+            Ok(low) if c <= ESCAPE => escaped.extend([ESCAPE, char::from(b'0' + low)]),
+            _ => escaped.push(c),
+        }
+    }
+}
+
+/// Taken by one attempt to write a key, and never again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Ballot {
+    counter: u64,
+    pub(super) random: u128,
+}
+
+impl Ord for Ballot {
+    /// The other way round from how they are listed.
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.counter, Reverse(self.random)).cmp(&(other.counter, Reverse(other.random)))
+    }
+}
+
+impl PartialOrd for Ballot {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Display for Ballot {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{:016x}-{:032x}", u64::MAX - self.counter, self.random)
+    }
+}
+
+impl Ballot {
+    /// A new one, above `highest`.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ErrorKind::Corrupt`] if there is none left.
+    pub(super) fn above(highest: Option<Ballot>, key: &Key) -> Result<Self> {
+        let counter = highest.map_or(0, |ballot| ballot.counter) + 1;
+        check!(Corrupt, counter <= MAX_COUNTER, "{key}: its ballots are used up");
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).context("generating a ballot")?;
+        Ok(Ballot {
+            counter,
+            random: u128::from_be_bytes(random),
+        })
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let (inverted, random) = text.split_once('-')?;
+        let counter = u64::MAX - u64::try_from(hex(inverted, COUNTER_DIGITS)?).ok()?;
+        (1..=MAX_COUNTER).contains(&counter).then_some(())?;
+        Some(Ballot {
+            counter,
+            random: hex(random, RANDOM_DIGITS)?,
+        })
+    }
+}
+
+/// Which write a value comes from: the random half of the ballot that it was first sent with. It stays when another
+/// ballot finishes it.
+pub(super) type Origin = u128;
+
+/// What one object of a ballot is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Part {
+    /// With the ballot of the value that was firm.
+    Claim(Option<Ballot>),
+    Value(Origin),
+    Deletion(Origin),
+}
+
+impl Display for Part {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Part::Claim(None) => f.write_str(".p-"),
+            Part::Claim(Some(firm)) => write!(f, ".p{firm}"),
+            Part::Value(origin) => write!(f, ".a{origin:032x}"),
+            Part::Deletion(origin) => write!(f, ".d{origin:032x}"),
+        }
+    }
+}
+
+/// What the object `name` of `key` is.
+///
+/// # Errors
+///
+/// [`crate::ErrorKind::Corrupt`] for any name that this crate wouldn't have given it. It can't be passed over: it may be
+/// of a later version, and hold the value.
+pub(super) fn parse(key: &Key, name: &str) -> Result<(Ballot, Part)> {
+    let parsed = name.strip_prefix(&key.prefix).and_then(parse_end);
+    let Some(parsed) = parsed else {
+        fail!(Corrupt, "{key}: one of its ballots has a name that isn't one");
+    };
+    Ok(parsed)
+}
+
+fn parse_end(end: &str) -> Option<(Ballot, Part)> {
+    let (ballot, part) = end.split_once('.')?;
+    let ballot = Ballot::parse(ballot)?;
+    let part = match part.split_at_checked(1)? {
+        ("p", "-") => Part::Claim(None),
+        // It was firm before this ballot was taken.
+        ("p", firm) => Part::Claim(Some(Ballot::parse(firm).filter(|firm| *firm < ballot)?)),
+        ("a", origin) => Part::Value(hex(origin, RANDOM_DIGITS)?),
+        ("d", origin) => Part::Deletion(hex(origin, RANDOM_DIGITS)?),
+        _ => return None,
+    };
+    Some((ballot, part))
+}
+
+/// Only as it is written here: `from_str_radix` takes capitals and a sign too.
+fn hex(text: &str, digits: usize) -> Option<u128> {
+    let is_canonical = text.len() == digits && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    is_canonical.then(|| u128::from_str_radix(text, 16).ok())?
+}

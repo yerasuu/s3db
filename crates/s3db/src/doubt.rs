@@ -12,7 +12,7 @@
 //! doesn't tell the collection nor the name, and what it replaces as the version it expects leaves no trace. But what it
 //! replaces without having expected it goes to a copy that is found by the key and the body, history or not.
 
-use crate::backend::{Backend, Cas};
+use crate::backend::{Backend, Cas, is_undecided};
 use crate::cipher::Cipher;
 use crate::collection::Collection;
 use crate::resilience::in_doubt;
@@ -28,7 +28,7 @@ tokio::task_local! {
 }
 
 /// Runs `write`, a [`Backend::put_cas`], and also gives back its body if it ended in a conflict that may come from an
-/// attempt of its own. With none of those it costs nothing.
+/// attempt of its own, or in an error that [`is_undecided`]. With none of those it costs nothing.
 ///
 /// Not a method of [`Backend`]: a decorator from outside this crate wouldn't forward it. If one runs the call in another
 /// task, nothing is noticed.
@@ -41,7 +41,7 @@ async fn noticing_doubt<F: Future>(write: F) -> (F::Output, Option<Vec<u8>>) {
         .await
 }
 
-/// Tells [`noticing_doubt`] of such a conflict.
+/// Tells [`noticing_doubt`] of such an end.
 pub(crate) fn notice_doubt(body: Vec<u8>) {
     // Nobody is listening for any other write.
     let _ = IN_DOUBT.try_with(|noticed| noticed.replace(Some(body)));
@@ -67,6 +67,10 @@ pub(crate) async fn put_for_sure(
             Ok(false) => Err(unknown(key, &anyhow!("the key keeps no history"))),
             Err(error) => Err(unknown(key, &error)),
         },
+        (Err(error), Some(sealed)) if is_undecided(&error) => match was_kept(backend, key, &sealed).await {
+            Ok(true) => Ok(Cas::Ok),
+            Ok(false) | Err(_) => Err(error),
+        },
         (written, _) => written,
     }
 }
@@ -84,6 +88,13 @@ pub(crate) async fn put_entry(
         (Ok(Cas::Conflict), Some(sealed)) => settle(backend, cipher, (collection, name, key), &sealed)
             .await
             .map_err(|error| unknown(key, &error)),
+        // That it can't be found doesn't say that it wasn't written: it may still land.
+        (Err(error), Some(sealed)) if is_undecided(&error) => {
+            match settle(backend, cipher, (collection, name, key), &sealed).await {
+                Ok(Cas::Ok) => Ok(Cas::Ok),
+                Ok(Cas::Conflict) | Err(_) => Err(error),
+            }
+        }
         (written, _) => written,
     }
 }
