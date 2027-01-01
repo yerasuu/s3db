@@ -156,6 +156,33 @@ async fn a_key_out_of_ballots_says_so() {
     assert_eq!(read(&*s3, "k").await.as_deref(), Some(&b"v"[..]));
 }
 
+/// Somebody made it up, as no write gets that far, and there is no ballot above it to make the value firm with. Nothing is
+/// lost: once a person deletes it the key is as it was.
+#[tokio::test]
+async fn a_claim_with_the_last_counter_stops_its_key_until_it_is_deleted() {
+    let claim = name("k", &ballot(1 << 48, 0), ".p-");
+    let (fake, s3) = with(&claim, b"").await;
+    let before = fake.snapshot();
+    let current = md5_of(b"v");
+    for error in [
+        s3.get("k").await.unwrap_err(),
+        s3.list_prefix("").await.unwrap_err(),
+        s3.put_cas("k", b"w".to_vec(), Some(&current)).await.unwrap_err(),
+        s3.delete_cas("k", &current).await.unwrap_err(),
+        s3.delete("k").await.unwrap_err(),
+    ] {
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+        assert!(format!("{error:#}").contains("deleting that object"), "{error:#}");
+    }
+    assert!(fake.snapshot() == before);
+
+    fake.objects.lock().unwrap().remove(&claim);
+    assert_eq!(read(&*s3, "k").await.as_deref(), Some(&b"v"[..]));
+    let put = s3.put_cas("k", b"w".to_vec(), Some(&current)).await.unwrap();
+    assert_eq!(put, Cas::Ok);
+    assert_eq!(read(&*s3, "k").await.as_deref(), Some(&b"w"[..]));
+}
+
 /// Section 10: it was cleaned since.
 #[tokio::test]
 async fn a_claim_can_name_a_ballot_that_is_gone() {

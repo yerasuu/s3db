@@ -1,4 +1,4 @@
-//! What the review before 0.9.0 (#845) found wrong. Each fails until that is fixed, and is ignored until then.
+//! What the review before 0.9.0 (#845) found wrong.
 
 use super::*;
 use s3db::cipher::{Cipher, SALT_LEN};
@@ -35,12 +35,18 @@ enum Creates {
 /// Three processes, and no request fails. `slow` creates an entry, and by the time it looks for its value there is that of
 /// `other` above it, which isn't firm: a third one had seen the value of `slow` and is about to store it again, higher.
 ///
-/// `slow` is told that it was overtaken. It looks for its value in the history, where it isn't as nobody has replaced it,
-/// and then the third one's copy lands: the value of `slow` is the last one, and firm.
+/// If `slow` were told by then that it was overtaken, it would look for its value in the history, where it isn't as nobody
+/// has replaced it, and then the third one's copy lands: the value of `slow` is the last one, and firm.
 ///
 /// Gives back what `slow` is told, and what there is by then.
 async fn create_while_another_finishes_it(creates: Creates) -> (anyhow::Result<Cas>, Added) {
-    let fake = start().await;
+    write_while_another_finishes_it(start().await, creates, Mishap::Nothing).await
+}
+
+/// The same on `fake`, which may have the entry already. `turn` befalls the next ballot that `slow` takes, if it does.
+async fn write_while_another_finishes_it(fake: Served, creates: Creates, turn: Mishap) -> (anyhow::Result<Cas>, Added) {
+    let before = WIDGETS.get(&*connect(&fake), &cipher(), NAME).await.unwrap().0;
+    let before: Added = before.unwrap_or_default();
     let (slow, other, third) = (ready(&fake).await, ready(&fake).await, ready(&fake).await);
     let key = WIDGETS.key(NAME).unwrap();
     let puts = format!("PUT {ROOT}{key}!*");
@@ -72,6 +78,7 @@ async fn create_while_another_finishes_it(creates: Creates) -> (anyhow::Result<C
     other_value.release().await;
     other_looks.arrived().await;
 
+    fake.next(&puts, turn);
     // The version in the history, and the copy that a transaction would have kept.
     fake.next("GET ", Mishap::Nothing);
     fake.next("GET ", Mishap::Nothing);
@@ -80,7 +87,8 @@ async fn create_while_another_finishes_it(creates: Creates) -> (anyhow::Result<C
     slow_reads.arrived().await;
     copy.release().await;
     reading.await.unwrap().unwrap();
-    assert_eq!(added(&fake).await, ["slow"], "its value is the last one");
+    let by_slow: Added = before.into_iter().chain(["slow".to_string()]).collect();
+    assert_eq!(added(&fake).await, by_slow, "its value is the last one");
     slow_reads.release().await;
     let said = creating.await.unwrap();
 
@@ -89,7 +97,6 @@ async fn create_while_another_finishes_it(creates: Creates) -> (anyhow::Result<C
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "#845: a change is made twice, as its value is looked for in the history before what is above it is firm"]
 async fn an_update_that_somebody_else_finishes_is_made_once() {
     let (said, found) = create_while_another_finishes_it(Creates::Update).await;
     assert_eq!(said.unwrap(), Cas::Ok);
@@ -97,7 +104,6 @@ async fn an_update_that_somebody_else_finishes_is_made_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "#845: a value that is stored is answered with a conflict, as in the update that is made twice"]
 async fn a_put_that_somebody_else_finishes_is_no_conflict() {
     let (said, found) = create_while_another_finishes_it(Creates::Put).await;
     assert_eq!(found, ["slow"]);
@@ -106,11 +112,37 @@ async fn a_put_that_somebody_else_finishes_is_no_conflict() {
     }
 }
 
+/// Over a value, the one above says that it replaced the same as that of `slow` was to, which only holds once it is firm.
+/// So nothing is known yet if the store turns down the ballot that would make it so.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_that_cannot_make_firm_what_is_above_it_is_made_once() {
+    let fake = start().await;
+    add(&*ready(&fake).await, "first").await.unwrap();
+    let turned_down = Mishap::Answer(403, "AccessDenied");
+    let (said, found) = write_while_another_finishes_it(fake, Creates::Update, turned_down).await;
+    assert_eq!(said.unwrap(), Cas::Ok);
+    assert_eq!(found, ["first", "slow"]);
+}
+
+/// It is there, and the listing that would have said so fails. The driver can't tell then, but whoever looks for it in the
+/// history looks at what the key has too.
+#[tokio::test]
+async fn a_put_whose_value_is_there_is_done_though_the_driver_cannot_tell() {
+    let fake = start().await;
+    let s3 = ready(&fake).await;
+    let puts = format!("PUT {ROOT}{}!*", WIDGETS.key(NAME).unwrap());
+    fake.next(&puts, Mishap::Nothing);
+    let failed = ("GET ".to_string(), Mishap::Answer(403, "AccessDenied"));
+    fake.next(&puts, Mishap::Then(vec![failed]));
+    let put = WIDGETS.put(&*s3, &cipher(), NAME, &vec!["slow"], None).await;
+    assert_eq!(put.unwrap(), Cas::Ok);
+    assert_eq!(added(&fake).await, ["slow"]);
+}
+
 /// The listing that confirms a value also has its size. An upload of a file is checked like that, and its error is the one
 /// that `a_copy_that_is_cut_short_is_an_error` has.
 #[cfg(feature = "streaming")]
 #[tokio::test]
-#[ignore = "#845: a value that the store cut short is said to be stored, and what it replaced is deleted"]
 async fn a_value_that_the_store_cuts_short_is_not_said_to_be_stored() {
     let fake = start().await;
     let s3 = ready(&fake).await;
@@ -125,7 +157,6 @@ async fn a_value_that_the_store_cuts_short_is_not_said_to_be_stored() {
 /// The one that it was copied from is whole, and is deleted for being below.
 #[cfg(feature = "streaming")]
 #[tokio::test]
-#[ignore = "#845: finishing what a dead process wrote can replace a whole value by half of it"]
 async fn a_read_that_finishes_a_value_keeps_the_whole_one_if_the_copy_is_cut_short() {
     let fake = start().await;
     let s3 = ready(&fake).await;
@@ -140,4 +171,104 @@ async fn a_read_that_finishes_a_value_keeps_the_whole_one_if_the_copy_is_cut_sho
         is_left,
         "nothing has the whole value any more, and the read said {got:?}"
     );
+}
+
+/// A value under ballot 1, and above it half of it, which whoever was finishing it left there before it died.
+async fn with_half_a_copy() -> Served {
+    let fake = start().await;
+    fake.store(MARK, MARKED);
+    for (counter, body) in [(1, &b"value"[..]), (2, b"va")] {
+        fake.store(&name("k", &ballot(counter, counter.into()), ".p-"), b"");
+        fake.store(&name("k", &ballot(counter, counter.into()), &of('a', 1)), body);
+    }
+    fake
+}
+
+/// All that is stored as a value of a key.
+fn values(fake: &Fake) -> Vec<Vec<u8>> {
+    let objects = fake.snapshot().into_iter();
+    let values = objects.filter(|(name, _)| name.starts_with(ROOT) && name.contains(".a"));
+    values.map(|(_, (body, _))| body).collect()
+}
+
+#[tokio::test]
+async fn half_a_copy_that_a_dead_process_left_is_not_the_value() {
+    let fake = with_half_a_copy().await;
+    assert_eq!(read(&*connect(&fake), "k").await.as_deref(), Some(&b"value"[..]));
+    assert_eq!(values(&fake), [b"value"]);
+
+    let fake = with_half_a_copy().await;
+    let listed = connect(&fake).list_prefix("").await.unwrap();
+    assert_eq!(listed, [("k".to_string(), 5)]);
+    assert_eq!(values(&fake), [b"value"]);
+
+    let fake = with_half_a_copy().await;
+    let s3 = connect(&fake);
+    let halved = s3.put_cas("k", b"w".to_vec(), Some(&md5_of(b"va"))).await.unwrap();
+    assert_eq!(halved, Cas::Conflict);
+    let put = s3.put_cas("k", b"w".to_vec(), Some(&md5_of(b"value"))).await.unwrap();
+    assert_eq!(put, Cas::Ok);
+    assert_eq!(values(&fake), [b"w"]);
+
+    let fake = with_half_a_copy().await;
+    age(&fake, Duration::from_secs(2 * 24 * 60 * 60));
+    let swept = s3db::arbitration::sweep(&*connect(&fake)).await.unwrap();
+    assert!(swept.is_complete(), "{swept:?}");
+    assert_eq!(values(&fake), [b"value"]);
+}
+
+/// It can't be finished then, and it is all still there for when it can.
+#[cfg(feature = "streaming")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_that_cuts_every_copy_short_takes_nothing_away() {
+    let fake = with_half_a_copy().await;
+    let s3 = ready(&fake).await;
+    for _ in 0..8 {
+        fake.next(&format!("PUT {ROOT}*"), Mishap::Nothing);
+        fake.next(&format!("PUT {ROOT}*"), Mishap::StoreHalf);
+    }
+    s3.get("k").await.unwrap_err();
+    assert!(values(&fake).contains(&b"value".to_vec()), "{:?}", values(&fake));
+    assert_eq!(read(&*s3, "k").await.as_deref(), Some(&b"value"[..]));
+    assert_eq!(values(&fake), [b"value"]);
+}
+
+/// The whole one is further down than the page goes, so only who copied it knows that there is one.
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn half_a_copy_of_a_value_that_is_not_in_the_page_is_copied_again() {
+    let fake = start().await;
+    fake.page.store(10, Ordering::Relaxed);
+    fake.store(MARK, MARKED);
+    fake.store(&name("k", &ballot(1, 1), ".p-"), b"");
+    fake.store(&name("k", &ballot(1, 1), &of('a', 1)), b"value");
+    for counter in 2..27 {
+        fake.store(&name("k", &ballot(counter, 1), ".p-"), b"");
+    }
+    let s3 = ready(&fake).await;
+    fake.next(&format!("PUT {ROOT}*"), Mishap::Nothing);
+    fake.next(&format!("PUT {ROOT}*"), Mishap::StoreHalf);
+    assert_eq!(read(&*s3, "k").await.as_deref(), Some(&b"value"[..]));
+    assert_eq!(values(&fake), [b"value"]);
+}
+
+/// Its writer finds it there finished by somebody else, who copied what there was.
+#[cfg(feature = "streaming")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_cut_short_that_somebody_else_finishes_is_not_said_to_be_stored() {
+    let fake = start().await;
+    let (slow, other) = (ready(&fake).await, ready(&fake).await);
+    let puts = format!("PUT {ROOT}*");
+    fake.next(&puts, Mishap::Nothing);
+    fake.next(&puts, Mishap::StoreHalf);
+    fake.next("GET ", Mishap::Nothing);
+    fake.next("GET ", Mishap::Nothing);
+    let mut looks = fake.hold("GET ");
+    let putting = tokio::spawn(async move { slow.put_cas("k", b"value".to_vec(), None).await });
+    looks.arrived().await;
+    fake.store(&name("k", &ballot(50, 1), ".p-"), b"");
+    assert_eq!(other.list_prefix("").await.unwrap(), [("k".to_string(), 2)]);
+    looks.release().await;
+    let error = putting.await.unwrap().unwrap_err();
+    assert!(deaths::said_by(&error), "{error:#}");
 }

@@ -43,7 +43,8 @@ struct Rates {
 
 pub struct Run {
     pub actions: Vec<Action>,
-    pub is_explained: bool,
+    /// Whether the answers can be explained, and what was overtaken stayed so.
+    pub is_right: bool,
     pub unconfirmed: usize,
 }
 
@@ -65,7 +66,7 @@ pub fn run(seed: u64, bug: Option<Bug>) -> Run {
         actions: Vec::new(),
         unconfirmed: 0,
     };
-    while walk.actions.len() < MAX_STEPS && walk.state.is_explained() {
+    while walk.actions.len() < MAX_STEPS && walk.is_right() {
         let left: Vec<usize> = (0..last)
             .filter(|who| !walk.scenario.is_over(&walk.state, *who))
             .collect();
@@ -74,11 +75,11 @@ pub fn run(seed: u64, bug: Option<Bug>) -> Run {
         }
         walk.go_on(&left, &rates, &mut dice);
     }
-    if walk.state.is_explained() && bug.is_none() {
+    if walk.is_right() && bug.is_none() {
         walk.go_alone(last);
     }
     Run {
-        is_explained: walk.state.is_explained(),
+        is_right: walk.is_right(),
         actions: walk.actions,
         unconfirmed: walk.unconfirmed,
     }
@@ -144,6 +145,10 @@ impl Walk {
         self.actions.push(action);
     }
 
+    fn is_right(&self) -> bool {
+        self.state.is_explained() && self.state.is_overtaken_for_good()
+    }
+
     /// Every number once, in no order.
     fn new_tie(&self) -> i16 {
         (self.actions.len() as u16).wrapping_mul(40503) as i16
@@ -198,7 +203,7 @@ pub struct Totals {
     pub unconfirmed: AtomicU64,
 }
 
-/// The first seed found whose answers can't be explained.
+/// The first seed found whose answers aren't right.
 pub fn search(seeds: std::ops::Range<u64>, bug: Option<Bug>, threads: usize) -> (Option<u64>, Totals) {
     let next = AtomicU64::new(seeds.start);
     let found = AtomicU64::new(u64::MAX);
@@ -214,7 +219,7 @@ pub fn search(seeds: std::ops::Range<u64>, bug: Option<Bug>, threads: usize) -> 
                     let run = run(seed, bug);
                     totals.actions.fetch_add(run.actions.len() as u64, Ordering::Relaxed);
                     totals.unconfirmed.fetch_add(run.unconfirmed as u64, Ordering::Relaxed);
-                    if !run.is_explained {
+                    if !run.is_right {
                         found.fetch_min(seed, Ordering::Relaxed);
                     }
                 }

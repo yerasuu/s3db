@@ -12,6 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const EXPLAINED: &str = "the answers can be explained";
 pub const CLOSED: &str = "nothing of a dead process counts once its key was closed";
+/// Whoever is told that its write was overtaken looks for it where others keep what they replace, and takes it for one that
+/// never was if it isn't there. That only works if it can't become the last value any more: then it was there and has been
+/// replaced already, which whoever did it wrote down before, or it never will be.
+pub const OVERTAKEN: &str = "a write that was overtaken is never the last value again";
 pub const SWEPT: &str = "a sweep leaves no content but the last value";
 const INITIAL: CallId = 0;
 const CALLS_PER_PROCESS: usize = 16;
@@ -107,6 +111,8 @@ pub struct Key {
     lost_uploads: BTreeSet<CallId>,
     /// The values that are copied from one.
     uploaded: BTreeSet<(Ballot, CallId)>,
+    /// The writes whose callers were told that they were overtaken.
+    overtaken: BTreeSet<CallId>,
     /// What there was when it was closed, if there was nobody else left then.
     closed: Option<Value>,
     /// The first and the last ballot there was with each counter.
@@ -190,7 +196,7 @@ struct Running {
     is_new: bool,
     ballots_left: u8,
     sent: Option<Sent>,
-    /// Whether what it sent has another above, or can't count for any other reason.
+    /// Whether what it sent can't count any more, as what came above it is firm.
     is_overtaken: bool,
     told: Option<Fate>,
     phase: Phase,
@@ -267,6 +273,7 @@ impl Key {
             history: History::new(value),
             lost_uploads: BTreeSet::new(),
             uploaded: BTreeSet::new(),
+            overtaken: BTreeSet::new(),
             closed: None,
             ties,
         }
@@ -497,6 +504,13 @@ impl Scenario {
         state.processes[who].told = running.told.or(state.processes[who].told);
         match answer {
             Some(Done::Answer(answer)) => {
+                let key = &mut state.keys[running.key];
+                // One deletion more over a key that was absent by then changes nothing: it is the same that somebody else
+                // finished, and took away.
+                let is_settled = running.deletes() && key.objects.view(None).body().is_none();
+                if answer == Answer::Overtaken && !is_settled {
+                    key.overtaken.insert(running.by);
+                }
                 self.tell(state, who, running.id, running.key, answer);
                 if let Some(key) = running.to_read.pop() {
                     running.key = key;
@@ -566,13 +580,13 @@ impl Scenario {
             && !is_unknown
             && lost_track(sent, running.by, objects, &view, self.bug)
         {
-            running.is_overtaken = true;
+            running.is_overtaken |= self.bug == Some(Bug::OvertakenByALooseValue);
             match fate(sent, running.by, &view, self.bug) {
-                None => return Some(Done::Answer(self.lost())),
+                None if is_sure || running.is_overtaken => return Some(Done::Answer(self.lost())),
                 Some(Fate::Landed) if is_sure => return Some(running.is_told_that_it_landed()),
                 Some(Fate::Missed) if is_sure => running.forget(),
-                // It takes a ballot to make it firm.
-                Some(_) => {}
+                // It takes a ballot to make it firm. The driver looks a few times more before, which here is to be slow.
+                _ => {}
             }
         }
         let give_up = match running.sent {
@@ -707,13 +721,13 @@ impl Scenario {
         if let Some(sent) = running.sent
             && lost_track(sent, running.by, objects, &view, self.bug)
         {
-            running.is_overtaken = true;
+            running.is_overtaken |= self.bug == Some(Bug::OvertakenByALooseValue);
             let is_sure = view.is_firm && !gathered || self.bug == Some(Bug::GoesByALooseValue);
             match fate(sent, running.by, &view, self.bug) {
-                None => return Some(Done::Answer(self.lost())),
+                None if is_sure || running.is_overtaken => return Some(Done::Answer(self.lost())),
                 Some(Fate::Landed) if is_sure => return Some(running.is_told_that_it_landed()),
                 Some(Fate::Missed) if is_sure || self.bug == Some(Bug::ForgetsOverALooseValue) => running.forget(),
-                Some(_) => waits_for_another = true,
+                _ => waits_for_another = true,
             }
         }
         let has_sent = running.sent.is_some();
@@ -732,6 +746,11 @@ impl Scenario {
                     body: new,
                 };
                 if is_there {
+                    if let Some(sent) = running.sent.as_mut()
+                        && self.bug == Some(Bug::GoesByTheBallotItLastSent)
+                    {
+                        sent.ballot = ballot;
+                    }
                     (Some(own), Some(Answer::Written))
                 } else if expected.is_met(view.body()) {
                     running.sent = Some(Sent {
@@ -813,6 +832,8 @@ impl Scenario {
         {
             return Some(running.call.map_or(Done::Settled, |_| Done::Answer(then)));
         }
+        // What it put there is of another, and its own is below.
+        running.is_overtaken |= is_done;
         running.phase = Phase::Look;
         None
     }
@@ -1059,6 +1080,10 @@ impl Running {
         Done::Answer(Answer::Written)
     }
 
+    fn deletes(&self) -> bool {
+        matches!(self.call, Some(Call::Write { new: None, .. }))
+    }
+
     /// Of what it sent, which never counted. From here on it is as if it began.
     fn forget(&mut self) {
         self.told = Some(Fate::Missed);
@@ -1141,6 +1166,15 @@ impl State {
     pub fn is_explained(&self) -> bool {
         self.keys.iter().all(|key| key.history.is_explained())
     }
+
+    /// See [`OVERTAKEN`].
+    pub fn is_overtaken_for_good(&self) -> bool {
+        let mut keys = self.keys.iter();
+        keys.all(|key| {
+            let last = key.objects.view(None).by();
+            last.is_none_or(|by| !key.overtaken.contains(&by))
+        })
+    }
 }
 
 impl Model for Scenario {
@@ -1190,6 +1224,7 @@ impl Model for Scenario {
             .map(|(name, reached)| Property::sometimes(name, *reached));
         let always = [
             Property::always(EXPLAINED, |_: &Self, state: &State| state.is_explained()),
+            Property::always(OVERTAKEN, |_: &Self, state: &State| state.is_overtaken_for_good()),
             Property::always(SWEPT, Self::can_be_swept),
             Property::always(CLOSED, |_: &Self, state: &State| {
                 state.keys.iter().all(|key| {

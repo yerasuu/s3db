@@ -8,6 +8,7 @@ use super::names::{Ballot, Key, Origin, Part, Source};
 use super::objects::{Content, Objects, Value, View};
 use super::requests::{Copied, copy_time};
 use crate::backend::{is_permanent, overtaken, undecided};
+use crate::doubt::md5_etag;
 use crate::error::{ErrorKind, check, fail, is_corrupt};
 use crate::resilience::full_jitter_backoff;
 use anyhow::Result;
@@ -105,14 +106,18 @@ pub(super) enum Answer {
 /// The last value of its own that a call sent.
 struct Sent {
     origin: Origin,
+    /// The last one that it was sent under before it was seen to be there. It stays when its call puts it under another
+    /// then, as it may have counted under this one.
     ballot: Ballot,
     /// The write that it was to replace.
     over: Option<Origin>,
 }
 
 impl Sent {
-    /// Whether it may have counted, and been replaced since. To write again then would be to do it twice. If it hasn't
-    /// counted by now it never will: its claim has gone, or there is a value above it that whoever comes next goes by.
+    /// Whether it may have counted, and been replaced since. To write again then would be to do it twice.
+    ///
+    /// It can still come to count, until what is above it is firm: somebody who saw it there may be about to store it again
+    /// under a ballot that is higher still.
     fn is_lost(&self, objects: &Objects, view: &View<'_>) -> bool {
         let last = view.origin();
         if last == Some(self.origin) {
@@ -143,6 +148,8 @@ enum Fate {
     Landed,
     /// The last value took the place of what it was to replace.
     Missed,
+    /// Nothing tells until the last value is firm.
+    Untold,
 }
 
 /// What to answer once the value that was sent is firm.
@@ -157,7 +164,8 @@ enum Then {
 
 enum Turn {
     Over(Then),
-    Sent(Then),
+    /// With what was copied, and the write that it is of, if it is a value of somebody else.
+    Sent(Then, Option<(Origin, Content)>),
     Lost,
 }
 
@@ -193,7 +201,10 @@ struct Call<'a> {
     waits: u32,
     began: Instant,
     left: Option<Left>,
-    /// Whether what it sent [is lost](Sent::is_lost). From then on it can't come to count, whatever fails.
+    /// What it copied last, if the store didn't keep all of it, and the write that it is of.
+    cut_short: Option<(Origin, Content)>,
+    /// Whether what it sent [is lost](Sent::is_lost) under a value that was firm. From then on it can't come to count,
+    /// whatever fails.
     is_overtaken: bool,
 }
 
@@ -221,6 +232,7 @@ impl S3Backend {
             waits: 0,
             began: Instant::now(),
             left: None,
+            cut_short: None,
             is_overtaken: false,
         };
         let decided = call.run().await;
@@ -241,7 +253,9 @@ impl Call<'_> {
             if let Some(answer) = self.look(&objects)? {
                 return Ok(answer);
             }
-            let may_end_on_its_own = matches!(self.goal, Goal::Read) && !objects.is_short_of_a_value();
+            // To take the turn of whoever is about to make its value firm would be to begin again.
+            let waits_for_another = matches!(self.goal, Goal::Read) || self.has_lost(&objects, &objects.view());
+            let may_end_on_its_own = waits_for_another && !objects.is_short_of_a_value();
             if may_end_on_its_own && looks < PATIENT_LOOKS {
                 looks += 1;
                 self.wait().await;
@@ -253,9 +267,9 @@ impl Call<'_> {
             };
             let mut objects = self.list().await?;
             let turn = self.take_turn(&mut objects, ballot).await;
-            let then = match turn.map_err(|error| self.of_finishing(error))? {
+            let (then, copied) = match turn.map_err(|error| self.of_finishing(error))? {
                 Turn::Over(then) => return self.answer(then, objects.view().content()),
-                Turn::Sent(then) => then,
+                Turn::Sent(then, copied) => (then, copied),
                 Turn::Lost => {
                     self.wait().await;
                     continue;
@@ -264,20 +278,26 @@ impl Call<'_> {
             let objects = self.list().await?;
             if let Some(value) = objects.settled(ballot) {
                 let content = value.content.clone();
-                // Of its own: what it makes firm of somebody else has the length that it has.
-                let uploaded = self.goal.uploaded().filter(|_| matches!(then, Then::Written));
-                if let (Some(source), Some(stored)) = (uploaded, &content) {
-                    check!(
-                        Unconfirmed,
-                        stored.size == source.size,
-                        "the store says that it copied {}, and has {} bytes of {}",
-                        self.key,
-                        stored.size,
-                        source.size
+                // What is below goes once this one is firm, so it has to be as good.
+                if let (Some((origin, source)), Some(stored)) = (copied, &content)
+                    && !stored.is_like(&source)
+                {
+                    tracing::warn!(
+                        target: "s3db::s3",
+                        key = %self.key,
+                        stored = stored.size,
+                        copied = source.size,
+                        "the store says that it copied a value, and doesn't have all of it: it is copied again"
                     );
+                    self.cut_short = Some((origin, source));
+                    continue;
+                }
+                if matches!(then, Then::Written) {
+                    self.ensure_own(content.as_ref())?;
                 }
                 self.left = Some(Left { objects, ballot });
                 if matches!(then, Then::LookAgain) {
+                    self.is_overtaken = true;
                     continue;
                 }
                 return self.answer(then, content.as_ref());
@@ -294,7 +314,38 @@ impl Call<'_> {
             // Nobody above can go on from here.
             Goal::Write { .. } | Goal::Settle | Goal::Close => Retries::OfTheSdk,
         };
-        self.driver.list_ballots(self.key, retries).await
+        let mut objects = self.driver.list_ballots(self.key, retries).await?;
+        objects.recall(self.cut_short.clone());
+        Ok(objects)
+    }
+
+    /// # Errors
+    ///
+    /// If `stored`, which is there for the value of the call, isn't what it sent. A store has been seen to say that all was
+    /// stored when it wasn't.
+    fn ensure_own(&self, stored: Option<&Content>) -> Result<()> {
+        let (Goal::Write { new, .. }, Some(stored)) = (self.goal, stored) else {
+            return Ok(());
+        };
+        let (size, is_it) = match new {
+            New::Nothing => return Ok(()),
+            New::Body(body) => {
+                let size = body.len() as u64;
+                // The probe has seen that it is the MD5 in the listings of this store.
+                let is_it = stored.size == size && bare(&stored.etag) == bare(&md5_etag(body));
+                (size, is_it)
+            }
+            #[cfg(feature = "streaming")]
+            New::Uploaded(source) => (source.size, stored.is_like(source)),
+        };
+        check!(
+            Unconfirmed,
+            is_it,
+            "the store says that it stored {}, and has {} bytes of {size}, or others than those",
+            self.key,
+            stored.size
+        );
+        Ok(())
     }
 
     /// The answer, if what is listed gives it.
@@ -311,15 +362,18 @@ impl Call<'_> {
             }
             Goal::Write { expected, new } => (expected, new),
         };
-        match self.fate(objects, &view)? {
-            Some(Fate::Landed) if view.is_firm => return Ok(Some(Answer::Written)),
-            Some(Fate::Missed) if view.is_firm => self.forget(),
-            // It takes a ballot to know.
-            Some(_) => return Ok(None),
+        match self.fate(objects, &view, view.is_firm)? {
+            Some(Fate::Landed) => return Ok(Some(Answer::Written)),
+            Some(Fate::Missed) => self.forget(),
+            Some(Fate::Untold) => return Ok(None),
             None => {}
         }
         if let Some(sent) = &self.sent {
-            return Ok((view.is_firm && view.origin() == Some(sent.origin)).then_some(Answer::Written));
+            if !view.is_firm || view.origin() != Some(sent.origin) {
+                return Ok(None);
+            }
+            self.ensure_own(view.content())?;
+            return Ok(Some(Answer::Written));
         }
         if view.is_firm && !expected.is_met(view.content()) {
             return Ok(Some(Answer::Conflict));
@@ -369,20 +423,21 @@ impl Call<'_> {
             Goal::Write { expected, new } => {
                 // Firm by what several pages say isn't enough: they are of different moments.
                 let is_sure = view.is_firm && !is_gathered;
-                let has_to_wait = match self.fate(objects, &view)? {
-                    Some(Fate::Landed) if is_sure => return Ok(Turn::Over(Then::Written)),
-                    Some(Fate::Missed) if is_sure => {
+                let has_to_wait = match self.fate(objects, &view, is_sure)? {
+                    Some(Fate::Landed) => return Ok(Turn::Over(Then::Written)),
+                    Some(Fate::Missed) => {
                         self.forget();
                         false
                     }
-                    fate => fate.is_some(),
+                    Some(Fate::Untold) => true,
+                    None => false,
                 };
                 let known = self.sent.as_ref().map(|sent| sent.origin);
                 // Under any other ballot it still replaced the same.
                 let own = view.top.map(|(_, last)| last.source);
                 if let Some(source) = own.filter(|source| known == Some(source.origin)) {
                     self.send_own(ballot, source, new).await?;
-                    return Ok(Turn::Sent(Then::Written));
+                    return Ok(Turn::Sent(Then::Written, None));
                 }
                 if has_to_wait {
                     Then::LookAgain
@@ -395,7 +450,7 @@ impl Call<'_> {
                         ballot,
                         over: replaced,
                     });
-                    return Ok(Turn::Sent(Then::Written));
+                    return Ok(Turn::Sent(Then::Written, None));
                 } else if known.is_some() {
                     Then::Undecided
                 } else {
@@ -415,10 +470,10 @@ impl Call<'_> {
                 replaced: None,
             };
             self.send_own(ballot, source, &New::Nothing).await?;
-            return Ok(Turn::Sent(then));
+            return Ok(Turn::Sent(then, None));
         };
         // Under the name of who wrote it, who may be looking for it, as whoever wrote what it replaced.
-        let sent = match &last.content {
+        let sent = match view.content() {
             None => {
                 let name = self.key.name(ballot, &Part::Deletion(last.source));
                 self.driver.put_once(self.key, name, Bytes::new()).await
@@ -427,13 +482,17 @@ impl Call<'_> {
                 let name = self.key.name(ballot, &Part::Value(last.source));
                 match self.driver.copy_once(self.key, content, name).await {
                     // Something else is firm by now.
-                    Ok(Copied::SourceGone) => return Ok(Turn::Lost),
+                    Ok(Copied::SourceGone) => {
+                        self.cut_short = None;
+                        return Ok(Turn::Lost);
+                    }
                     copied => copied.map(|_| ()),
                 }
             }
         };
         self.unless_turned_down(sent)?;
-        Ok(Turn::Sent(then))
+        let copied = view.content().map(|content| (last.source.origin, content.clone()));
+        Ok(Turn::Sent(then, copied))
     }
 
     /// Goes over the next pages of a key whose first one only has claims, until there is a value or no more of it.
@@ -507,20 +566,25 @@ impl Call<'_> {
         })
     }
 
-    /// What became of the value of the call, if it is lost. `None` if it isn't.
+    fn has_lost(&self, objects: &Objects, view: &View<'_>) -> bool {
+        self.sent.as_ref().is_some_and(|sent| sent.is_lost(objects, view))
+    }
+
+    /// What became of the value of the call, if it is lost. `None` if it isn't. `is_firm` is whether the last value is for
+    /// sure.
     ///
     /// # Errors
     ///
-    /// If nothing tells.
-    fn fate(&mut self, objects: &Objects, view: &View<'_>) -> Result<Option<Fate>> {
+    /// If nothing tells, and nothing will.
+    fn fate(&mut self, objects: &Objects, view: &View<'_>, is_firm: bool) -> Result<Option<Fate>> {
         let Some(sent) = self.sent.as_ref().filter(|sent| sent.is_lost(objects, view)) else {
             return Ok(None);
         };
-        let Some(fate) = view.top.and_then(|(_, last)| sent.fate(last)) else {
-            return Err(self.lost_track());
-        };
-        self.is_overtaken = true;
-        Ok(Some(fate))
+        match view.top.and_then(|(_, last)| sent.fate(last)) {
+            Some(fate) if is_firm => Ok(Some(fate)),
+            None if is_firm || self.is_overtaken => Err(self.lost_track()),
+            _ => Ok(Some(Fate::Untold)),
+        }
     }
 
     /// For a call whose value never counted and never will, which is then as one that has sent none.
@@ -529,7 +593,7 @@ impl Call<'_> {
         self.is_overtaken = false;
     }
 
-    /// For a call whose value may have counted before that of somebody else, and can't any more.
+    /// For a call whose value may have counted before that of somebody else, which is firm, and can't any more.
     fn lost_track(&mut self) -> anyhow::Error {
         self.is_overtaken = true;
         anyhow::anyhow!("{} was written since by somebody else", self.key)

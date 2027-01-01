@@ -57,7 +57,7 @@ procesos y máquinas:
 |---|---|---|---|---|
 | S1 | Un `PUT` contestado se ve en el `GET` y en el `LIST` que se piden después, desde cualquier máquina. Lo mismo un `DELETE` | Sí | Sí | Medido, 0 fallos en 2 760 parejas entre dos máquinas. No documentado |
 | S2 | Una página de un listado es un instante: lo que hay en ella estaba a la vez | No | Sí | Sin medir. Solo se comprueba en parte con S1 |
-| S3 | Un objeto se ve entero o no se ve | Sí | Sí | Es el contrato de S3 |
+| S3 | Un objeto se ve entero o no se ve | Sí | Sí | Es el contrato de S3. Con papeletas se comprueba en el listado (B10) |
 | S4 | De varias subidas de la misma parte gana una | Sí | No | Medido. Que no se repite está documentado |
 | S5 | Una subida que contesta `NoSuchUpload` no vuelve | Sí | No | Medido, sin documentar |
 | S6 | `ListParts` enseña la parte ganada, y deja de enseñarla cuando la subida muere | Sí | No | Medido, sin documentar |
@@ -186,7 +186,7 @@ Si no hay ningún `a` válido, la clave está ausente, y eso también es firme.
      `Conflict`.
 4. **Escribir `a(b, o)`.** Sin respuesta, se sigue igual: el listado dirá si está.
 5. **Listar.** Si `a(b)` y `p(b)` están y no hay papeleta mayor, está hecho: `Ok`. Si no, no se sabe todavía: paso 1,
-   con la regla R.
+   con la regla R. Antes, el tamaño y el `ETag` de `a(b)` en ese mismo listado tienen que ser los de lo enviado (B10).
 6. **Limpiar**: borrar todo lo de papeleta menor que `b`, y **todo `a` sin su `p` en ese mismo
    listado, tenga la papeleta que tenga**. Ese no cuenta ni puede volver a contar, así que borrarlo no quita nada a
    nadie. Si se deja, puede quedarse para siempre (B5). El driver lo hace antes de contestar, con un tope de tiempo, y si
@@ -197,7 +197,8 @@ estas; si no, `Unconfirmed`:
 
 - El último valor tiene su propio `o`: su escritura está ahí. La deja firme y contesta `Ok`.
 - El último valor viene de la misma escritura `o` que cuando lo intentó: nadie ha partido del suyo.
-- Su `p(b)` sigue ahí y no hay ningún valor por encima.
+- Su `p(b)` sigue ahí y no hay ningún valor por encima. Si al ver su propio valor lo vuelve a
+  proponer con otra papeleta, `b` sigue siendo la de antes: con ella pudo contar.
 
 **Regla O** (contra B6). Cuando la regla R no deja seguir, el último valor puede decir qué fue del propio, y entonces no hay
 `Unconfirmed`. Solo si es **firme**; si no lo es, antes se deja firme con los pasos 2 a 5:
@@ -206,7 +207,10 @@ estas; si no, `Unconfirmed`:
 - Su `r` es el mismo `o` al que iba a sustituir la propia: la propia no ha contado ni contará. Se olvida, y se vuelve al
   paso 1 como si no se hubiera enviado nada, con un `o` nuevo.
 - Cualquier otra cosa, y también si los dos no sustituyeron a nada: no se sabe. Una clave ausente no es «la misma» que
-  otra ausencia anterior.
+  otra ausencia anterior. Que no se sabe también se contesta solo cuando el último valor es firme: hasta entonces el propio
+  aún puede acabar contando (sección 8.1).
+
+Antes de tomar una papeleta para eso se vuelve a listar unas pocas veces, como al leer: suele ser alguien a medias.
 
 Quien vuelve a escribir un valor con otra papeleta, suyo o de otro, conserva su `r` igual que su `o`.
 
@@ -269,6 +273,17 @@ lo borrado, ni hay que esperar 31 minutos.
 | B7 | Un proceso sin el modo activado, o una versión anterior, escribe en el bucket | Sección 5.2. No se puede impedir a quien tiene credenciales |
 | B8 | Leer puede necesitar escribir | Documentarlo. Con solo lectura, error tras unos intentos |
 | B9 | Dos procesos limpian detrás de un mismo borrado firme, y uno lo quita mientras queda en camino un `DELETE` del otro. **Se pierde una escritura confirmada, con el servidor perfecto.** Abajo, paso a paso | Regla Q: solo lo quita quien lo escribió (D9) |
+| B10 | El servidor corta un valor al guardarlo o al copiarlo, y contesta que está bien | El listado del paso 5 lo dice, sin peticiones de más. Abajo |
+
+**B10.** El servidor dice que ha guardado un `a` y solo tiene parte. Se ha visto en subidas normales, así que S3 no se da
+por hecha.
+
+- **El propio:** `Unconfirmed`, y no se limpia, así que lo que había debajo sigue en el bucket hasta la escritura
+  siguiente. Pero la clave tiene el valor cortado, y quien la lea lo ve: los sellados no se abren.
+- **El de otro, al terminarlo:** no se limpia y se vuelve a copiar del original, mientras exista. Dos `a` con el mismo `o`
+  son la misma escritura, así que si no miden lo mismo **vale el más largo**, y el último valor no es firme hasta que lo
+  sea uno entero. Así lo arregla también cualquiera que llegue después, `sweep` incluido, si quien copiaba muere. Solo no
+  lo ve si el original no cabe en la página (B4); entonces lo sabe nada más quien hizo la copia.
 
 **B9, paso a paso, sin la regla Q.** La clave no existe.
 
@@ -422,12 +437,18 @@ de este modo son esos MD5, así que sirve sin cambios. `noticing_doubt` depende 
 avisar también desde el driver cuando es él quien duda.
 
 Hecho. Las dudas de la regla R que no aclara la regla O salen con varios escritores aunque no falle ninguna petición, y
-dicen más que las demás: si el cambio no ha contado ya, **no contará nunca**, porque su `p` no está o tiene encima el
-valor de otro. El error lo lleva marcado (`is_overtaken`, en `backend.rs`), y está en el modelo como `Overtaken`. Con
-eso:
+dicen más que las demás: si el cambio no ha contado ya, **no contará nunca**, porque tiene encima el valor **firme** de
+otro. El error lo lleva marcado (`is_overtaken`, en `backend.rs`), y está en el modelo como `Overtaken`.
 
-- `put_entry` contesta `Conflict` si el historial no tiene la escritura, y `Collection::update` vuelve a hacer el cambio.
-  Si la tiene, `Ok`, como antes.
+No basta con que haya encima un valor cualquiera, como decía aquí la primera versión. `W` escribe `a(b)`; `E`, que lee,
+lo ve sin ser firme y va a terminarlo con `e`, mayor; llega `a(z)` de otro, con `z` entre las dos, y `W` lo ve encima. Si se
+da por superado, no encuentra su valor en el historial, porque nadie lo ha sustituido, y entonces llega `a(e)` con él: es el
+último valor, `W` repite el cambio y **queda hecho dos veces**, sin que falle ninguna petición. El modelo no lo veía: solo
+pedía que la respuesta tuviera explicación, y «ya se había escrito» lo es. Ahora también pide que lo superado no vuelva a
+ser nunca el último valor, que es lo que necesita quien lo busca después en el historial. Con eso:
+
+- `put_entry` contesta `Conflict` si ni la clave ni el historial tienen la escritura, y `Collection::update` vuelve a hacer
+  el cambio. Si la tienen, `Ok`. Mira primero la clave: lo que se sustituya entre las dos lecturas ya está archivado.
 - Quien tras un `Conflict` vuelve a leer y decide por lo que hay usa `or_look_again`: el historial y sus horas, las
   lápidas, los borrados de una colección, `MultiIndex::add`, las liberaciones de índices y el arrendamiento de una
   tabla.
@@ -529,9 +550,11 @@ de formas raras. Todo se comprueba una vez, al leer un listado:
 
 | Qué | Respuesta |
 |---|---|
-| Un nombre bajo la raíz con otra forma, un escapado que no es el único posible, un contador de más de 2⁴⁸ | `Corrupt` para esa clave. No se ignora: puede ser de una versión futura, y saltárselo sería perder una escritura. El límite del contador evita que uno inventado agote los números y deje la clave sin papeletas mayores |
+| Un nombre bajo la raíz con otra forma, un escapado que no es el único posible, un contador de más de 2⁴⁸ | `Corrupt` para esa clave. No se ignora: puede ser de una versión futura, y saltárselo sería perder una escritura. El límite del contador evita que se desborde |
+| Una `p` inventada con el último contador, 2⁴⁸ justo | La clave se queda sin papeletas mayores: `Corrupt` al escribir o borrar, y también al leer, listar y en `forget_key` si su último valor no es firme. `sweep` la da por fallida. **No tiene arreglo automático**, abajo |
 | Dos `a` con la misma papeleta | `Corrupt`: las papeletas no se repiten |
 | Un `a` cuyo `r` es su propio `o` | `Corrupt`: nadie se sustituye a sí mismo |
+| Dos `a` con el mismo `o` y distinto tamaño | El más largo es el valor, y se vuelve a copiar encima (B10) |
 | Un `r` que no es de ninguna escritura conocida | Normal: se ha limpiado. No aclara nada |
 | Una `p` con cuerpo, o un borrado con cuerpo | `Corrupt` |
 | `c` que nombra una papeleta que no está | Normal: se ha limpiado. Si es mayor que la suya, `Corrupt` |
@@ -539,6 +562,13 @@ de formas raras. Todo se comprueba una vez, al leer un listado:
 | Un listado que no avanza, con claves ajenas o demasiado largo | Lo que ya comprueban `listing.rs` y `answer_limit.rs` |
 | Un valor viejo copiado con una papeleta mayor | **No se detecta** aquí: es volver atrás, y en S3 normal también se puede. Lo sellado va atado a su clave, y el registro de commits encadena resúmenes |
 | Una marca del modo dañada | `Corrupt`, también al leer |
+
+**El último contador.** Ningún límite evita que alguien invente la última papeleta que admite. Una mayor no la hay; darla
+por dañada deja la clave igual de parada; y saltársela, o borrarla sin más, solo valdría si nadie de verdad pudiera tenerla,
+pero quien escribe toma siempre la siguiente a la mayor que ve: bastaría con inventar la anterior. A igual contador se
+puede ganar con un azar menor, y tampoco sirve contra quien pone ceros. Escribiendo no se llega: a mil papeletas por
+segundo son casi nueve mil años. Así que esa `p` no es de ningún proceso, y se arregla borrando ese objeto a mano, con
+cualquier herramienta de S3: el valor que hubiera sigue ahí. Quien puede inventarla puede también borrar la clave.
 
 Con subidas además: identificadores de subida de un registro dañado, que van en la URL y hay que validar antes; más de
 `m` subidas; una propuesta cuyo SHA-256 no es el de su nombre; y una `D` que no coincide con `ListParts`.
@@ -587,8 +617,9 @@ recorren los casos más pequeños en medio minuto; los demás están en las que 
   sin valor; leer las demás páginas solo después de la propia `p`; dar un `o` nuevo a la ausencia que deja quien no
   encuentra nada; no dar por no hecha una copia cuya fuente ha desaparecido si otra anterior no tuvo respuesta; volver a
   listar una clave partida entre dos páginas; cerrar también las `p` por encima del valor antes de olvidar una clave de
-  datos; en la regla O, esperar a que el valor sea firme, también con el turno ya tomado, y no tomar por la misma dos
-  ausencias; y S1.
+  datos; en la regla O, esperar a que el valor sea firme, también con el turno ya tomado y para contestar que no se sabe, y
+  no tomar por la misma dos ausencias; en la R, no cambiar de papeleta por volver a proponer el valor propio que ya se ve; y
+  S1.
 - En la regla O, perder el `r` de un valor al volver a escribirlo no da respuestas falsas, solo menos.
 - También con páginas en las que no cabe la clave, un proceso solo puede usarla siempre y `sweep` la limpia.
 - En la regla R, una clave ausente no es «la misma escritura» que otra ausencia anterior.
