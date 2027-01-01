@@ -11,9 +11,11 @@ use aws_sdk_s3::primitives::ByteStream;
 use futures::StreamExt;
 use futures::future::join_all;
 use real_s3_server::params;
+use s3db::arbitration::sweep;
+use s3db::clock_skew::{RepairOptions, check};
 use s3db::db::{Batch, Database, NewDatabase, Options};
-use s3db::key_rotation::get_or_create_keyring;
-use s3db::{Arbitration, Backend, Cas, ErrorKind, RetryBackend, S3Backend};
+use s3db::key_rotation::{forget_key, get_or_create_keyring, rotate};
+use s3db::{Arbitration, Backend, Cas, Cipher, Collection, ErrorKind, RetryBackend, S3Backend, SpooledBackend};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::io::Write;
@@ -356,6 +358,214 @@ async fn a_keyring_and_a_database_are_created_and_opened() {
         for n in 0..3u8 {
             assert!(snapshot.get("t", [n]).await.unwrap().is_some(), "{n}");
         }
+    })
+    .await;
+}
+
+/// Of an object of `key`, which has nothing that is escaped.
+fn name(key: &str, counter: u64, random: u128, part: &str) -> String {
+    format!(".s3db-ballots/{key}!{:016x}-{random:032x}{part}", u64::MAX - counter)
+}
+
+async fn store(names: impl IntoIterator<Item = String>, body: &'static [u8]) {
+    let (client, bucket) = client();
+    let puts = names.into_iter().map(|name| {
+        let put = client.put_object().bucket(&bucket).key(name);
+        async move { put.body(ByteStream::from_static(body)).send().await.map(|_| ()) }
+    });
+    let puts = futures::stream::iter(puts.collect::<Vec<_>>()).buffer_unordered(32);
+    for stored in puts.collect::<Vec<_>>().await {
+        stored.unwrap();
+    }
+}
+
+/// Nothing here can be a day old, so what goes by age has to stay.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a real S3 server, see S3DB_REAL_S3_ENDPOINT"]
+async fn a_sweep_removes_what_nobody_needs_and_nothing_of_who_is_writing() {
+    on_an_empty_bucket(async {
+        let s3 = connect();
+        for key in ["replaced", "claimed", "whole"] {
+            assert_eq!(s3.put_cas(key, b"old".to_vec(), None).await.unwrap(), Cas::Ok);
+        }
+        let claimed = [name("claimed", 50, 1, ".p-"), format!(".s3db-ballots-data/{:032x}", 1)];
+        store(claimed.clone(), b"").await;
+        // As if who replaced it had died before it removed what there was.
+        store([name("replaced", 60, 2, ".p-")], b"").await;
+        store([name("replaced", 60, 2, &format!(".a{:032x}", 2))], b"new").await;
+        let stray = name("gone", 7, 3, &format!(".a{:032x}", 3));
+        store([stray.clone()], b"late").await;
+
+        let report = sweep(&s3).await.unwrap();
+        println!("{report:?}");
+        assert!(report.is_complete(), "{report:?}");
+        // The claim and the value of `replaced`, and the value without a claim.
+        assert_eq!((report.removed, report.settled), (3, 0), "{report:?}");
+        assert_eq!((report.uploads_removed, report.too_recent), (0, 2), "{report:?}");
+        let left = everything().await;
+        assert!(
+            claimed.iter().all(|name| left.contains(name)) && !left.contains(&stray),
+            "{left:?}"
+        );
+        for (key, body) in [
+            ("replaced", &b"new"[..]),
+            ("claimed", b"old"),
+            ("whole", b"old"),
+            ("gone", b""),
+        ] {
+            assert_eq!(connect().get(key).await.unwrap().0, body, "{key}");
+        }
+
+        // With others at it all the time.
+        let writers: Vec<_> = (0..3u8)
+            .map(|writer| {
+                tokio::spawn(async move {
+                    let (s3, key) = (connect(), format!("w{writer}"));
+                    for n in 0..8u8 {
+                        let etag = s3.get(&key).await.unwrap().1;
+                        assert_eq!(s3.put_cas(&key, vec![n], etag.as_deref()).await.unwrap(), Cas::Ok);
+                        assert_eq!(s3.get(&key).await.unwrap().0, [n]);
+                    }
+                })
+            })
+            .collect();
+        let mut sweeps = 0;
+        while !writers.iter().all(|writer| writer.is_finished()) {
+            assert!(sweep(&s3).await.unwrap().is_complete());
+            sweeps += 1;
+        }
+        for written in join_all(writers).await {
+            written.unwrap();
+        }
+        println!("{sweeps} sweeps meanwhile");
+    })
+    .await;
+}
+
+/// More claims than a page has room for, above the value.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a real S3 server, see S3DB_REAL_S3_ENDPOINT"]
+async fn a_value_under_more_claims_than_a_page_has_is_read_replaced_and_deleted() {
+    const CLAIMS: u64 = 1050;
+    on_an_empty_bucket(async {
+        let s3 = connect();
+        for key in ["read", "replaced", "deleted"] {
+            assert_eq!(s3.put_cas(key, b"old".to_vec(), None).await.unwrap(), Cas::Ok);
+            store((0..CLAIMS).map(|n| name(key, 10 + n, 1, ".p-")), b"").await;
+        }
+        let began = Instant::now();
+        let (body, etag) = connect().get("read").await.unwrap();
+        println!("read: {} ms", began.elapsed().as_millis());
+        assert_eq!(body, b"old");
+        let began = Instant::now();
+        let put = connect().put_cas("replaced", b"new".to_vec(), etag.as_deref()).await;
+        println!("replace: {} ms", began.elapsed().as_millis());
+        assert_eq!(put.unwrap(), Cas::Ok);
+        let began = Instant::now();
+        let deleted = connect().delete_cas("deleted", &etag.unwrap()).await;
+        println!("delete: {} ms", began.elapsed().as_millis());
+        assert_eq!(deleted.unwrap(), Cas::Ok);
+
+        let listed = connect().list_prefix("").await.unwrap();
+        assert_eq!(listed, [("read".to_string(), 3), ("replaced".to_string(), 3)]);
+        assert_eq!(connect().get("replaced").await.unwrap().0, b"new");
+        let report = sweep(&s3).await.unwrap();
+        assert!(report.is_complete(), "{report:?}");
+        let left = everything().await;
+        let of = |key: &str| left.iter().filter(|name| name.contains(&format!("/{key}!"))).count();
+        assert_eq!((of("read"), of("replaced")), (2, 2), "{report:?}: {left:#?}");
+        // A server as slow to delete as MEGA S4 doesn't get to all of them in the time that a delete gives it. The rest
+        // is under a deletion that only who wrote it may remove, and it may be at it.
+        let is_left = u64::from(of("deleted") > 0);
+        println!("{} left of the deleted one", of("deleted"));
+        assert_eq!(report.too_recent, is_left, "{report:?}: {left:#?}");
+        assert_eq!(connect().get("deleted").await.unwrap(), (Vec::new(), None));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a real S3 server, see S3DB_REAL_S3_ENDPOINT"]
+async fn queued_writes_are_delivered_once_and_over_nothing_else() {
+    on_an_empty_bucket(async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut params = params();
+        params.experimental_arbitration = Some(Arbitration::Ballots);
+        let spool = SpooledBackend::new(Arc::new(S3Backend::new(&params).unwrap()), dir.path());
+        spool.enqueue("created", b"one".to_vec(), None).await.unwrap();
+        spool.enqueue("taken", b"queued".to_vec(), None).await.unwrap();
+        let other = connect();
+        assert_eq!(other.put_cas("taken", b"other".to_vec(), None).await.unwrap(), Cas::Ok);
+        let report = spool.recover_pending().await.unwrap();
+        assert_eq!(
+            (report.resolved, report.set_aside, report.still_pending),
+            (1, 1, 0),
+            "{report:?}"
+        );
+
+        let (body, etag) = other.get("created").await.unwrap();
+        assert_eq!(body, b"one");
+        spool
+            .enqueue("created", b"two".to_vec(), etag.as_deref())
+            .await
+            .unwrap();
+        let report = spool.recover_pending().await.unwrap();
+        assert_eq!((report.resolved, report.still_pending), (1, 0), "{report:?}");
+        assert_eq!(other.get("created").await.unwrap().0, b"two");
+        assert_eq!(other.get("taken").await.unwrap().0, b"other");
+        assert_eq!(everything().await.len(), 1 + 2 * 2);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a real S3 server, see S3DB_REAL_S3_ENDPOINT"]
+async fn a_data_key_is_forgotten_and_a_claim_from_before_stores_nothing_after() {
+    on_an_empty_bucket(async {
+        let (s3, secrets) = (connect(), HashMap::new());
+        let mut ring = get_or_create_keyring(&s3, "one", &secrets).await.unwrap();
+        let old = ring.active_key_id().to_string();
+        rotate(&s3, &mut ring, "two").await.unwrap();
+        // Of somebody who died before it sent the value.
+        store([name("late", 5, 1, ".p-")], b"").await;
+        let began = Instant::now();
+        forget_key(&s3, &ring, &old).await.unwrap();
+        println!("forget_key: {} ms", began.elapsed().as_millis());
+        store(
+            [name("late", 5, 1, &format!(".a{:032x}", 1))],
+            b"sealed with the old one",
+        )
+        .await;
+        assert_eq!(connect().get("late").await.unwrap(), (Vec::new(), None));
+        get_or_create_keyring(&connect(), "two", &secrets).await.unwrap();
+    })
+    .await;
+}
+
+/// What it says of when things were stored is what this machine wrote in them, if its clock is right.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a real S3 server, see S3DB_REAL_S3_ENDPOINT"]
+async fn listings_say_when_each_record_was_stored() {
+    const WIDGETS: Collection = Collection::new("widgets");
+    on_an_empty_bucket(async {
+        let (s3, cipher) = (connect(), Cipher::from_key(&[7; 32], Default::default()));
+        for name in ["a", "b"] {
+            let put = WIDGETS.put(&s3, &cipher, name, &1u32, None).await;
+            assert_eq!(put.unwrap(), Cas::Ok);
+        }
+        WIDGETS.delete(&s3, &cipher, "b").await.unwrap();
+        // Its future isn't `Send`.
+        let found = tokio::task::block_in_place(|| {
+            let options = RepairOptions::default();
+            tokio::runtime::Handle::current().block_on(check(&connect(), &cipher, &options))
+        });
+        let found = found.unwrap();
+        println!("{found:?}");
+        assert!(found.records >= 3, "{found:?}");
+        assert!(
+            found.skewed.is_empty() && found.left.is_empty() && found.unproven.is_empty(),
+            "{found:?}"
+        );
     })
     .await;
 }

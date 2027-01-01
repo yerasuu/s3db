@@ -232,6 +232,17 @@ Otras cosas que se vieron:
 - Una subida de 256 MiB que se corta a los 2 s no deja nada.
 - `UploadPartCopy` de un objeto entero de 64 MiB da `501 NotImplemented`.
 
+### Limpiar con papeletas
+
+Fecha: 2027-01-01. Mismo servidor y mismo bucket, con [`real_s3_ballots.rs`](../crates/s3db/tests/real_s3_ballots.rs).
+
+- Una clave con 1 050 reclamaciones abandonadas por encima de su valor, más de lo que cabe en una página: leerla, 14 a 16 s;
+  sustituirla, 23 a 28 s; borrarla, 17 a 28 s. Casi todo es quitar las reclamaciones, y solo pasa la primera vez.
+- El borrado no siempre termina de limpiar en el tiempo que se da: en tres pasadas quedaron 56 objetos, vacíos salvo el valor viejo,
+  bajo un borrado que solo puede quitar quien lo escribió. La clave se lee como ausente. `sweep` los deja un día.
+- `forget_key` en un bucket casi vacío: 2,1 s.
+- 200 y 299 pasadas de `sweep` mientras otros tres escribían y leían claves distintas no cambiaron ni hicieron fallar nada.
+
 ## Horas seguidas desde dos máquinas
 
 31 de diciembre de 2026 y 1 de enero de 2027, este equipo y una segunda máquina (probablemente la misma conexión), unas
