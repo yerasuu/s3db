@@ -15,7 +15,7 @@ mod random;
 mod store;
 
 use history::{Answer, Call, Expected, History};
-use model::{EXPLAINED, KeyIndex, Scenario, State, Task};
+use model::{EXPLAINED, KeyIndex, SWEPT, Scenario, State, Task};
 use stateright::{Checker, HasDiscoveries, Model};
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -61,6 +61,9 @@ pub enum Bug {
     CleansClaimsAbove,
     /// A sweep takes away the deletion that another wrote, without putting its own over it first.
     SweepsTheDeletionOfAnother,
+    /// Cleaning leaves a content that came after its claim was deleted, unless it is below the last
+    /// value.
+    LeavesContentWithoutClaim,
     /// It doesn't wait until what is below has gone.
     DeletionGoesWithTheRest,
     /// It waits for what was in one page, and there was more.
@@ -71,7 +74,8 @@ pub enum Bug {
     ListingsLagBehind,
 }
 
-/// Everything that loses, repeats or undoes a write. The two others are in [`NOT_NEEDED`].
+/// Everything that loses, repeats or undoes a write. Of the others, two are in [`NOT_NEEDED`], and
+/// [`Bug::LeavesContentWithoutClaim`] leaves deleted content in the bucket.
 const HARMFUL: [Bug; 21] = [
     Bug::ValueCountsWithoutClaim,
     Bug::WritesAgainWithoutLooking,
@@ -325,14 +329,14 @@ fn holds(scenario: Scenario) {
     checker.assert_properties();
 }
 
-/// Looks for answers that can't be explained, and prints the steps that lead there.
-fn is_broken(scenario: Scenario) -> bool {
+/// Looks for a state where `property` doesn't hold, and prints the steps that lead there.
+fn is_broken(scenario: Scenario, property: &'static str) -> bool {
     let scenario = Scenario {
         reaches: Vec::new(),
         ..scenario
     };
     let bug = scenario.bug;
-    let expected = HasDiscoveries::AllOf(BTreeSet::from([EXPLAINED]));
+    let expected = HasDiscoveries::AllOf(BTreeSet::from([property]));
     let checker = scenario
         .checker()
         .threads(threads())
@@ -340,7 +344,7 @@ fn is_broken(scenario: Scenario) -> bool {
         .spawn_bfs()
         .join();
     println!("without {bug:?}, {} states:", checker.unique_state_count());
-    let path = checker.discovery(EXPLAINED);
+    let path = checker.discovery(property);
     let is_broken = path.is_some();
     for action in path.into_iter().flat_map(stateright::Path::into_actions) {
         println!("  {action:?}");
@@ -350,7 +354,10 @@ fn is_broken(scenario: Scenario) -> bool {
 
 fn breaks(scenario: Scenario, bug: Bug) {
     let bug = Some(bug);
-    assert!(is_broken(Scenario { bug, ..scenario }), "{bug:?} went unnoticed");
+    assert!(
+        is_broken(Scenario { bug, ..scenario }, EXPLAINED),
+        "{bug:?} went unnoticed"
+    );
 }
 
 fn walks(runs: u64) {
@@ -412,12 +419,11 @@ fn a_key_is_split_between_pages() {
     holds(listing_keys());
 }
 
-/// Creating without listing first and cleaning up the values without a claim aren't in section 4.
+/// Creating without listing first isn't in section 4.
 #[test]
 fn a_key_is_created_blindly() {
     holds(Scenario {
         creates_blindly: true,
-        cleans_strays: true,
         ..created_and_deleted([1, 1, 1])
     });
 }
@@ -466,7 +472,7 @@ fn some_rules_only_save_requests() {
             bug: Some(bug),
             ..sweeping()
         };
-        assert!(!is_broken(mended), "{bug:?}");
+        assert!(!is_broken(mended, EXPLAINED), "{bug:?}");
         assert_eq!(random::search(0..10_000, Some(bug), threads()).0, None, "{bug:?}");
     }
 }
@@ -580,6 +586,18 @@ fn claims_above_a_firm_value_stay() {
 fn a_deletion_is_taken_away_by_who_wrote_it() {
     breaks(two_cleaners(), Bug::SweepsTheDeletionOfAnother);
     breaks(two_cleaners_and_a_blind_writer(), Bug::SweepsTheDeletionOfAnother);
+}
+
+/// The value of a write that was given up comes after its key was deleted. The counters have started
+/// again, so its ballot is above whatever is written next.
+#[test]
+fn a_value_that_comes_after_its_claim_is_gone_goes_too() {
+    let bug = Some(Bug::LeavesContentWithoutClaim);
+    let scenario = Scenario {
+        bug,
+        ..write_against_delete()
+    };
+    assert!(is_broken(scenario, SWEPT));
 }
 
 #[test]

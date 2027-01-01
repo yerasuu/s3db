@@ -186,7 +186,9 @@ Si no hay ningún `a` válido, la clave está ausente, y eso también es firme.
 4. **Escribir `a(b, o)`.** Sin respuesta, se sigue igual: el listado dirá si está.
 5. **Listar.** Si `a(b)` y `p(b)` están y no hay papeleta mayor, está hecho: `Ok`. Si no, no se sabe todavía: paso 1,
    con la regla R.
-6. **Limpiar**, después de contestar: borrar todo lo de papeleta menor que `b`.
+6. **Limpiar**, después de contestar: borrar todo lo de papeleta menor que `b`, y **todo `a` sin su `p` en ese mismo
+   listado, tenga la papeleta que tenga**. Ese no cuenta ni puede volver a contar, así que borrarlo no quita nada a
+   nadie. Si se deja, puede quedarse para siempre (B5).
 
 **Regla R** (contra A3). Quien ya ha enviado algún `a` propio solo puede volver a proponer su cambio si se cumple una de
 estas; si no, `Unconfirmed`:
@@ -244,7 +246,7 @@ lo borrado, ni hay que esperar 31 minutos.
 | B2 | Una `p(b)` duplicada por un proxy llega después de que se borre, **y** también llega tarde su `a(b)`, con la clave borrada del todo entre medias. El valor viejo reaparece | Un solo intento por papeleta y no reutilizar ninguna. Queda el duplicado de un tercero |
 | B3 | Escritores que se quitan el turno unos a otros sin acabar. Con 8 y sin esperas, de 10 a 14 s por escritura (p50) | Espera aleatoria creciente: con 8, baja a 1,4 y 2,4 s para quien gana, pero **entre todos sale una escritura cada 9 s**, peor que los 4,6 s sin ella. Con 2, una cada 0,8 s; con 4, cada 2,9 s. No hay cota. Vale para claves con uno o dos escritores a la vez; para más hay que ajustar las esperas o turnarse con un cerrojo, que solo sería una ayuda y no la garantía |
 | B4 | Más de 1 000 objetos por encima del último valor: no caben en la página que se lee | Orden inverso en los nombres, para que lo mayor salga primero. Si aun así no se llega a un `a` válido y la página está cortada, error |
-| B5 | Tras una limpieza que no llegó a hacerse, el contenido anterior o borrado sigue en el bucket | La siguiente escritura lo quita. Si no la hay, `sweep` (sección 9). **Falta un caso:** un `a` que llega cuando ya se ha borrado su `p` no cuenta, pero si los contadores han vuelto a empezar puede tener una papeleta mayor que las nuevas, y entonces nadie lo quita nunca. Un `a` sin su `p` en el mismo listado se puede borrar siempre, tenga la papeleta que tenga |
+| B5 | Tras una limpieza que no llegó a hacerse, el contenido anterior o borrado sigue en el bucket | La siguiente escritura lo quita. Si no la hay, `sweep` (sección 9). Un `a` que llega cuando ya se ha borrado su `p` no cuenta, pero si los contadores han vuelto a empezar puede tener una papeleta mayor que las nuevas: por eso los `a` sin su `p` se borran tengan la papeleta que tengan (paso 6). Hasta que alguien limpie, ese contenido sigue ahí |
 | B6 | Más respuestas `Unconfirmed` que con un servidor normal: hasta 13 por cada 24 aceptadas con 8 escritores | Las trata [`doubt.rs`](../crates/s3db/src/doubt.rs). Se pueden reducir añadiendo al nombre de `a` la escritura a la que sustituye; eso no está en el modelo |
 | B7 | Un proceso sin el modo activado, o una versión anterior, escribe en el bucket | Sección 5.2. No se puede impedir a quien tiene credenciales |
 | B8 | Leer puede necesitar escribir | Documentarlo. Con solo lectura, error tras unos intentos |
@@ -362,7 +364,7 @@ Con papeletas. Un `PUT` sin respuesta puede llegar mucho después o nunca.
 | `a(b)` sin respuesta | Quizá el valor, quizá más tarde | El escritor lista. Si está y nadie le supera, `Ok`. Si no, vuelve a intentarlo con otra papeleta: el que llegue tarde tiene una menor, y no cuenta |
 | Muerte tras `a(b)` | El valor, puede que ya firme | Lo termina la siguiente lectura o escritura. Quien llamó no recibió respuesta: pudo ocurrir |
 | `LIST` sin respuesta | Nada | Se repite: no cambia nada |
-| Muerte antes o durante la limpieza | Objetos de papeletas menores | No cuentan. Los quita la siguiente escritura o `sweep` |
+| Muerte antes o durante la limpieza | Objetos de papeletas menores | No cuentan. Los quita la siguiente escritura o `sweep`, también un `a` que llegue después de que se borre su `p` |
 | Muerte al borrar del todo | Lo menor se borra primero, así que el borrado sigue ahí, y quizá algún `DELETE` en camino | La clave está ausente y nadie termina el borrado de otro (regla Q). Lo quita la siguiente escritura, que queda encima, o `sweep`, con uno suyo |
 | Un `DELETE` que llega tarde | Nada | Solo nombra objetos que no se vuelven a escribir. Hoy un `DELETE` tardío se lleva lo que haya |
 | Un proceso parado horas entre 3 y 4 | Un `a(b)` viejo | Su `p` se ha borrado o hay papeletas mayores. En los dos casos no cuenta, y al listar lo ve |
@@ -429,10 +431,11 @@ del modo es una copia lógica a otro bucket, nunca un cambio en el sitio.
 **Papeletas.** Tras cada escritura, lo de papeleta menor. Tras un borrado, lo hace quien lo ha escrito: todo, en dos
 lotes y con el primero confirmado. Aquí no basta una página: si el listado está cortado, hay que seguir hasta que no
 quede nada menor, o al quitar el borrado reaparece un valor viejo. Un `sweep` nuevo, que recorre la raíz, para lo que
-dejen los procesos muertos: papeletas menores que un valor firme, borrados firmes, siempre con uno propio encima (regla
-Q), y datos de `put_stream` sin usar. Este último es lo único que necesita edad, porque una subida lenta puede seguir
-viva: un día, por la hora del servidor. Una `p` sin valor de una clave ausente se quita proponiendo la ausencia, nunca
-borrándola directamente.
+dejen los procesos muertos: papeletas menores que un valor firme, `a` sin su `p`, borrados firmes, siempre con uno
+propio encima (regla Q), y datos de `put_stream` sin usar. Este último es lo único que necesita edad, porque una subida
+lenta puede seguir viva: un día, por la hora del servidor. Una `p` sin valor de una clave ausente se quita proponiendo
+la ausencia, nunca borrándola directamente. Un `a` sin su `p`, en cambio, se borra sin más, también si es lo único que
+hay. Pero el último nombre de una página cortada no dice nada: su `p` puede ser el primero de la siguiente.
 
 **Subidas.** Cuando `C(n)` está guardada:
 
@@ -494,15 +497,17 @@ Después, el mismo protocolo de papeletas **en Rust**, en
 todos los órdenes de llegada, dos procesos con dos papeletas cada uno o tres con una o dos, y una petición sin
 respuesta. Los grandes, al azar: de 3 a 5 procesos con cuatro operaciones, una o dos claves, páginas pequeñas,
 contenidos que se repiten, borrados sin condición, `sweep` y listados de varias claves. Tras cada petición que llega se
-comprueba también lo que leería cualquiera en ese instante.
+comprueba también lo que leería cualquiera en ese instante. Y cuando todos acaban, que un `sweep` no deja más contenido
+que el último valor, ni nada de una clave borrada, aunque lo que siga en camino no llegue nunca.
 
 - Con todas las reglas no aparece ningún fallo.
 - **B9** lo encontró el modelo: la primera versión de este diseño dejaba que cualquiera quitara un borrado firme. Hacen
   falta cuatro procesos, y ninguna respuesta perdida. Al azar es raro: la primera vez salió en la ejecución 245 318.
 - Al quitar cualquiera de estas reglas, falla: la V; la R, y cada una de sus condiciones por separado; no reenviar una
   `p`; nombrar en `c` solo lo firme; el listado del paso 3; conservar `o` al terminar lo de otro; el listado del paso 5,
-  y mirar en él la propia `p`; limpiar solo tras el paso 5; no borrar las `p` mayores que el último valor; la Q; esperar
-  a los borrados menores, los de todas las páginas; volver a listar una clave partida entre dos páginas; y S1.
+  y mirar en él la propia `p`; limpiar solo tras el paso 5; no borrar las `p` mayores que el último valor; la Q; borrar
+  los `a` sin su `p`; esperar a los borrados menores, los de todas las páginas; volver a listar una clave partida entre
+  dos páginas; y S1.
 - En la regla R, una clave ausente no es «la misma escritura» que otra ausencia anterior.
 - La comprobación del paso 3 de que no hay papeleta mayor solo ahorra peticiones: el paso 5 ve lo mismo.
 - Crear sin el listado del paso 1 (4 peticiones, sección 6) no añade fallos.

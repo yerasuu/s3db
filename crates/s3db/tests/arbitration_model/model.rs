@@ -6,11 +6,12 @@
 
 use crate::Bug;
 use crate::history::{Answer, Call, Expected, History};
-use crate::store::{Ballot, CallId, Claim, Listing, ObjectId, Objects, Part, Request, Value, View, Written};
+use crate::store::{Ballot, CallId, Claim, Entry, Listing, ObjectId, Objects, Part, Request, Value, View, Written};
 use stateright::{Model, Property};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const EXPLAINED: &str = "the answers can be explained";
+pub const SWEPT: &str = "a sweep leaves no content but the last value";
 const INITIAL: CallId = 0;
 const CALLS_PER_PROCESS: usize = 16;
 
@@ -46,8 +47,6 @@ pub struct Scenario {
     /// Whether to read a value takes another request after the listing, as it does. What is under a
     /// name never changes, so it only matters that the object may have gone.
     pub fetches: bool,
-    /// Whether values without a claim are cleaned up too, which the design doesn't say.
-    pub cleans_strays: bool,
     /// Whether creating a key skips the first listing, as when its place in a log is known to be free.
     pub creates_blindly: bool,
     pub bug: Option<Bug>,
@@ -66,7 +65,6 @@ impl Default for Scenario {
             timeouts: 0,
             crashes: 0,
             fetches: false,
-            cleans_strays: false,
             creates_blindly: false,
             bug: None,
             reaches: Vec::new(),
@@ -252,7 +250,13 @@ impl Key {
     /// Step 6, and the first half of taking a deletion away.
     fn clean(&mut self, listing: &Listing, ballot: Ballot, body: Value, scenario: &Scenario) {
         let bug = scenario.bug;
-        let is_stray = |id: &ObjectId| scenario.cleans_strays && listing.objects.entry(id.ballot).claim.is_none();
+        // It doesn't count and never will, since its claim was there before it and has gone. Once the
+        // counters start again its ballot may be above all the new ones, so nobody else would take it.
+        let is_stray = |id: &ObjectId| {
+            let Entry { claim, value } = listing.objects.entry(id.ballot);
+            let has_content = value.is_some_and(|written| written.body.is_some());
+            claim.is_none() && !(has_content && bug == Some(Bug::LeavesContentWithoutClaim))
+        };
         let below: BTreeSet<ObjectId> = listing
             .objects
             .names()
@@ -453,6 +457,13 @@ impl Scenario {
                 return Some(Done::Answer(Answer::Written));
             }
             (None, _) if objects.0.is_empty() => return Some(Done::Nothing),
+            (None, _) if objects.claims().next().is_none() && self.bug != Some(Bug::LeavesContentWithoutClaim) => {
+                // Nothing here can count again, so it needs no ballot over it.
+                for id in objects.names() {
+                    key.send(Request::Delete(id));
+                }
+                return Some(Done::Nothing);
+            }
             (None, _)
                 if view.is_firm
                     && let Some((top, written)) = view.top
@@ -710,6 +721,55 @@ impl Scenario {
         })
     }
 
+    /// What happens next if `who` is the only one left, until all that it cleans up has gone.
+    pub fn next_alone(&self, state: &State, who: usize, tie: i16) -> Option<Action> {
+        if let Some((key, request)) = state.awaited(who) {
+            return Some(Action::Arrive(key, request));
+        }
+        if !self.is_over(state, who) {
+            return Some(Action::Step(who, tie, Shown::Now));
+        }
+        let mut requests = state.keys.iter().enumerate().flat_map(|(index, key)| {
+            let requests = key.on_their_way.iter();
+            requests.map(move |request| Action::Arrive(index, *request))
+        });
+        let delete = requests.find(|action| matches!(action, Action::Arrive(_, Request::Delete(_))));
+        delete.or_else(|| Self::cleanings(state).next())
+    }
+
+    /// Whether one more process could take away whatever the others left, if nothing else that they
+    /// sent arrived. With small pages it would take several rounds.
+    fn can_be_swept(&self, state: &State) -> bool {
+        let who = self.processes.len();
+        if self.page != usize::MAX || (0..who).any(|who| !self.is_over(state, who)) {
+            return true;
+        }
+        let mut scenario = self.clone();
+        scenario.processes.push((0..self.keys).map(Task::Sweep).collect());
+        scenario.ballots.push(1);
+        let mut state = state.clone();
+        state.processes.push(Process {
+            next: 0,
+            running: None,
+            seen: vec![None; self.keys],
+            last_answer: None,
+        });
+        for key in &mut state.keys {
+            key.on_their_way.clear();
+            key.cleaners.clear();
+        }
+        while let Some(action) = scenario.next_alone(&state, who, i16::MAX) {
+            scenario.apply(&mut state, &action);
+        }
+        state.keys.iter().all(|key| {
+            let last = key.objects.view(None).top;
+            if last.is_none_or(|(_, written)| written.body.is_none()) {
+                return key.objects.0.is_empty();
+            }
+            key.objects.0.values().filter(|entry| entry.value.is_some()).count() == 1
+        })
+    }
+
     pub fn apply(&self, state: &mut State, action: &Action) {
         match action {
             Action::Arrive(key, request) => {
@@ -865,8 +925,10 @@ impl Model for Scenario {
             .reaches
             .iter()
             .map(|(name, reached)| Property::sometimes(name, *reached));
-        std::iter::once(Property::always(EXPLAINED, |_, state: &State| state.is_explained()))
-            .chain(reached)
-            .collect()
+        let always = [
+            Property::always(EXPLAINED, |_: &Self, state: &State| state.is_explained()),
+            Property::always(SWEPT, Self::can_be_swept),
+        ];
+        always.into_iter().chain(reached).collect()
     }
 }
