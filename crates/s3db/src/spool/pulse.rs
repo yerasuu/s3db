@@ -9,7 +9,7 @@ use super::Claims;
 use crate::error::ErrorKind;
 use anyhow::Result;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 use tokio::sync::futures::Notified;
@@ -137,8 +137,9 @@ pub(super) struct Waiting<'a> {
     claims: &'a Claims,
     tick: Option<oneshot::Receiver<()>>,
     /// The call that seemed to have stopped at the last look, and since when. One look isn't enough: its runtime may
-    /// be driven again, and this one polled before it.
-    doubted: Option<(usize, Instant)>,
+    /// be driven again, and this one polled before it. Kept weakly rather than by its address, which the pulse of a
+    /// later call could get, and with it the doubts about this one.
+    doubted: Option<(Weak<Pulse>, Instant)>,
 }
 
 impl<'a> Waiting<'a> {
@@ -161,11 +162,10 @@ impl<'a> Waiting<'a> {
     /// # Errors
     ///
     /// [`ErrorKind::Conflict`] if nobody goes on with the call of `holder`.
-    pub(super) async fn for_a_while(&mut self, holder: &Pulse, released: Pin<&mut Notified<'a>>) -> Result<()> {
-        let call = std::ptr::from_ref(holder) as usize;
-        match self.doubted {
+    pub(super) async fn for_a_while(&mut self, holder: &Arc<Pulse>, released: Pin<&mut Notified<'a>>) -> Result<()> {
+        match &self.doubted {
             _ if !holder.has_stopped() => self.doubted = None,
-            Some((doubted, since)) if doubted == call => {
+            Some((doubted, since)) if std::ptr::eq(doubted.as_ptr(), Arc::as_ptr(holder)) => {
                 if since.elapsed() >= LOOK_AGAIN {
                     return Err(ErrorKind::Conflict.tag(anyhow::anyhow!(
                         "nothing was done: another call through this spool holds what this one needs, and nobody goes \
@@ -174,7 +174,7 @@ impl<'a> Waiting<'a> {
                     )));
                 }
             }
-            _ => self.doubted = Some((call, Instant::now())),
+            _ => self.doubted = Some((Arc::downgrade(holder), Instant::now())),
         }
         let tick = match &mut self.tick {
             Some(tick) => tick,

@@ -328,7 +328,6 @@ async fn transactions_do_not_start_where_a_decorator_hides_who_deletes() {
     for endpoint in UNCONDITIONAL {
         let (fake, s3) = Fake::start(endpoint).await;
         let backend = Elsewhere(s3);
-        // Again, since it isn't remembered.
         for round in 0..2 {
             for refused in both_transactions(&backend, round).await {
                 let refused = refused.unwrap_err();
@@ -341,17 +340,16 @@ async fn transactions_do_not_start_where_a_decorator_hides_who_deletes() {
 }
 
 #[tokio::test]
-async fn a_decorator_is_asked_once_where_the_etag_is_checked() {
+async fn a_decorator_is_asked_by_each_transaction_where_the_etag_is_checked() {
     let (fake, s3) = Fake::start(Endpoint::Aws).await;
     let backend: Arc<dyn Backend> = Arc::new(Elsewhere(s3));
     for round in 0..3 {
-        // As an application that has one of these for each request it serves.
         let backend = s3db::RequestCache::new(Arc::clone(&backend));
         for committed in both_transactions(&backend, round).await {
             assert!(committed.unwrap());
         }
     }
-    assert_eq!(checks(&fake), 1);
+    assert_eq!(checks(&fake), 6);
 }
 
 #[tokio::test]

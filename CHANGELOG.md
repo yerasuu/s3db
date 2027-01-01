@@ -27,8 +27,8 @@
 - **`txn::run` and `run_update` refuse a `Backend` of your own whose `delete_cas` always refuses**, with
   `ErrorKind::Refused` and nothing written. `run_update` **returned success and left its keys locked for good**, and a `txn::run`
   that failed stayed half applied. A decorator that forwards `delete_cas` to `s3` or `r2` from another task is one of those
-  on R2, MinIO and other endpoints without conditional deletes: **forward it in the same task.** Each `Backend` object
-  of your own gets one `delete_cas` more, of a key that isn't there, the first time; the drivers and decorators of this
+  on R2, MinIO and other endpoints without conditional deletes: **forward it in the same task.** A `Backend` of
+  your own gets one `delete_cas` more for each transaction, of a key that isn't there; the drivers and decorators of this
   crate make the same requests as before. Keys that were left locked are freed by `recover_stale_updates` once `delete_cas`
   works. [More in the wiki](docs/wiki/transactions.md#stores-without-conditional-deletes).
 - **`Backend::delete_cas` is a required method.** It had a body that always failed, and on a `Backend` of your own without

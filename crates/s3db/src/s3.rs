@@ -1091,6 +1091,9 @@ impl Backend for S3Backend {
     /// `Conflict` like a mismatched etag: the version the caller meant to
     /// delete is not there either way.
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        if crate::backend::is_reaching_own_driver() {
+            return Ok(Cas::Conflict);
+        }
         if self.ballots.is_some() {
             return Box::pin(self.delete_cas_by_ballots(key, expected_etag)).await;
         }
