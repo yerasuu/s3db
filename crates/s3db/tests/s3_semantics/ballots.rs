@@ -9,8 +9,12 @@ mod concurrent;
 mod damage;
 #[path = "ballots/deaths.rs"]
 mod deaths;
+#[path = "ballots/deleting.rs"]
+mod deleting;
 #[path = "ballots/late.rs"]
 mod late;
+#[path = "ballots/listing.rs"]
+mod listing;
 #[path = "ballots/mode.rs"]
 mod mode;
 
@@ -288,6 +292,7 @@ async fn a_key_whose_names_would_be_too_long_is_refused_before_anything_is_sent(
     errors.push(s3.put_cas(&key, b"v".to_vec(), None).await.unwrap_err());
     errors.push(s3.delete_cas(&key, "\"v\"").await.unwrap_err());
     errors.push(s3.delete(&key).await.unwrap_err());
+    errors.push(s3.delete_many(std::slice::from_ref(&key)).await.unwrap_err());
     for error in errors {
         assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
     }

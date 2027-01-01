@@ -10,8 +10,10 @@ use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
 use futures::StreamExt;
 use futures::future::join_all;
 use real_s3_server::params;
+use s3db::db::{Batch, Database, NewDatabase, Options};
+use s3db::key_rotation::get_or_create_keyring;
 use s3db::{Arbitration, Backend, Cas, ErrorKind, RetryBackend, S3Backend};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -201,6 +203,145 @@ async fn of_several_that_create_or_delete_one_key_at_most_one_does() {
             assert!(done <= 1, "round {round}: {said:?}");
             assert_eq!(clients[0].delete("k").await.unwrap().confirmed, 1);
             assert_eq!(connect().get("k").await.unwrap(), (Vec::new(), None));
+        }
+    })
+    .await;
+}
+
+/// With more keys than a page has room for, so that one is cut by it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a real S3 server, see S3DB_REAL_S3_ENDPOINT"]
+async fn keys_are_listed_in_order_by_pages_and_deleted_together() {
+    const MANY: usize = 520;
+    on_an_empty_bucket(async {
+        let s3 = connect();
+        let listed = |entries: &[(String, u64)]| entries.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
+        assert_eq!(s3.list_prefix("").await.unwrap(), []);
+        let mut odd: Vec<String> = "!\" #%+&<>/~ñ€".chars().map(|end| format!("k{end}")).collect();
+        odd.extend(["k", "k!x", "k\"Q", "k/k", "K", "l"].map(str::to_string));
+        odd.sort();
+        for key in &odd {
+            assert_eq!(s3.put_cas(key, key.clone().into_bytes(), None).await.unwrap(), Cas::Ok);
+        }
+        let expected: Vec<_> = odd.iter().map(|key| (key.clone(), key.len() as u64)).collect();
+        assert_eq!(connect().list_prefix("").await.unwrap(), expected);
+        for prefix in ["k", "k!", "k\"", "k ", "kñ", "K", "none"] {
+            let expected = expected.iter().filter(|(key, _)| key.starts_with(prefix)).cloned();
+            assert_eq!(
+                s3.list_prefix(prefix).await.unwrap(),
+                expected.collect::<Vec<_>>(),
+                "{prefix}"
+            );
+        }
+        for limit in [1, 2, 5] {
+            let (mut found, mut after) = (Vec::new(), None::<String>);
+            loop {
+                let page = s3.list_page("", after.as_deref(), limit).await.unwrap();
+                assert!(page.entries.len() <= limit);
+                found.extend(page.entries);
+                after = page.next_after;
+                if after.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(found, expected, "{limit}");
+        }
+        assert_eq!(s3.delete("k!").await.unwrap().confirmed, 1);
+        odd.retain(|key| key != "k!");
+        assert_eq!(listed(&connect().list_prefix("").await.unwrap()), odd);
+
+        let many: Vec<String> = (0..MANY).map(|n| format!("many/{n:04}")).collect();
+        let began = Instant::now();
+        // Gathered first: borrowed lazily, they leave this one not `Send`.
+        let writes: Vec<_> = many.iter().map(|key| s3.put_cas(key, b"v".to_vec(), None)).collect();
+        let written: Vec<_> = futures::stream::iter(writes).buffer_unordered(32).collect().await;
+        assert!(written.iter().all(|cas| matches!(cas, Ok(Cas::Ok))), "{written:?}");
+        println!("create {MANY}, 32 at once: {} ms", began.elapsed().as_millis());
+        let began = Instant::now();
+        assert_eq!(listed(&s3.list_prefix("many/").await.unwrap()), many);
+        println!("list {MANY}: {} ms", began.elapsed().as_millis());
+        let began = Instant::now();
+        let outcome = s3.delete_many(&many).await.unwrap();
+        println!("delete {MANY}: {} ms", began.elapsed().as_millis());
+        assert_eq!((outcome.attempted, outcome.confirmed), (MANY, MANY));
+        assert_eq!(listed(&connect().list_prefix("").await.unwrap()), odd);
+        let report = s3db::delete_prefix(&connect(), "k").await.unwrap();
+        assert_eq!(report.remaining, 0, "{report:?}");
+        assert_eq!(listed(&connect().list_prefix("").await.unwrap()), ["K", "l"]);
+        // The mark, and two objects for each key.
+        assert_eq!(everything().await.len(), 1 + 2 * 2);
+    })
+    .await;
+}
+
+/// Each listing is of a moment in which the keys have one value or another.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a real S3 server, see S3DB_REAL_S3_ENDPOINT"]
+async fn keys_that_are_being_replaced_are_in_every_listing() {
+    const KEYS: [&str; 4] = ["a", "a!", "b", "c"];
+    const TRIES: u32 = 10;
+    on_an_empty_bucket(async {
+        let s3 = connect();
+        for key in KEYS {
+            assert_eq!(s3.put_cas(key, b"0".to_vec(), None).await.unwrap(), Cas::Ok);
+        }
+        let began = Instant::now();
+        let writers = KEYS.map(|key| {
+            tokio::spawn(async move {
+                let s3 = connect();
+                let mut written = 0u32;
+                for n in 0..TRIES {
+                    let etag = s3.get(key).await.unwrap().1;
+                    // A listing may finish it, or take its turn.
+                    if let Ok(Cas::Ok) = s3.put_cas(key, n.to_string().into_bytes(), etag.as_deref()).await {
+                        written += 1;
+                    }
+                }
+                written
+            })
+        });
+        let mut listings = 0;
+        while !writers.iter().all(|writer| writer.is_finished()) {
+            let listed = s3.list_prefix("").await.unwrap();
+            let listed: Vec<_> = listed.iter().map(|(key, _)| key.as_str()).collect();
+            assert_eq!(listed, KEYS, "{listings}");
+            listings += 1;
+        }
+        let took = began.elapsed().as_millis();
+        let written = join_all(writers).await;
+        println!("{listings} listings in {took} ms, written meanwhile of {TRIES} tries: {written:?}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a real S3 server, see S3DB_REAL_S3_ENDPOINT"]
+async fn a_keyring_and_a_database_are_created_and_opened() {
+    const WAIT: Duration = Duration::from_secs(120);
+    on_an_empty_bucket(async {
+        let secrets = HashMap::new();
+        let ring = get_or_create_keyring(&connect(), "passphrase", &secrets).await.unwrap();
+        let cipher = Arc::new(ring.cipher().unwrap());
+        let new = NewDatabase::new(100);
+        let opened = Database::open_or_create(Arc::new(connect()), cipher, "app/main", new, Options::default());
+        let db = opened.await.unwrap();
+        db.create_table("t", WAIT).await.unwrap();
+        for n in 0..3u8 {
+            let began = Instant::now();
+            let mut batch = Batch::new();
+            batch.put("t", [n], [n; 100]);
+            db.commit(batch, WAIT).await.unwrap();
+            println!("commit: {} ms", began.elapsed().as_millis());
+        }
+        assert!(db.flush(WAIT).await.unwrap());
+        db.checkpoint().await.unwrap();
+
+        let ring = get_or_create_keyring(&connect(), "passphrase", &secrets).await.unwrap();
+        let cipher = Arc::new(ring.cipher().unwrap());
+        let other = Database::open(Arc::new(connect()), cipher, "app/main", Options::default());
+        let snapshot = other.await.unwrap().snapshot();
+        for n in 0..3u8 {
+            assert!(snapshot.get("t", [n]).await.unwrap().is_some(), "{n}");
         }
     })
     .await;

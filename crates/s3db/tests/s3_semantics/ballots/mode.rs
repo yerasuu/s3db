@@ -64,8 +64,8 @@ fn it_is_only_turned_on_by_its_name_and_only_for_s3() {
     assert!(toml::from_str::<BackendConfig>(&format!("{r2}{MODE}")).is_err());
 }
 
-/// Done as without ballots, each would be on other objects than the values: a listing would be empty, and a batch delete
-/// would confirm what it didn't delete.
+/// Done as without ballots, each would be on other objects than the values.
+#[cfg(feature = "streaming")]
 #[tokio::test]
 async fn what_is_not_there_yet_is_refused_and_sends_nothing() {
     let fake = start().await;
@@ -74,33 +74,16 @@ async fn what_is_not_there_yet_is_refused_and_sends_nothing() {
     let before = fake.snapshot();
     requests(&fake);
 
-    let mut errors = vec![
-        s3.list_prefix("").await.unwrap_err(),
-        s3.list_prefix("k").await.unwrap_err(),
-        s3.list_page("", None, 10).await.unwrap_err(),
-        s3.list_page("", Some("a"), 1).await.unwrap_err(),
-        s3.delete_many(&["k".to_string()]).await.unwrap_err(),
-        s3.delete_many(&[".s3db-ballots/k".to_string(), "k".to_string()])
-            .await
-            .unwrap_err(),
+    let dir = tempfile::tempdir().unwrap();
+    let (source, dest) = (dir.path().join("source"), dir.path().join("dest"));
+    std::fs::write(&source, b"new").unwrap();
+    let errors = [
+        s3.put_stream("k", &source).await.unwrap_err(),
+        s3.put_stream("new", &source).await.unwrap_err(),
+        s3.get_stream("k", &dest).await.unwrap_err(),
+        s3.get_stream_to("k", &mut Vec::new()).await.unwrap_err(),
     ];
-    #[cfg(feature = "streaming")]
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let (source, dest) = (dir.path().join("source"), dir.path().join("dest"));
-        std::fs::write(&source, b"new").unwrap();
-        errors.push(s3.put_stream("k", &source).await.unwrap_err());
-        errors.push(s3.put_stream("new", &source).await.unwrap_err());
-        errors.push(s3.get_stream("k", &dest).await.unwrap_err());
-        errors.push(s3.get_stream_to("k", &mut Vec::new()).await.unwrap_err());
-        assert!(!dest.exists());
-    }
-    const NOTES: Collection = Collection::new("notes");
-    errors.push(
-        s3db::gc::sweep(&*s3, &cipher(), &NOTES, &GcConfig::default())
-            .await
-            .unwrap_err(),
-    );
+    assert!(!dest.exists());
     for error in &errors {
         refused(error, "experimental_arbitration");
     }
@@ -144,16 +127,9 @@ async fn nothing_is_queued_nor_delivered_from_a_queue() {
 async fn a_data_key_is_not_forgotten() {
     let fake = start().await;
     let s3 = ready(&fake).await;
-    // It is only created after a listing, so this one comes from another store.
-    let error = get_or_create_keyring(&*s3, "p1", &HashMap::new()).await.unwrap_err();
-    refused(&error, NAME);
-    let (other, plain) = Fake::start(Endpoint::Aws).await;
-    let mut ring = get_or_create_keyring(&*plain, "p1", &HashMap::new()).await.unwrap();
+    let mut ring = get_or_create_keyring(&*s3, "p1", &HashMap::new()).await.unwrap();
     let old = ring.active_key_id().to_string();
-    rotate(&*plain, &mut ring, "p2").await.unwrap();
-    for (key, (body, _)) in other.snapshot() {
-        create(&*s3, &key, &body).await;
-    }
+    rotate(&*s3, &mut ring, "p2").await.unwrap();
     let before = fake.snapshot();
     refused(&forget_key(&*s3, &ring, &old).await.unwrap_err(), NAME);
     assert!(fake.snapshot() == before);

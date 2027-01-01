@@ -132,8 +132,9 @@ pub struct S3Params {
     /// is tried out before the first write, and the server is turned down if it happens then, but no more than that can
     /// be found out. A server with conditional writes, as AWS S3, R2 or MinIO, needs none of this.
     ///
-    /// Each operation takes several requests, and reading may have to write. Listings, batch deletes, streams and the
-    /// queue of [`crate::SpooledBackend::enqueue`] can't be used with it yet: they fail with [`crate::ErrorKind::Refused`].
+    /// Each operation takes several requests, a batch delete as many for each key, and reading or listing may have to
+    /// write. Streams, the queue of [`crate::SpooledBackend::enqueue`] and [`crate::key_rotation::forget_key`] can't be used
+    /// with it yet: they fail with [`crate::ErrorKind::Refused`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub experimental_arbitration: Option<Arbitration>,
 }

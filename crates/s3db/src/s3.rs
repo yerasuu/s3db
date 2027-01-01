@@ -759,6 +759,20 @@ impl S3Backend {
         })
     }
 
+    /// How much more than `room` bytes the listing of all that is under `prefix` may take once it has `entries` too.
+    fn room_left(&self, prefix: &str, room: u64, entries: &[(String, u64)]) -> Result<u64> {
+        let taken: usize = entries.iter().map(|entry| size_of_val(entry) + entry.0.len()).sum();
+        room.checked_sub(taken as u64).ok_or_else(|| {
+            crate::backend::permanent(anyhow::anyhow!(
+                "listing {prefix} in {}: its keys take more than {} bytes, the most that a listing takes into memory: \
+                 raise max_list_bytes, or list it by pages",
+                self.bucket,
+                self.max_list_bytes
+            ))
+        })
+    }
+
+    #[cfg(feature = "streaming")]
     fn ensure_without_ballots(&self, what: &str) -> Result<()> {
         match self.ballots {
             None => Ok(()),
@@ -1135,7 +1149,9 @@ impl Backend for S3Backend {
     /// deleted: it is [`ErrorKind::Unconfirmed`] instead if the SDK had sent the request
     /// before, as an attempt without an answer may have been carried out.
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
-        self.ensure_without_ballots("a batch delete")?;
+        if self.ballots.is_some() {
+            return Box::pin(self.delete_many_by_ballots(keys)).await;
+        }
         if !keys.is_empty() {
             self.ensure_plain_bucket().await?;
         }
@@ -1212,7 +1228,9 @@ impl Backend for S3Backend {
     /// carries, so neither this process nor the wire moves more than one
     /// page.
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<crate::backend::ListPage> {
-        self.ensure_without_ballots("a listing")?;
+        if let Some(ballots) = &self.ballots {
+            return Box::pin(self.list_page_by_ballots(ballots, prefix, after, limit)).await;
+        }
         // A later page is of a listing for which it was done.
         if after.is_none() {
             self.before_listing(prefix).await?;
@@ -1291,7 +1309,9 @@ impl Backend for S3Backend {
     }
 
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
-        self.ensure_without_ballots("a listing")?;
+        if let Some(ballots) = &self.ballots {
+            return Box::pin(self.list_prefix_by_ballots(ballots, prefix)).await;
+        }
         self.before_listing(prefix).await?;
         let mut objects = Vec::new();
         let mut listing = listing::Listing::new(&self.bucket, prefix, None);
@@ -1309,15 +1329,7 @@ impl Backend for S3Backend {
             let mut seen = self.look_over(listed, sent_at).await?;
             self.tidy_markers(&mut seen).await;
             let entries = seen.entries;
-            let taken: usize = entries.iter().map(|entry| size_of_val(entry) + entry.0.len()).sum();
-            left = left.checked_sub(taken as u64).ok_or_else(|| {
-                crate::backend::permanent(anyhow::anyhow!(
-                    "listing {prefix} in {}: its keys take more than {} bytes, the most that a listing takes into \
-                     memory: raise max_list_bytes, or list it by pages",
-                    self.bucket,
-                    self.max_list_bytes
-                ))
-            })?;
+            left = self.room_left(prefix, left, &entries)?;
             objects.extend(entries);
             if !has_more {
                 return Ok(objects);
