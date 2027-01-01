@@ -7,7 +7,7 @@
 //! It is asked each time: a `&dyn Backend` has nothing that tells it from another one for good. Not its address, which
 //! the next one may get, and one that always refuses would then pass for one that had answered.
 
-use crate::backend::{Backend, delete_marking};
+use crate::backend::{Backend, delete_marking, reaching_own_driver};
 use crate::cache::CachedBackend;
 use crate::local::{FilesBackend, LocalBackend, RedbBackend};
 use crate::request_cache::RequestCache;
@@ -19,7 +19,8 @@ use anyhow::{Context, Result};
 /// One that no object has. In the form of those of S3, which may turn down anything else as malformed.
 pub(crate) const NO_ETAG: &str = "\"00000000000000000000000000000000\"";
 
-/// `backend` as a `T`, if it is one itself. A decorator from outside may forward [`Backend::as_any`] to what it wraps.
+/// `backend` as a `T`, if it seems to be one itself. A decorator from outside may forward [`Backend::as_any`] to what it
+/// wraps, which then has an address of its own, unless it is the first field.
 fn as_own<T: Backend>(backend: &dyn Backend) -> Option<&T> {
     let own = backend.as_any().downcast_ref::<T>()?;
     std::ptr::addr_eq(own, backend).then_some(own)
@@ -44,8 +45,8 @@ fn is_own_driver(backend: &dyn Backend) -> bool {
         || as_own::<RedbBackend>(backend).is_some()
 }
 
-/// Whether `backend` is a driver of this crate, or only decorators of this crate are between it and one.
-fn is_all_own(mut backend: &dyn Backend) -> bool {
+/// Whether `backend` seems to be a driver of this crate, or to have only decorators of this crate between it and one.
+fn seems_all_own(mut backend: &dyn Backend) -> bool {
     while let Some(inner) = wrapped(backend) {
         backend = inner;
     }
@@ -63,11 +64,15 @@ pub(crate) async fn ensure_conditional_deletes(
     prefix: &str,
     refusal: &'static str,
 ) -> Result<()> {
-    if is_all_own(backend) {
-        return Ok(());
-    }
     // Nothing is ever there. Whatever the answer, that there is one is what counts.
     let key = format!("{prefix}/.delete-check.json");
-    let _ = delete_marking(backend, &key, NO_ETAG).await.context(refusal)?;
+    let check = delete_marking(backend, &key, NO_ETAG);
+    let answer = if seems_all_own(backend) {
+        // Without a request if it is so, and otherwise one from outside that poses as its driver says what it does.
+        reaching_own_driver(check).await
+    } else {
+        check.await
+    };
+    let _ = answer.context(refusal)?;
     Ok(())
 }

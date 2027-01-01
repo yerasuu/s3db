@@ -1166,6 +1166,9 @@ impl Backend for FilesBackend {
     /// Same exclusive lock as [`Self::put_cas`], so the version check and the
     /// removal are one step for every writer on this machine.
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        if crate::backend::is_reaching_own_driver() {
+            return Ok(Cas::Conflict);
+        }
         validate_key(key)?;
         let (key_owned, expected_etag) = (key.to_string(), expected_etag.to_string());
         self.attempt(Some((key, Mode::Exclusive)), move |attempt| {

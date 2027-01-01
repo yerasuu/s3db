@@ -1028,6 +1028,9 @@ impl Backend for CachedBackend {
     /// Invalidates whatever the outcome: a `Conflict` means the stored value
     /// moved past what this cache may hold, an `Err` leaves it unknown.
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        if crate::backend::is_reaching_own_driver() {
+            return self.inner.delete_cas(key, expected_etag).await;
+        }
         let write = self.pending_write([key]);
         let result = self.inner.delete_cas(key, expected_etag).await;
         write.finish(result.is_ok());

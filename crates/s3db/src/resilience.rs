@@ -402,6 +402,9 @@ impl Backend for MeteredBackend {
     }
 
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        if crate::backend::is_reaching_own_driver() {
+            return self.inner.delete_cas(key, expected_etag).await;
+        }
         let result = self.inner.delete_cas(key, expected_etag).await;
         self.record("delete_cas", &result);
         result
@@ -839,6 +842,9 @@ impl Backend for RetryBackend {
     }
 
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        if crate::backend::is_reaching_own_driver() {
+            return self.inner.delete_cas(key, expected_etag).await;
+        }
         self.run_delete_cas(key, expected_etag).await
     }
 
@@ -1242,6 +1248,9 @@ impl Backend for ThrottledBackend {
     }
 
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        if crate::backend::is_reaching_own_driver() {
+            return self.inner.delete_cas(key, expected_etag).await;
+        }
         self.guarded(&self.writes, self.inner.delete_cas(key, expected_etag))
             .await
     }
