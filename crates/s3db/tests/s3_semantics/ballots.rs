@@ -13,6 +13,8 @@ mod damage;
 mod deaths;
 #[path = "ballots/deleting.rs"]
 mod deleting;
+#[path = "ballots/forgetting.rs"]
+mod forgetting;
 #[path = "ballots/late.rs"]
 mod late;
 #[path = "ballots/listing.rs"]

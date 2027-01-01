@@ -840,8 +840,10 @@
   refuses to write to. It decides with listings instead of conditions: see
   [the design](docs/s3db-slot-arbitration.md). It is never turned on by itself.
   - **It isn't finished.** `get`, `get_range`, `put_cas`, deletes, listings and streamed uploads and downloads work, and
-    with them collections, keyrings and databases. The write queue and `forget_key` fail with `ErrorKind::Refused` and do
-    nothing.
+    with them collections, keyrings and databases. The write queue fails with `ErrorKind::Refused` and does nothing.
+  - `forget_key` first sees to it that nothing that a process sent before it died can still be stored, from whatever
+    machine, so a write without an answer doesn't make it wait 31 minutes. It goes over the whole bucket twice more, and needs to be able to
+    write to it.
   - **Run `s3db::arbitration::sweep` now and then**, once a day for example. It removes what processes that died have left:
     old values, deletions that weren't finished, and files that were uploaded and never came to a key. It goes by the
     clock of the store, and leaves for a day what somebody may still be writing. What it couldn't do, and damaged objects, are in

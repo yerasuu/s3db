@@ -171,6 +171,12 @@ impl Objects {
         view.is_firm && view.content().is_some() && !is_out_of_reach
     }
 
+    /// Whether nobody can have sent anything that would count once it landed: for that, it needs its claim to be there, and
+    /// above the last value. Under one it changes nothing, whoever's it is.
+    pub(super) fn is_closed(&self) -> bool {
+        self.is_settled() && self.highest_claim() == self.view().ballot()
+    }
+
     pub(super) fn has_claim(&self, ballot: Ballot) -> bool {
         self.entries.get(&ballot).is_some_and(|entry| entry.claim.is_some())
     }

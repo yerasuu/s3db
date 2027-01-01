@@ -94,19 +94,6 @@ async fn nothing_is_queued_nor_delivered_from_a_queue() {
     assert_eq!(read(&*stack.backend, "k").await, None);
 }
 
-/// Somebody halfway could still store something sealed with the key that is to be forgotten.
-#[tokio::test]
-async fn a_data_key_is_not_forgotten() {
-    let fake = start().await;
-    let s3 = ready(&fake).await;
-    let mut ring = get_or_create_keyring(&*s3, "p1", &HashMap::new()).await.unwrap();
-    let old = ring.active_key_id().to_string();
-    rotate(&*s3, &mut ring, "p2").await.unwrap();
-    let before = fake.snapshot();
-    refused(&forget_key(&*s3, &ring, &old).await.unwrap_err(), NAME);
-    assert!(fake.snapshot() == before);
-}
-
 #[tokio::test]
 async fn a_bucket_with_anything_else_in_it_is_refused_and_left_alone() {
     let fake = start().await;

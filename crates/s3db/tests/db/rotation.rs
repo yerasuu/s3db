@@ -161,8 +161,6 @@ async fn nothing_changes_if_a_format_cannot_be_read() {
     assert_eq!(objects(bucket.db.as_ref()).await, before);
 }
 
-not_over_ballots! {
-    "forget_key can't be done yet over ballots (docs/s3db-slot-arbitration.md, step 9)",
 #[tokio::test]
 async fn keys_that_only_look_like_those_of_a_database_are_sealed_again() {
     let mut bucket = Bucket::new().await;
@@ -200,10 +198,7 @@ async fn keys_that_only_look_like_those_of_a_database_are_sealed_again() {
     assert_eq!(report.rewritten, sealed as u64);
     forget_key(db.as_ref(), &bucket.ring, &bucket.first_key).await.unwrap();
 }
-}
 
-not_over_ballots! {
-    "forget_key can't be done yet over ballots (docs/s3db-slot-arbitration.md, step 9)",
 #[tokio::test]
 async fn a_key_that_a_database_needs_is_not_forgotten() {
     let record = "app/main/log/0000000000000000/0001";
@@ -230,10 +225,7 @@ async fn a_key_that_a_database_needs_is_not_forgotten() {
         forget_key(db, &bucket.ring, &bucket.first_key).await.unwrap();
     }
 }
-}
 
-not_over_ballots! {
-    "forget_key can't be done yet over ballots (docs/s3db-slot-arbitration.md, step 9)",
 /// The object of a large transaction is made of parts, and any of them may need the key.
 #[tokio::test]
 async fn nor_is_one_that_only_a_large_transaction_needs() {
@@ -261,7 +253,6 @@ async fn nor_is_one_that_only_a_large_transaction_needs() {
     assert!(format!("{error:#}").contains("\"app/main\""), "{error:#}");
     delete_under(db, "app/main/sst/").await;
     forget_key(db, &bucket.ring, &bucket.first_key).await.unwrap();
-}
 }
 
 /// Each counts once, however many objects it has.
@@ -293,8 +284,6 @@ async fn a_check_counts_databases_and_writes_nothing() {
     assert_eq!(objects(bucket.db.as_ref()).await, before);
 }
 
-not_over_ballots! {
-    "forget_key can't be done yet over ballots (docs/s3db-slot-arbitration.md, step 9)",
 /// What is left of its records is under a key like anything else.
 #[tokio::test]
 async fn a_key_that_a_trimmed_database_never_used_can_be_forgotten() {
@@ -342,7 +331,6 @@ async fn a_key_that_a_trimmed_database_never_used_can_be_forgotten() {
             false => forgotten.unwrap(),
         }
     }
-}
 }
 
 async fn delete_under(db: &dyn Backend, prefix: &str) {

@@ -36,6 +36,9 @@ pub(super) enum Goal<'a> {
     /// What a sweep does to a key that takes a ballot: its last value, or that there is none, goes on top under one of
     /// this call, which then can take the rest away. It answers as a read.
     Settle,
+    /// The same, also where somebody may have begun to write over the last value: nothing that was sent before this can
+    /// count after it.
+    Close,
 }
 
 /// What a key is to have.
@@ -258,7 +261,7 @@ impl Call<'_> {
         let retries = match self.goal {
             Goal::Read => Retries::LeftAbove,
             // Nobody above can go on from here.
-            Goal::Write { .. } | Goal::Settle => Retries::OfTheSdk,
+            Goal::Write { .. } | Goal::Settle | Goal::Close => Retries::OfTheSdk,
         };
         self.driver.list_ballots(self.key, retries).await
     }
@@ -271,7 +274,10 @@ impl Call<'_> {
         let view = objects.view();
         let (expected, new) = match self.goal {
             Goal::Read => return Ok(view.is_firm.then(|| Answer::Found(view.content().cloned()))),
-            Goal::Settle => return Ok(objects.is_settled().then(|| Answer::Found(view.content().cloned()))),
+            Goal::Close if !objects.is_closed() => return Ok(None),
+            Goal::Settle | Goal::Close => {
+                return Ok(objects.is_settled().then(|| Answer::Found(view.content().cloned())));
+            }
             Goal::Write { expected, new } => (expected, new),
         };
         if let Some(sent) = &self.sent {
@@ -324,7 +330,7 @@ impl Call<'_> {
         }
         let view = objects.view();
         let then = match self.goal {
-            Goal::Read | Goal::Settle => Then::Read,
+            Goal::Read | Goal::Settle | Goal::Close => Then::Read,
             Goal::Write { expected, new } => {
                 if self.sent.as_ref().is_some_and(|sent| sent.is_lost(objects, &view)) {
                     return Err(self.lost_track());
@@ -350,7 +356,8 @@ impl Call<'_> {
                 }
             }
         };
-        if view.is_firm && !is_gathered && !matches!(self.goal, Goal::Settle) {
+        let settles = is_gathered || matches!(self.goal, Goal::Settle | Goal::Close);
+        if view.is_firm && !settles {
             return Ok(Turn::Over(then));
         }
         // What took several pages goes on top also if it is firm, so that whoever comes next finds it in the first.

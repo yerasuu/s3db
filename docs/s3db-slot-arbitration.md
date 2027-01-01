@@ -355,7 +355,7 @@ Las marcas locales a la tarea de `backend.rs`:
 | `is_never_deleted` | Sin efecto: no hay marcas que mirar |
 | `may_mark_deleted` | Sin efecto |
 | `is_before_creating` | `ensure_listable`, y la longitud nueva |
-| `is_before_forgetting` | Se conserva lo de hoy (sección 8.2) |
+| `is_before_forgetting` | Se cierra toda `p` del bucket que aún pueda dar un valor (sección 8.2) |
 
 ### Lo que cambia para el motor de `db`
 
@@ -415,6 +415,13 @@ cuenta (su `p` está y nadie la ha superado) puede. Se conserva `ensure_nothing_
 además se cierra toda `p` sin valor que haya en el bucket, que es un recorrido entero. Se cierra como en `sweep`, con
 una ausencia propia encima, también si lo que la tapa es un borrado firme de otro: su dueño puede quitarlo sin haber
 visto esa `p` (regla Q).
+
+Hecho, en `close_all` (`s3/ballots/listing.rs`), antes de recorrer los objetos y otra vez después. Se cierran también las
+`p` **por encima de un valor**, que `sweep` deja estar: un `a` suyo que llegue tarde sería el último valor. Se cierran
+proponiendo el mismo valor encima. Una `p` por debajo de un valor no molesta. Sin permiso para escribir, o con una clave
+dañada, no se olvida nada. `ensure_nothing_to_store` no hace falta aquí: el driver no anota nada con papeletas, porque lo
+que puede llegar tarde se ve en el bucket. Como sin el modo, un proceso **vivo** que no sepa de la clave nueva puede
+seguir escribiendo con la vieja.
 
 ### 8.3 Spool
 
@@ -542,7 +549,8 @@ recorren los casos más pequeños en medio minuto; los demás están en las que 
   los `a` sin su `p`; esperar a los borrados menores, los de todas las páginas; no tomar por ausente una página cortada y
   sin valor; leer las demás páginas solo después de la propia `p`; dar un `o` nuevo a la ausencia que deja quien no
   encuentra nada; no dar por no hecha una copia cuya fuente ha desaparecido si otra anterior no tuvo respuesta; volver a
-  listar una clave partida entre dos páginas; y S1.
+  listar una clave partida entre dos páginas; cerrar también las `p` por encima del valor antes de olvidar una clave de
+  datos; y S1.
 - También con páginas en las que no cabe la clave, un proceso solo puede usarla siempre y `sweep` la limpia.
 - En la regla R, una clave ausente no es «la misma escritura» que otra ausencia anterior.
 - La comprobación del paso 3 de que no hay papeleta mayor solo ahorra peticiones: el paso 5 ve lo mismo.
@@ -646,7 +654,7 @@ Cada uno se puede integrar solo, y nada se puede activar hasta el 6.
    y se abre una base. De cuándo se guardó cada clave los listados no dicen nada todavía (8.4, paso 9).
 8. `put_stream` y las descargas. Hecho, en `s3/ballots/streams.rs`. Lo subido que deja un proceso muerto, o una llamada que
    se abandona cuando ya se ha subido todo, se queda en `.s3db-ballots-data/` hasta que lo quite `sweep`.
-9. Spool, `forget_key`, reloj y `sweep`. `sweep`, hecho.
+9. Spool, `forget_key`, reloj y `sweep`. Hecho, menos el spool y el reloj.
 10. Las pruebas que ya hay, con el modo. Después, el servidor real, en `rtx` y durante horas.
 11. Documentación: la guía de configuración, `measurements-s3.md` y las notas de versión.
 
