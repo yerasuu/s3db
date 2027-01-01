@@ -288,11 +288,7 @@ async fn an_index_is_not_moved_where_its_entries_may_be_hidden() {
 
 /// An index of twelve claims, `v00` to `v11`, in the shards `0` and `1`, or on its way there from
 /// `0` alone if `in_flight`. Made where nothing is hidden, and copied to where it is.
-async fn two_shards(
-    index: (&str, &str),
-    in_flight: bool,
-    cipher: &Cipher,
-) -> (Arc<Fake>, Arc<dyn Backend>, Vec<String>) {
+async fn two_shards(index: (&str, &str), in_flight: bool, cipher: &Cipher) -> (Served, Arc<dyn Backend>, Vec<String>) {
     two_shards_on(Endpoint::HidesNested, index, in_flight, cipher).await
 }
 
@@ -301,7 +297,7 @@ async fn two_shards_on(
     (root, kind): (&str, &str),
     in_flight: bool,
     cipher: &Cipher,
-) -> (Arc<Fake>, Arc<dyn Backend>, Vec<String>) {
+) -> (Served, Arc<dyn Backend>, Vec<String>) {
     let (made, aws) = Fake::start(Endpoint::Aws).await;
     let aws = aws.as_ref();
     let index = ShardedIndex::new(root, kind, Segment::Raw);
@@ -959,7 +955,7 @@ async fn a_text_hidden_while_an_index_is_looked_over_does_not_make_the_rest_type
 
 /// An index `idx/file` that an earlier version filled, in a store that hides nested keys.
 /// `0` and `z` come before and after `a.json/b` in its listing.
-async fn filled(segment: Segment, cipher: &Cipher) -> (Arc<Fake>, Arc<dyn Backend>) {
+async fn filled(segment: Segment, cipher: &Cipher) -> (Served, Arc<dyn Backend>) {
     let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
     let index = MultiIndex::new("idx", "file", segment);
     for member in ["0", "a.json/b", "z"] {
@@ -1296,7 +1292,7 @@ async fn a_hidden_database_is_found_by_name_before_sealing_again() {
 
 /// A bucket of a store that hides nested keys, with a database at `app/main` under a key that
 /// was then retired, and an object of the application at `above`, stored later.
-async fn hidden_database(above: &str) -> (Arc<Fake>, Arc<dyn Backend>, KeyRing, String) {
+async fn hidden_database(above: &str) -> (Served, Arc<dyn Backend>, KeyRing, String) {
     let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
     let mut ring = get_or_create_keyring(s3.as_ref(), "p1", &HashMap::new()).await.unwrap();
     let old = ring.active_key_id().to_string();
@@ -1405,7 +1401,7 @@ async fn cover(s3: &dyn Backend, ring: &KeyRing, key: &str) {
 
 /// A database at `app/main` with records in two directories of its log, all under a key that
 /// was then retired.
-async fn database_with_records() -> (Arc<Fake>, Arc<dyn Backend>, KeyRing, String) {
+async fn database_with_records() -> (Served, Arc<dyn Backend>, KeyRing, String) {
     let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
     let mut ring = get_or_create_keyring(s3.as_ref(), "p1", &HashMap::new()).await.unwrap();
     let old = ring.active_key_id().to_string();

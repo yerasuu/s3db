@@ -11,7 +11,7 @@ fn names(count: usize) -> Vec<String> {
     (0..count).map(|n| format!("k{n:04}")).collect()
 }
 
-async fn stored(endpoint: Endpoint, count: usize) -> (Arc<Fake>, Arc<dyn Backend>, Vec<String>) {
+async fn stored(endpoint: Endpoint, count: usize) -> (Served, Arc<dyn Backend>, Vec<String>) {
     let (fake, s3) = Fake::start(endpoint).await;
     let keys = names(count);
     for key in &keys {

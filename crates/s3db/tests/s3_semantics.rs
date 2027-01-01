@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::AbortHandle;
 
 #[path = "s3_semantics/ballots.rs"]
 mod ballots;
@@ -274,6 +275,28 @@ struct Fake {
     seen: Mutex<Vec<String>>,
 }
 
+/// A fake and its listener, which is closed when this is dropped. Some tests make hundreds of fakes on one runtime, and
+/// the task that accepts would keep each listener until the end of the test, more than a process may have descriptors
+/// for. So it has to be kept for as long as anything may connect: a backend of the fake doesn't keep it.
+struct Served {
+    fake: Arc<Fake>,
+    listening: AbortHandle,
+}
+
+impl std::ops::Deref for Served {
+    type Target = Arc<Fake>;
+
+    fn deref(&self) -> &Arc<Fake> {
+        &self.fake
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        self.listening.abort();
+    }
+}
+
 /// As the lenient servers take an `If-Match`: a list, and `*` with quotes or without.
 fn is_met(if_match: &str, current: Option<&str>) -> bool {
     if_match
@@ -283,7 +306,7 @@ fn is_met(if_match: &str, current: Option<&str>) -> bool {
 }
 
 impl Fake {
-    async fn start(endpoint: Endpoint) -> (Arc<Fake>, Arc<dyn Backend>) {
+    async fn start(endpoint: Endpoint) -> (Served, Arc<dyn Backend>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let fake = Arc::new(Fake {
@@ -306,13 +329,14 @@ impl Fake {
             seen: Mutex::default(),
         });
         let accepting = Arc::clone(&fake);
-        tokio::spawn(async move {
+        let listening = tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 tokio::spawn(Arc::clone(&accepting).serve(socket));
             }
         });
         let backend = fake.connect();
-        (fake, backend)
+        let listening = listening.abort_handle();
+        (Served { fake, listening }, backend)
     }
 
     fn connect(&self) -> Arc<dyn Backend> {
@@ -942,7 +966,7 @@ fn names(entries: &[(String, u64)]) -> Vec<&str> {
     entries.iter().map(|(key, _)| key.as_str()).collect()
 }
 
-async fn five_keys(endpoint: Endpoint) -> (Arc<Fake>, Arc<dyn Backend>) {
+async fn five_keys(endpoint: Endpoint) -> (Served, Arc<dyn Backend>) {
     let (fake, s3) = Fake::start(endpoint).await;
     for key in ["a", "b", "c", "d", "e"] {
         fake.store(key, b"v");
@@ -1867,7 +1891,7 @@ const RESEAL: [&str; 6] = [
 
 /// The fake with the config of a bucket of v0.7.1, and an entry of that one, sealed in an
 /// older format.
-async fn older_bucket() -> (Arc<Fake>, Arc<dyn Backend>, Vec<u8>) {
+async fn older_bucket() -> (Served, Arc<dyn Backend>, Vec<u8>) {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compat/v0.7.1/redb-aes");
     let copy = tempfile::tempdir().unwrap();
     for file in std::fs::read_dir(fixture).unwrap().map(|entry| entry.unwrap().path()) {
@@ -1981,7 +2005,7 @@ fn test_cipher() -> Cipher {
 }
 
 /// `endpoint` with `users/a` holding 1.
-async fn one_user(endpoint: Endpoint) -> (Arc<Fake>, RetryBackend, Cipher) {
+async fn one_user(endpoint: Endpoint) -> (Served, RetryBackend, Cipher) {
     let (fake, s3) = Fake::start(endpoint).await;
     let (s3, cipher) = (retrying(s3), test_cipher());
     assert_eq!(USERS.put(&s3, &cipher, "a", &1u32, None).await.unwrap(), Cas::Ok);

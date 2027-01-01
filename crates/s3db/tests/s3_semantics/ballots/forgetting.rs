@@ -16,7 +16,7 @@ enum Change {
 }
 
 struct Prepared {
-    fake: Arc<Fake>,
+    fake: Served,
     /// Of a process that hasn't heard of the rotation.
     old_cipher: Cipher,
     ring: KeyRing,

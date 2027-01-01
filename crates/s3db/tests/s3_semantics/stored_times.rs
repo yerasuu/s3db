@@ -30,7 +30,7 @@ pub(super) async fn fill(backend: &dyn Backend, cipher: &Cipher, ttl: Duration) 
 
 /// Copies what `written` has as if whoever wrote it had written it to `fake`. That one is this many seconds from this
 /// machine, with a time server that says the same.
-pub(super) async fn copied(written: &Fake, offset: i64) -> (Arc<Fake>, Arc<dyn Backend>) {
+pub(super) async fn copied(written: &Fake, offset: i64) -> (Served, Arc<dyn Backend>) {
     let (fake, s3) = Fake::start_at(offset, false).await;
     fake.says_stored_at.store(true, Ordering::Relaxed);
     for (key, (body, _)) in written.objects.lock().unwrap().iter() {
@@ -40,7 +40,7 @@ pub(super) async fn copied(written: &Fake, offset: i64) -> (Arc<Fake>, Arc<dyn B
 }
 
 /// A bucket that a machine has filled whose clock is this many seconds ahead.
-pub(super) async fn written_ahead(seconds: i64, ttl: Duration) -> (Arc<Fake>, Arc<dyn Backend>) {
+pub(super) async fn written_ahead(seconds: i64, ttl: Duration) -> (Served, Arc<dyn Backend>) {
     let (written, writer) = Fake::start(Endpoint::Aws).await;
     fill(&*writer, &cipher(), ttl).await;
     copied(&written, -seconds).await
@@ -208,7 +208,7 @@ async fn what_proves_nothing_is_left() {
     assert_eq!(changes(&fake), 0);
 
     // Less than five minutes is what clocks differ by.
-    let (_, s3) = written_ahead(4 * MINUTE, DAY).await;
+    let (_fake, s3) = written_ahead(4 * MINUTE, DAY).await;
     let found = check(&*s3, &cipher(), &trusting(DAY)).await.unwrap();
     assert!(found.skewed.is_empty() && found.left.is_empty(), "{found:?}");
     assert_eq!((found.records, found.unproven.total()), (9, 1));

@@ -5,6 +5,7 @@
 
 use super::*;
 use std::future::Future;
+use tokio::sync::Semaphore;
 
 pub(super) const KEY: &str = "k";
 const OLD: &[u8] = b"old";
@@ -108,7 +109,7 @@ fn said_of(error: &anyhow::Error) -> Said {
 }
 
 /// A key with what `change` begins with, and somebody who can change it.
-pub(super) async fn prepared(change: Change) -> (Arc<Fake>, Arc<dyn Backend>) {
+pub(super) async fn prepared(change: Change) -> (Served, Arc<dyn Backend>) {
     let fake = start().await;
     let s3 = ready(&fake).await;
     if let Some(old) = change.before() {
@@ -220,11 +221,21 @@ enum Cut {
     CarriedOutLater,
 }
 
+/// Cases of [`each`] under way in the whole run. A case holds a dozen connections, with a descriptor at each end, and
+/// with a limit for each test alone the descriptors in use would grow with the threads that run tests.
+static AT_ONCE: Semaphore = Semaphore::const_new(16);
+
 /// A `test` of each of `cases`, several at once: most of their time is waiting.
 pub(super) async fn each<T, F: Future<Output = ()>>(cases: Vec<T>, test: impl Fn(T) -> F) {
     use futures::StreamExt;
     futures::stream::iter(cases)
-        .map(test)
+        .map(|case| {
+            let test = &test;
+            async move {
+                let _room = AT_ONCE.acquire().await.unwrap();
+                test(case).await;
+            }
+        })
         .buffer_unordered(16)
         .collect::<()>()
         .await;
@@ -343,7 +354,7 @@ fn leave_halfway(fake: &Fake, change: Change) {
     fake.store(&name(KEY, &ballot(3, 3), &firm), b"");
 }
 
-async fn reader_of_halfway(change: Change) -> (Arc<Fake>, Arc<dyn Backend>) {
+async fn reader_of_halfway(change: Change) -> (Served, Arc<dyn Backend>) {
     let fake = start().await;
     leave_halfway(&fake, change);
     let s3 = ready(&fake).await;

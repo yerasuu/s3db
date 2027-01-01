@@ -11,7 +11,7 @@ const WIDGETS: Collection = Collection::new("widgets");
 
 /// One archived version, and what a backup has of it.
 struct Archived {
-    fake: Arc<Fake>,
+    fake: Served,
     s3: Arc<dyn Backend>,
     version: String,
     value_key: String,

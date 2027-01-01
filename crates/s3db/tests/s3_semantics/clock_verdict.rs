@@ -51,7 +51,7 @@ async fn time_server_at(offset: i64) -> String {
 }
 
 /// A store and time servers at these seconds from this machine.
-async fn clocks_at(store: i64, servers: &[i64]) -> (Arc<Fake>, Arc<dyn Backend>) {
+async fn clocks_at(store: i64, servers: &[i64]) -> (Served, Arc<dyn Backend>) {
     let (fake, _) = Fake::start_alone_at(store, false).await;
     for offset in servers {
         let server = time_server_at(*offset).await;
@@ -276,7 +276,7 @@ async fn it_is_an_error_for_as_long_as_it_lasts() {
     let logged = OfTheClock::default();
     let _guard = log_capture::set_default(logged.clone());
     // Not a whole hour, or the seconds that a `Date` leaves out would make it 59 minutes.
-    let (_, s3) = Fake::start_at(HOUR + 30, true).await;
+    let (_fake, s3) = Fake::start_at(HOUR + 30, true).await;
     let work = async || {
         for value in 0..3 {
             put(&*s3, "a", value).await;
@@ -313,7 +313,7 @@ async fn what_is_logged_says_which_clock_it_is() {
     for (store, servers, count, said, is_like_a_zone) in cases {
         let logged = OfTheClock::default();
         let _guard = log_capture::set_default(logged.clone());
-        let (_, s3) = clocks_at(store, servers).await;
+        let (_fake, s3) = clocks_at(store, servers).await;
         writes_at(&*s3).await;
         let logged = logged.take();
         assert_eq!(logged.len(), count, "{store}: {logged:?}");

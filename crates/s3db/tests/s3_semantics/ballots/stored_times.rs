@@ -7,7 +7,7 @@ use s3db::clock_skew::{RepairReport, TimeOf, WhyLeft, check, repair};
 
 /// A bucket of ballots, in a store whose clock is right, that a machine has filled whose clock was an hour ahead. Its
 /// objects have the names that `renamed` gives them.
-async fn written_ahead(renamed: impl Fn(&str) -> String) -> (Arc<Fake>, Arc<dyn Backend>) {
+async fn written_ahead(renamed: impl Fn(&str) -> String) -> (Served, Arc<dyn Backend>) {
     let written = start().await;
     fill(&*connect(&written), &cipher(), DAY).await;
     let (fake, _) = Fake::start_at(-HOUR, false).await;

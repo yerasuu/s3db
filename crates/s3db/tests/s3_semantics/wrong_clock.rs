@@ -77,7 +77,7 @@ impl Clock {
 impl Fake {
     /// A store that is this many seconds later than this machine, and another machine for it, with a time server that says
     /// the same as the store.
-    pub(super) async fn start_at(offset: i64, is_strict: bool) -> (Arc<Fake>, Arc<dyn Backend>) {
+    pub(super) async fn start_at(offset: i64, is_strict: bool) -> (Served, Arc<dyn Backend>) {
         let (fake, _) = Fake::start_alone_at(offset, is_strict).await;
         let of_store = Arc::clone(&fake);
         let server = clock_verdict::time_server(move || of_store.clock.lock().unwrap().now()).await;
@@ -87,7 +87,7 @@ impl Fake {
     }
 
     /// The same without a time server, so that nothing says which of the two is right.
-    pub(super) async fn start_alone_at(offset: i64, is_strict: bool) -> (Arc<Fake>, Arc<dyn Backend>) {
+    pub(super) async fn start_alone_at(offset: i64, is_strict: bool) -> (Served, Arc<dyn Backend>) {
         let (fake, s3) = Fake::start(Endpoint::Aws).await;
         let mut clock = fake.clock.lock().unwrap();
         (clock.offset, clock.is_strict) = (offset, is_strict);
@@ -183,7 +183,7 @@ async fn what_is_written_has_the_time_of_the_store() {
 /// The `Date` of an answer has whole seconds, so each says something else of the same clock.
 #[tokio::test]
 async fn the_time_never_goes_back() {
-    let (_, s3) = Fake::start_at(-HOUR, true).await;
+    let (_fake, s3) = Fake::start_at(-HOUR, true).await;
     let mut last = 0;
     for _ in 0..30 {
         let snapshot = ReadSnapshot::open(&*s3, &cipher(), HALF_AN_HOUR).await.unwrap();
@@ -256,7 +256,7 @@ async fn entries_expire_by_the_time_of_the_store() {
 async fn the_time_that_a_caller_gives_is_only_taken_back() {
     let day = Duration::from_secs(24 * 3600);
     for (offset, late_by, expires) in [(0, 0, true), (HOUR, 0, false), (HOUR, 61, true), (-HOUR, 0, true)] {
-        let (_, s3) = Fake::start_at(offset, true).await;
+        let (_fake, s3) = Fake::start_at(offset, true).await;
         put(&*s3, "a", 1).await;
         let deadline = SystemTime::now() + day;
         set_expiry(&*s3, &cipher(), &WIDGETS, "a", deadline).await.unwrap();
@@ -270,7 +270,7 @@ async fn the_time_that_a_caller_gives_is_only_taken_back() {
 #[tokio::test]
 async fn a_few_minutes_are_left_alone() {
     for offset in [-4 * MINUTE, 4 * MINUTE] {
-        let (_, s3) = Fake::start_at(offset, true).await;
+        let (_fake, s3) = Fake::start_at(offset, true).await;
         put(&*s3, "a", 1).await;
         set_ttl(&*s3, &cipher(), &WIDGETS, "a", HALF_AN_HOUR).await.unwrap();
         assert_near(deadline_ms(&*s3, "a").await, to_ms(SystemTime::now() + HALF_AN_HOUR));

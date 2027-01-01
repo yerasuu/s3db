@@ -163,7 +163,7 @@ async fn nothing_built_on_conditional_writes_changes_such_a_bucket() {
     for (endpoint, header) in IGNORING {
         let (fake, s3) = Fake::start(endpoint).await;
         let (s3, cipher) = (s3.as_ref(), &cipher());
-        let (_, good) = Fake::start(Endpoint::Aws).await;
+        let (_other, good) = Fake::start(Endpoint::Aws).await;
         assert_eq!(NOTES.put(&*good, cipher, "a", &1u32, None).await.unwrap(), Cas::Ok);
         fake.store("notes/a.json", &good.get("notes/a.json").await.unwrap().0);
 
