@@ -706,17 +706,20 @@ impl RetryBackend {
     /// permanent error of an attempt after the first is treated the same way,
     /// unless the key turns out to be gone.
     ///
-    /// Nothing is read back for [`NO_ETAG`], with which a caller only asks whether there are conditional deletes.
+    /// As in [`Self::run_put_cas`], an attempt that the circuit breaker didn't let through doesn't count as an earlier
+    /// one: a key that is gone wasn't deleted by it.
+    ///
+    /// Nor is anything read back for [`NO_ETAG`], with which a caller only asks whether there are conditional deletes.
     /// No attempt can have deleted anything, and that the key isn't there would turn a refusal into an `Ok`.
     async fn run_delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
         if expected_etag == NO_ETAG {
             return self.run(|| self.inner.delete_cas(key, expected_etag)).await;
         }
         let mut attempt = 0;
-        let mut retried_after_failure = false;
+        let mut may_have_landed = false;
         loop {
             match self.inner.delete_cas(key, expected_etag).await {
-                Ok(Cas::Conflict) if retried_after_failure => {
+                Ok(Cas::Conflict) if may_have_landed => {
                     return match self.confirm_absent(key).await {
                         Ok(true) => Ok(Cas::Ok),
                         Ok(false) => Ok(Cas::Conflict),
@@ -724,7 +727,7 @@ impl RetryBackend {
                     };
                 }
                 Ok(value) => return Ok(value),
-                Err(err) if retried_after_failure && is_final(&err) && !is_refused(&err) => {
+                Err(err) if may_have_landed && is_final(&err) && !is_refused(&err) => {
                     let what = format!("the delete of {key}");
                     return match self.confirm_absent(key).await {
                         Ok(true) => Ok(Cas::Ok),
@@ -736,9 +739,13 @@ impl RetryBackend {
                     };
                 }
                 Err(err) if is_final(&err) => return Err(err),
+                // It is of the last attempt alone, like a refusal.
+                Err(err) if attempt >= self.max_retries && may_have_landed && is_unsent(&err) => {
+                    return Err(in_doubt(&format!("the delete of {key}"), &err));
+                }
                 Err(err) if attempt >= self.max_retries => return Err(err),
-                Err(_) => {
-                    retried_after_failure = true;
+                Err(err) => {
+                    may_have_landed |= !is_unsent(&err);
                     tokio::time::sleep(self.backoff_for(attempt)).await;
                     attempt += 1;
                 }

@@ -2,7 +2,7 @@ use super::LocalBackend;
 use anyhow::{Result, anyhow};
 use s3db::{
     Backend, CacheConfig, CachedBackend, Cas, DeleteOutcome, ErrorKind, LocalEngine, LocalParams, RequestCache,
-    RetryBackend, delete_object_cas,
+    ResilienceConfig, RetryBackend, ThrottledBackend, delete_object_cas,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -176,6 +176,51 @@ async fn a_retried_delete_whose_first_attempt_landed_reports_ok() {
 
     assert_eq!(retrying.delete_cas("k", &current).await.unwrap(), Cas::Ok);
     assert_eq!(etag(store.as_ref(), "k").await, None);
+}
+
+/// Over a circuit breaker that opens with the first failure.
+fn breaking_at_once(inner: Arc<dyn Backend>, open_duration: Duration) -> Arc<ThrottledBackend> {
+    let config = ResilienceConfig::default();
+    let breaker = config.circuit_breaker.with_failure_threshold(1);
+    let config = config.with_circuit_breaker(breaker.with_open_duration(open_duration));
+    Arc::new(ThrottledBackend::new(inner, &config))
+}
+
+/// None of them can have deleted the key, so that it isn't there is a conflict as at the first attempt.
+#[tokio::test]
+async fn a_delete_after_attempts_that_were_not_sent_did_not_delete_what_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let [(_, store), _] = engines(dir.path());
+    let flaky = Arc::new(LoseFirstDeleteReply {
+        inner: store,
+        armed: AtomicBool::new(true),
+    });
+    let throttled = breaking_at_once(flaky, Duration::from_millis(100));
+    throttled.delete_cas("other", "1").await.unwrap_err();
+    let retrying = RetryBackend::new(throttled, 1000, Duration::from_millis(1));
+
+    assert_eq!(retrying.delete_cas("k", "1").await.unwrap(), Cas::Conflict);
+}
+
+/// The error of the last attempt says that nothing was sent, which goes for that one alone.
+#[tokio::test]
+async fn a_breaker_that_opens_after_a_delete_landed_is_no_proof_that_it_did_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let [(_, store), _] = engines(dir.path());
+    assert_eq!(store.put_cas("k", b"v1".to_vec(), None).await.unwrap(), Cas::Ok);
+    let current = etag(store.as_ref(), "k").await.unwrap();
+    let flaky = Arc::new(LoseFirstDeleteReply {
+        inner: Arc::clone(&store),
+        armed: AtomicBool::new(true),
+    });
+    let throttled = breaking_at_once(flaky, Duration::from_secs(60));
+    let retrying = RetryBackend::new(throttled, 2, Duration::from_millis(1));
+
+    let error = retrying.delete_cas("k", &current).await.unwrap_err();
+
+    assert_eq!(etag(store.as_ref(), "k").await, None);
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");
+    assert!(error.to_string().contains("couldn't tell whether"), "{error:#}");
 }
 
 /// A backend whose store has no conditional delete, which says so.
