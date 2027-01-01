@@ -6,7 +6,9 @@
 
 use crate::Bug;
 use crate::history::{Answer, Call, Expected, History};
-use crate::store::{Ballot, CallId, Claim, Entry, Listing, ObjectId, Objects, Part, Request, Value, View, Written};
+use crate::store::{
+    Ballot, CUT, CallId, Claim, Entry, Listing, ObjectId, Objects, Part, Request, Value, View, Written,
+};
 use stateright::{Model, Property};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -64,6 +66,9 @@ pub struct Scenario {
     /// Requests whose sender stops waiting for the answer, in all.
     pub timeouts: u8,
     pub crashes: u8,
+    /// Values of which the store only keeps part, in all, though it says that it stored them. Only for keys that fit in a
+    /// page: in several, a copy that is cut can hide that there is a whole one further down.
+    pub cuts: u8,
     /// Whether to read a value takes another request after the listing, as it does. What is under a
     /// name never changes, so it only matters that the object may have gone.
     pub fetches: bool,
@@ -89,6 +94,7 @@ impl Default for Scenario {
             page: usize::MAX,
             timeouts: 0,
             crashes: 0,
+            cuts: 0,
             fetches: false,
             creates_blindly: false,
             abandoned: 0,
@@ -136,6 +142,10 @@ struct Sent {
     ballot: Ballot,
     /// The write that it was to replace.
     over: Option<CallId>,
+    /// Whether that is an earlier one of the same call, which the store didn't keep whole.
+    mends: bool,
+    /// Whether the store was seen not to have kept this one whole either.
+    is_cut: bool,
 }
 
 /// What became of a write, as told by what the one above it replaced.
@@ -223,6 +233,7 @@ pub struct State {
     pub processes: Vec<Process>,
     timeouts: u8,
     crashes: u8,
+    cuts: u8,
 }
 
 /// Which listing a process gets. All but `Now` only in the variant without what the protocol asks
@@ -236,6 +247,8 @@ pub enum Shown {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Arrive(KeyIndex, Request),
+    /// The same, and the store only keeps part of it.
+    ArriveCut(KeyIndex, Request),
     /// With the random half of the ballot, if it takes one.
     Step(usize, i16, Shown),
     TimeOut(usize),
@@ -310,6 +323,14 @@ impl Key {
             request.arrive(&mut self.objects);
         }
         self.observe(bug);
+    }
+
+    fn arrive_cut(&mut self, request: Request, bug: Option<Bug>) {
+        self.on_their_way.retain(|other| *other != request);
+        if let Request::Write(ballot, written) = request {
+            self.history.cut(call_of(written.by), CUT);
+            self.arrive(Request::Write(ballot, Written { body: CUT, ..written }), bug);
+        }
     }
 
     /// Any process can read at any moment, and what it would get has to fit too. So there is no need
@@ -510,6 +531,8 @@ impl Scenario {
                 let is_settled = running.deletes() && key.objects.view(None).body().is_none();
                 if answer == Answer::Overtaken && !is_settled {
                     key.overtaken.insert(running.by);
+                    let mended = running.sent.filter(|sent| sent.mends).and_then(|sent| sent.over);
+                    key.overtaken.extend(mended);
                 }
                 self.tell(state, who, running.id, running.key, answer);
                 if let Some(key) = running.to_read.pop() {
@@ -541,6 +564,8 @@ impl Scenario {
             }
             _ => {}
         }
+        let goes_by_the_next = answer == Answer::Written && process.told == Some(Fate::Landed);
+        let answer = if goes_by_the_next { Answer::WrittenOver } else { answer };
         state.keys[key].history.answer(id, answer);
     }
 
@@ -574,7 +599,8 @@ impl Scenario {
         let view = objects.view(self.bug);
         // Then nothing is known of the key but that it takes a ballot to find out.
         let is_unknown = listing.is_cut && view.top.is_none() && self.bug != Some(Bug::TakesACutPageForAll);
-        let is_written = view.by() == Some(running.by);
+        running.notice_cut(&view, self.bug);
+        let is_written = running.is_own(&view) && running.is_whole(&view, self.bug);
         let is_sure = view.is_firm || self.bug == Some(Bug::GoesByALooseValue);
         if let Some(sent) = running.sent
             && !is_unknown
@@ -583,6 +609,9 @@ impl Scenario {
             running.is_overtaken |= self.bug == Some(Bug::OvertakenByALooseValue);
             match fate(sent, running.by, &view, self.bug) {
                 None if is_sure || running.is_overtaken => return Some(Done::Answer(self.lost())),
+                Some(fate) if is_sure && sent.was_replaced_cut(fate, self.bug) => {
+                    return Some(Done::Answer(Answer::Overtaken));
+                }
                 Some(Fate::Landed) if is_sure => return Some(running.is_told_that_it_landed()),
                 Some(Fate::Missed) if is_sure => running.forget(),
                 // It takes a ballot to make it firm. The driver looks a few times more before, which here is to be slow.
@@ -715,6 +744,7 @@ impl Scenario {
         gathered: bool,
     ) -> Option<Done> {
         let view = objects.view(self.bug);
+        running.notice_cut(&view, self.bug);
         // Whoever has nothing to write has come this far to leave something on top.
         let settles = gathered || running.call.is_none();
         let mut waits_for_another = false;
@@ -725,6 +755,9 @@ impl Scenario {
             let is_sure = view.is_firm && !gathered || self.bug == Some(Bug::GoesByALooseValue);
             match fate(sent, running.by, &view, self.bug) {
                 None if is_sure || running.is_overtaken => return Some(Done::Answer(self.lost())),
+                Some(fate) if is_sure && sent.was_replaced_cut(fate, self.bug) => {
+                    return Some(Done::Answer(Answer::Overtaken));
+                }
                 Some(Fate::Landed) if is_sure => return Some(running.is_told_that_it_landed()),
                 Some(Fate::Missed) if is_sure || self.bug == Some(Bug::ForgetsOverALooseValue) => running.forget(),
                 _ => waits_for_another = true,
@@ -734,9 +767,15 @@ impl Scenario {
         let (written, then) = match running.call {
             Some(Call::Write { .. }) if waits_for_another => (None, None),
             Some(Call::Write { expected, new }) => {
-                let is_there = view.by() == Some(running.by);
+                let is_own = running.is_own(&view);
+                let is_there = is_own && running.is_whole(&view, self.bug);
+                let mends = running.sent.is_some_and(|sent| sent.mends);
+                if !is_there && view.by() == Some(running.by) {
+                    // Somebody may have read what was kept of it and be writing over that, so this is another write.
+                    running.by += AGAIN;
+                }
                 let own = Written {
-                    by: running.by,
+                    by: view.by().filter(|_| is_there).unwrap_or(running.by),
                     // Under any other ballot it still replaced the same.
                     over: match (is_there, running.sent) {
                         (true, Some(sent)) if self.bug == Some(Bug::WritesAgainOverWhatItLastSaw) => sent.over,
@@ -752,10 +791,12 @@ impl Scenario {
                         sent.ballot = ballot;
                     }
                     (Some(own), Some(Answer::Written))
-                } else if expected.is_met(view.body()) {
+                } else if is_own || !mends && expected.is_met(view.body()) {
                     running.sent = Some(Sent {
                         ballot,
                         over: view.by(),
+                        mends: is_own,
+                        is_cut: false,
                     });
                     (Some(own), Some(Answer::Written))
                 } else if has_sent && self.bug != Some(Bug::ConflictAfterSending) {
@@ -796,7 +837,7 @@ impl Scenario {
             true => Answer::Unconfirmed,
             false => Answer::Failed,
         };
-        if running.is_uploaded && written.by == running.by {
+        if running.is_uploaded && call_of(written.by) == running.id && written.body.is_some() {
             key.uploaded.insert((ballot, running.by));
         }
         running.if_gone = is_gone;
@@ -822,7 +863,15 @@ impl Scenario {
         let entry = objects.entry(ballot);
         let has_claim = entry.claim.is_some() || self.bug == Some(Bug::ClaimNotLookedForAgain);
         let is_highest = objects.highest_claim().is_none_or(|highest| highest <= ballot);
-        let is_done = entry.value.is_some() && has_claim && is_highest;
+        let view = objects.view(self.bug);
+        running.notice_cut(&view, self.bug);
+        // What is below goes now, and that may be the only whole one.
+        let hides_a_whole_one = !view.is_firm && view.top.is_some_and(|(top, _)| top == ballot);
+        let is_whole = then != Some(Answer::Written)
+            || entry
+                .value
+                .is_none_or(|written| running.has_all_of(written.body, self.bug));
+        let is_done = entry.value.is_some() && has_claim && is_highest && !hides_a_whole_one && is_whole;
         let cleans_early = self.bug == Some(Bug::CleansWithoutConfirming) && entry.value.is_some();
         if let Some(written) = entry.value.filter(|_| is_done || cleans_early) {
             key.clean(listing, ballot, written.body, self);
@@ -905,6 +954,7 @@ impl Scenario {
             processes: vec![process; self.processes.len()],
             timeouts: self.timeouts,
             crashes: self.crashes,
+            cuts: self.cuts,
         }
     }
 
@@ -1012,9 +1062,14 @@ impl Scenario {
 
     pub fn apply(&self, state: &mut State, action: &Action) {
         match action {
-            Action::Arrive(key, request) => {
+            Action::Arrive(key, request) | Action::ArriveCut(key, request) => {
                 let has_no_source = state.keys[*key].has_no_source(*request);
-                state.keys[*key].arrive(*request, self.bug);
+                if matches!(action, Action::ArriveCut(..)) {
+                    state.cuts -= 1;
+                    state.keys[*key].arrive_cut(*request, self.bug);
+                } else {
+                    state.keys[*key].arrive(*request, self.bug);
+                }
                 for process in &mut state.processes {
                     if let Some(running) = &mut process.running
                         && running.key == *key
@@ -1074,7 +1129,42 @@ enum Done {
     GaveUp,
 }
 
+impl Sent {
+    /// Whether what was there, and was replaced, is only what the store had kept of it: neither its value, nor nothing.
+    fn was_replaced_cut(&self, fate: Fate, bug: Option<Bug>) -> bool {
+        match fate {
+            Fate::Landed => self.is_cut,
+            Fate::Missed => self.mends && bug != Some(Bug::CutValueTakenForNone),
+        }
+    }
+}
+
 impl Running {
+    /// Whether the last value is of this call.
+    fn is_own(&self, view: &View) -> bool {
+        let mended = self.sent.filter(|sent| sent.mends).and_then(|sent| sent.over);
+        view.by().is_some_and(|by| by == self.by || Some(by) == mended)
+    }
+
+    /// Whether the last value, which is of this call, is what it sent.
+    fn is_whole(&self, view: &View, bug: Option<Bug>) -> bool {
+        self.has_all_of(view.body(), bug)
+    }
+
+    fn has_all_of(&self, body: Value, bug: Option<Bug>) -> bool {
+        match self.call {
+            Some(Call::Write { new, .. }) => body == new || bug == Some(Bug::CutValueTakenForWhole),
+            Some(Call::Read) | None => true,
+        }
+    }
+
+    fn notice_cut(&mut self, view: &View, bug: Option<Bug>) {
+        let is_cut = !self.is_whole(view, bug);
+        if let Some(sent) = self.sent.as_mut().filter(|_| view.by() == Some(self.by)) {
+            sent.is_cut = is_cut;
+        }
+    }
+
     fn is_told_that_it_landed(&mut self) -> Done {
         self.told = Some(Fate::Landed);
         Done::Answer(Answer::Written)
@@ -1131,6 +1221,11 @@ impl Running {
 }
 
 impl State {
+    /// Whether the store has cut a value, and may not cut any more.
+    pub fn has_cut(&self) -> bool {
+        self.cuts == 0
+    }
+
     pub fn is_idle(&self, who: usize) -> bool {
         self.processes[who].running.is_none()
     }
@@ -1148,6 +1243,10 @@ impl State {
         };
         let request = self.keys[running.key].on_their_way.iter().find(is_it)?;
         Some((running.key, *request))
+    }
+
+    pub fn can_be_cut(&self, request: Request) -> bool {
+        self.cuts > 0 && matches!(request, Request::Write(_, written) if written.body.is_some())
     }
 
     /// Whether giving up on an answer changes anything: a claim is given up even if it did arrive.
@@ -1188,6 +1287,8 @@ impl Model for Scenario {
     fn actions(&self, state: &State, actions: &mut Vec<Action>) {
         for (index, key) in state.keys.iter().enumerate() {
             actions.extend(key.on_their_way.iter().map(|request| Action::Arrive(index, *request)));
+            let cut = key.on_their_way.iter().filter(|request| state.can_be_cut(**request));
+            actions.extend(cut.map(|request| Action::ArriveCut(index, *request)));
         }
         for who in 0..state.processes.len() {
             actions.extend(self.steps(state, who));

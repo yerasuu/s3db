@@ -6,6 +6,10 @@ use std::collections::BTreeMap;
 /// The body of a value, or `None` for a key that isn't there.
 pub type Value = Option<u8>;
 
+/// What is left of any value that the store didn't keep whole. They all look alike, which is as bad as it gets for whoever
+/// goes by the content.
+pub const CUT: Value = Some(u8::MAX);
+
 /// Names one call of one process. A value keeps the name of the write it comes from (`o` in the
 /// design) when somebody else finishes it.
 pub type CallId = u16;
@@ -97,9 +101,16 @@ impl Objects {
             let mut above = self.claims().filter(|(ballot, _)| *ballot > top).peekable();
             above.peek().is_none() || above.any(|(_, claim)| claim.firm == Some(top))
         });
+        // Another copy of the same write may be whole, and then that is the value, which has to be stored again.
+        let is_cut = top.filter(|(_, written)| written.body == CUT);
+        let whole = is_cut.and_then(|(ballot, cut)| {
+            let mut copies = self.0.values().filter_map(|entry| entry.value);
+            let whole = copies.find(|copy| copy.by == cut.by && copy.body != CUT)?;
+            Some((ballot, whole))
+        });
         View {
-            top,
-            is_firm: is_firm || bug == Some(Bug::AnyValueTakenForFirm),
+            top: whole.or(top),
+            is_firm: is_firm && whole.is_none() || bug == Some(Bug::AnyValueTakenForFirm),
         }
     }
 

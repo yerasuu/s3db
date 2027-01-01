@@ -139,23 +139,85 @@ async fn a_put_whose_value_is_there_is_done_though_the_driver_cannot_tell() {
     assert_eq!(added(&fake).await, ["slow"]);
 }
 
-/// The listing that confirms a value also has its size. An upload of a file is checked like that, and its error is the one
-/// that `a_copy_that_is_cut_short_is_an_error` has.
-#[cfg(feature = "streaming")]
+/// The next `times` values that are sent to a key are stored cut short, and not its claims.
+fn cut_values(fake: &Fake, times: usize) {
+    for _ in 0..times {
+        fake.next(&format!("PUT {ROOT}*"), Mishap::Nothing);
+        fake.next(&format!("PUT {ROOT}*"), Mishap::StoreHalf);
+    }
+}
+
+/// The listing that confirms a value also has its size. Left there, it would be the value of the key until the next write.
 #[tokio::test]
-async fn a_value_that_the_store_cuts_short_is_not_said_to_be_stored() {
+async fn a_value_that_the_store_cuts_short_is_sent_again() {
+    for times in 1..=3 {
+        let fake = start().await;
+        let s3 = ready(&fake).await;
+        create(&*s3, "k", b"one").await;
+        cut_values(&fake, times);
+        let put = s3.put_cas("k", b"second".to_vec(), Some(&md5_of(b"one"))).await;
+        assert_eq!(put.unwrap(), Cas::Ok);
+        assert_eq!(read(&*connect(&fake), "k").await.as_deref(), Some(&b"second"[..]));
+        assert_eq!(values(&fake), [b"second"], "cut short {times} times");
+    }
+}
+
+/// It isn't said to be stored, and what it was to replace is still in the bucket.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_that_cuts_every_value_short_is_found_out() {
     let fake = start().await;
     let s3 = ready(&fake).await;
     create(&*s3, "k", b"one").await;
-    fake.next(&format!("PUT {ROOT}*"), Mishap::Nothing);
-    fake.next(&format!("PUT {ROOT}*"), Mishap::StoreHalf);
+    cut_values(&fake, 8);
     let put = s3.put_cas("k", b"second".to_vec(), Some(&md5_of(b"one"))).await;
-    let is_left = fake.snapshot().values().any(|(body, _)| body == b"one");
-    assert!(put.is_err(), "{put:?}, and what it replaced is left: {is_left}");
+    let error = put.unwrap_err();
+    assert!(deaths::said_by(&error), "{error:#}");
+    assert!(format!("{error:#}").contains("3 bytes of 6"), "{error:#}");
+    assert!(values(&fake).contains(&b"one".to_vec()), "{:?}", values(&fake));
+}
+
+/// Somebody else has read what there was of it and written over that, before it is sent again. Nothing of it is there any
+/// more then, and it isn't written over what came since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_cut_short_that_somebody_replaces_is_not_said_to_be_stored() {
+    let fake = start().await;
+    let (slow, other) = (ready(&fake).await, ready(&fake).await);
+    cut_values(&fake, 1);
+    // Of the ballot that it takes once it has found out.
+    let mut claim = fake.hold(&format!("PUT {ROOT}*"));
+    let putting = tokio::spawn(async move { slow.put_cas("k", b"value".to_vec(), None).await });
+    let sent_again = tokio::time::timeout(Duration::from_secs(20), claim.arrived()).await;
+    sent_again.expect("it isn't sent again");
+    let over = other.put_cas("k", b"other".to_vec(), Some(&md5_of(b"va"))).await;
+    assert_eq!(over.unwrap(), Cas::Ok);
+    claim.release().await;
+    let error = putting.await.unwrap().unwrap_err();
+    assert!(deaths::said_by(&error), "{error:#}");
+    assert_eq!(read(&*other, "k").await.as_deref(), Some(&b"other"[..]));
+}
+
+/// Whoever was copying what there was of a value sees, once it is done, that the whole one has landed below.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_whole_value_that_lands_under_a_copy_of_half_of_it_is_kept() {
+    let fake = start().await;
+    fake.store(MARK, MARKED);
+    fake.store(&name("k", &ballot(1, 1), ".p-"), b"");
+    fake.store(&name("k", &ballot(1, 1), &of('a', 1)), b"va");
+    // Of who sent it, twice.
+    fake.store(&name("k", &ballot(2, 1), ".p-"), b"");
+    let s3 = ready(&fake).await;
+    let puts = format!("PUT {ROOT}*");
+    fake.next(&puts, Mishap::Nothing);
+    let mut copy = fake.hold(&puts);
+    let reading = tokio::spawn(async move { s3.get("k").await });
+    copy.arrived().await;
+    fake.store(&name("k", &ballot(2, 1), &of('a', 1)), b"value");
+    copy.release().await;
+    assert_eq!(reading.await.unwrap().unwrap().0, b"value");
+    assert_eq!(values(&fake), [b"value"]);
 }
 
 /// The one that it was copied from is whole, and is deleted for being below.
-#[cfg(feature = "streaming")]
 #[tokio::test]
 async fn a_read_that_finishes_a_value_keeps_the_whole_one_if_the_copy_is_cut_short() {
     let fake = start().await;
@@ -218,7 +280,6 @@ async fn half_a_copy_that_a_dead_process_left_is_not_the_value() {
 }
 
 /// It can't be finished then, and it is all still there for when it can.
-#[cfg(feature = "streaming")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_store_that_cuts_every_copy_short_takes_nothing_away() {
     let fake = with_half_a_copy().await;
@@ -234,7 +295,6 @@ async fn a_store_that_cuts_every_copy_short_takes_nothing_away() {
 }
 
 /// The whole one is further down than the page goes, so only who copied it knows that there is one.
-#[cfg(feature = "streaming")]
 #[tokio::test]
 async fn half_a_copy_of_a_value_that_is_not_in_the_page_is_copied_again() {
     let fake = start().await;
@@ -252,10 +312,10 @@ async fn half_a_copy_of_a_value_that_is_not_in_the_page_is_copied_again() {
     assert_eq!(values(&fake), [b"value"]);
 }
 
-/// Its writer finds it there finished by somebody else, who copied what there was.
-#[cfg(feature = "streaming")]
+/// Its writer finds it there finished by somebody else, who copied what there was. It is firm by then, so it is written over
+/// as the value of anybody else would be.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_value_cut_short_that_somebody_else_finishes_is_not_said_to_be_stored() {
+async fn a_value_cut_short_that_somebody_else_finishes_is_sent_again() {
     let fake = start().await;
     let (slow, other) = (ready(&fake).await, ready(&fake).await);
     let puts = format!("PUT {ROOT}*");
@@ -269,6 +329,7 @@ async fn a_value_cut_short_that_somebody_else_finishes_is_not_said_to_be_stored(
     fake.store(&name("k", &ballot(50, 1), ".p-"), b"");
     assert_eq!(other.list_prefix("").await.unwrap(), [("k".to_string(), 2)]);
     looks.release().await;
-    let error = putting.await.unwrap().unwrap_err();
-    assert!(deaths::said_by(&error), "{error:#}");
+    assert_eq!(putting.await.unwrap().unwrap(), Cas::Ok);
+    assert_eq!(read(&*connect(&fake), "k").await.as_deref(), Some(&b"value"[..]));
+    assert_eq!(values(&fake), [b"value"]);
 }

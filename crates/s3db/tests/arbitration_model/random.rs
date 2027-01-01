@@ -6,7 +6,7 @@
 use crate::Bug;
 use crate::history::{Answer, Expected};
 use crate::model::{Action, Scenario, Shown, State, Task};
-use crate::store::Value;
+use crate::store::{Request, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Ends a run in which processes keep taking the turn from each other.
@@ -39,6 +39,8 @@ struct Rates {
     unanswered: usize,
     late: usize,
     crash: usize,
+    /// Of the values that arrive, those that the store only keeps part of.
+    cut: usize,
 }
 
 pub struct Run {
@@ -50,19 +52,26 @@ pub struct Run {
 
 pub fn run(seed: u64, bug: Option<Bug>) -> Run {
     let mut dice = Dice(seed);
+    // Of their own, so that each seed is still the run that it was without them.
+    let mut cuts = Dice(!seed);
     let scenario = Scenario {
         bug,
+        cuts: cuts.pick(&[0, 0, 1, 4]),
         ..scenario(&mut dice)
     };
+    // See `Scenario::cuts`.
+    let can_be_cut = scenario.page == usize::MAX;
     let rates = Rates {
         unanswered: dice.pick(&[0, 50, 200]),
         late: dice.pick(&[20, 150, 400]),
         crash: dice.pick(&[0, 10, 40]),
+        cut: if can_be_cut { 300 } else { 0 },
     };
     let last = scenario.processes.len() - 1;
     let mut walk = Walk {
         state: scenario.start(),
         scenario,
+        cuts,
         actions: Vec::new(),
         unconfirmed: 0,
     };
@@ -135,6 +144,7 @@ fn task(dice: &mut Dice, keys: usize, bodies: usize) -> Task {
 struct Walk {
     scenario: Scenario,
     state: State,
+    cuts: Dice,
     actions: Vec<Action>,
     unconfirmed: usize,
 }
@@ -149,6 +159,14 @@ impl Walk {
         self.state.is_explained() && self.state.is_overtaken_for_good()
     }
 
+    fn arrive(&mut self, key: usize, request: Request, rates: &Rates) {
+        let is_cut = self.state.can_be_cut(request) && self.cuts.hits(rates.cut);
+        self.take(match is_cut {
+            true => Action::ArriveCut(key, request),
+            false => Action::Arrive(key, request),
+        });
+    }
+
     /// Every number once, in no order.
     fn new_tie(&self) -> i16 {
         (self.actions.len() as u16).wrapping_mul(40503) as i16
@@ -158,7 +176,7 @@ impl Walk {
         let key = dice.roll(self.state.keys.len());
         if dice.hits(rates.late) && !self.state.keys[key].on_their_way.is_empty() {
             let request = dice.pick(&self.state.keys[key].on_their_way);
-            return self.take(Action::Arrive(key, request));
+            return self.arrive(key, request, rates);
         }
         let cleaning = Scenario::cleanings(&self.state).next();
         if let Some(action) = cleaning.filter(|_| dice.hits(200)) {
@@ -172,7 +190,7 @@ impl Walk {
             return self.take(Action::TimeOut(who));
         }
         if let Some((key, request)) = self.state.awaited(who) {
-            return self.take(Action::Arrive(key, request));
+            return self.arrive(key, request, rates);
         }
         let shown = dice.pick(&[Shown::Now, Shown::Stale]);
         self.take(Action::Step(who, self.new_tie(), shown));

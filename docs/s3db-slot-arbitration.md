@@ -278,8 +278,16 @@ lo borrado, ni hay que esperar 31 minutos.
 **B10.** El servidor dice que ha guardado un `a` y solo tiene parte. Se ha visto en subidas normales, así que S3 no se da
 por hecha.
 
-- **El propio:** `Unconfirmed`, y no se limpia, así que lo que había debajo sigue en el bucket hasta la escritura
-  siguiente. Pero la clave tiene el valor cortado, y quien la lea lo ve: los sellados no se abren.
+- **El propio:** no se limpia, y se vuelve a enviar entero con otra papeleta. Lo cortado puede ser ya firme, y alguien
+  puede haberlo leído y estar escribiendo encima, así que lo entero es **otra escritura**: lleva un `o` nuevo y su `r` es
+  el de lo cortado. Las reglas son las de siempre, como si lo cortado fuera de otro.
+  - Si alguien ha sustituido lo cortado antes, `Unconfirmed`, marcado como superado (sección 8.1): el valor no está ni
+    estará, pero tampoco es cierto que no se escribiera nada. No se escribe encima.
+  - Si tras las papeletas de una llamada el servidor sigue cortándolo, `Unconfirmed`. Lo que había debajo sigue en el
+    bucket hasta la escritura siguiente, pero la clave tiene el valor cortado.
+  - Entre que se guarda cortado y se sustituye, quien lea lo ve: los sellados no se abren. También si el proceso muere
+    justo ahí, hasta la escritura siguiente. Y si otro lo sustituye y limpia antes de que su autor liste, este contesta `Ok`
+    por la regla O. Ninguna de las tres se puede saber sin el tamaño en el nombre, que cambiaría el formato.
 - **El de otro, al terminarlo:** no se limpia y se vuelve a copiar del original, mientras exista. Dos `a` con el mismo `o`
   son la misma escritura, así que si no miden lo mismo **vale el más largo**, y el último valor no es firme hasta que lo
   sea uno entero. Así lo arregla también cualquiera que llegue después, `sweep` incluido, si quien copiaba muere. Solo no
@@ -616,11 +624,13 @@ recorren los casos más pequeños en medio minuto; los demás están en las que 
   los `a` sin su `p`; esperar a los borrados menores, los de todas las páginas; no tomar por ausente una página cortada y
   sin valor; leer las demás páginas solo después de la propia `p`; dar un `o` nuevo a la ausencia que deja quien no
   encuentra nada; no dar por no hecha una copia cuya fuente ha desaparecido si otra anterior no tuvo respuesta; volver a
-  listar una clave partida entre dos páginas; cerrar también las `p` por encima del valor antes de olvidar una clave de
+  listar una clave partida entre dos páginas; no dar por enviado un valor que se ve cortado, ni por no escrito uno cortado
+  que otro ha sustituido; cerrar también las `p` por encima del valor antes de olvidar una clave de
   datos; en la regla O, esperar a que el valor sea firme, también con el turno ya tomado y para contestar que no se sabe, y
   no tomar por la misma dos ausencias; en la R, no cambiar de papeleta por volver a proponer el valor propio que ya se ve; y
   S1.
 - En la regla O, perder el `r` de un valor al volver a escribirlo no da respuestas falsas, solo menos.
+- El servidor puede cortar cualquier valor al llegar (B10), con claves que caben en una página.
 - También con páginas en las que no cabe la clave, un proceso solo puede usarla siempre y `sweep` la limpia.
 - En la regla R, una clave ausente no es «la misma escritura» que otra ausencia anterior.
 - La comprobación del paso 3 de que no hay papeleta mayor solo ahorra peticiones: el paso 5 ve lo mismo.

@@ -866,9 +866,11 @@
     the history. `put_cas`, `Singleton::update` and collections `without_history()` can't.
   - `Collection::put` and `update` don't take a write for one that was never there while another process may still be
     finishing it, which **made its change twice** without any request failing.
-  - A value that the server stored cut short while it answered that all went well is an error for who wrote it, and what it
-    was to replace stays in the bucket. If it was a copy of what another process had written, it is made again from the
-    original, which isn't deleted before.
+  - A value that the server stored cut short while it answered that all went well is sent again, whole, by who wrote it.
+    Until then others can read what there is of it. If the server keeps cutting it short, or somebody else wrote over it
+    before, the write fails with `ErrorKind::Unconfirmed`. What it was to replace stays in the bucket until a whole one is
+    there. If it was a copy of what another process had written, it is made again from the original, which isn't deleted
+    before.
   - Whoever can write to the bucket can stop a key by making up a claim with the last number that a ballot can have. Its
     calls fail with `ErrorKind::Corrupt` and say so, and deleting that object by hand is enough to have the key back.
   - A conditional delete that fails before it has written anything doesn't count as one that may have been carried out:

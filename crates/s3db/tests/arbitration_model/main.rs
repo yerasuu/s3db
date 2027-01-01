@@ -19,7 +19,7 @@ use model::{CLOSED, EXPLAINED, Fate, KeyIndex, OVERTAKEN, SWEPT, Scenario, State
 use stateright::{Checker, HasDiscoveries, Model};
 use std::collections::BTreeSet;
 use std::time::Instant;
-use store::Value;
+use store::{CUT, Value};
 
 /// One rule of the protocol left out, or one thing that the store doesn't give.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,13 +99,17 @@ pub enum Bug {
     WritesAgainOverWhatItLastSaw,
     /// Whoever finishes a value of another leaves out what it replaced.
     FinishesWithoutWhatItReplaced,
+    /// A value that the store didn't keep whole is taken for the one that was sent.
+    CutValueTakenForWhole,
+    /// Somebody replaced what the store had kept of a value, and it is taken for a write that never was there.
+    CutValueTakenForNone,
     /// The store shows what there was before the last request that it answered.
     ListingsLagBehind,
 }
 
 /// Everything that loses, repeats or undoes a write. Of the others, two are in [`NOT_NEEDED`], and
 /// [`Bug::LeavesContentWithoutClaim`] leaves deleted content in the bucket.
-const HARMFUL: [Bug; 29] = [
+const HARMFUL: [Bug; 31] = [
     Bug::ValueCountsWithoutClaim,
     Bug::WritesAgainWithoutLooking,
     Bug::AbsentTakenForSameAbsent,
@@ -134,6 +138,8 @@ const HARMFUL: [Bug; 29] = [
     Bug::OvertakenByALooseValue,
     Bug::GoesByTheBallotItLastSent,
     Bug::NothingReplacedTakenForTheSame,
+    Bug::CutValueTakenForWhole,
+    Bug::CutValueTakenForNone,
     Bug::ListingsLagBehind,
 ];
 
@@ -367,7 +373,34 @@ fn overtaking(ballots: u8, over: Value, new: Value) -> Scenario {
     scenario(A, &[(replace(A, B), ballots), (replace(over, new), 1)])
 }
 
+/// The store says that it stored a value, and only keeps part of it: hole B10.
+fn cutting(tasks: &[(Task, u8)]) -> Scenario {
+    Scenario {
+        timeouts: 0,
+        cuts: 1,
+        ..scenario(A, tasks)
+    }
+}
+
+/// Somebody reads what there is of it and writes over that, before or after its writer finds out.
+fn replacing_what_was_cut() -> Scenario {
+    cutting(&[(replace(A, B), 3), (replace(CUT, C), 1)])
+}
+
 const FIRST: KeyIndex = 0;
+
+/// It is there whole though the store had cut it, and nothing else of it is left.
+fn is_mended(_: &Scenario, state: &State) -> bool {
+    let objects = &state.keys[FIRST].objects;
+    let is_first_whole = state.processes[0].last_answer == Some(Answer::Written) && objects.view(None).body() == B;
+    state.has_cut() && is_first_whole && objects.0.len() == 1
+}
+
+/// Its writer isn't told that it was written, nor that it wasn't.
+fn is_replaced_cut(_: &Scenario, state: &State) -> bool {
+    let objects = &state.keys[FIRST].objects;
+    state.has_cut() && state.processes[0].last_answer == Some(Answer::Overtaken) && objects.view(None).body() == C
+}
 
 fn is_told_that_it_landed(_: &Scenario, state: &State) -> bool {
     let first = &state.processes[0];
@@ -657,6 +690,56 @@ fn a_key_is_created_blindly() {
         creates_blindly: true,
         ..created_and_deleted([1, 1, 1])
     });
+}
+
+#[test]
+fn a_value_that_is_cut_is_written_again() {
+    holds(Scenario {
+        reaches: vec![("it is whole in the end", is_mended)],
+        ..cutting(&[(replace(A, B), 3), (Task::Read(0), 1)])
+    });
+    holds(cutting(&[(replace(A, B), 2), (replace(A, None), 1)]));
+    holds(cutting(&[(Task::Write(0, Expected::Any, B), 2), (replace(A, C), 1)]));
+    holds(Scenario {
+        reaches: vec![("it was replaced before", is_replaced_cut)],
+        ..replacing_what_was_cut()
+    });
+    holds(Scenario {
+        cuts: 2,
+        ..replacing_what_was_cut()
+    });
+}
+
+#[test]
+fn a_value_that_is_cut_is_not_the_one_that_was_sent() {
+    let tasks = [(replace(A, B), 1), (Task::Read(0), 1)];
+    breaks(cutting(&tasks), Bug::CutValueTakenForWhole);
+}
+
+#[test]
+fn what_replaced_a_cut_value_did_not_come_over_nothing() {
+    breaks(replacing_what_was_cut(), Bug::CutValueTakenForNone);
+}
+
+#[test]
+#[ignore = "takes minutes: for a stress run"]
+fn values_that_are_cut_are_written_again_for_longer() {
+    for cuts in 1..=2 {
+        holds(Scenario {
+            timeouts: 1,
+            cuts,
+            ..cutting(&[(replace(A, B), 3), (Task::Read(0), 2)])
+        });
+        holds(Scenario {
+            timeouts: 1,
+            cuts,
+            ..replacing_what_was_cut()
+        });
+        holds(Scenario {
+            cuts,
+            ..cutting(&[(replace(A, B), 2), (replace(A, C), 1), (Task::Read(0), 1)])
+        });
+    }
 }
 
 #[test]

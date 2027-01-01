@@ -222,7 +222,6 @@ enum Mishap {
     /// A listing leaves these out.
     ListWithout(Vec<String>),
     /// Of what a `PUT` was to store only the first half is, and the answer is that all went well.
-    #[cfg(feature = "streaming")]
     StoreHalf,
     /// Only the first half of the body arrives, before the connection is closed.
     #[cfg(feature = "streaming")]
@@ -267,6 +266,8 @@ struct Fake {
     writes: AtomicUsize,
     /// Keys with a `PUT` under way.
     writing: Mutex<HashSet<String>>,
+    /// Keys of which the next body is stored by [`Mishap::StoreHalf`].
+    halved: Mutex<HashSet<String>>,
     /// What time it is here.
     clock: Mutex<wrong_clock::Clock>,
     /// The `time_servers` of whoever connects.
@@ -324,6 +325,7 @@ impl Fake {
             seems_older: AtomicU64::new(0),
             writes: AtomicUsize::new(1),
             writing: Mutex::default(),
+            halved: Mutex::default(),
             clock: Mutex::default(),
             time_servers: Mutex::default(),
             seen: Mutex::default(),
@@ -382,6 +384,9 @@ impl Fake {
     }
 
     fn store_as(&self, key: &str, body: &[u8], version: u128) -> String {
+        if self.halved.lock().unwrap().remove(key) {
+            return self.store(key, &body[..body.len() / 2]);
+        }
         self.old.lock().unwrap().remove(key);
         let now = self.clock.lock().unwrap().now();
         self.stored_at.lock().unwrap().insert(key.to_string(), now);
@@ -487,6 +492,10 @@ impl Fake {
                 }
                 mishap => mishap,
             };
+            // Nobody sees the whole of it in between.
+            if matches!(mishap, Some(Mishap::StoreHalf)) {
+                self.halved.lock().unwrap().insert(request.key.clone());
+            }
             let mut response = match &mishap {
                 Some(Mishap::Fail) => error(500, "InternalError"),
                 Some(Mishap::Answer(status, code)) => error(*status, code),
@@ -506,12 +515,6 @@ impl Fake {
             };
             if matches!(mishap, Some(Mishap::LoseReply)) {
                 response = error(500, "InternalError");
-            }
-            #[cfg(feature = "streaming")]
-            if matches!(mishap, Some(Mishap::StoreHalf)) {
-                let mut objects = self.objects.lock().unwrap();
-                let (body, _) = objects.get_mut(&request.key).unwrap();
-                body.truncate(body.len() / 2);
             }
             if let Some(applied) = applied {
                 // The test may have stopped waiting for it.

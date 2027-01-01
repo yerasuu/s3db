@@ -108,16 +108,41 @@ struct Recorded {
     next: AtomicUsize,
     /// How many values there have been, none of which is used twice.
     values: AtomicUsize,
+    /// Whether the store cuts some of them short.
+    cuts: bool,
+}
+
+/// How often a value is repeated in what is stored, so that it can be told from a part of it.
+const REPEATED: usize = 8;
+/// Of a value that isn't whole.
+const IS_CUT: u8 = 1 << 7;
+
+fn value(body: &[u8]) -> u8 {
+    match body.len() {
+        REPEATED => body[0],
+        _ => body[0] | IS_CUT,
+    }
 }
 
 impl Recorded {
     fn begin(&self, call: Call) -> u8 {
         let id = u8::try_from(self.next.fetch_add(1, Ordering::Relaxed)).unwrap();
-        self.history.lock().unwrap().begin(id, call);
+        let mut history = self.history.lock().unwrap();
+        history.begin(id, call);
+        if let Call::Write { new: Some(new), .. } = call
+            && self.cuts
+        {
+            history.cut(id, Some(new | IS_CUT));
+        }
         id
     }
 
     fn end(&self, id: u8, answer: Answer) {
+        // One that was replaced before its caller saw it may have been cut, which nothing tells any more.
+        let answer = match answer {
+            Answer::Written if self.cuts => Answer::WrittenOver,
+            answer => answer,
+        };
         let mut history = self.history.lock().unwrap();
         history.answer(id, answer);
         assert!(
@@ -150,7 +175,7 @@ async fn client(fake: Arc<Fake>, recorded: Arc<Recorded>, mut random: Random) {
         let id = recorded.begin(Call::Read);
         let read = s3.get("k").await.unwrap();
         let (held, etag) = read;
-        let found = etag.is_some().then(|| held[0]);
+        let found = etag.is_some().then(|| value(&held));
         recorded.end(id, Answer::Value(found));
         let expected = Expected::Is(found);
         let body = u8::try_from(recorded.values.fetch_add(1, Ordering::Relaxed)).unwrap();
@@ -177,7 +202,7 @@ async fn client(fake: Arc<Fake>, recorded: Arc<Recorded>, mut random: Random) {
             #[cfg(feature = "streaming")]
             (4, _) => {
                 let source = tempfile::NamedTempFile::new().unwrap();
-                std::fs::write(source.path(), [body]).unwrap();
+                std::fs::write(source.path(), [body; REPEATED]).unwrap();
                 let id = recorded.begin(Call::Write {
                     expected: Expected::Any,
                     new: Some(body),
@@ -190,7 +215,7 @@ async fn client(fake: Arc<Fake>, recorded: Arc<Recorded>, mut random: Random) {
                     expected,
                     new: Some(body),
                 });
-                (id, answer(s3.put_cas("k", vec![body], etag.as_deref()).await))
+                (id, answer(s3.put_cas("k", vec![body; REPEATED], etag.as_deref()).await))
             }
         };
         recorded.end(id, said);
@@ -202,11 +227,13 @@ async fn run(seed: u64) {
     let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let mut held = Vec::new();
     drop(ready(&fake).await);
+    let cuts = seed.is_multiple_of(3);
     for _ in 0..12 {
         for _ in 0..random.below(8) {
             fake.next(&format!("PUT {ROOT}*"), Mishap::Nothing);
         }
-        let mishap = match random.below(3) {
+        let mishap = match random.below(if cuts { 9 } else { 3 }) {
+            3.. => Mishap::StoreHalf,
             0 => Mishap::CutRequest,
             1 => Mishap::CutReply,
             _ => {
@@ -221,6 +248,7 @@ async fn run(seed: u64) {
         history: Mutex::new(History::new(None)),
         next: AtomicUsize::new(0),
         values: AtomicUsize::new(0),
+        cuts,
     });
     let clients = (0..3u64).map(|client| {
         let random = Random(random.below(u64::MAX) | (client + 1));
@@ -262,7 +290,7 @@ async fn run(seed: u64) {
     }
     fake.mishaps.lock().unwrap().clear();
     let id = recorded.begin(Call::Read);
-    let found = read(&*connect(&fake), "k").await.map(|body| body[0]);
+    let found = read(&*connect(&fake), "k").await.map(|body| value(&body));
     recorded.end(id, Answer::Value(found));
     recorded.history.lock().unwrap().observe(found);
     assert!(recorded.history.lock().unwrap().is_explained(), "seed {seed}");
@@ -270,7 +298,7 @@ async fn run(seed: u64) {
     let swept = s3db::arbitration::sweep(&*connect(&fake)).await.unwrap();
     assert!(swept.is_complete() && swept.too_recent == 0, "seed {seed}: {swept:?}");
     assert_eq!(
-        read(&*connect(&fake), "k").await.map(|body| body[0]),
+        read(&*connect(&fake), "k").await.map(|body| value(&body)),
         found,
         "seed {seed}"
     );

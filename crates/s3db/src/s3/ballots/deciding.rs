@@ -9,11 +9,12 @@ use super::objects::{Content, Objects, Value, View};
 use super::requests::{Copied, copy_time};
 use crate::backend::{is_permanent, overtaken, undecided};
 use crate::doubt::md5_etag;
-use crate::error::{ErrorKind, check, fail, is_corrupt};
+use crate::error::{ErrorKind, fail, is_corrupt};
 use crate::resilience::full_jitter_backoff;
 use anyhow::Result;
 use bytes::Bytes;
 use std::fmt::Display;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -58,6 +59,16 @@ impl Goal<'_> {
         Goal::Write {
             expected: Expected::Anything,
             new: New::Nothing,
+        }
+    }
+
+    /// How much a write is to store.
+    fn size(&self) -> u64 {
+        match self {
+            Goal::Write {
+                new: New::Body(body), ..
+            } => body.len() as u64,
+            _ => self.uploaded().map_or(0, |source| source.size),
         }
     }
 
@@ -111,9 +122,18 @@ struct Sent {
     ballot: Ballot,
     /// The write that it was to replace.
     over: Option<Origin>,
+    /// Whether that one is an earlier value of the same call, which the store didn't keep whole.
+    mends: bool,
+    /// Whether the store was seen not to have kept this one whole either.
+    is_cut: bool,
 }
 
 impl Sent {
+    /// Whether the write `origin` is of the call that sent this.
+    fn is_of_the_same_call(&self, origin: Origin) -> bool {
+        origin == self.origin || self.mends && Some(origin) == self.over
+    }
+
     /// Whether it may have counted, and been replaced since. To write again then would be to do it twice.
     ///
     /// It can still come to count, until what is above it is firm: somebody who saw it there may be about to store it again
@@ -197,6 +217,8 @@ struct Call<'a> {
     key: &'a Key,
     goal: &'a Goal<'a>,
     sent: Option<Sent>,
+    /// Of the body that it is to write, which several listings are compared with.
+    etag: OnceLock<String>,
     ballots_left: u32,
     waits: u32,
     began: Instant,
@@ -228,6 +250,7 @@ impl S3Backend {
             key,
             goal,
             sent: None,
+            etag: OnceLock::new(),
             ballots_left: MAX_BALLOTS,
             waits: 0,
             began: Instant::now(),
@@ -292,8 +315,20 @@ impl Call<'_> {
                     self.cut_short = Some((origin, source));
                     continue;
                 }
-                if matches!(then, Then::Written) {
-                    self.ensure_own(content.as_ref())?;
+                // The same, and the whole one landed since.
+                if !objects.view().is_firm {
+                    continue;
+                }
+                if matches!(then, Then::Written) && !self.is_own(content.as_ref()) {
+                    // Until a whole one is above it, it is the value that everybody reads.
+                    tracing::warn!(
+                        target: "s3db::s3",
+                        key = %self.key,
+                        stored = content.as_ref().map(|stored| stored.size),
+                        sent = self.goal.size(),
+                        "the store says that it stored a value, and doesn't have all of it: it is sent again"
+                    );
+                    continue;
                 }
                 self.left = Some(Left { objects, ballot });
                 if matches!(then, Then::LookAgain) {
@@ -308,7 +343,7 @@ impl Call<'_> {
         }
     }
 
-    async fn list(&self) -> Result<Objects> {
+    async fn list(&mut self) -> Result<Objects> {
         let retries = match self.goal {
             Goal::Read => Retries::LeftAbove,
             // Nobody above can go on from here.
@@ -316,36 +351,35 @@ impl Call<'_> {
         };
         let mut objects = self.driver.list_ballots(self.key, retries).await?;
         objects.recall(self.cut_short.clone());
+        let view = objects.view();
+        // Now, as somebody may have replaced it and taken it away by the next one.
+        if self
+            .sent
+            .as_ref()
+            .is_some_and(|sent| view.origin() == Some(sent.origin))
+        {
+            let is_cut = !self.is_own(view.content());
+            self.sent.iter_mut().for_each(|sent| sent.is_cut = is_cut);
+        }
         Ok(objects)
     }
 
-    /// # Errors
-    ///
-    /// If `stored`, which is there for the value of the call, isn't what it sent. A store has been seen to say that all was
+    /// Whether `stored`, which is there for the value of the call, is what it sent. A store has been seen to say that all was
     /// stored when it wasn't.
-    fn ensure_own(&self, stored: Option<&Content>) -> Result<()> {
+    fn is_own(&self, stored: Option<&Content>) -> bool {
         let (Goal::Write { new, .. }, Some(stored)) = (self.goal, stored) else {
-            return Ok(());
+            return true;
         };
-        let (size, is_it) = match new {
-            New::Nothing => return Ok(()),
+        match new {
+            New::Nothing => true,
+            // The probe has seen that it is the MD5 in the listings of this store.
             New::Body(body) => {
-                let size = body.len() as u64;
-                // The probe has seen that it is the MD5 in the listings of this store.
-                let is_it = stored.size == size && bare(&stored.etag) == bare(&md5_etag(body));
-                (size, is_it)
+                let etag = || self.etag.get_or_init(|| md5_etag(body));
+                stored.size == body.len() as u64 && bare(&stored.etag) == bare(etag())
             }
             #[cfg(feature = "streaming")]
-            New::Uploaded(source) => (source.size, stored.is_like(source)),
-        };
-        check!(
-            Unconfirmed,
-            is_it,
-            "the store says that it stored {}, and has {} bytes of {size}, or others than those",
-            self.key,
-            stored.size
-        );
-        Ok(())
+            New::Uploaded(source) => stored.is_like(source),
+        }
     }
 
     /// The answer, if what is listed gives it.
@@ -369,11 +403,9 @@ impl Call<'_> {
             None => {}
         }
         if let Some(sent) = &self.sent {
-            if !view.is_firm || view.origin() != Some(sent.origin) {
-                return Ok(None);
-            }
-            self.ensure_own(view.content())?;
-            return Ok(Some(Answer::Written));
+            let is_there = view.origin().is_some_and(|origin| sent.is_of_the_same_call(origin));
+            let is_written = view.is_firm && is_there && self.is_own(view.content());
+            return Ok(is_written.then_some(Answer::Written));
         }
         if view.is_firm && !expected.is_met(view.content()) {
             return Ok(Some(Answer::Conflict));
@@ -385,6 +417,14 @@ impl Call<'_> {
     async fn claim(&mut self, objects: &Objects) -> Result<Option<Ballot>> {
         let key = self.key;
         if self.ballots_left == 0 || self.began.elapsed() > self.max_time() {
+            if let (Some(Sent { is_cut: true, .. }), Some(stored)) = (&self.sent, objects.view().content()) {
+                fail!(
+                    Unconfirmed,
+                    "the store says that it stored {key}, and has {} bytes of {}, or others than those",
+                    stored.size,
+                    self.goal.size()
+                );
+            }
             fail!(
                 Unconfirmed,
                 "{key}: others kept taking the turn, or the store didn't answer"
@@ -433,22 +473,30 @@ impl Call<'_> {
                     None => false,
                 };
                 let known = self.sent.as_ref().map(|sent| sent.origin);
+                let mends = self.sent.as_ref().is_some_and(|sent| sent.mends);
+                let own = view.top.map(|(_, last)| last.source).filter(|last| {
+                    let sent = self.sent.as_ref();
+                    sent.is_some_and(|sent| sent.is_of_the_same_call(last.origin))
+                });
                 // Under any other ballot it still replaced the same.
-                let own = view.top.map(|(_, last)| last.source);
-                if let Some(source) = own.filter(|source| known == Some(source.origin)) {
+                if let Some(source) = own.filter(|_| self.is_own(view.content())) {
                     self.send_own(ballot, source, new).await?;
                     return Ok(Turn::Sent(Then::Written, None));
                 }
                 if has_to_wait {
                     Then::LookAgain
-                } else if expected.is_met(view.content()) {
-                    let origin = known.unwrap_or(ballot.random);
+                } else if own.is_some() || !mends && expected.is_met(view.content()) {
                     let replaced = view.origin();
+                    // What the store kept of it may have been read, and written over. So what mends it is another write,
+                    // which goes over it as over that of anybody else.
+                    let origin = known.filter(|known| replaced != Some(*known)).unwrap_or(ballot.random);
                     self.send_own(ballot, Source { origin, replaced }, new).await?;
                     self.sent = Some(Sent {
                         origin,
                         ballot,
                         over: replaced,
+                        mends: own.is_some(),
+                        is_cut: false,
                     });
                     return Ok(Turn::Sent(Then::Written, None));
                 } else if known.is_some() {
@@ -581,6 +629,9 @@ impl Call<'_> {
             return Ok(None);
         };
         match view.top.and_then(|(_, last)| sent.fate(last)) {
+            // What was there and was replaced is what the store had kept of it: neither its value, nor nothing.
+            Some(Fate::Landed) if is_firm && sent.is_cut => Err(self.lost_track()),
+            Some(Fate::Missed) if is_firm && sent.mends => Err(self.lost_track()),
             Some(fate) if is_firm => Ok(Some(fate)),
             None if is_firm || self.is_overtaken => Err(self.lost_track()),
             _ => Ok(Some(Fate::Untold)),

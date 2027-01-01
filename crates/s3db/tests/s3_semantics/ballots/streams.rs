@@ -210,17 +210,27 @@ async fn an_upload_that_ends_halfway_stores_nothing() {
     }
 }
 
-/// Nothing tells it before it is there, but it isn't said to be stored.
-#[tokio::test]
-async fn a_copy_that_is_cut_short_is_an_error() {
-    let fake = start().await;
-    let s3 = ready(&fake).await;
-    fake.next(&format!("PUT {ROOT}*"), Mishap::Nothing);
-    fake.next(&format!("PUT {ROOT}*"), Mishap::StoreHalf);
-    let error = upload(&*s3, KEY, b"value").await.unwrap_err();
-    assert!(deaths::said_by(&error), "{error:#}");
-    assert!(format!("{error:#}").contains("2 bytes of 5"), "{error:#}");
-    assert_eq!(uploads(&fake), Vec::<String>::new());
+/// Nothing tells it before it is there, and then it is copied again, for as long as there are ballots.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_is_cut_short_is_made_again() {
+    for (times, is_stored) in [(1, true), (8, false)] {
+        let fake = start().await;
+        let s3 = ready(&fake).await;
+        for _ in 0..times {
+            fake.next(&format!("PUT {ROOT}*"), Mishap::Nothing);
+            fake.next(&format!("PUT {ROOT}*"), Mishap::StoreHalf);
+        }
+        let uploaded = upload(&*s3, KEY, b"value").await;
+        assert_eq!(uploads(&fake), Vec::<String>::new());
+        if is_stored {
+            uploaded.unwrap();
+            assert_eq!(read(&*s3, KEY).await.as_deref(), Some(&b"value"[..]));
+        } else {
+            let error = uploaded.unwrap_err();
+            assert!(deaths::said_by(&error), "{error:#}");
+            assert!(format!("{error:#}").contains("2 bytes of 5"), "{error:#}");
+        }
+    }
 }
 
 /// As by a cleanup that takes it for one of a process that died. What there was stays.
