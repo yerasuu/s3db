@@ -590,7 +590,7 @@ terminar.
 | D4 | Bucket con la marca y modo sin activar | a) Fallar solo al escribir y al abrir una base. b) También en la primera lectura, un `GET` más por backend para todos | **a)** |
 | D5 | Formato | a) Raíz propia y bucket vacío para empezar. b) Convivir con objetos normales | **a)**. Queda fuera de la promesa de compatibilidad mientras sea experimental, con versión en la marca |
 | D6 | Alcance | a) Todo `Backend`. b) Solo lo que el motor de `db` necesita | **a)**, pero sin la mejora de `delete_many`, que va aparte. Un `Backend` a medias es una trampa |
-| D7 | Versión | a) 0.9.0. b) Después, en una 0.9.z | **b)**: es una función nueva que no rompe nada, y no debe retrasar el motor |
+| D7 | Versión | a) 0.9.0. b) Después, en una 0.9.z | Decidido por el dueño: **a)**, la 0.9.0 espera a que este modo esté terminado y validado |
 | D8 | Qué se promete | a) «Experimental, no lo uses como única copia». b) Lo mismo que en los demás | **a)**, en la documentación y con un aviso en el registro cada vez que se abre |
 | D9 | Quién quita un borrado firme (B9) | a) Solo quien lo escribió; `sweep` pone antes el suyo encima. b) Nadie: el borrado se queda para siempre, dos objetos vacíos por clave borrada (sin probar en el modelo). c) Lo del diseño, que pierde datos | **a), aceptada**: es la regla Q |
 
