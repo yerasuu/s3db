@@ -7,3 +7,9 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace --no-fail-fast
 cargo test --locked --workspace --all-features --no-fail-fast
+
+# The declared rust-version: a newer compiler accepts what an older one may not.
+msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+rustup toolchain install "$msrv" --profile minimal
+cargo "+$msrv" check --locked --workspace --all-targets
+cargo "+$msrv" check --locked --workspace --all-targets --all-features

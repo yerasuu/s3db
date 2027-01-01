@@ -34,3 +34,24 @@ jobs:
           key: ${{ matrix.name }}
       - name: Test
         run: cargo test --locked ${{ matrix.args }}
+
+  # The other jobs build with the newest stable, which accepts what an older
+  # compiler may not (#847: a query depth overflow).
+  msrv:
+    runs-on: ubuntu-latest
+    name: minimum supported Rust
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the declared rust-version
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          [ -n "$version" ]
+          rustup toolchain install "$version" --profile minimal
+          echo "MSRV=$version" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv
+      - name: Check
+        run: |
+          cargo "+$MSRV" check --locked --workspace --all-targets
+          cargo "+$MSRV" check --locked --workspace --all-targets --all-features
