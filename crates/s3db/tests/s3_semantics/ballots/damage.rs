@@ -176,38 +176,6 @@ async fn a_value_without_its_claim_is_deleted_with_an_absent_key() {
     assert_eq!(ballots(&fake), Vec::<String>::new());
 }
 
-/// Each claim that was given up takes room in the page that a key has to fit in.
-#[tokio::test]
-async fn a_key_with_abandoned_claims_works_until_its_value_is_out_of_the_page() {
-    let fake = start().await;
-    fake.page.store(10, Ordering::Relaxed);
-    fake.store(MARK, MARKED);
-    fake.store(&name("k", &ballot(1, 1), ".p-"), b"");
-    fake.store(&name("k", &ballot(1, 1), &of('a', 1)), b"v");
-    let abandon = |counter: u64| fake.store(&name("k", &ballot(counter, 1), &format!(".p{}", ballot(1, 1))), b"");
-    for counter in 2..=7 {
-        abandon(counter);
-    }
-    let s3 = ready(&fake).await;
-    assert_eq!(read(&*s3, "k").await.as_deref(), Some(&b"v"[..]));
-    assert_eq!(
-        s3.put_cas("k", b"w".to_vec(), Some(&md5_of(b"v"))).await.unwrap(),
-        Cas::Ok
-    );
-    assert_eq!(ballots(&fake).len(), 2, "{:?}", ballots(&fake));
-
-    for counter in 9..=20 {
-        fake.store(&name("k", &ballot(counter, 1), ".p-"), b"");
-    }
-    let before = fake.snapshot();
-    let error = s3.get("k").await.unwrap_err();
-    assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");
-    assert!(format!("{error:#}").contains("abandoned"), "{error:#}");
-    assert!(s3.put_cas("k", b"x".to_vec(), None).await.is_err());
-    assert!(s3.delete_cas("k", &md5_of(b"w")).await.is_err());
-    assert!(fake.snapshot() == before, "what can't be seen isn't taken for absent");
-}
-
 /// More than a page below a deletion: if it went before all of them, an older value would be back.
 #[tokio::test]
 async fn a_deletion_goes_last_however_many_there_are_below_it() {

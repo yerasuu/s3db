@@ -22,8 +22,8 @@
 //! | list | 1 listing for every 499 keys |
 //! | upload a file | what a create or a replace takes, with a copy as one of the `PUT`, and 1 `PUT`, 1 `HEAD` and 1 batch delete |
 //! | download to a file or a writer | as a read |
-//!
-//! What isn't here yet is refused, and nothing is sent: see [`unavailable`].
+//! | sweep | 1 listing for every 1000 objects, and what a delete takes for each key that somebody left halfway |
+//! | before forgetting a data key | the same, also for the keys that somebody is about to write |
 
 mod batch;
 mod deciding;
@@ -35,10 +35,11 @@ mod probe;
 mod requests;
 #[cfg(feature = "streaming")]
 mod streams;
+mod sweep;
 
 use super::probing::Probing;
 use super::{S3Backend, ensure_listable, expected_etag};
-use crate::backend::{Cas, DeleteOutcome, is_permanent, is_undecided, permanent, unsent};
+use crate::backend::{Cas, DeleteOutcome, is_permanent, is_undecided, unsent};
 use crate::error::{fail, is_corrupt};
 use anyhow::Result;
 use bytes::Bytes;
@@ -61,13 +62,6 @@ pub(super) struct Ballots {
     /// Once both are as they have to be.
     is_ready: OnceLock<()>,
     probing: Probing,
-}
-
-/// The error of what can't be done with ballots yet. Done as without them, it would be on other objects.
-pub(super) fn unavailable(what: &str) -> anyhow::Error {
-    permanent(anyhow::anyhow!(
-        "{what} can't be done yet with `experimental_arbitration`. Nothing was done"
-    ))
 }
 
 /// Whether nothing was done, and doing it again would end the same.
@@ -94,11 +88,11 @@ impl S3Backend {
     }
 
     pub(super) async fn get_by_ballots(&self, state: &Ballots, name: &str) -> Result<(Vec<u8>, Option<String>)> {
-        if crate::backend::is_before_forgetting() {
-            return Err(unavailable("forgetting a data key"));
-        }
         let key = Key::new(name)?;
         self.ensure_bucket_of_ballots(state).await?;
+        if crate::backend::is_before_forgetting() {
+            self.close_all().await?;
+        }
         let limit = crate::backend::get_limit(self.max_get_bytes);
         for _ in 0..MAX_LOOKS {
             match self.find(&key).await? {

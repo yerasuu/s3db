@@ -6,12 +6,12 @@
 use super::*;
 use std::future::Future;
 
-const KEY: &str = "k";
+pub(super) const KEY: &str = "k";
 const OLD: &[u8] = b"old";
 const NEW: &[u8] = b"new";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Change {
+pub(super) enum Change {
     Create,
     Replace,
     DeleteCas,
@@ -24,7 +24,7 @@ enum Change {
 
 /// What a call said.
 #[derive(Debug, PartialEq)]
-enum Said {
+pub(super) enum Said {
     Done,
     /// That nothing was written, nor will be.
     NotDone,
@@ -32,7 +32,7 @@ enum Said {
 }
 
 impl Change {
-    const ALL: &[Change] = &[
+    pub(super) const ALL: &[Change] = &[
         Change::Create,
         Change::Replace,
         Change::DeleteCas,
@@ -43,7 +43,7 @@ impl Change {
         Change::ReplaceFromFile,
     ];
 
-    fn before(self) -> Option<&'static [u8]> {
+    pub(super) fn before(self) -> Option<&'static [u8]> {
         match self {
             Change::Create => None,
             #[cfg(feature = "streaming")]
@@ -52,7 +52,7 @@ impl Change {
         }
     }
 
-    fn after(self) -> Option<&'static [u8]> {
+    pub(super) fn after(self) -> Option<&'static [u8]> {
         (!matches!(self, Change::DeleteCas | Change::Delete)).then_some(NEW)
     }
 
@@ -66,7 +66,7 @@ impl Change {
         }
     }
 
-    async fn run(self, backend: &dyn Backend) -> Said {
+    pub(super) async fn run(self, backend: &dyn Backend) -> Said {
         let old = md5_of(OLD);
         let changed = match self {
             Change::Create => backend.put_cas(KEY, NEW.to_vec(), None).await,
@@ -108,7 +108,7 @@ fn said_of(error: &anyhow::Error) -> Said {
 }
 
 /// A key with what `change` begins with, and somebody who can change it.
-async fn prepared(change: Change) -> (Arc<Fake>, Arc<dyn Backend>) {
+pub(super) async fn prepared(change: Change) -> (Arc<Fake>, Arc<dyn Backend>) {
     let fake = start().await;
     let s3 = ready(&fake).await;
     if let Some(old) = change.before() {
@@ -125,7 +125,7 @@ async fn requests_of(change: Change) -> usize {
 }
 
 /// Each request of each change, with each of `kinds`.
-async fn every_request<K: Copy>(kinds: &[K]) -> Vec<(Change, usize, K)> {
+pub(super) async fn every_request<K: Copy>(kinds: &[K]) -> Vec<(Change, usize, K)> {
     let mut cases = Vec::new();
     for &change in Change::ALL {
         for at in 0..requests_of(change).await {
@@ -139,7 +139,7 @@ async fn every_request<K: Copy>(kinds: &[K]) -> Vec<(Change, usize, K)> {
 /// all that is left of it in the end is its last value.
 ///
 /// `allowed` has first what was there before the change. Until `late` lands that can be read, and its value after it.
-async fn is_sound(fake: &Fake, case: &str, allowed: &[Option<&[u8]>], late: impl Future<Output = ()>) {
+pub(super) async fn is_sound(fake: &Fake, case: &str, allowed: &[Option<&[u8]>], late: impl Future<Output = ()>) {
     let other = connect(fake);
     let found = read(&*other, KEY).await;
     assert!(allowed.contains(&found.as_deref()), "{case}: {found:?}");
@@ -167,7 +167,7 @@ async fn is_sound(fake: &Fake, case: &str, allowed: &[Option<&[u8]>], late: impl
 }
 
 /// The next request but `skipped` of them.
-fn nth(fake: &Fake, skipped: usize, mishap: Mishap) {
+pub(super) fn nth(fake: &Fake, skipped: usize, mishap: Mishap) {
     for _ in 0..skipped {
         fake.next("*", Mishap::Nothing);
     }
@@ -307,7 +307,7 @@ async fn a_change_whose_store_stops_answering_says_what_it_knows() {
     .await;
 }
 
-fn cut(is_carried_out: bool) -> Mishap {
+pub(super) fn cut(is_carried_out: bool) -> Mishap {
     match is_carried_out {
         true => Mishap::CutReply,
         false => Mishap::CutRequest,

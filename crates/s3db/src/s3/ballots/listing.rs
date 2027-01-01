@@ -5,13 +5,14 @@
 //! section 5 of `docs/s3db-slot-arbitration.md` says, and one whose last value isn't firm is made so, as a read does.
 
 use super::super::{Listed, Retries, S3Backend, listed_entries, listing};
+use super::deciding::Goal;
 use super::names::{Key, before_objects, past_objects};
 use super::objects::{Content, Objects};
 use super::{Ballots, MAX_LOOKS};
-use crate::backend::{ListPage, is_before_removing, is_noticing_creations, notice_creations};
+use crate::backend::{ListPage, is_before_removing, is_noticing_creations, notice_creations, tell_stored_time};
 use crate::error::fail;
 use crate::gathered::Gathered;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use futures::{StreamExt, TryStreamExt};
 
 /// The most objects that a page can have.
@@ -113,6 +114,34 @@ impl S3Backend {
         }
     }
 
+    /// Sees to it that nothing that anybody sent before this lands after it as the value of any key, from whatever machine.
+    /// One that goes on with a write afterwards begins it again, with what it knows by then.
+    ///
+    /// # Errors
+    ///
+    /// Also if an object there isn't one of a key: nobody can tell what it is then.
+    pub(super) async fn close_all(&self) -> Result<()> {
+        let mut after = None;
+        loop {
+            let page = self.scan("", after.as_deref(), PAGE, Retries::OfTheSdk).await?;
+            after = page.found.last().map(|last| last.name.clone());
+            let open = page.found.into_iter().filter(|found| !found.objects.is_closed());
+            // Gathered first: borrowed lazily, the futures leave this one's not `Send`.
+            let open: Vec<_> = open.map(|found| self.close(found)).collect();
+            let closing = futures::stream::iter(open).buffer_unordered(CONCURRENT_KEYS);
+            closing.try_collect::<()>().await?;
+            if !page.has_more {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn close(&self, found: Found) -> Result<()> {
+        let closed = self.decide(&found.key, &Goal::Close).await;
+        let closed = closed.with_context(|| format!("{}: what may be on its way to it couldn't be stopped", found.key));
+        closed.map(|_| ())
+    }
+
     /// Up to `limit` keys that have a value. As the callers of [`crate::Backend::list_page`] take a page without entries
     /// for the end, it goes on until there are some, or no more keys.
     async fn page_of_keys(
@@ -161,7 +190,10 @@ impl S3Backend {
             true => found.objects.view().content().cloned(),
             false => self.find_to_list(&found.key).await?,
         };
-        Ok(content.map(|content| (found.name, content.size)))
+        Ok(content.map(|content| {
+            tell_stored_time(&found.name, || content.stored_at);
+            (found.name, content.size)
+        }))
     }
 
     /// The last value of `key`, from a listing of its own.

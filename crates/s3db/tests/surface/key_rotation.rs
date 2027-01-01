@@ -124,8 +124,6 @@ async fn forget_retired_drops_it_from_memory_only() {
     );
 }
 
-not_over_ballots! {
-    "forget_key can't be done yet over ballots (docs/s3db-slot-arbitration.md, step 9)",
 #[tokio::test]
 async fn forget_key_removes_a_retired_key_from_disk() {
     let dir = tempfile::tempdir().unwrap();
@@ -138,7 +136,6 @@ async fn forget_key_removes_a_retired_key_from_disk() {
 
     let (mut config, _) = stored_config(&b).await;
     assert!(keys_mut(&mut config).iter().all(|k| k["key_id"] != old_key_id.as_str()));
-}
 }
 
 #[tokio::test]

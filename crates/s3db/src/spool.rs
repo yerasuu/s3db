@@ -857,12 +857,6 @@ pub(crate) fn owner_of(driver: &dyn Backend) -> Option<String> {
         .map(|s3| s3.spool_owner().to_string())
 }
 
-/// Whether `driver` can have queued writes delivered.
-pub(crate) fn takes_queued(driver: &dyn Backend) -> bool {
-    let s3 = driver.as_any().downcast_ref::<crate::s3::S3Backend>();
-    s3.is_none_or(crate::s3::S3Backend::takes_queued)
-}
-
 /// What came of delivering one queued write.
 enum Redone {
     /// It is stored, or there is no longer any use for it.
@@ -923,8 +917,6 @@ pub struct SpooledBackend {
     /// Shared with the changes that go on after their caller gives up on them.
     spool: Arc<WriteSpool>,
     max_queued_bytes: NonZeroU64,
-    /// For a driver that [`takes_queued`] says can't have any.
-    refuses_to_queue: bool,
 }
 
 impl std::fmt::Debug for SpooledBackend {
@@ -939,8 +931,7 @@ impl SpooledBackend {
     /// module's doc comment.
     pub fn new(inner: Arc<dyn Backend>, spool_root: impl Into<PathBuf>) -> Self {
         let owner = owner_of(inner.as_ref());
-        let refuses = !takes_queued(inner.as_ref());
-        Self::with_owner(inner, spool_root, owner).refusing_to_queue(refuses)
+        Self::with_owner(inner, spool_root, owner)
     }
 
     /// [`Self::new`] for an `inner` that wraps the driver, which then can't be
@@ -955,22 +946,7 @@ impl SpooledBackend {
             inner,
             spool: Arc::new(WriteSpool::new(root, owner, noted_cut_offs)),
             max_queued_bytes: DEFAULT_MAX_QUEUED_BYTES,
-            refuses_to_queue: false,
         }
-    }
-
-    pub(crate) fn refusing_to_queue(mut self, refuses: bool) -> Self {
-        self.refuses_to_queue = refuses;
-        self
-    }
-
-    fn ensure_queues(&self) -> Result<()> {
-        check!(
-            Refused,
-            !self.refuses_to_queue,
-            "no write can be queued or delivered from the queue yet with `experimental_arbitration`. Nothing was done"
-        );
-        Ok(())
     }
 
     /// Sets how much [`Self::enqueue`] lets the spool directory hold, instead of
@@ -1039,7 +1015,6 @@ impl SpooledBackend {
     /// file is no longer in its directory, or is another one, this is
     /// [`crate::ErrorKind::Config`]. If the call is cancelled the write may be queued.
     pub async fn enqueue(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<()> {
-        self.ensure_queues()?;
         check!(
             InvalidInput,
             !is_never_queued(key),
@@ -1066,7 +1041,6 @@ impl SpooledBackend {
     /// each, and why this isn't called automatically. Safe to run concurrently with writes
     /// and with itself.
     pub async fn recover_pending(&self) -> Result<RecoveryReport> {
-        self.ensure_queues()?;
         watched(self.sweep()).await
     }
 

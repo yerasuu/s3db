@@ -64,49 +64,6 @@ fn it_is_only_turned_on_by_its_name_and_only_for_s3() {
     assert!(toml::from_str::<BackendConfig>(&format!("{r2}{MODE}")).is_err());
 }
 
-/// A delivery sends again what may have been stored already.
-#[tokio::test]
-async fn nothing_is_queued_nor_delivered_from_a_queue() {
-    let fake = start().await;
-    let dir = tempfile::tempdir().unwrap();
-    // One queued for the same bucket without ballots stays where it is.
-    let plain = spooling(fake.connect(), dir.path());
-    plain
-        .spool
-        .unwrap()
-        .enqueue("queued", b"v".to_vec(), None)
-        .await
-        .unwrap();
-    fake.seen.lock().unwrap().clear();
-
-    let stack = spooling(connect(&fake), dir.path());
-    let bare = Arc::new(s3db::SpooledBackend::new(connect(&fake), dir.path().join("spool")));
-    for spool in [stack.spool.unwrap(), bare] {
-        refused(&spool.enqueue("k", b"v".to_vec(), None).await.unwrap_err(), NAME);
-        refused(&spool.recover_pending().await.unwrap_err(), NAME);
-    }
-    assert_eq!(fake.count(""), 0);
-
-    // What isn't queued goes through.
-    create(&*stack.backend, "k", b"v").await;
-    assert_eq!(read(&*stack.backend, "k").await.as_deref(), Some(&b"v"[..]));
-    assert_eq!(stack.backend.delete("k").await.unwrap().confirmed, 1);
-    assert_eq!(read(&*stack.backend, "k").await, None);
-}
-
-/// Somebody halfway could still store something sealed with the key that is to be forgotten.
-#[tokio::test]
-async fn a_data_key_is_not_forgotten() {
-    let fake = start().await;
-    let s3 = ready(&fake).await;
-    let mut ring = get_or_create_keyring(&*s3, "p1", &HashMap::new()).await.unwrap();
-    let old = ring.active_key_id().to_string();
-    rotate(&*s3, &mut ring, "p2").await.unwrap();
-    let before = fake.snapshot();
-    refused(&forget_key(&*s3, &ring, &old).await.unwrap_err(), NAME);
-    assert!(fake.snapshot() == before);
-}
-
 #[tokio::test]
 async fn a_bucket_with_anything_else_in_it_is_refused_and_left_alone() {
     let fake = start().await;

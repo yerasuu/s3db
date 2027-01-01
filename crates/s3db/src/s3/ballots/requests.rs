@@ -38,17 +38,31 @@ impl S3Backend {
     /// All there is of `key`, or what fits in one page. Never more than one: only what is in the same page was there at
     /// the same time.
     pub(super) async fn list_ballots(&self, key: &Key, retries: Retries) -> Result<Objects> {
-        let request = self
-            .client()
-            .list_objects_v2()
-            .bucket(&self.bucket)
+        self.list_ballots_after(key, None, retries).await
+    }
+
+    /// Those that come after the one of this name.
+    pub(super) async fn list_ballots_after(
+        &self,
+        key: &Key,
+        after: Option<String>,
+        retries: Retries,
+    ) -> Result<Objects> {
+        let request = self.client().list_objects_v2().bucket(&self.bucket);
+        let request = request
             .prefix(&key.prefix)
+            .set_start_after(after.clone())
             .max_keys(PAGE);
         let shown = format!("the ballots of {key}");
         let (page, _) = self.send_listing(&shown, request, retries).await?;
         let listed = listed_entries(&page)?;
-        let mut listing = listing::Listing::new(&self.bucket, &key.prefix, None).shown_as(&shown);
+        let mut listing = listing::Listing::new(&self.bucket, &key.prefix, after.as_deref()).shown_as(&shown);
         let is_cut = listing.advance(&page, &listed)?;
+        check!(
+            Unconfirmed,
+            !is_cut || !listed.is_empty(),
+            "S3 says that there is more of {key}, and gave nothing of it"
+        );
         Objects::read(key, listed, is_cut)
     }
 

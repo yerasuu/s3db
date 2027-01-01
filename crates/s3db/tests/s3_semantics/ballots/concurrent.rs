@@ -223,6 +223,20 @@ async fn run(seed: u64) {
         tokio::spawn(self::client(Arc::clone(&fake), Arc::clone(&recorded), random))
     });
     let clients: Vec<_> = clients.collect();
+    // To it everybody is dead, whatever they are about to send.
+    fake.says_stored_at.store(true, Ordering::Relaxed);
+    fake.seems_older.store(2 * 24 * 60 * 60, Ordering::Relaxed);
+    let sweeping = seed.is_multiple_of(2).then(|| {
+        let fake = Arc::clone(&fake);
+        tokio::spawn(async move {
+            let s3 = connect(&fake);
+            loop {
+                // One that lacks an answer is for the next to make up for.
+                let _ = s3db::arbitration::sweep(&*s3).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+    });
     // Some of them land while the rest go on.
     let waits: Vec<u64> = held.iter().map(|_| random.below(2000)).collect();
     let land = held.into_iter().zip(waits).map(|(mut late, wait)| async move {
@@ -238,12 +252,34 @@ async fn run(seed: u64) {
     for client in clients {
         client.unwrap_or_else(|failed| panic!("seed {seed}: {failed}"));
     }
+    if let Some(sweeping) = sweeping {
+        sweeping.abort();
+        let _ = sweeping.await;
+    }
     fake.mishaps.lock().unwrap().clear();
     let id = recorded.begin(Call::Read);
     let found = read(&*connect(&fake), "k").await.map(|body| body[0]);
     recorded.end(id, Answer::Value(found));
     recorded.history.lock().unwrap().observe(found);
     assert!(recorded.history.lock().unwrap().is_explained(), "seed {seed}");
+
+    let swept = s3db::arbitration::sweep(&*connect(&fake)).await.unwrap();
+    assert!(swept.is_complete() && swept.too_recent == 0, "seed {seed}: {swept:?}");
+    assert_eq!(
+        read(&*connect(&fake), "k").await.map(|body| body[0]),
+        found,
+        "seed {seed}"
+    );
+    // A claim above a value may stay.
+    let values = ballots(&fake).iter().filter(|name| name.contains(".a")).count();
+    assert_eq!(
+        values,
+        usize::from(found.is_some()),
+        "seed {seed}: {:?}",
+        ballots(&fake)
+    );
+    assert!(found.is_some() || ballots(&fake).is_empty(), "seed {seed}");
+    assert_eq!(uploads(&fake), Vec::<String>::new(), "seed {seed}");
 }
 
 /// There has to be an order of all the calls that gives the answers that they got.

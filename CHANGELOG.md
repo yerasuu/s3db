@@ -839,12 +839,18 @@
   servers such as MEGA S4, which store all the conditional writes that arrive at the same moment, and which the driver
   refuses to write to. It decides with listings instead of conditions: see
   [the design](docs/s3db-slot-arbitration.md). It is never turned on by itself.
-  - **It isn't finished.** `get`, `get_range`, `put_cas`, deletes, listings and streamed uploads and downloads work, and
-    with them collections, keyrings and databases. The write queue and `forget_key` fail with `ErrorKind::Refused` and do
-    nothing. What a process that dies leaves of a key stays until the key is written again.
+  - Everything that goes through a `Backend` works with it: collections, blobs, keyrings, databases and the write queue.
+    What was queued without the mode is not delivered with it, nor the other way round: **deliver it all before you copy
+    the data to the new bucket.**
+  - `forget_key` first sees to it that nothing that a process sent before it died can still be stored, from whatever
+    machine, so a write without an answer doesn't make it wait 31 minutes. It goes over the whole bucket twice more, and
+    needs to be able to write to it.
+  - **Run `s3db::arbitration::sweep` now and then**, once a day for example. It removes what processes that died have left:
+    old values, deletions that weren't finished, and files that were uploaded and never came to a key. It goes by the
+    clock of the store, and leaves for a day what somebody may still be writing. What it couldn't do, and damaged
+    objects, are in the `BallotSweep` that it returns.
   - `put_stream` uploads the file under `.s3db-ballots-data/` and has the server copy it to its key, so the key has what it
-    had until all of the file is there, and the bucket needs room for it twice meanwhile. What a process that dies leaves
-    there isn't removed yet. It can be deleted by hand when nothing is uploading.
+    had until all of the file is there, and the bucket needs room for it twice meanwhile.
   - Everything takes more requests: 5 to write or delete a key, also in `delete_many`, and a listing has 499 keys in each.
   - **It loses writes without a sign if the server ever lists less than it has stored**, which MEGA doesn't promise
     that it never does. Don't keep there the only copy of anything. Each backend that is opened says so in the log.

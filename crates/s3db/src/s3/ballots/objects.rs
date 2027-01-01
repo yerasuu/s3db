@@ -2,6 +2,7 @@
 
 use super::super::Listed;
 use super::names::{Ballot, Key, Origin, Part, parse};
+use crate::backend::StoredAt;
 use crate::error::check;
 use anyhow::Result;
 use std::collections::BTreeMap;
@@ -27,6 +28,9 @@ pub(super) struct Content {
     pub(super) name: String,
     pub(super) size: u64,
     pub(super) etag: String,
+    /// When the store says that it was written. `None` also if somebody other than its writer finished it, who may have
+    /// come much later: the time of the object is theirs then.
+    pub(super) stored_at: Option<StoredAt>,
 }
 
 impl Value {
@@ -38,7 +42,8 @@ impl Value {
     }
 }
 
-/// The objects of a key that one page of a listing showed, all of them there at the same time.
+/// The objects of a key that one page of a listing showed, all of them there at the same time. Those of several pages
+/// weren't: [`Objects::join`] says what they are good for.
 pub(super) struct Objects {
     entries: BTreeMap<Ballot, Entry>,
     /// Whether the page had no room for the rest, which are those of the lowest ballots.
@@ -86,13 +91,38 @@ impl Objects {
                 Part::Claim(firm) => entry.claim.replace(firm).is_some(),
                 Part::Deletion(origin) => entry.value.replace(Value { origin, content: None }).is_some(),
                 Part::Value(origin) => {
-                    let content = Some(content(key, object)?);
+                    let content = Some(content(key, object, origin == ballot.random)?);
                     entry.value.replace(Value { origin, content }).is_some()
                 }
             };
             check!(Corrupt, !is_repeated, "{key}: one of its ballots was used twice");
         }
         Ok(Objects { entries, is_cut })
+    }
+
+    /// Adds those of the `next` page of the same key. They were there later than these, which only whoever has a claim
+    /// above all of them can take together: nothing that isn't firm yet can become so any more.
+    pub(super) fn join(&mut self, key: &Key, next: Objects) -> Result<()> {
+        for (ballot, Entry { claim, value }) in next.entries {
+            let entry = self.entries.entry(ballot).or_default();
+            let is_repeated = claim.is_some() && entry.claim.is_some() || value.is_some() && entry.value.is_some();
+            check!(Corrupt, !is_repeated, "{key}: one of its ballots was used twice");
+            entry.claim = entry.claim.or(claim);
+            entry.value = entry.value.take().or(value);
+        }
+        self.is_cut = next.is_cut;
+        Ok(())
+    }
+
+    /// The name of the last of them, in the order of a listing.
+    pub(super) fn last_name(&self, key: &Key) -> Option<String> {
+        let (ballot, entry) = self.entries.first_key_value()?;
+        Self::names(key, *ballot, entry).last()
+    }
+
+    /// Whether there may be a value further down than the page goes. Then it says nothing of the key.
+    pub(super) fn is_short_of_a_value(&self) -> bool {
+        self.is_cut && self.view().top.is_none()
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -121,6 +151,34 @@ impl Objects {
 
     pub(super) fn highest_claim(&self) -> Option<Ballot> {
         self.claims().next().map(|(ballot, _)| ballot)
+    }
+
+    /// What a new ballot has to be above, so that its claim is in the first page.
+    pub(super) fn ceiling(&self) -> Option<Ballot> {
+        match self.is_cut {
+            // Values without their claims take room too.
+            true => self.entries.keys().next_back().copied(),
+            false => self.highest_claim(),
+        }
+    }
+
+    /// Whether all that a sweep has to do here is to remove what nobody needs: what is below a firm value, or everything,
+    /// if nothing that is left can count again. Any deletion isn't enough: only who wrote it removes it.
+    pub(super) fn is_settled(&self) -> bool {
+        if self.highest_claim().is_none() {
+            return !self.is_cut;
+        }
+        let view = self.view();
+        let lowest = self.entries.keys().next().copied();
+        // With so many claims above it, what is below isn't even in the page.
+        let is_out_of_reach = self.is_cut && view.ballot() == lowest;
+        view.is_firm && view.content().is_some() && !is_out_of_reach
+    }
+
+    /// Whether nobody can have sent anything that would count once it landed: for that, it needs its claim to be there, and
+    /// above the last value. Under one it changes nothing, whoever's it is.
+    pub(super) fn is_closed(&self) -> bool {
+        self.is_settled() && self.highest_claim() == self.view().ballot()
     }
 
     pub(super) fn has_claim(&self, ballot: Ballot) -> bool {
@@ -152,6 +210,14 @@ impl Objects {
             .collect()
     }
 
+    /// The names of all of them, none of which has a claim.
+    pub(super) fn strays(&self, key: &Key) -> Vec<String> {
+        let entries = self.entries.iter();
+        entries
+            .flat_map(|(ballot, entry)| Self::names(key, *ballot, entry))
+            .collect()
+    }
+
     pub(super) fn names_of(&self, key: &Key, ballot: Ballot) -> Vec<String> {
         let entry = self.entries.get(&ballot);
         entry.map_or_else(Vec::new, |entry| Self::names(key, ballot, entry).collect())
@@ -164,7 +230,8 @@ impl Objects {
     }
 }
 
-fn content(key: &Key, object: Listed) -> Result<Content> {
+fn content(key: &Key, object: Listed, is_of_its_writer: bool) -> Result<Content> {
+    let stored_at = object.stored_at().filter(|_| is_of_its_writer);
     let Some(etag) = object.etag else {
         // As for a read without one: whoever writes next would have nothing to go by.
         return Err(crate::backend::permanent(anyhow::anyhow!(
@@ -175,5 +242,6 @@ fn content(key: &Key, object: Listed) -> Result<Content> {
         name: object.key,
         size: u64::try_from(object.size).unwrap_or(0),
         etag,
+        stored_at,
     })
 }

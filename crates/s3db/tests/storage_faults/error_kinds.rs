@@ -32,7 +32,7 @@ fn contend(backend: &Arc<Faulty>, key: &'static str, times: usize) {
 const CONFIG: &str = ".conf/encryption.json";
 
 not_over_ballots! {
-    "forget_key can't be done yet over ballots (docs/s3db-slot-arbitration.md, step 9)",
+    "its rival rewrites the same bytes: an etag of S3 is their MD5, so nothing changes for the write",
 #[tokio::test]
 async fn a_key_that_cannot_be_forgotten_yet_is_a_conflict() {
     let dir = tempfile::tempdir().unwrap();

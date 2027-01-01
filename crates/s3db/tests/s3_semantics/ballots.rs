@@ -3,6 +3,8 @@
 
 use super::*;
 
+#[path = "ballots/buried.rs"]
+mod buried;
 #[path = "ballots/concurrent.rs"]
 mod concurrent;
 #[path = "ballots/damage.rs"]
@@ -11,15 +13,23 @@ mod damage;
 mod deaths;
 #[path = "ballots/deleting.rs"]
 mod deleting;
+#[path = "ballots/forgetting.rs"]
+mod forgetting;
 #[path = "ballots/late.rs"]
 mod late;
 #[path = "ballots/listing.rs"]
 mod listing;
 #[path = "ballots/mode.rs"]
 mod mode;
+#[path = "ballots/queueing.rs"]
+mod queueing;
+#[path = "ballots/stored_times.rs"]
+mod stored_times;
 #[cfg(feature = "streaming")]
 #[path = "ballots/streams.rs"]
 mod streams;
+#[path = "ballots/sweeping.rs"]
+mod sweeping;
 
 const MODE: &str = "experimental_arbitration = 'ballots'";
 const ROOT: &str = ".s3db-ballots/";
@@ -84,6 +94,12 @@ fn of(kind: char, origin: u128) -> String {
 /// Of an object of `key`, which has nothing that is escaped.
 fn name(key: &str, ballot: &str, part: &str) -> String {
     format!("{ROOT}{key}!{ballot}{part}")
+}
+
+/// All that is stored now is from so long ago, and listings say so.
+fn age(fake: &Fake, by: Duration) {
+    fake.says_stored_at.store(true, Ordering::Relaxed);
+    fake.stored_at.lock().unwrap().values_mut().for_each(|at| *at -= by);
 }
 
 async fn read(backend: &dyn Backend, key: &str) -> Option<Vec<u8>> {

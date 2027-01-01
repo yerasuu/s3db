@@ -11,9 +11,12 @@ use stateright::{Model, Property};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const EXPLAINED: &str = "the answers can be explained";
+pub const CLOSED: &str = "nothing of a dead process counts once its key was closed";
 pub const SWEPT: &str = "a sweep leaves no content but the last value";
 const INITIAL: CallId = 0;
 const CALLS_PER_PROCESS: usize = 16;
+/// Makes another id of that of a call, for a deletion that isn't the write it was asked for.
+const OF_AN_ABSENCE: CallId = 1 << 7;
 
 pub type KeyIndex = usize;
 
@@ -23,8 +26,12 @@ pub enum Task {
     Write(KeyIndex, Expected, Value),
     /// A conditional write over what this process last knew of the key.
     WriteOverSeen(KeyIndex, Value),
+    /// An unconditional write whose value is copied from an object of its own, which a sweep may take away.
+    Upload(KeyIndex, Value),
     /// Takes away what a dead process left.
     Sweep(KeyIndex),
+    /// Sees to it that nothing sent before it by a process that is over can count after it.
+    Close(KeyIndex),
     /// Lists all the keys, page by page.
     Scan,
 }
@@ -49,6 +56,10 @@ pub struct Scenario {
     pub fetches: bool,
     /// Whether creating a key skips the first listing, as when its place in a log is known to be free.
     pub creates_blindly: bool,
+    /// Claims of dead processes above the initial value of every key.
+    pub abandoned: u16,
+    /// Whether a sweep that takes them for abandoned may remove the uploads, at any moment.
+    pub loses_uploads: bool,
     pub bug: Option<Bug>,
     /// What has to happen in some run, or the scenario proves less than it says.
     pub reaches: Vec<(&'static str, Situation)>,
@@ -66,6 +77,8 @@ impl Default for Scenario {
             crashes: 0,
             fetches: false,
             creates_blindly: false,
+            abandoned: 0,
+            loses_uploads: false,
             bug: None,
             reaches: Vec::new(),
         }
@@ -80,16 +93,23 @@ pub struct Key {
     pub on_their_way: Vec<Request>,
     pub cleaners: BTreeSet<Cleaner>,
     pub history: History,
+    /// The writes whose upload is gone.
+    lost_uploads: BTreeSet<CallId>,
+    /// The values that are copied from one.
+    uploaded: BTreeSet<(Ballot, CallId)>,
+    /// What there was when it was closed, if there was nobody else left then.
+    closed: Option<Value>,
     /// The first and the last ballot there was with each counter.
     ties: BTreeMap<u16, (i16, i16)>,
 }
 
 /// Takes a deletion away. Only who wrote it has one: until all that is below has gone, its ballot
-/// stands in the way of every claim that somebody may be deleting.
+/// stands in the way of every claim that somebody may be deleting. A value that had more below than
+/// fits in a page has one too, which leaves the value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Cleaner {
-    deletion: Ballot,
-    /// What has to be gone before the deletion itself goes.
+    last: Ballot,
+    /// What has to be gone before it goes on.
     first: BTreeSet<ObjectId>,
     has_more: bool,
 }
@@ -116,6 +136,13 @@ enum Phase {
         ballot: Ballot,
         then: Answer,
         has_arrived: bool,
+        /// That there was nothing to copy, with what to say then.
+        is_gone: Option<Answer>,
+    },
+    /// Has its turn, and there was no value in the first page. It goes over the others until there is.
+    Gather {
+        ballot: Ballot,
+        joined: Objects,
     },
     Fetch(Ballot, Value),
     Scan {
@@ -131,6 +158,13 @@ struct Running {
     key: KeyIndex,
     /// `None` for a sweep, that nobody waits for.
     call: Option<Call>,
+    /// For a sweep, whether it is a [`Task::Close`] that began with nobody else left.
+    closes: bool,
+    is_lone: bool,
+    /// Whether what it writes is copied from an upload of its own.
+    is_uploaded: bool,
+    /// What it says if that turns out to be gone.
+    if_gone: Answer,
     is_new: bool,
     ballots_left: u8,
     sent: Option<Sent>,
@@ -173,11 +207,12 @@ pub enum Action {
     Step(usize, i16, Shown),
     TimeOut(usize),
     Crash(usize),
+    LoseUpload(KeyIndex, CallId),
     Clean(KeyIndex, Cleaner),
 }
 
 impl Key {
-    fn new(value: Value) -> Self {
+    fn new(value: Value, abandoned: u16) -> Self {
         let mut objects = Objects::default();
         let mut ties = BTreeMap::new();
         if value.is_some() {
@@ -190,12 +225,21 @@ impl Key {
             Request::Write(ballot, written).arrive(&mut objects);
             ties.insert(1, (0, 0));
         }
+        let first = objects.highest_claim();
+        for counter in (1 + u16::from(first.is_some())..).take(usize::from(abandoned)) {
+            let ballot = Ballot { counter, tie: 0 };
+            Request::Claim(ballot, Claim { firm: first }).arrive(&mut objects);
+            ties.insert(counter, (0, 0));
+        }
         Key {
             objects,
             before: None,
             on_their_way: Vec::new(),
             cleaners: BTreeSet::new(),
             history: History::new(value),
+            lost_uploads: BTreeSet::new(),
+            uploaded: BTreeSet::new(),
+            closed: None,
             ties,
         }
     }
@@ -209,6 +253,17 @@ impl Key {
         }
     }
 
+    /// Whether the value of `request` is copied from an upload that is gone.
+    fn has_no_source(&self, request: Request) -> bool {
+        matches!(request, Request::Write(ballot, written)
+            if self.lost_uploads.contains(&written.by) && self.copies_upload(ballot, written.by))
+    }
+
+    /// Whoever finishes it copies it from the key instead, where it is under another ballot.
+    fn copies_upload(&self, ballot: Ballot, by: CallId) -> bool {
+        self.uploaded.contains(&(ballot, by))
+    }
+
     fn arrive(&mut self, request: Request, bug: Option<Bug>) {
         if let Some(at) = self.on_their_way.iter().position(|other| *other == request) {
             self.on_their_way.remove(at);
@@ -216,7 +271,9 @@ impl Key {
         if bug == Some(Bug::ListingsLagBehind) {
             self.before = Some(self.objects.clone());
         }
-        request.arrive(&mut self.objects);
+        if !self.has_no_source(request) {
+            request.arrive(&mut self.objects);
+        }
         self.observe(bug);
     }
 
@@ -235,15 +292,21 @@ impl Key {
         ties.1 = ties.1.max(ballot.tie);
     }
 
-    fn next_counter(objects: &Objects) -> u16 {
-        objects.highest_claim().map_or(0, |ballot| ballot.counter) + 1
+    /// Above every claim, and in a page without room for all of the key, above any value too.
+    fn next_counter(listing: &Listing) -> u16 {
+        let objects = &listing.objects;
+        let highest = match listing.is_cut {
+            true => objects.0.keys().next_back().copied(),
+            false => objects.highest_claim(),
+        };
+        highest.map_or(0, |ballot| ballot.counter) + 1
     }
 
     /// The places that a new ballot can have among those with the same counter. With none, they are
     /// all the same.
-    fn free_ties(&self, objects: &Objects) -> Vec<i16> {
+    fn free_ties(&self, listing: &Listing) -> Vec<i16> {
         self.ties
-            .get(&Self::next_counter(objects))
+            .get(&Self::next_counter(listing))
             .map_or_else(|| vec![0], |(first, last)| vec![first - 1, last + 1])
     }
 
@@ -267,10 +330,12 @@ impl Key {
         for id in &below {
             self.send(Request::Delete(*id));
         }
-        if body.is_none() {
+        // Claims above it may take the whole page, and then whoever they are of cleans the rest.
+        let gets_on = !listing.is_cut || !below.is_empty();
+        if gets_on && (body.is_none() || listing.is_cut) {
             let is_careless = bug == Some(Bug::DeletionGoesWithTheRest);
             self.cleaners.insert(Cleaner {
-                deletion: ballot,
+                last: ballot,
                 first: if is_careless { BTreeSet::new() } else { below },
                 has_more: listing.is_cut && bug != Some(Bug::DeletionGoesAfterOnePage),
             });
@@ -301,6 +366,8 @@ impl Scenario {
     fn begin(&self, state: &mut State, who: usize) -> Running {
         let process = &mut state.processes[who];
         let task = self.processes[who][process.next];
+        let is_lone = (0..self.processes.len()).all(|other| other == who || self.is_over(state, other));
+        let process = &mut state.processes[who];
         let id = (who * CALLS_PER_PROCESS + process.next + 1) as CallId;
         process.next += 1;
         process.last_answer = None;
@@ -311,7 +378,11 @@ impl Scenario {
                 let expected = Expected::Is(process.seen[key]);
                 (key, Some(Call::Write { expected, new }), Phase::Look)
             }
-            Task::Sweep(key) => (key, None, Phase::Look),
+            Task::Upload(key, new) => {
+                let expected = Expected::Any;
+                (key, Some(Call::Write { expected, new }), Phase::Look)
+            }
+            Task::Sweep(key) | Task::Close(key) => (key, None, Phase::Look),
             Task::Scan => {
                 let phase = Phase::Scan {
                     next: 0,
@@ -332,6 +403,10 @@ impl Scenario {
             id,
             key,
             call,
+            closes: matches!(task, Task::Close(_)),
+            is_lone,
+            is_uploaded: matches!(task, Task::Upload(..)),
+            if_gone: Answer::Failed,
             is_new: true,
             ballots_left: self.ballots[who],
             sent: None,
@@ -362,6 +437,10 @@ impl Scenario {
                     let listing = running.first_listing.take().unwrap_or(listing);
                     self.take_turn(key, &mut running, &listing, ballot)
                 }
+                Phase::Gather { ballot, joined } => self.gather(key, &mut running, joined, ballot),
+                Phase::Wrote {
+                    is_gone: Some(answer), ..
+                } => Some(Done::Answer(answer)),
                 Phase::Wrote { ballot, then, .. } => self.confirm(key, &mut running, &listing, ballot, then),
                 Phase::Fetch(ballot, body) => {
                     running.phase = Phase::Look;
@@ -382,7 +461,13 @@ impl Scenario {
                     state.processes[who].running = Some(running);
                 }
             }
-            Some(Done::Nothing) => {}
+            Some(Done::Settled) => {
+                let key = &mut state.keys[running.key];
+                if running.closes && running.is_lone {
+                    key.closed = Some(key.objects.view(None).body());
+                }
+            }
+            Some(Done::GaveUp) => {}
             None if is_scan_over => {}
             None => state.processes[who].running = Some(running),
         }
@@ -393,7 +478,9 @@ impl Scenario {
         process.last_answer = Some(answer);
         match (answer, self.processes[who][process.next - 1]) {
             (Answer::Value(value), _) => process.seen[key] = value,
-            (Answer::Written, Task::Write(_, _, new) | Task::WriteOverSeen(_, new)) => process.seen[key] = new,
+            (Answer::Written, Task::Write(_, _, new) | Task::WriteOverSeen(_, new) | Task::Upload(_, new)) => {
+                process.seen[key] = new
+            }
             _ => {}
         }
         state.keys[key].history.answer(id, answer);
@@ -432,11 +519,11 @@ impl Scenario {
         } else {
             Answer::Failed
         };
-        if listing.is_cut && view.top.is_none() {
-            return Some(Done::Answer(give_up));
-        }
+        // Then nothing is known of the key but that it takes a ballot to find out.
+        let is_unknown = listing.is_cut && view.top.is_none() && self.bug != Some(Bug::TakesACutPageForAll);
         let is_written = view.by() == Some(running.id);
         match (running.call, running.sent) {
+            _ if is_unknown => {}
             (Some(Call::Read), _) if view.is_firm => {
                 let Some((ballot, _)) = view.top.filter(|_| self.fetches) else {
                     return Some(Done::Answer(Answer::Value(view.body())));
@@ -456,36 +543,26 @@ impl Scenario {
             (Some(Call::Write { new: None, .. }), None) if objects.0.is_empty() => {
                 return Some(Done::Answer(Answer::Written));
             }
-            (None, _) if objects.0.is_empty() => return Some(Done::Nothing),
+            (None, _) if objects.0.is_empty() => return Some(Done::Settled),
             (None, _) if objects.claims().next().is_none() && self.bug != Some(Bug::LeavesContentWithoutClaim) => {
                 // Nothing here can count again, so it needs no ballot over it.
                 for id in objects.names() {
                     key.send(Request::Delete(id));
                 }
-                return Some(Done::Nothing);
+                return Some(Done::Settled);
             }
-            (None, _)
-                if view.is_firm
-                    && let Some((top, written)) = view.top
-                    && (written.body.is_some() || self.bug == Some(Bug::SweepsTheDeletionOfAnother)) =>
-            {
-                key.clean(listing, top, written.body, self);
-                return Some(Done::Nothing);
-            }
-            (None, _) if view.is_firm => {
-                // A claim without a value, or the deletion of another, goes by proposing over it
-                // that there is nothing.
-                let call = Call::Write {
-                    expected: Expected::Is(None),
-                    new: None,
-                };
-                key.history.begin(running.id, call);
-                running.call = Some(call);
+            // Anything else goes by proposing over it what there is, or that there is nothing: a value that isn't firm, a
+            // claim without one, and the deletion of another.
+            (None, _) if view.is_firm && self.can_stay(running, listing, &view) => {
+                if let Some((top, written)) = view.top {
+                    key.clean(listing, top, written.body, self);
+                }
+                return Some(Done::Settled);
             }
             _ => {}
         }
         if running.ballots_left == 0 {
-            return Some(running.call.map_or(Done::Nothing, |_| Done::Answer(give_up)));
+            return Some(running.call.map_or(Done::GaveUp, |_| Done::Answer(give_up)));
         }
         let names_it = view.is_firm || self.bug == Some(Bug::AnyValueNamedFirm);
         let firm = view.top.filter(|_| names_it).map(|(top, _)| top);
@@ -493,11 +570,25 @@ impl Scenario {
         None
     }
 
+    /// Whether the firm value of a key needs nothing but to have what is below it removed.
+    fn can_stay(&self, running: &Running, listing: &Listing, view: &View) -> bool {
+        let objects = &listing.objects;
+        let is_deletion = view.body().is_none();
+        if is_deletion {
+            return view.top.is_some() && self.bug == Some(Bug::SweepsTheDeletionOfAnother);
+        }
+        let closes = running.closes && self.bug != Some(Bug::ClosesOnlyWhatASweepWould);
+        let top = view.top.map(|(top, _)| top);
+        // With that many claims above, what is below isn't even in the page.
+        let is_out_of_reach = listing.is_cut && objects.0.keys().next().copied() == top;
+        !is_out_of_reach && (!closes || objects.highest_claim() == top)
+    }
+
     fn claim(&self, key: &mut Key, running: &mut Running, listing: &Listing, tie: i16, firm: Option<Ballot>) {
         running.is_new = false;
         running.ballots_left -= 1;
         let ballot = Ballot {
-            counter: Key::next_counter(&listing.objects),
+            counter: Key::next_counter(listing),
             tie,
         };
         key.take_ballot(ballot);
@@ -511,6 +602,11 @@ impl Scenario {
             listing.objects.0.entry(ballot).or_default().claim = Some(Claim { firm });
             running.first_listing = Some(listing);
         }
+        if self.bug == Some(Bug::GathersBeforeClaiming) && listing.is_cut && listing.objects.view(None).top.is_none() {
+            let mut objects = key.objects.clone();
+            objects.0.entry(ballot).or_default().claim = Some(Claim { firm });
+            running.first_listing = Some(Listing { objects, is_cut: false });
+        }
     }
 
     fn take_turn(&self, key: &mut Key, running: &mut Running, listing: &Listing, ballot: Ballot) -> Option<Done> {
@@ -520,12 +616,39 @@ impl Scenario {
             running.phase = Phase::Look;
             return None;
         }
-        let view = objects.view(self.bug);
-        if listing.is_cut && view.top.is_none() {
-            running.phase = Phase::Look;
+        if listing.is_cut && objects.view(self.bug).top.is_none() && self.bug != Some(Bug::TakesACutPageForAll) {
+            let joined = objects.clone();
+            running.phase = Phase::Gather { ballot, joined };
             return None;
         }
+        self.propose(key, running, objects, ballot, false)
+    }
+
+    /// One more page, now that the claim of `ballot` is there.
+    fn gather(&self, key: &mut Key, running: &mut Running, mut joined: Objects, ballot: Ballot) -> Option<Done> {
+        let page = key.objects.page(joined.names().last(), self.page);
+        joined.join(&page.objects);
+        if page.is_cut && joined.view(self.bug).top.is_none() {
+            running.phase = Phase::Gather { ballot, joined };
+            return None;
+        }
+        self.propose(key, running, &joined, ballot, true)
+    }
+
+    /// Steps 3 and 4. What was `gathered` from several pages is written again even if it is firm, and so is its absence:
+    /// whoever comes next finds it in the first one.
+    fn propose(
+        &self,
+        key: &mut Key,
+        running: &mut Running,
+        objects: &Objects,
+        ballot: Ballot,
+        gathered: bool,
+    ) -> Option<Done> {
+        let view = objects.view(self.bug);
         let has_sent = running.sent.is_some();
+        // Whoever has nothing to write has come this far to leave something on top.
+        let settles = gathered || running.call.is_none();
         let (written, then) = match running.call {
             Some(Call::Write { expected, new }) => {
                 if running
@@ -557,7 +680,7 @@ impl Scenario {
         let written = match (written, view.top) {
             (Some(written), _) => written,
             // Somebody else's value, that this one finishes.
-            (None, Some((_, others))) if !view.is_firm => {
+            (None, Some((_, others))) if settles || !view.is_firm => {
                 let by = if self.bug == Some(Bug::FinishesInItsOwnName) {
                     running.id
                 } else {
@@ -565,13 +688,30 @@ impl Scenario {
                 };
                 Written { by, ..others }
             }
+            (None, None) if settles => Written {
+                by: if self.bug == Some(Bug::SettlesAbsenceInItsOwnName) {
+                    running.id
+                } else {
+                    running.id | OF_AN_ABSENCE
+                },
+                body: None,
+            },
             (None, _) => return Some(Done::Answer(then)),
         };
+        let is_gone = match has_sent && self.bug != Some(Bug::GoneUploadTakenForFailure) {
+            true => Answer::Unconfirmed,
+            false => Answer::Failed,
+        };
+        if running.is_uploaded && written.by == running.id {
+            key.uploaded.insert((ballot, running.id));
+        }
+        running.if_gone = is_gone;
         key.send(Request::Write(ballot, written));
         running.phase = Phase::Wrote {
             ballot,
             then,
             has_arrived: false,
+            is_gone: None,
         };
         None
     }
@@ -594,7 +734,7 @@ impl Scenario {
             key.clean(listing, ballot, written.body, self);
         }
         if is_done || self.bug == Some(Bug::AnswersWithoutConfirming) {
-            return Some(Done::Answer(then));
+            return Some(running.call.map_or(Done::Settled, |_| Done::Answer(then)));
         }
         running.phase = Phase::Look;
         None
@@ -641,7 +781,7 @@ impl Scenario {
         if !cleaner.has_more {
             for part in [Part::Value, Part::Claim] {
                 key.send(Request::Delete(ObjectId {
-                    ballot: cleaner.deletion,
+                    ballot: cleaner.last,
                     part,
                 }));
             }
@@ -649,7 +789,7 @@ impl Scenario {
         }
         let listing = key.objects.page(None, self.page);
         let view = listing.objects.view(self.bug);
-        if let Some((top, written)) = view.top.filter(|(top, _)| view.is_firm && *top == cleaner.deletion) {
+        if let Some((top, written)) = view.top.filter(|(top, _)| view.is_firm && *top == cleaner.last) {
             key.clean(&listing, top, written.body, self);
         }
     }
@@ -662,7 +802,7 @@ impl Scenario {
             last_answer: None,
         };
         State {
-            keys: vec![Key::new(self.initial); self.keys],
+            keys: vec![Key::new(self.initial, self.abandoned); self.keys],
             processes: vec![process; self.processes.len()],
             timeouts: self.timeouts,
             crashes: self.crashes,
@@ -690,7 +830,7 @@ impl Scenario {
             None => match self.processes[who][process.next] {
                 Task::Write(key, expected, _) => (Some(key), expected == Expected::Is(None)),
                 Task::WriteOverSeen(key, _) => (Some(key), process.seen[key].is_none()),
-                Task::Read(key) | Task::Sweep(key) => (Some(key), false),
+                Task::Read(key) | Task::Sweep(key) | Task::Close(key) | Task::Upload(key, _) => (Some(key), false),
                 Task::Scan => (None, false),
             },
         };
@@ -703,8 +843,8 @@ impl Scenario {
         let nothing = Objects::default();
         // A step that takes no ballot is the same one with any of these.
         let ties = |objects: &Objects| match looks_at {
-            Some(_) if is_blind && self.creates_blindly => key.free_ties(&nothing),
-            Some(_) => key.free_ties(objects),
+            Some(_) if is_blind && self.creates_blindly => key.free_ties(&nothing.page(None, 0)),
+            Some(_) => key.free_ties(&objects.page(None, self.page)),
             None => vec![0],
         };
         let now = ties(&key.objects).into_iter().map(|tie| (tie, Shown::Now));
@@ -738,10 +878,10 @@ impl Scenario {
     }
 
     /// Whether one more process could take away whatever the others left, if nothing else that they
-    /// sent arrived. With small pages it would take several rounds.
+    /// sent arrived.
     fn can_be_swept(&self, state: &State) -> bool {
         let who = self.processes.len();
-        if self.page != usize::MAX || (0..who).any(|who| !self.is_over(state, who)) {
+        if (0..who).any(|who| !self.is_over(state, who)) {
             return true;
         }
         let mut scenario = self.clone();
@@ -773,12 +913,13 @@ impl Scenario {
     pub fn apply(&self, state: &mut State, action: &Action) {
         match action {
             Action::Arrive(key, request) => {
+                let has_no_source = state.keys[*key].has_no_source(*request);
                 state.keys[*key].arrive(*request, self.bug);
                 for process in &mut state.processes {
                     if let Some(running) = &mut process.running
                         && running.key == *key
                     {
-                        running.notice(*request);
+                        running.notice(*request, has_no_source);
                     }
                 }
             }
@@ -794,6 +935,9 @@ impl Scenario {
                         key.history.answer(running.id, Answer::Unconfirmed);
                     }
                 }
+            }
+            Action::LoseUpload(key, id) => {
+                state.keys[*key].lost_uploads.insert(*id);
             }
             Action::Clean(key, cleaner) => self.clean_further(&mut state.keys[*key], cleaner),
         }
@@ -818,14 +962,16 @@ impl Scenario {
                 self.tell(state, who, id, key, Answer::Failed);
             }
             Phase::Wrote { has_arrived, .. } => *has_arrived = true,
-            Phase::Look | Phase::Fetch(..) | Phase::Scan { .. } => {}
+            Phase::Look | Phase::Gather { .. } | Phase::Fetch(..) | Phase::Scan { .. } => {}
         }
     }
 }
 
 enum Done {
     Answer(Answer),
-    Nothing,
+    /// Of a sweep: the key is as it should be, but for what is on its way.
+    Settled,
+    GaveUp,
 }
 
 impl Running {
@@ -836,7 +982,22 @@ impl Running {
         )
     }
 
-    fn notice(&mut self, arrived: Request) {
+    fn notice(&mut self, arrived: Request, has_no_source: bool) {
+        let if_gone = self.if_gone;
+        if let (
+            Phase::Wrote {
+                ballot,
+                is_gone,
+                has_arrived: false,
+                ..
+            },
+            Request::Write(other, _),
+        ) = (&mut self.phase, arrived)
+            && has_no_source
+            && *ballot == other
+        {
+            *is_gone = Some(if_gone);
+        }
         match (&mut self.phase, arrived) {
             (Phase::Claimed { ballot, has_arrived }, Request::Claim(other, _))
             | (
@@ -912,6 +1073,16 @@ impl Model for Scenario {
             }
         }
         actions.extend(Self::cleanings(state));
+        if self.loses_uploads {
+            for who in 0..state.processes.len() {
+                let uploading = state.processes[who]
+                    .running
+                    .as_ref()
+                    .filter(|running| running.is_uploaded);
+                let kept = uploading.filter(|running| !state.keys[running.key].lost_uploads.contains(&running.id));
+                actions.extend(kept.map(|running| Action::LoseUpload(running.key, running.id)));
+            }
+        }
     }
 
     fn next_state(&self, last: &State, action: Action) -> Option<State> {
@@ -928,6 +1099,12 @@ impl Model for Scenario {
         let always = [
             Property::always(EXPLAINED, |_: &Self, state: &State| state.is_explained()),
             Property::always(SWEPT, Self::can_be_swept),
+            Property::always(CLOSED, |_: &Self, state: &State| {
+                state.keys.iter().all(|key| {
+                    let view = key.objects.view(None);
+                    key.closed.is_none_or(|closed| view.body() == closed)
+                })
+            }),
         ];
         always.into_iter().chain(reached).collect()
     }

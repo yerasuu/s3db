@@ -228,7 +228,6 @@ pub fn build_resilient_backend(
     let is_local = inner.as_any().downcast_ref::<crate::local::LocalBackend>().is_some();
     // Asked here, while the driver is still in hand.
     let spool_owner = crate::spool::owner_of(inner.as_ref());
-    let takes_queued = crate::spool::takes_queued(inner.as_ref());
     let throttled: Arc<dyn Backend> = Arc::new(ThrottledBackend::new(inner, &config));
     let retried: Arc<dyn Backend> = Arc::new(RetryBackend::new(throttled, config.max_retries, config.base_backoff));
     let cached: Arc<dyn Backend> = Arc::new(CachedBackend::new(retried, config.cache.clone()));
@@ -236,7 +235,6 @@ pub fn build_resilient_backend(
         (cached, None)
     } else {
         let spool = crate::spool::SpooledBackend::with_owner(cached, config.local_dir.join("spool"), spool_owner);
-        let spool = spool.refusing_to_queue(!takes_queued);
         let spool = Arc::new(spool.with_max_queued_bytes(config.max_queued_bytes));
         (Arc::clone(&spool) as Arc<dyn Backend>, Some(spool))
     };

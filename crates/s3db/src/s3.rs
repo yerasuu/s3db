@@ -417,12 +417,6 @@ impl S3Backend {
         &self.spool_owner
     }
 
-    /// Whether what [`crate::spool`] has queued can be delivered here. Not with ballots yet: it sends a write again that
-    /// may have been carried out, and would have to find out first.
-    pub(crate) fn takes_queued(&self) -> bool {
-        self.ballots.is_none()
-    }
-
     /// Sends the `GET` of a streaming download and returns once its headers are
     /// in, the body still to be read.
     #[cfg(feature = "streaming")]
@@ -1229,6 +1223,9 @@ impl Backend for S3Backend {
     /// page.
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<crate::backend::ListPage> {
         if let Some(ballots) = &self.ballots {
+            if let Some(after) = crate::arbitration::sweeping_after() {
+                return Box::pin(self.sweep_page_by_ballots(ballots, after)).await;
+            }
             return Box::pin(self.list_page_by_ballots(ballots, prefix, after, limit)).await;
         }
         // A later page is of a listing for which it was done.
@@ -1632,9 +1629,12 @@ struct Listed {
 /// says they are encoded: an endpoint that ignores the request sends them as they
 /// are, `%` and `+` included.
 impl Listed {
+    fn stored_ms(&self) -> Option<u64> {
+        u64::try_from(self.last_modified?.to_millis().ok()?).ok()
+    }
+
     fn stored_at(&self) -> Option<StoredAt> {
-        let at_ms = self.last_modified?.to_millis().ok()?;
-        Some(StoredAt::new(self.etag.as_deref()?, u64::try_from(at_ms).ok()?))
+        Some(StoredAt::new(self.etag.as_deref()?, self.stored_ms()?))
     }
 }
 

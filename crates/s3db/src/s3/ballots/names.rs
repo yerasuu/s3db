@@ -16,10 +16,9 @@ use std::fmt::{self, Display, Formatter};
 
 pub(super) const ROOT: &str = ".s3db-ballots/";
 /// Where what is being uploaded is until it is copied to its key: not under [`ROOT`], where it would be taken for a key.
-#[cfg(feature = "streaming")]
-const UPLOADS: &str = ".s3db-ballots-data/";
+pub(super) const UPLOADS: &str = ".s3db-ballots-data/";
 /// Comes after every key. Nothing up to [`ESCAPE`] is left as it is in one, so keys are listed in their own order.
-const SEPARATOR: char = '!';
+pub(super) const SEPARATOR: char = '!';
 const ESCAPE: char = '"';
 /// Far more than there can ever be. One that somebody made up must not leave a key without any higher ballot.
 const MAX_COUNTER: u64 = 1 << 48;
@@ -141,6 +140,12 @@ pub(super) fn past_objects(key: &str) -> String {
 #[cfg(feature = "streaming")]
 pub(super) fn upload_name() -> Result<String> {
     Ok(format!("{UPLOADS}{:032x}", random()?))
+}
+
+/// Whether `name` is one of [`upload_name`]'s.
+pub(super) fn is_upload(name: &str) -> bool {
+    name.strip_prefix(UPLOADS)
+        .is_some_and(|random| hex(random, RANDOM_DIGITS).is_some())
 }
 
 fn random() -> Result<u128> {

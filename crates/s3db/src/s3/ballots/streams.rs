@@ -135,6 +135,8 @@ impl S3Backend {
             name,
             size: *len,
             etag: head.e_tag.unwrap_or_default(),
+            // Nobody lists it under this name.
+            stored_at: None,
         })
     }
 
