@@ -46,6 +46,7 @@ async fn a_name_that_is_not_one_makes_its_key_corrupt() {
     let good = ballot(3, 3);
     let (inverted, random) = good.split_once('-').unwrap();
     let origin = of('a', 3);
+    let (three, two) = (format!("{:032x}", 3), format!("{:032x}", 2));
     let ends = [
         // Nothing, or not all of it.
         String::new(),
@@ -70,9 +71,26 @@ async fn a_name_that_is_not_one_makes_its_key_corrupt() {
         format!("{good}{}", origin.replace(".a0", ".a+")),
         format!("{}{origin}", good.replace("-0", "-+")),
         format!("{}{origin}", good.to_uppercase()),
-        format!("{good}.a{}", "G".repeat(32)),
-        format!("{good}.a{}A", &origin[3..]),
-        format!("{good}.a{}ñ", &origin[4..]),
+        format!("{good}.a{}--", "G".repeat(32)),
+        format!("{good}.a{}A--", &three[1..]),
+        format!("{good}.a{}ñ--", &three[2..]),
+        // What it replaced: not said, not all of it, more than it, or written in another way.
+        format!("{good}.a{three}"),
+        format!("{good}.d{three}"),
+        format!("{good}.a{three}-"),
+        format!("{good}.a{three}---"),
+        format!("{good}.a{three}{two}"),
+        format!("{good}.a{three}-{}", &two[1..]),
+        format!("{good}.a{three}-{two}0"),
+        format!("{good}.a{three}-{two}-{two}"),
+        format!("{good}.a{three}-+{}", &two[1..]),
+        format!("{good}.a{three}-{}", "A".repeat(32)),
+        format!("{good}.a{three}-{}ñ", &two[2..]),
+        format!("{good}.a{three}-{}", ballot(2, 2)),
+        format!("{good}.a--{two}"),
+        // No write goes over itself.
+        format!("{good}.a{three}-{three}"),
+        format!("{good}.d{three}-{three}"),
         // Parts that there aren't in this version.
         format!("{good}.b{}", &origin[2..]),
         format!("{good}.A{}", &origin[2..]),
@@ -102,6 +120,7 @@ async fn objects_that_do_not_go_together_make_their_key_corrupt() {
     let extras = [
         // One ballot used twice.
         (of_two(&of('a', 3)), &b"w"[..]),
+        (of_two(&of_over('a', 2, 1)), b"v"),
         (of_two(&of('d', 2)), b""),
         (of_two(&format!(".p{}", ballot(1, 1))), b""),
         // What has to be empty.

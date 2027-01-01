@@ -111,33 +111,201 @@ async fn an_update_that_lost_its_turn_is_made_once() {
     }
 }
 
-/// Nothing tells it without a history. To say either would be to lose the change or to make it twice.
+const ONE: &str = "one.json";
+
+fn add_one(widget: &mut Widget) -> anyhow::Result<Update> {
+    widget.count += 1;
+    Ok(Update::Write)
+}
+
+async fn add_to_one(s3: &dyn Backend) -> anyhow::Result<()> {
+    Singleton::new(ONE).update(s3, &cipher(), add_one).await.map(|_| ())
+}
+
+async fn count_of_one(s3: &dyn Backend) -> u32 {
+    Singleton::new(ONE).get::<Widget>(s3, &cipher()).await.unwrap().0.count
+}
+
+/// One that adds to the object, which has been added to `before` times, and what it says after `meanwhile`.
+async fn add_while(
+    before: u32,
+    stopped: Stopped,
+    meanwhile: impl AsyncFnOnce(&Fake, &dyn Backend),
+) -> (anyhow::Result<()>, u32) {
+    let fake = start().await;
+    let (slow, other) = (ready(&fake).await, ready(&fake).await);
+    for _ in 0..before {
+        add_to_one(&*other).await.unwrap();
+    }
+    let mut held = stop(&fake, ONE, stopped);
+    let call = tokio::spawn(async move { add_to_one(&*slow).await });
+    held.arrived().await;
+    meanwhile(&fake, &*other).await;
+    held.release().await;
+    let said = call.await.unwrap();
+    (said, count_of_one(&*connect(&fake)).await)
+}
+
+/// The value above says what it replaced: the one that is looked for, or the same that it was to replace.
 #[tokio::test(flavor = "multi_thread")]
-async fn without_history_it_is_still_unknown() {
+async fn without_history_the_next_write_tells_whether_it_was_there() {
+    for stopped in BOTH {
+        let meanwhile = async |_: &Fake, other: &dyn Backend| add_to_one(other).await.unwrap();
+        let (said, count) = add_while(1, stopped, meanwhile).await;
+        said.unwrap_or_else(|error| panic!("{stopped:?}: {error:#}"));
+        assert_eq!(count, 3, "{stopped:?}");
+    }
+}
+
+/// Until it is firm it may be the one that never counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_write_is_made_firm_before_it_tells() {
+    for stopped in BOTH {
+        let meanwhile = async |fake: &Fake, other: &dyn Backend| {
+            add_to_one(other).await.unwrap();
+            fake.store(&name(ONE, &ballot(50, 1), ".p-"), b"");
+        };
+        let (said, count) = add_while(1, stopped, meanwhile).await;
+        said.unwrap_or_else(|error| panic!("{stopped:?}: {error:#}"));
+        assert_eq!(count, 3, "{stopped:?}");
+    }
+}
+
+/// With two since, the last one says nothing of it. To say either would be to lose the change or to make it twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_history_it_is_still_unknown_after_two_more() {
+    for stopped in BOTH {
+        let meanwhile = async |_: &Fake, other: &dyn Backend| {
+            add_to_one(other).await.unwrap();
+            add_to_one(other).await.unwrap();
+        };
+        let (said, count) = add_while(1, stopped, meanwhile).await;
+        let error = said.unwrap_err();
+        assert!(deaths::said_by(&error), "{stopped:?}: {error:#}");
+        let was_counted = stopped == Stopped::BeforeItIsSeen;
+        assert_eq!(count, 3 + u32::from(was_counted), "{stopped:?}");
+    }
+}
+
+/// It may have been there, and been deleted before the other one created the key too.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_that_created_a_key_nothing_tells() {
+    let meanwhile = async |_: &Fake, other: &dyn Backend| add_to_one(other).await.unwrap();
+    let (said, count) = add_while(0, Stopped::BeforeItLands, meanwhile).await;
+    let error = said.unwrap_err();
+    assert!(deaths::said_by(&error), "{error:#}");
+    assert_eq!(count, 1);
+    // Over its own value it does.
+    let (said, count) = add_while(0, Stopped::BeforeItIsSeen, meanwhile).await;
+    said.unwrap();
+    assert_eq!(count, 2);
+}
+
+/// Of a write that nobody knows of, or of none though there was one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_that_names_another_write_tells_nothing() {
+    for source in [of('a', 9), of_over('a', 9, 8), of_over('a', 9, u128::MAX)] {
+        for stopped in BOTH {
+            let meanwhile = async |fake: &Fake, _: &dyn Backend| {
+                let value = ballots(fake).into_iter().find(|name| name.contains(".a")).unwrap();
+                let body = fake.snapshot()[&value].0.clone();
+                fake.store(&name(ONE, &ballot(50, 9), ".p-"), b"");
+                fake.store(&name(ONE, &ballot(50, 9), &source), &body);
+            };
+            let (said, _) = add_while(1, stopped, meanwhile).await;
+            let error = said.unwrap_err();
+            assert!(deaths::said_by(&error), "{source}, {stopped:?}: {error:#}");
+        }
+    }
+}
+
+/// Whoever calls the backend is told too: that it was done, or that it wasn't and somebody else has the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conditional_change_is_told_by_the_next_write() {
+    for stopped in BOTH {
+        for deletes in [false, true] {
+            let fake = start().await;
+            let (slow, other) = (ready(&fake).await, ready(&fake).await);
+            create(&*other, "k", b"one").await;
+            let mut held = stop(&fake, "k", stopped);
+            let call = tokio::spawn(async move {
+                match deletes {
+                    true => slow.delete_cas("k", &md5_of(b"one")).await,
+                    false => slow.put_cas("k", b"slow".to_vec(), Some(&md5_of(b"one"))).await,
+                }
+            });
+            held.arrived().await;
+            let etag = other.get("k").await.unwrap().1;
+            let put = other.put_cas("k", b"other".to_vec(), etag.as_deref()).await.unwrap();
+            assert_eq!(put, Cas::Ok);
+            held.release().await;
+            let expected = match stopped {
+                Stopped::BeforeItLands => Cas::Conflict,
+                Stopped::BeforeItIsSeen => Cas::Ok,
+            };
+            assert_eq!(call.await.unwrap().unwrap(), expected, "{stopped:?}, {deletes}");
+            assert_eq!(read(&*other, "k").await.as_deref(), Some(&b"other"[..]));
+        }
+    }
+}
+
+/// It takes whatever there is, so one that never was there is made again. The value that it makes firm on the way isn't
+/// its own, and has another length.
+#[cfg(feature = "streaming")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_lost_its_turn_is_stored_once() {
+    for stopped in BOTH {
+        for is_firm in [true, false] {
+            let fake = start().await;
+            let (slow, other) = (ready(&fake).await, ready(&fake).await);
+            create(&*other, "k", b"one").await;
+            let mut held = stop(&fake, "k", stopped);
+            let source = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(source.path(), b"a file").unwrap();
+            let call = tokio::spawn(async move { slow.put_stream("k", source.path()).await });
+            held.arrived().await;
+            let etag = other.get("k").await.unwrap().1;
+            let put = other.put_cas("k", b"other".to_vec(), etag.as_deref()).await.unwrap();
+            assert_eq!(put, Cas::Ok);
+            if !is_firm {
+                fake.store(&name("k", &ballot(50, 1), ".p-"), b"");
+            }
+            held.release().await;
+            let case = format!("{stopped:?}, {is_firm}");
+            call.await.unwrap().unwrap_or_else(|error| panic!("{case}: {error:#}"));
+            let expected = match stopped {
+                Stopped::BeforeItLands => &b"a file"[..],
+                Stopped::BeforeItIsSeen => b"other",
+            };
+            assert_eq!(read(&*other, "k").await.as_deref(), Some(expected), "{case}");
+            assert_eq!(uploads(&fake), Vec::<String>::new(), "{case}");
+        }
+    }
+}
+
+/// Without a history either, and by way of a collection.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entry_without_history_is_changed_once() {
+    const PLAIN: Collection = Collection::new("plain").without_history();
     for stopped in BOTH {
         let fake = start().await;
         let (slow, other) = (ready(&fake).await, ready(&fake).await);
-        let single = Singleton::new("one.json");
-        let add = |widget: &mut Widget| {
-            widget.count += 1;
-            Ok(Update::Write)
-        };
-        single.update(&*other, &cipher(), add).await.unwrap();
-        let mut held = stop(&fake, "one.json", stopped);
-        let call = tokio::spawn(async move { Singleton::new("one.json").update(&*slow, &cipher(), add).await });
+        PLAIN.update(&*other, &cipher(), NAME, add_one).await.unwrap();
+        let mut held = stop(&fake, &PLAIN.key(NAME).unwrap(), stopped);
+        let call = tokio::spawn(async move { PLAIN.update(&*slow, &cipher(), NAME, add_one).await });
         held.arrived().await;
-        single.update(&*other, &cipher(), add).await.unwrap();
+        PLAIN.update(&*other, &cipher(), NAME, add_one).await.unwrap();
         held.release().await;
-        let error = call.await.unwrap().unwrap_err();
-        assert!(deaths::said_by(&error), "{stopped:?}: {error:#}");
-        let was_counted = stopped == Stopped::BeforeItIsSeen;
-        let (found, _) = single.get::<Widget>(&*other, &cipher()).await.unwrap();
-        assert_eq!(found.count, 2 + u32::from(was_counted), "{stopped:?}");
+        call.await
+            .unwrap()
+            .unwrap_or_else(|error| panic!("{stopped:?}: {error:#}"));
+        let (found, _) = PLAIN.get::<Widget>(&*other, &cipher(), NAME).await.unwrap();
+        assert_eq!(found.unwrap().count, 3, "{stopped:?}");
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_delete_that_lost_its_turn_deletes_what_there_is() {
+async fn a_delete_that_lost_its_turn_is_done_once() {
     for stopped in BOTH {
         let fake = start().await;
         let (slow, other) = (ready(&fake).await, ready(&fake).await);
@@ -152,9 +320,12 @@ async fn a_delete_that_lost_its_turn_deletes_what_there_is() {
             .unwrap()
             .unwrap_or_else(|error| panic!("{stopped:?}: {error:#}"));
         assert_eq!(state, PurgeState::Purged, "{stopped:?}");
+        let (found, _) = WIDGETS.get::<Widget>(&*other, &cipher(), NAME).await.unwrap();
+        // If it was there, the other one began anew after it, and nobody asked to delete that.
+        let is_left = stopped == Stopped::BeforeItIsSeen;
         assert_eq!(
-            WIDGETS.get::<Widget>(&*other, &cipher(), NAME).await.unwrap().0,
-            None,
+            found.map(|found| found.by),
+            is_left.then(|| vec!["other".to_string()]),
             "{stopped:?}"
         );
     }
@@ -218,4 +389,33 @@ async fn a_release_that_lost_its_turn_goes_by_who_has_it_now() {
             assert_eq!((released, found), (!is_left, is_left.then_some(next)), "{stopped:?}");
         }
     }
+}
+
+/// How many of 200 were told that it was done and that nobody knows, and what was there in the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "takes a while: to measure how often nobody knows"]
+async fn how_often_nobody_knows() {
+    const EACH: u32 = 25;
+    let fake = start().await;
+    let writers = (0..8).map(|_| {
+        let fake = Arc::clone(&fake);
+        tokio::spawn(async move {
+            let s3 = ready(&fake).await;
+            let (mut done, mut unknown) = (0, 0);
+            while done + unknown < EACH {
+                match add_to_one(&*s3).await {
+                    Ok(()) => done += 1,
+                    Err(error) if deaths::said_by(&error) => unknown += 1,
+                    // Nothing was written.
+                    Err(_) => {}
+                }
+            }
+            (done, unknown)
+        })
+    });
+    let said = futures::future::join_all(writers).await.into_iter().map(Result::unwrap);
+    let (done, unknown) = said.fold((0, 0), |all, one| (all.0 + one.0, all.1 + one.1));
+    let counted = count_of_one(&*connect(&fake)).await;
+    println!("{done} done, {unknown} unknown, {counted} counted");
+    assert!((done..=done + unknown).contains(&counted));
 }

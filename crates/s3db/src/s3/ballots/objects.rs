@@ -1,7 +1,7 @@
 //! What one listing of a key says of it.
 
 use super::super::Listed;
-use super::names::{Ballot, Key, Origin, Part, parse};
+use super::names::{Ballot, Key, Origin, Part, Source, parse};
 use crate::backend::StoredAt;
 use crate::error::check;
 use anyhow::Result;
@@ -17,7 +17,7 @@ struct Entry {
 
 #[derive(Debug, Clone)]
 pub(super) struct Value {
-    pub(super) origin: Origin,
+    pub(super) source: Source,
     /// `None` for a deletion.
     pub(super) content: Option<Content>,
 }
@@ -36,8 +36,8 @@ pub(super) struct Content {
 impl Value {
     fn part(&self) -> Part {
         match self.content {
-            Some(_) => Part::Value(self.origin),
-            None => Part::Deletion(self.origin),
+            Some(_) => Part::Value(self.source),
+            None => Part::Deletion(self.source),
         }
     }
 }
@@ -63,7 +63,7 @@ impl<'a> View<'a> {
     }
 
     pub(super) fn origin(&self) -> Option<Origin> {
-        self.top.map(|(_, value)| value.origin)
+        self.top.map(|(_, value)| value.source.origin)
     }
 
     pub(super) fn ballot(&self) -> Option<Ballot> {
@@ -89,10 +89,10 @@ impl Objects {
             let entry = entries.entry(ballot).or_default();
             let is_repeated = match part {
                 Part::Claim(firm) => entry.claim.replace(firm).is_some(),
-                Part::Deletion(origin) => entry.value.replace(Value { origin, content: None }).is_some(),
-                Part::Value(origin) => {
-                    let content = Some(content(key, object, origin == ballot.random)?);
-                    entry.value.replace(Value { origin, content }).is_some()
+                Part::Deletion(source) => entry.value.replace(Value { source, content: None }).is_some(),
+                Part::Value(source) => {
+                    let content = Some(content(key, object, source.origin == ballot.random)?);
+                    entry.value.replace(Value { source, content }).is_some()
                 }
             };
             check!(Corrupt, !is_repeated, "{key}: one of its ballots was used twice");

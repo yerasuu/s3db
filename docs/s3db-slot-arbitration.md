@@ -156,7 +156,7 @@ escribir usa una nueva. Debajo de cada clave solo hay dos clases de objeto:
 | Objeto | Qué es |
 |---|---|
 | `p(b, c)` | «Voy a escribir con la papeleta `b`». Vacío. `c` es la papeleta del valor que consta como firme, o nada |
-| `a(b, o)` | El valor, escrito con la papeleta `b`: el cuerpo tal cual, sin envoltorio. `o` identifica la escritura de la que viene, que cambia de papeleta si otro la termina |
+| `a(b, o, r)` | El valor, escrito con la papeleta `b`: el cuerpo tal cual, sin envoltorio. `o` identifica la escritura de la que viene, que cambia de papeleta si otro la termina. `r` es el `o` del valor al que sustituye, borrados incluidos, o nada si no había ninguno. Solo sirve a la regla O; en el resto del documento no se escribe |
 
 Un borrado es un `a` marcado como ausencia, vacío.
 
@@ -199,6 +199,17 @@ estas; si no, `Unconfirmed`:
 - El último valor viene de la misma escritura `o` que cuando lo intentó: nadie ha partido del suyo.
 - Su `p(b)` sigue ahí y no hay ningún valor por encima.
 
+**Regla O** (contra B6). Cuando la regla R no deja seguir, el último valor puede decir qué fue del propio, y entonces no hay
+`Unconfirmed`. Solo si es **firme**; si no lo es, antes se deja firme con los pasos 2 a 5:
+
+- Su `r` es el `o` propio: la escritura estuvo ahí y ya la han sustituido. `Ok`.
+- Su `r` es el mismo `o` al que iba a sustituir la propia: la propia no ha contado ni contará. Se olvida, y se vuelve al
+  paso 1 como si no se hubiera enviado nada, con un `o` nuevo.
+- Cualquier otra cosa, y también si los dos no sustituyeron a nada: no se sabe. Una clave ausente no es «la misma» que
+  otra ausencia anterior.
+
+Quien vuelve a escribir un valor con otra papeleta, suyo o de otro, conserva su `r` igual que su `o`.
+
 **Leer** es el paso 1. Si el último valor es firme, `GET` de ese objeto. Si no, se vuelve a listar unas pocas veces,
 porque suele ser alguien a medias, y después se deja firme con los pasos 2 a 5 proponiendo el mismo valor. Sin permiso
 de escritura, error `Unconfirmed`.
@@ -213,6 +224,11 @@ Supóngase que en el instante `t` un listado enseña `a(b)`, `p(b)` y ninguna pa
    pierde nunca: se sustituye.
 3. Los de papeleta menor que `b` que lleguen después no son el último valor.
 4. Si `p(d, c)` nombra `c` como firme es porque alguien vio esa situación, así que cualquiera puede fiarse.
+
+De 2 sale la regla O. Los valores que llegan a ser firmes forman una cadena, cada uno partiendo del anterior, y `r` es ese
+anterior. Como un `o` no se repite, detrás de cada uno va uno solo: si el que va detrás de aquel al que se quería
+sustituir es otro, el propio no está en la cadena. De un valor que no es firme no se puede decir nada, porque otro con una
+papeleta mayor puede haber partido del propio y llegar después.
 
 El instante en que ocurre la escritura es el primero en que se cumple la condición de arriba, lo vea o no alguien.
 
@@ -249,7 +265,7 @@ lo borrado, ni hay que esperar 31 minutos.
 | B3 | Escritores que se quitan el turno unos a otros sin acabar. Con 8 y sin esperas, de 10 a 14 s por escritura (p50) | Espera aleatoria creciente: con 8, baja a 1,4 y 2,4 s para quien gana, pero **entre todos sale una escritura cada 9 s**, peor que los 4,6 s sin ella. Con 2, una cada 0,8 s; con 4, cada 2,9 s. No hay cota. Vale para claves con uno o dos escritores a la vez; para más hay que ajustar las esperas o turnarse con un cerrojo, que solo sería una ayuda y no la garantía |
 | B4 | Más de 1 000 objetos por encima del último valor: no caben en la página que se lee | Orden inverso en los nombres, para que lo mayor salga primero. Si aun así no se llega a un `a` válido y la página está cortada, se pide turno y solo después se leen las páginas siguientes. Abajo |
 | B5 | Tras una limpieza que no llegó a hacerse, el contenido anterior o borrado sigue en el bucket | La siguiente escritura lo quita. Si no la hay, `sweep` (sección 9). Un `a` que llega cuando ya se ha borrado su `p` no cuenta, pero si los contadores han vuelto a empezar puede tener una papeleta mayor que las nuevas: por eso los `a` sin su `p` se borran tengan la papeleta que tengan (paso 6). Hasta que alguien limpie, ese contenido sigue ahí |
-| B6 | Más respuestas `Unconfirmed` que con un servidor normal: hasta 13 por cada 24 aceptadas con 8 escritores | Las trata [`doubt.rs`](../crates/s3db/src/doubt.rs), sección 8.1. Se pueden reducir añadiendo al nombre de `a` la escritura a la que sustituye; eso no está en el modelo |
+| B6 | Más respuestas `Unconfirmed` que con un servidor normal: hasta 13 por cada 24 aceptadas con 8 escritores | La regla O aclara las que tienen encima la escritura inmediatamente siguiente: con 8 escritores y 200 cambios de un objeto sin historial, en el falso servidor, de 38 dudas a entre 22 y 31. Si ha habido dos o más, o la clave no existía, siguen sin saberse, y las trata [`doubt.rs`](../crates/s3db/src/doubt.rs), sección 8.1 |
 | B7 | Un proceso sin el modo activado, o una versión anterior, escribe en el bucket | Sección 5.2. No se puede impedir a quien tiene credenciales |
 | B8 | Leer puede necesitar escribir | Documentarlo. Con solo lectura, error tras unos intentos |
 | B9 | Dos procesos limpian detrás de un mismo borrado firme, y uno lo quita mientras queda en camino un `DELETE` del otro. **Se pierde una escritura confirmada, con el servidor perfecto.** Abajo, paso a paso | Regla Q: solo lo quita quien lo escribió (D9) |
@@ -295,8 +311,8 @@ Con papeletas:
 
 ```text
 .s3db-ballots/<clave escapada>!<contador invertido, 16 hex>-<azar, 32 hex>.p<papeleta firme, o ->
-.s3db-ballots/<clave escapada>!<contador invertido, 16 hex>-<azar, 32 hex>.a<origen, 32 hex>
-.s3db-ballots/<clave escapada>!<contador invertido, 16 hex>-<azar, 32 hex>.d<origen, 32 hex>
+.s3db-ballots/<clave escapada>!<contador invertido, 16 hex>-<azar, 32 hex>.a<origen, 32 hex>-<origen sustituido, 32 hex, o ->
+.s3db-ballots/<clave escapada>!<contador invertido, 16 hex>-<azar, 32 hex>.d<origen, 32 hex>-<origen sustituido, 32 hex, o ->
 ```
 
 - **Contador invertido** (`u64::MAX − n`): lo mayor sale primero, y basta una página. A igual contador gana el menor en
@@ -304,7 +320,7 @@ Con papeletas:
 - **Escapado que conserva el orden.** Los listados tienen que salir por orden de la clave de verdad y `list_page` sigue
   desde una clave. `!` es el separador, así que ningún carácter hasta `"` puede ir tal cual: cada uno se escribe como
   `"` y otro carácter, en el mismo orden. El resto no cambia. Un prefijo escapado es prefijo de las claves escapadas.
-- **Clave más corta.** El nombre añade hasta 115 bytes, y S4 admite 1 024: quedan unos 900 para la clave ya escapada.
+- **Clave más corta.** El nombre añade hasta 131 bytes, y S4 admite 1 024: quedan 893 para la clave ya escapada.
   Pasarse es `Refused`, como en `ensure_fits`.
 - **Una raíz propia.** Quien lea el bucket sin el modo no toma las papeletas por entradas.
 - Ningún nombre queda debajo de otro (sección 2.1 del registro de commits), así que `hides_nested_keys` no cambia.
@@ -405,9 +421,10 @@ permanente. Si no se ha enviado ningún `a`, el error es de los que se repiten.
 de este modo son esos MD5, así que sirve sin cambios. `noticing_doubt` depende de que `RetryBackend` avise: habrá que
 avisar también desde el driver cuando es él quien duda.
 
-Hecho. Las dudas de la regla R salen con varios escritores aunque no falle ninguna petición, y dicen más que las demás:
-si el cambio no ha contado ya, **no contará nunca**, porque su `p` no está o tiene encima el valor de otro. El error lo
-lleva marcado (`is_overtaken`, en `backend.rs`), y está en el modelo como `Overtaken`. Con eso:
+Hecho. Las dudas de la regla R que no aclara la regla O salen con varios escritores aunque no falle ninguna petición, y
+dicen más que las demás: si el cambio no ha contado ya, **no contará nunca**, porque su `p` no está o tiene encima el
+valor de otro. El error lo lleva marcado (`is_overtaken`, en `backend.rs`), y está en el modelo como `Overtaken`. Con
+eso:
 
 - `put_entry` contesta `Conflict` si el historial no tiene la escritura, y `Collection::update` vuelve a hacer el cambio.
   Si la tiene, `Ok`, como antes.
@@ -415,7 +432,7 @@ lleva marcado (`is_overtaken`, en `backend.rs`), y está en el modelo como `Over
   lápidas, los borrados de una colección, `MultiIndex::add`, las liberaciones de índices y el arrendamiento de una
   tabla.
 - Quien entrega la respuesta a su llamante, como `put_cas`, y lo que no tiene historial, como `Singleton::update`, sigue
-  dando `Unconfirmed`: ahí nada dice si llegó a estar.
+  dando `Unconfirmed`, salvo lo que aclara la regla O: por lo demás, ahí nada dice si llegó a estar.
 
 ### 8.2 `unanswered.rs` y `landing.rs`
 
@@ -514,6 +531,8 @@ de formas raras. Todo se comprueba una vez, al leer un listado:
 |---|---|
 | Un nombre bajo la raíz con otra forma, un escapado que no es el único posible, un contador de más de 2⁴⁸ | `Corrupt` para esa clave. No se ignora: puede ser de una versión futura, y saltárselo sería perder una escritura. El límite del contador evita que uno inventado agote los números y deje la clave sin papeletas mayores |
 | Dos `a` con la misma papeleta | `Corrupt`: las papeletas no se repiten |
+| Un `a` cuyo `r` es su propio `o` | `Corrupt`: nadie se sustituye a sí mismo |
+| Un `r` que no es de ninguna escritura conocida | Normal: se ha limpiado. No aclara nada |
 | Una `p` con cuerpo, o un borrado con cuerpo | `Corrupt` |
 | `c` que nombra una papeleta que no está | Normal: se ha limpiado. Si es mayor que la suya, `Corrupt` |
 | Muchas `p` sin valor por encima | Sección 4.4, B4 |
@@ -568,7 +587,9 @@ recorren los casos más pequeños en medio minuto; los demás están en las que 
   sin valor; leer las demás páginas solo después de la propia `p`; dar un `o` nuevo a la ausencia que deja quien no
   encuentra nada; no dar por no hecha una copia cuya fuente ha desaparecido si otra anterior no tuvo respuesta; volver a
   listar una clave partida entre dos páginas; cerrar también las `p` por encima del valor antes de olvidar una clave de
-  datos; y S1.
+  datos; en la regla O, esperar a que el valor sea firme, también con el turno ya tomado, y no tomar por la misma dos
+  ausencias; y S1.
+- En la regla O, perder el `r` de un valor al volver a escribirlo no da respuestas falsas, solo menos.
 - También con páginas en las que no cabe la clave, un proceso solo puede usarla siempre y `sweep` la limpia.
 - En la regla R, una clave ausente no es «la misma escritura» que otra ausencia anterior.
 - La comprobación del paso 3 de que no hay papeleta mayor solo ahorra peticiones: el paso 5 ve lo mismo.

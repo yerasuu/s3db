@@ -2,8 +2,8 @@
 //!
 //! ```text
 //! .s3db-ballots/<escaped key>!<counter>-<random>.p<ballot named as firm, or ->    a claim, empty
-//! .s3db-ballots/<escaped key>!<counter>-<random>.a<origin>                         a value, as it was given
-//! .s3db-ballots/<escaped key>!<counter>-<random>.d<origin>                         a deletion, empty
+//! .s3db-ballots/<escaped key>!<counter>-<random>.a<origin>-<origin replaced, or ->  a value, as it was given
+//! .s3db-ballots/<escaped key>!<counter>-<random>.d<origin>-<origin replaced, or ->  a deletion, empty
 //! ```
 //!
 //! The counter is inverted, so that the highest ballot is listed first and one page is enough.
@@ -25,8 +25,8 @@ const MAX_COUNTER: u64 = 1 << 48;
 const COUNTER_DIGITS: usize = 16;
 const RANDOM_DIGITS: usize = 32;
 const BALLOT_LEN: usize = COUNTER_DIGITS + 1 + RANDOM_DIGITS;
-/// That of a claim which names a ballot, from the ballot on.
-const LONGEST_END: usize = BALLOT_LEN + ".p".len() + BALLOT_LEN;
+/// That of a value which replaced another, from the ballot on. A claim takes less.
+const LONGEST_END: usize = BALLOT_LEN + ".a".len() + RANDOM_DIGITS + 1 + RANDOM_DIGITS;
 
 /// A key as its caller knows it, and where its objects are.
 pub(in crate::s3) struct Key {
@@ -210,13 +210,45 @@ impl Ballot {
 /// ballot finishes it.
 pub(super) type Origin = u128;
 
+/// Which write a value is, and which one it took the place of. Neither changes when another ballot finishes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Source {
+    pub(super) origin: Origin,
+    /// `None` if the key had nothing, not even a deletion. It is what tells the writer of the one before, if it was written
+    /// over before it saw its value there.
+    pub(super) replaced: Option<Origin>,
+}
+
+impl Display for Source {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{:032x}-", self.origin)?;
+        match self.replaced {
+            Some(replaced) => write!(f, "{replaced:032x}"),
+            None => f.write_str("-"),
+        }
+    }
+}
+
+impl Source {
+    fn parse(text: &str) -> Option<Self> {
+        let (origin, replaced) = text.split_once('-')?;
+        let origin = hex(origin, RANDOM_DIGITS)?;
+        let replaced = match replaced {
+            "-" => None,
+            // No write goes over itself.
+            replaced => Some(hex(replaced, RANDOM_DIGITS).filter(|replaced| *replaced != origin)?),
+        };
+        Some(Source { origin, replaced })
+    }
+}
+
 /// What one object of a ballot is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Part {
     /// With the ballot of the value that was firm.
     Claim(Option<Ballot>),
-    Value(Origin),
-    Deletion(Origin),
+    Value(Source),
+    Deletion(Source),
 }
 
 impl Display for Part {
@@ -224,8 +256,8 @@ impl Display for Part {
         match self {
             Part::Claim(None) => f.write_str(".p-"),
             Part::Claim(Some(firm)) => write!(f, ".p{firm}"),
-            Part::Value(origin) => write!(f, ".a{origin:032x}"),
-            Part::Deletion(origin) => write!(f, ".d{origin:032x}"),
+            Part::Value(source) => write!(f, ".a{source}"),
+            Part::Deletion(source) => write!(f, ".d{source}"),
         }
     }
 }
@@ -251,8 +283,8 @@ fn parse_end(end: &str) -> Option<(Ballot, Part)> {
         ("p", "-") => Part::Claim(None),
         // It was firm before this ballot was taken.
         ("p", firm) => Part::Claim(Some(Ballot::parse(firm).filter(|firm| *firm < ballot)?)),
-        ("a", origin) => Part::Value(hex(origin, RANDOM_DIGITS)?),
-        ("d", origin) => Part::Deletion(hex(origin, RANDOM_DIGITS)?),
+        ("a", source) => Part::Value(Source::parse(source)?),
+        ("d", source) => Part::Deletion(Source::parse(source)?),
         _ => return None,
     };
     Some((ballot, part))
