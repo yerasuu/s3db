@@ -17,6 +17,13 @@ const INITIAL: CallId = 0;
 const CALLS_PER_PROCESS: usize = 16;
 /// Makes another id of that of a call, for a deletion that isn't the write it was asked for.
 const OF_AN_ABSENCE: CallId = 1 << 7;
+/// Added to the id of a call for what it writes once it knows that what it wrote before never counted.
+const AGAIN: CallId = 1 << 8;
+
+/// The call that a write is of.
+const fn call_of(by: CallId) -> CallId {
+    by % OF_AN_ABSENCE
+}
 
 pub type KeyIndex = usize;
 
@@ -42,6 +49,8 @@ pub type Situation = fn(&Scenario, &State) -> bool;
 pub struct Scenario {
     /// Of every key, stored with a ballot of its own.
     pub initial: Value,
+    /// The write that its name says that it replaced.
+    pub initial_over: Option<CallId>,
     pub keys: usize,
     pub processes: Vec<Vec<Task>>,
     /// How many ballots a call may use before it gives up, for each process.
@@ -69,6 +78,7 @@ impl Default for Scenario {
     fn default() -> Self {
         Scenario {
             initial: None,
+            initial_over: None,
             keys: 1,
             processes: Vec::new(),
             ballots: Vec::new(),
@@ -122,6 +132,15 @@ struct Sent {
     over: Option<CallId>,
 }
 
+/// What became of a write, as told by what the one above it replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Fate {
+    /// The one above replaced it, so it was there.
+    Landed,
+    /// The one above replaced the same as it was to replace, so it never was and never will be.
+    Missed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Phase {
     /// Steps 1 and 2 of the design are next.
@@ -134,7 +153,8 @@ enum Phase {
     /// Waits for its value to arrive, and then takes step 5.
     Wrote {
         ballot: Ballot,
-        then: Answer,
+        /// `None` to look at what has become of its own, now that what is above is firm.
+        then: Option<Answer>,
         has_arrived: bool,
         /// That there was nothing to copy, with what to say then.
         is_gone: Option<Answer>,
@@ -155,6 +175,8 @@ enum Phase {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Running {
     id: CallId,
+    /// The name of what it writes.
+    by: CallId,
     key: KeyIndex,
     /// `None` for a sweep, that nobody waits for.
     call: Option<Call>,
@@ -168,6 +190,9 @@ struct Running {
     is_new: bool,
     ballots_left: u8,
     sent: Option<Sent>,
+    /// Whether what it sent has another above, or can't count for any other reason.
+    is_overtaken: bool,
+    told: Option<Fate>,
     phase: Phase,
     /// Only in the variant that doesn't list again.
     first_listing: Option<Listing>,
@@ -182,6 +207,8 @@ pub struct Process {
     /// What it last knew of each key.
     pub seen: Vec<Value>,
     pub last_answer: Option<Answer>,
+    /// Of the last write of its own that it only knew of by the one above.
+    pub told: Option<Fate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -212,7 +239,7 @@ pub enum Action {
 }
 
 impl Key {
-    fn new(value: Value, abandoned: u16) -> Self {
+    fn new(value: Value, over: Option<CallId>, abandoned: u16) -> Self {
         let mut objects = Objects::default();
         let mut ties = BTreeMap::new();
         if value.is_some() {
@@ -220,6 +247,7 @@ impl Key {
             Request::Claim(ballot, Claim { firm: None }).arrive(&mut objects);
             let written = Written {
                 by: INITIAL,
+                over,
                 body: value,
             };
             Request::Write(ballot, written).arrive(&mut objects);
@@ -256,7 +284,7 @@ impl Key {
     /// Whether the value of `request` is copied from an upload that is gone.
     fn has_no_source(&self, request: Request) -> bool {
         matches!(request, Request::Write(ballot, written)
-            if self.lost_uploads.contains(&written.by) && self.copies_upload(ballot, written.by))
+            if self.lost_uploads.contains(&call_of(written.by)) && self.copies_upload(ballot, written.by))
     }
 
     /// Whoever finishes it copies it from the key instead, where it is under another ballot.
@@ -348,8 +376,8 @@ impl Key {
 }
 
 /// Rule R: whether a value that was sent may have counted, and been replaced since.
-fn lost_track(sent: Sent, id: CallId, objects: &Objects, view: &View, bug: Option<Bug>) -> bool {
-    if bug == Some(Bug::WritesAgainWithoutLooking) || view.by() == Some(id) {
+fn lost_track(sent: Sent, by: CallId, objects: &Objects, view: &View, bug: Option<Bug>) -> bool {
+    if bug == Some(Bug::WritesAgainWithoutLooking) || view.by() == Some(by) {
         return false;
     }
     let is_over_the_same = if bug == Some(Bug::AbsentTakenForSameAbsent) {
@@ -362,6 +390,17 @@ fn lost_track(sent: Sent, id: CallId, objects: &Objects, view: &View, bug: Optio
     !(is_over_the_same || has_claim && is_highest)
 }
 
+/// What the last value says of one that was sent, for which [`lost_track`]. It only holds once that value is firm: until
+/// then it may be the one that never counts.
+fn fate(sent: Sent, by: CallId, view: &View, bug: Option<Bug>) -> Option<Fate> {
+    if view.over() == Some(by) {
+        return Some(Fate::Landed);
+    }
+    // With no key at all there is nothing to tell one absence from another.
+    let is_known = sent.over.is_some() || bug == Some(Bug::NothingReplacedTakenForTheSame);
+    (view.top.is_some() && is_known && view.over() == sent.over).then_some(Fate::Missed)
+}
+
 impl Scenario {
     fn begin(&self, state: &mut State, who: usize) -> Running {
         let process = &mut state.processes[who];
@@ -371,6 +410,7 @@ impl Scenario {
         let id = (who * CALLS_PER_PROCESS + process.next + 1) as CallId;
         process.next += 1;
         process.last_answer = None;
+        process.told = None;
         let (key, call, phase) = match task {
             Task::Read(key) => (key, Some(Call::Read), Phase::Look),
             Task::Write(key, expected, new) => (key, Some(Call::Write { expected, new }), Phase::Look),
@@ -401,6 +441,7 @@ impl Scenario {
         }
         Running {
             id,
+            by: id,
             key,
             call,
             closes: matches!(task, Task::Close(_)),
@@ -410,6 +451,8 @@ impl Scenario {
             is_new: true,
             ballots_left: self.ballots[who],
             sent: None,
+            is_overtaken: false,
+            told: None,
             phase,
             first_listing: None,
             to_read: Vec::new(),
@@ -451,6 +494,7 @@ impl Scenario {
             }
         };
         let is_scan_over = !matches!(running.phase, Phase::Scan { .. }) && running.key == state.keys.len();
+        state.processes[who].told = running.told.or(state.processes[who].told);
         match answer {
             Some(Done::Answer(answer)) => {
                 self.tell(state, who, running.id, running.key, answer);
@@ -514,14 +558,28 @@ impl Scenario {
         }
         let objects = &listing.objects;
         let view = objects.view(self.bug);
-        let give_up = if running.sent.is_some() {
-            Answer::Unconfirmed
-        } else {
-            Answer::Failed
-        };
         // Then nothing is known of the key but that it takes a ballot to find out.
         let is_unknown = listing.is_cut && view.top.is_none() && self.bug != Some(Bug::TakesACutPageForAll);
-        let is_written = view.by() == Some(running.id);
+        let is_written = view.by() == Some(running.by);
+        let is_sure = view.is_firm || self.bug == Some(Bug::GoesByALooseValue);
+        if let Some(sent) = running.sent
+            && !is_unknown
+            && lost_track(sent, running.by, objects, &view, self.bug)
+        {
+            running.is_overtaken = true;
+            match fate(sent, running.by, &view, self.bug) {
+                None => return Some(Done::Answer(self.lost())),
+                Some(Fate::Landed) if is_sure => return Some(running.is_told_that_it_landed()),
+                Some(Fate::Missed) if is_sure => running.forget(),
+                // It takes a ballot to make it firm.
+                Some(_) => {}
+            }
+        }
+        let give_up = match running.sent {
+            Some(_) if running.is_overtaken => Answer::Overtaken,
+            Some(_) => Answer::Unconfirmed,
+            None => Answer::Failed,
+        };
         match (running.call, running.sent) {
             _ if is_unknown => {}
             (Some(Call::Read), _) if view.is_firm => {
@@ -530,9 +588,6 @@ impl Scenario {
                 };
                 running.phase = Phase::Fetch(ballot, view.body());
                 return None;
-            }
-            (Some(Call::Write { .. }), Some(sent)) if lost_track(sent, running.id, objects, &view, self.bug) => {
-                return Some(Done::Answer(self.lost()));
             }
             (Some(Call::Write { .. }), _) if view.is_firm && is_written => {
                 return Some(Done::Answer(Answer::Written));
@@ -646,64 +701,84 @@ impl Scenario {
         gathered: bool,
     ) -> Option<Done> {
         let view = objects.view(self.bug);
-        let has_sent = running.sent.is_some();
         // Whoever has nothing to write has come this far to leave something on top.
         let settles = gathered || running.call.is_none();
+        let mut waits_for_another = false;
+        if let Some(sent) = running.sent
+            && lost_track(sent, running.by, objects, &view, self.bug)
+        {
+            running.is_overtaken = true;
+            let is_sure = view.is_firm && !gathered || self.bug == Some(Bug::GoesByALooseValue);
+            match fate(sent, running.by, &view, self.bug) {
+                None => return Some(Done::Answer(self.lost())),
+                Some(Fate::Landed) if is_sure => return Some(running.is_told_that_it_landed()),
+                Some(Fate::Missed) if is_sure || self.bug == Some(Bug::ForgetsOverALooseValue) => running.forget(),
+                Some(_) => waits_for_another = true,
+            }
+        }
+        let has_sent = running.sent.is_some();
         let (written, then) = match running.call {
+            Some(Call::Write { .. }) if waits_for_another => (None, None),
             Some(Call::Write { expected, new }) => {
-                if running
-                    .sent
-                    .is_some_and(|sent| lost_track(sent, running.id, objects, &view, self.bug))
-                {
-                    return Some(Done::Answer(self.lost()));
-                }
+                let is_there = view.by() == Some(running.by);
                 let own = Written {
-                    by: running.id,
+                    by: running.by,
+                    // Under any other ballot it still replaced the same.
+                    over: match (is_there, running.sent) {
+                        (true, Some(sent)) if self.bug == Some(Bug::WritesAgainOverWhatItLastSaw) => sent.over,
+                        (true, _) => view.over(),
+                        (false, _) => view.by(),
+                    },
                     body: new,
                 };
-                if view.by() == Some(running.id) {
-                    (Some(own), Answer::Written)
+                if is_there {
+                    (Some(own), Some(Answer::Written))
                 } else if expected.is_met(view.body()) {
                     running.sent = Some(Sent {
                         ballot,
                         over: view.by(),
                     });
-                    (Some(own), Answer::Written)
+                    (Some(own), Some(Answer::Written))
                 } else if has_sent && self.bug != Some(Bug::ConflictAfterSending) {
-                    (None, Answer::Overtaken)
+                    (None, Some(Answer::Overtaken))
                 } else {
-                    (None, Answer::Conflict)
+                    (None, Some(Answer::Conflict))
                 }
             }
-            Some(Call::Read) | None => (None, Answer::Value(view.body())),
+            Some(Call::Read) | None => (None, Some(Answer::Value(view.body()))),
         };
         let written = match (written, view.top) {
             (Some(written), _) => written,
             // Somebody else's value, that this one finishes.
             (None, Some((_, others))) if settles || !view.is_firm => {
                 let by = if self.bug == Some(Bug::FinishesInItsOwnName) {
-                    running.id
+                    running.by
                 } else {
                     others.by
                 };
-                Written { by, ..others }
+                let over = match self.bug == Some(Bug::FinishesWithoutWhatItReplaced) {
+                    true => None,
+                    false => others.over,
+                };
+                Written { by, over, ..others }
             }
             (None, None) if settles => Written {
                 by: if self.bug == Some(Bug::SettlesAbsenceInItsOwnName) {
-                    running.id
+                    running.by
                 } else {
-                    running.id | OF_AN_ABSENCE
+                    running.by | OF_AN_ABSENCE
                 },
+                over: None,
                 body: None,
             },
-            (None, _) => return Some(Done::Answer(then)),
+            (None, _) => return then.map(Done::Answer),
         };
         let is_gone = match has_sent && self.bug != Some(Bug::GoneUploadTakenForFailure) {
             true => Answer::Unconfirmed,
             false => Answer::Failed,
         };
-        if running.is_uploaded && written.by == running.id {
-            key.uploaded.insert((ballot, running.id));
+        if running.is_uploaded && written.by == running.by {
+            key.uploaded.insert((ballot, running.by));
         }
         running.if_gone = is_gone;
         key.send(Request::Write(ballot, written));
@@ -722,7 +797,7 @@ impl Scenario {
         running: &mut Running,
         listing: &Listing,
         ballot: Ballot,
-        then: Answer,
+        then: Option<Answer>,
     ) -> Option<Done> {
         let objects = &listing.objects;
         let entry = objects.entry(ballot);
@@ -733,7 +808,9 @@ impl Scenario {
         if let Some(written) = entry.value.filter(|_| is_done || cleans_early) {
             key.clean(listing, ballot, written.body, self);
         }
-        if is_done || self.bug == Some(Bug::AnswersWithoutConfirming) {
+        if (is_done || self.bug == Some(Bug::AnswersWithoutConfirming))
+            && let Some(then) = then
+        {
             return Some(running.call.map_or(Done::Settled, |_| Done::Answer(then)));
         }
         running.phase = Phase::Look;
@@ -800,9 +877,10 @@ impl Scenario {
             running: None,
             seen: vec![self.initial; self.keys],
             last_answer: None,
+            told: None,
         };
         State {
-            keys: vec![Key::new(self.initial, self.abandoned); self.keys],
+            keys: vec![Key::new(self.initial, self.initial_over, self.abandoned); self.keys],
             processes: vec![process; self.processes.len()],
             timeouts: self.timeouts,
             crashes: self.crashes,
@@ -893,6 +971,7 @@ impl Scenario {
             running: None,
             seen: vec![None; self.keys],
             last_answer: None,
+            told: None,
         });
         for key in &mut state.keys {
             key.on_their_way.clear();
@@ -975,6 +1054,19 @@ enum Done {
 }
 
 impl Running {
+    fn is_told_that_it_landed(&mut self) -> Done {
+        self.told = Some(Fate::Landed);
+        Done::Answer(Answer::Written)
+    }
+
+    /// Of what it sent, which never counted. From here on it is as if it began.
+    fn forget(&mut self) {
+        self.told = Some(Fate::Missed);
+        self.sent = None;
+        self.is_overtaken = false;
+        self.by += AGAIN;
+    }
+
     fn is_waiting(&self) -> bool {
         matches!(
             self.phase,
