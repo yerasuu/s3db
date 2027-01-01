@@ -11,7 +11,7 @@ use super::log::{
 use super::open::{create, open};
 use super::outcomes::{assert_not_stored, hold};
 use super::sst::named;
-use super::store::{Fault, Op, Store, objects, put, redb};
+use super::store::{Fault, Op, Store, objects, put, put_a_page_of_keys, redb};
 use anyhow::Result;
 use s3db::db::{Batch, Database};
 use s3db::{Backend, Cas, DeleteOutcome, ErrorKind};
@@ -1058,11 +1058,7 @@ async fn only_the_exact_name_of_a_checkpoint_is_one() {
 async fn the_newest_checkpoint_is_found_behind_a_page_of_other_keys() {
     let (_dir, backend, _) = with_checkpoint().await;
     trim(backend.as_ref(), 1..=4).await;
-    let others = (0..1001).map(|number| {
-        let backend = Arc::clone(&backend);
-        async move { put(backend.as_ref(), &format!("{}-{number}", key(1)), b"").await }
-    });
-    futures::future::join_all(others).await;
+    put_a_page_of_keys(backend.as_ref(), &key(1)).await;
     has_all(&open(backend).await.unwrap()).await;
 }
 
