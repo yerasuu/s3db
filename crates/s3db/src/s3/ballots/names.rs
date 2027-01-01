@@ -20,7 +20,9 @@ pub(super) const UPLOADS: &str = ".s3db-ballots-data/";
 /// Comes after every key. Nothing up to [`ESCAPE`] is left as it is in one, so keys are listed in their own order.
 pub(super) const SEPARATOR: char = '!';
 const ESCAPE: char = '"';
-/// Far more than there can ever be. One that somebody made up must not leave a key without any higher ballot.
+/// Far more than there can ever be, each being one more than another. A name with more is of nobody, and counters never
+/// overflow. But somebody can make up a claim with this one, and then the key has no higher ballot: no limit avoids that,
+/// as it would be the same with the last one that it lets through.
 const MAX_COUNTER: u64 = 1 << 48;
 const COUNTER_DIGITS: usize = 16;
 const RANDOM_DIGITS: usize = 32;
@@ -185,10 +187,16 @@ impl Ballot {
     ///
     /// # Errors
     ///
-    /// [`crate::ErrorKind::Corrupt`] if there is none left.
+    /// [`crate::ErrorKind::Corrupt`] if there is none left. Nobody gets that far by writing, so it is for a person to delete
+    /// the one that has the last.
     pub(super) fn above(highest: Option<Ballot>, key: &Key) -> Result<Self> {
         let counter = highest.map_or(0, |ballot| ballot.counter) + 1;
-        check!(Corrupt, counter <= MAX_COUNTER, "{key}: its ballots are used up");
+        check!(
+            Corrupt,
+            counter <= MAX_COUNTER,
+            "{key}: its ballots are used up, as one of them has the last number there is. No write gets that far, so \
+             somebody made it up: if it is a claim without a value, deleting that object makes the key work again"
+        );
         Ok(Ballot {
             counter,
             random: random()?,

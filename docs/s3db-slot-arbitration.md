@@ -550,7 +550,8 @@ de formas raras. Todo se comprueba una vez, al leer un listado:
 
 | Qué | Respuesta |
 |---|---|
-| Un nombre bajo la raíz con otra forma, un escapado que no es el único posible, un contador de más de 2⁴⁸ | `Corrupt` para esa clave. No se ignora: puede ser de una versión futura, y saltárselo sería perder una escritura. El límite del contador evita que uno inventado agote los números y deje la clave sin papeletas mayores |
+| Un nombre bajo la raíz con otra forma, un escapado que no es el único posible, un contador de más de 2⁴⁸ | `Corrupt` para esa clave. No se ignora: puede ser de una versión futura, y saltárselo sería perder una escritura. El límite del contador evita que se desborde |
+| Una `p` inventada con el último contador, 2⁴⁸ justo | La clave se queda sin papeletas mayores: `Corrupt` al escribir o borrar, y también al leer, listar y en `forget_key` si su último valor no es firme. `sweep` la da por fallida. **No tiene arreglo automático**, abajo |
 | Dos `a` con la misma papeleta | `Corrupt`: las papeletas no se repiten |
 | Un `a` cuyo `r` es su propio `o` | `Corrupt`: nadie se sustituye a sí mismo |
 | Dos `a` con el mismo `o` y distinto tamaño | El más largo es el valor, y se vuelve a copiar encima (B10) |
@@ -561,6 +562,13 @@ de formas raras. Todo se comprueba una vez, al leer un listado:
 | Un listado que no avanza, con claves ajenas o demasiado largo | Lo que ya comprueban `listing.rs` y `answer_limit.rs` |
 | Un valor viejo copiado con una papeleta mayor | **No se detecta** aquí: es volver atrás, y en S3 normal también se puede. Lo sellado va atado a su clave, y el registro de commits encadena resúmenes |
 | Una marca del modo dañada | `Corrupt`, también al leer |
+
+**El último contador.** Ningún límite evita que alguien invente la última papeleta que admite. Una mayor no la hay; darla
+por dañada deja la clave igual de parada; y saltársela, o borrarla sin más, solo valdría si nadie de verdad pudiera tenerla,
+pero quien escribe toma siempre la siguiente a la mayor que ve: bastaría con inventar la anterior. A igual contador se
+puede ganar con un azar menor, y tampoco sirve contra quien pone ceros. Escribiendo no se llega: a mil papeletas por
+segundo son casi nueve mil años. Así que esa `p` no es de ningún proceso, y se arregla borrando ese objeto a mano, con
+cualquier herramienta de S3: el valor que hubiera sigue ahí. Quien puede inventarla puede también borrar la clave.
 
 Con subidas además: identificadores de subida de un registro dañado, que van en la URL y hay que validar antes; más de
 `m` subidas; una propuesta cuyo SHA-256 no es el de su nombre; y una `D` que no coincide con `ListParts`.

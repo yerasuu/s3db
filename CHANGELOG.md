@@ -869,6 +869,8 @@
   - A value that the server stored cut short while it answered that all went well is an error for who wrote it, and what it
     was to replace stays in the bucket. If it was a copy of what another process had written, it is made again from the
     original, which isn't deleted before.
+  - Whoever can write to the bucket can stop a key by making up a claim with the last number that a ballot can have. Its
+    calls fail with `ErrorKind::Corrupt` and say so, and deleting that object by hand is enough to have the key back.
   - A conditional delete that fails before it has written anything doesn't count as one that may have been carried out:
     `RetryBackend` tries it again, and answers `Cas::Conflict` if the key isn't there. It was `Cas::Ok`.
   - A key can have up to 893 bytes, 2 for each character up to `"` in it, such as a space. A longer one is
