@@ -22,7 +22,7 @@ fn migrated(value: u32) -> anyhow::Result<Rewrite<u32>> {
     Ok(Rewrite::Write(value + 100))
 }
 
-async fn filled(users: &Collection) -> (Arc<Fake>, Arc<dyn Backend>) {
+async fn filled(users: &Collection) -> (Served, Arc<dyn Backend>) {
     let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
     for name in NAMES {
         let stored = users.put(s3.as_ref(), &cipher(), name, &1u32, None).await;

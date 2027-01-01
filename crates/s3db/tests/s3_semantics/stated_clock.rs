@@ -33,7 +33,7 @@ fn with(clock: WrongClock) -> RepairOptions {
 }
 
 /// A bucket that a machine filled this many seconds behind (or ahead), [`LATER`] ago, and when that was.
-async fn written_off(offset: i64) -> (Arc<Fake>, Arc<dyn Backend>, u64) {
+async fn written_off(offset: i64) -> (Served, Arc<dyn Backend>, u64) {
     let (fake, _) = written_ahead(offset, DAY).await;
     let written_at = fake.now_ms();
     fake.set_offset(LATER - offset);

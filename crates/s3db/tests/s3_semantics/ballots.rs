@@ -41,11 +41,11 @@ const UPLOADS: &str = ".s3db-ballots-data/";
 const MARKED: &[u8] = b"{\"protocol\":\"ballots\",\"version\":1}\n";
 
 /// A store as MEGA S4 is, which answers every condition too late.
-async fn start() -> Arc<Fake> {
+async fn start() -> Served {
     start_as(Endpoint::TakesOverlapping("if-none-match")).await
 }
 
-async fn start_as(endpoint: Endpoint) -> Arc<Fake> {
+async fn start_as(endpoint: Endpoint) -> Served {
     let (fake, _) = Fake::start(endpoint).await;
     fake.gives_md5.store(true, Ordering::Relaxed);
     fake.page.store(1000, Ordering::Relaxed);

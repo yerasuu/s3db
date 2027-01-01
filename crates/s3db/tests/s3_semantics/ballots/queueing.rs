@@ -20,7 +20,7 @@ fn leave_spool(dir: &Path) {
 }
 
 /// A key with `before`, and a write over that in the spool of a process that is gone.
-async fn queued(before: Option<&[u8]>) -> (Arc<Fake>, tempfile::TempDir) {
+async fn queued(before: Option<&[u8]>) -> (Served, tempfile::TempDir) {
     let fake = start().await;
     let s3 = ready(&fake).await;
     if let Some(before) = before {

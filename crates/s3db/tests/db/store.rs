@@ -2,6 +2,7 @@
 
 use super::LocalBackend;
 use anyhow::{Result, bail};
+use futures::StreamExt;
 use futures::future::BoxFuture;
 use s3db::cipher::SALT_LEN;
 use s3db::{Backend, Cas, Cipher, DeleteOutcome, ListPage, LocalEngine, LocalParams};
@@ -94,6 +95,16 @@ pub async fn put(backend: &dyn Backend, key: &str, body: &[u8]) {
         Cas::Ok,
         "{key}"
     );
+}
+
+/// A page of listing and one key more, of empty objects whose keys start with `start`.
+pub async fn put_a_page_of_keys(backend: &dyn Backend, start: &str) {
+    // A few at a time: each one under way may hold a connection, with a descriptor at each end of it.
+    futures::stream::iter(0..1001)
+        .for_each_concurrent(32, |number| async move {
+            put(backend, &format!("{start}-{number}"), b"").await
+        })
+        .await;
 }
 
 /// The name that `--exact` takes for the `peer_process` of the module at `path`, wherever these modules are mounted.

@@ -12,7 +12,7 @@ use super::log::{Edit, HEADER, digested, key, next, records, sealed, undigested}
 use super::open::open;
 use super::outcomes::{assert_not_stored, hold, unknown};
 use super::sst::{TAIL, key as sst_key, named};
-use super::store::{Fault, Op, Store, cipher, objects, put};
+use super::store::{Fault, Op, Store, cipher, objects, put, put_a_page_of_keys};
 use s3db::db::{Batch, Database, Unknown};
 use s3db::{Backend, Cas, ErrorKind};
 use serde::{Deserialize, Serialize};
@@ -208,11 +208,7 @@ async fn a_trim_holds_a_bounded_number_of_checkpoints_and_the_next_one_goes_on()
 async fn an_older_checkpoint_is_found_behind_a_page_of_other_keys() {
     let (_dir, backend, database) = with_table().await;
     database.checkpoint().await.unwrap();
-    let others = (0..1001).map(|number| {
-        let backend = Arc::clone(&backend);
-        async move { put(backend.as_ref(), &format!("{}-{number}", checkpoint_key(1)), b"").await }
-    });
-    futures::future::join_all(others).await;
+    put_a_page_of_keys(backend.as_ref(), &checkpoint_key(1)).await;
     put_row(&database, "k", "v").await;
     database.checkpoint().await.unwrap();
     assert_eq!(maintain(&database).await, 2);

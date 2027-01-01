@@ -75,7 +75,7 @@ impl Call {
 }
 
 /// `before` under the first ballot, and above it the claims.
-async fn buried(before: Option<&[u8]>) -> (Arc<Fake>, Arc<dyn Backend>) {
+async fn buried(before: Option<&[u8]>) -> (Served, Arc<dyn Backend>) {
     let fake = start().await;
     fake.page.store(PAGE, Ordering::Relaxed);
     fake.store(MARK, MARKED);

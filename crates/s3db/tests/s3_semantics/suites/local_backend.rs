@@ -16,7 +16,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio::runtime::Runtime;
 
-use super::super::{Endpoint, Fake, config_at};
+use super::super::{Endpoint, Fake, Served, config_at};
 
 /// The fakes outlive the runtime of the test that starts them, and are started by functions that are not `async`. Each
 /// is served by one thread, since a fake looks at a condition and stores as two steps, which only a single thread keeps
@@ -30,33 +30,63 @@ static SERVERS: LazyLock<Vec<Runtime>> = LazyLock::new(|| {
     std::iter::repeat_with(server).take(count).collect()
 });
 
-/// As a directory keeps what was written to it, so does its bucket.
-static BUCKETS: LazyLock<Mutex<HashMap<String, SocketAddr>>> = LazyLock::new(Mutex::default);
+/// As a directory keeps what was written to it, so does its bucket, and it lasts as long as the directory does.
+static BUCKETS: LazyLock<Mutex<HashMap<String, Bucket>>> = LazyLock::new(Mutex::default);
+
+struct Bucket {
+    address: SocketAddr,
+    /// `None` if another process serves it.
+    _fake: Option<Served>,
+}
 
 /// Says in a directory where its bucket is, for the processes that a test starts on the same one.
 const ADDRESS: &str = ".fake-address";
 
 fn bucket_of(directory: &str) -> SocketAddr {
     let mut buckets = BUCKETS.lock().unwrap();
-    let buckets_so_far = buckets.len();
-    *buckets.entry(directory.to_string()).or_insert_with(|| {
-        let told = Path::new(directory).join(ADDRESS);
-        if let Ok(address) = std::fs::read_to_string(&told) {
-            return address.parse().unwrap();
+    if let Some(bucket) = buckets.get(directory) {
+        return bucket.address;
+    }
+    close_removed(&mut buckets);
+    let told = Path::new(directory).join(ADDRESS);
+    let bucket = match std::fs::read_to_string(&told) {
+        Ok(address) => Bucket {
+            address: address.parse().unwrap(),
+            _fake: None,
+        },
+        Err(_) => {
+            let fake = serve();
+            std::fs::create_dir_all(directory).unwrap();
+            std::fs::write(told, fake.addr.to_string()).unwrap();
+            Bucket {
+                address: fake.addr,
+                _fake: Some(fake),
+            }
         }
-        let (started, fake) = std::sync::mpsc::channel();
-        SERVERS[buckets_so_far % SERVERS.len()].spawn(async move {
-            let (fake, _) = Fake::start(Endpoint::TakesOverlapping("if-none-match")).await;
-            fake.gives_md5.store(true, Ordering::Relaxed);
-            fake.page.store(1000, Ordering::Relaxed);
-            fake.says_stored_at.store(true, Ordering::Relaxed);
-            started.send(fake.addr).unwrap();
-        });
-        let address = fake.recv().unwrap();
-        std::fs::create_dir_all(directory).unwrap();
-        std::fs::write(told, address.to_string()).unwrap();
-        address
-    })
+    };
+    let address = bucket.address;
+    buckets.insert(directory.to_string(), bucket);
+    address
+}
+
+/// Every fake holds a listener open, and a run makes more buckets than a process may have descriptors: those of the
+/// directories that are gone, as their tests are over, are closed before another one is made.
+fn close_removed(buckets: &mut HashMap<String, Bucket>) {
+    buckets.retain(|directory, _| Path::new(directory).exists());
+}
+
+fn serve() -> Served {
+    static STARTED: AtomicUsize = AtomicUsize::new(0);
+    let (started, fake) = std::sync::mpsc::channel();
+    SERVERS[STARTED.fetch_add(1, Ordering::Relaxed) % SERVERS.len()].spawn(async move {
+        let (fake, _) = Fake::start(Endpoint::TakesOverlapping("if-none-match")).await;
+        fake.gives_md5.store(true, Ordering::Relaxed);
+        fake.page.store(1000, Ordering::Relaxed);
+        fake.says_stored_at.store(true, Ordering::Relaxed);
+        // `ok`, as only a panic of the caller would have dropped the other end.
+        started.send(fake).ok();
+    });
+    fake.recv().unwrap()
 }
 
 /// A paused clock jumps to the next timer whenever the runtime has only a socket to wait for, and that timer is the

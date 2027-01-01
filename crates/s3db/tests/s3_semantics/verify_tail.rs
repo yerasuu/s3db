@@ -11,7 +11,7 @@ const WAIT: Duration = Duration::from_secs(60);
 const LOG: &str = "app/main/log/0000000000000000";
 
 struct Seeded {
-    fake: Arc<Fake>,
+    fake: Served,
     cipher: s3db::Cipher,
     database: Database,
 }

@@ -9,7 +9,7 @@ fn keys(count: usize) -> Vec<String> {
 }
 
 /// As many keys with a value, and somebody who can change them.
-async fn stored(count: usize) -> (Arc<Fake>, Arc<dyn Backend>, Vec<String>) {
+async fn stored(count: usize) -> (Served, Arc<dyn Backend>, Vec<String>) {
     let fake = start().await;
     fake.store(MARK, MARKED);
     let keys = keys(count);

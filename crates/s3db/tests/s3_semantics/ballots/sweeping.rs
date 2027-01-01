@@ -26,7 +26,7 @@ fn deletion(fake: &Fake, key: &str, counter: u64) {
 }
 
 /// A bucket of ballots with nothing in it, whose listings say when each object was stored.
-async fn empty() -> Arc<Fake> {
+async fn empty() -> Served {
     let fake = start().await;
     fake.says_stored_at.store(true, Ordering::Relaxed);
     fake.store(MARK, MARKED);

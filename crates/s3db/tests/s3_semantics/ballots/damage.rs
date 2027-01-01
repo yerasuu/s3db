@@ -4,7 +4,7 @@
 use super::*;
 
 /// The mark, a value of `k` under ballot 2 and the object `extra`.
-async fn with(extra: &str, body: &[u8]) -> (Arc<Fake>, Arc<dyn Backend>) {
+async fn with(extra: &str, body: &[u8]) -> (Served, Arc<dyn Backend>) {
     let fake = start().await;
     fake.store(MARK, MARKED);
     fake.store(&name("k", &ballot(2, 2), ".p-"), b"");
@@ -137,7 +137,7 @@ async fn objects_that_do_not_go_together_make_their_key_corrupt() {
 #[tokio::test]
 async fn the_objects_of_a_key_with_a_longer_name_are_not_its_own() {
     for other in ["k!", "k\"", "kk!x", "k/!x", "K!x"] {
-        let (_, s3) = with(&format!("{ROOT}{}", other.replacen("k!", "k \"!", 1)), b"x").await;
+        let (_fake, s3) = with(&format!("{ROOT}{}", other.replacen("k!", "k \"!", 1)), b"x").await;
         assert_eq!(read(&*s3, "k").await.as_deref(), Some(&b"v"[..]), "{other}");
     }
 }
