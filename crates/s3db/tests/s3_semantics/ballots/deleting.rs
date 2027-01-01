@@ -121,6 +121,26 @@ async fn what_was_not_sent_is_tried_again() {
 }
 
 /// Sent again, a delete that may have been carried out would take what somebody has written since.
+/// The first attempt got no further than the listing that it begins with, so that the key isn't there is not its doing.
+#[tokio::test]
+async fn a_conditional_delete_that_sent_nothing_did_not_delete_what_is_gone() {
+    let fake = start().await;
+    let s3 = ready(&fake).await;
+    for _ in 0..20 {
+        fake.next("GET ", Mishap::Fail);
+    }
+    s3.delete_cas("gone", &md5_of(b"v")).await.unwrap_err();
+    let of_one_attempt = requests(&fake).listings;
+    fake.mishaps.lock().unwrap().clear();
+
+    for _ in 0..of_one_attempt {
+        fake.next("GET ", Mishap::Fail);
+    }
+    let said = retrying(s3).delete_cas("gone", &md5_of(b"v")).await.unwrap();
+    assert!(requests(&fake).listings > of_one_attempt, "it wasn't tried again");
+    assert_eq!(said, Cas::Conflict);
+}
+
 #[tokio::test]
 async fn a_delete_in_doubt_is_not_repeated() {
     let (fake, s3, keys) = stored(3).await;
