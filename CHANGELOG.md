@@ -802,6 +802,10 @@
 - **`RetryBackend::put_cas` tells apart the attempts that the circuit breaker stopped.** A refusal that came after nothing
   but such attempts was `ErrorKind::Unconfirmed`, though nothing had been sent before it: it is now returned as it is,
   `Refused` as a rule. A conflict after them no longer reads the key back.
+- **A `Backend` of your own without conditional deletes is also found out behind `RetryBackend` if it fails at first.**
+  The refusal of the next attempt was taken for a delete that was done, since the key wasn't there. So `run_update` and
+  `txn::run` started, the first leaving its keys locked, and `ShardedIndex::begin_rebalance` began what couldn't be
+  completed. They now fail with `ErrorKind::Refused` and nothing written.
 
 ### Data loss on some S3 servers
 

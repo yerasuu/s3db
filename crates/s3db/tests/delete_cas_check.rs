@@ -97,12 +97,12 @@ impl Driver {
         if key.ends_with("/.delete-check.json") {
             self.asked.fetch_add(1, Ordering::Relaxed);
         }
-        // First, so that a fault can come before a refusal.
-        let answer = self.store.delete_cas(key, expected_etag).await?;
         if self.refuses.load(Ordering::Relaxed) {
+            // So that a fault can come before the refusal. Nothing has that etag, so nothing is deleted.
+            let _ = self.store.delete_cas(key, "none").await?;
             return Err(refusal(key));
         }
-        Ok(answer)
+        self.store.delete_cas(key, expected_etag).await
     }
 }
 backend!(Driver);
@@ -232,22 +232,67 @@ async fn only_an_answer_is_remembered() {
     assert_eq!(backend.asked(), 4);
 }
 
-/// `RetryBackend` takes the key for deleted then, since it isn't there.
+fn retrying(driver: &Arc<Driver>) -> s3db::RetryBackend {
+    s3db::RetryBackend::new(driver.clone(), 2, Duration::from_millis(1))
+}
+
+/// `RetryBackend` took the key for deleted then, since it isn't there. The transaction started, said that it was applied
+/// and left its keys locked.
 #[tokio::test]
-async fn a_refusal_after_a_retry_is_not_remembered_as_an_answer() {
+async fn a_refusal_after_a_retry_is_a_refusal() {
+    for remembers in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, cipher) = Faulty::new(dir.path());
+        let driver = Arc::new(Driver::new(&store, remembers.then(DeleteCasCheck::default)));
+        driver.refuses.store(true, Ordering::Relaxed);
+        let retrying = retrying(&driver);
+
+        store.next(Op::DeleteCas, ANY_CHECK, Fault::Fail);
+        let updated = update(&retrying, &cipher, "data/a").await;
+        assert_eq!(driver.asked(), 2, "it was asked again after the failure");
+        store.next(Op::DeleteCas, ANY_CHECK, Fault::Fail);
+        let created = create(&retrying, &cipher, "data/b").await;
+        assert_eq!(driver.asked(), 4, "it was asked again after the failure");
+
+        let stored = s3db::list_all_keys(&*store, "").await.unwrap();
+        assert!(stored.is_empty(), "{updated:?} {created:?} {stored:?}");
+        for refused in [updated.unwrap_err(), created.unwrap_err()] {
+            assert_eq!(ErrorKind::of(&refused), ErrorKind::Refused, "{refused:#}");
+        }
+        assert_refused(&retrying, &cipher).await;
+        assert_refused(&*driver, &cipher).await;
+    }
+}
+
+/// One whose deletes work isn't turned down for having failed once, and its answer is remembered.
+#[tokio::test]
+async fn an_answer_after_a_retry_is_an_answer() {
     let dir = tempfile::tempdir().unwrap();
     let (store, cipher) = Faulty::new(dir.path());
     let driver = Arc::new(Driver::remembering(&store));
-    driver.refuses.store(true, Ordering::Relaxed);
-    let retrying = s3db::RetryBackend::new(driver.clone(), 1, Duration::from_millis(1));
+    let retrying = retrying(&driver);
 
     store.next(Op::DeleteCas, ANY_CHECK, Fault::Fail);
-    let _ = update(&retrying, &cipher, "data/a").await;
-    assert!(!store.has_faults());
-    assert_eq!(driver.asked(), 2, "it was asked again after the failure");
+    update(&retrying, &cipher, "data/a").await.unwrap();
+    create(&retrying, &cipher, "data/b").await.unwrap();
 
-    assert_refused(&retrying, &cipher).await;
-    assert_refused(&*driver, &cipher).await;
+    assert_eq!(driver.asked(), 2);
+}
+
+/// It asks the same before it starts, and could never have been completed.
+#[tokio::test]
+async fn a_rebalance_is_refused_after_a_retry_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, cipher) = Faulty::new(dir.path());
+    let driver = Arc::new(Driver::new(&store, None));
+    driver.refuses.store(true, Ordering::Relaxed);
+    let index = s3db::ShardedIndex::new("sharded", "email", s3db::Segment::Base64);
+
+    store.next(Op::DeleteCas, "sharded/*", Fault::Fail);
+    let refused = index.begin_rebalance(&retrying(&driver), &cipher).await.unwrap_err();
+
+    assert!(!store.has_faults());
+    assert_eq!(ErrorKind::of(&refused), ErrorKind::Refused, "{refused:#}");
 }
 
 /// The next one at the same address has a state of its own.

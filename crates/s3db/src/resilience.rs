@@ -59,6 +59,7 @@ use crate::backend::{
     Backend, Cas, DeleteOutcome, UnexplainedConflict, is_refused, is_unsent, retrying, unsent, watch_delete,
 };
 use crate::cache::{CacheConfig, CachedBackend};
+use crate::conditional_deletes::NO_ETAG;
 use crate::metrics::SharedMetrics;
 use crate::permits::Permits;
 use crate::pulse::Pulse;
@@ -704,7 +705,13 @@ impl RetryBackend {
     /// conditional delete here" and fall back to an unconditional one. A
     /// permanent error of an attempt after the first is treated the same way,
     /// unless the key turns out to be gone.
+    ///
+    /// Nothing is read back for [`NO_ETAG`], with which a caller only asks whether there are conditional deletes.
+    /// No attempt can have deleted anything, and that the key isn't there would turn a refusal into an `Ok`.
     async fn run_delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        if expected_etag == NO_ETAG {
+            return self.run(|| self.inner.delete_cas(key, expected_etag)).await;
+        }
         let mut attempt = 0;
         let mut retried_after_failure = false;
         loop {

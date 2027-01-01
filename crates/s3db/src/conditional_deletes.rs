@@ -20,6 +20,9 @@ use std::any::{Any, TypeId};
 use std::sync::OnceLock;
 
 /// One that no object has. In the form of those of S3, which may turn down anything else as malformed.
+///
+/// [`RetryBackend`] knows by it that the caller is only asking. An argument gets there through any decorator, also one
+/// from outside that makes the call from another task.
 pub(crate) const NO_ETAG: &str = "\"00000000000000000000000000000000\"";
 
 /// Where a [`Backend`] from outside this crate keeps that its [`Backend::delete_cas`] has been seen to work, so that it
@@ -110,8 +113,8 @@ pub(crate) async fn ensure_conditional_deletes(
     } else {
         check.await
     };
-    // `RetryBackend` makes a `Cas::Ok` of a refusal that follows a failure, because the key is gone. That mustn't be
-    // remembered, and no driver has anything to delete there.
+    // Nothing is there to delete, so a `Cas::Ok` isn't the answer of a backend that compares etags. It may be that of a
+    // decorator from outside that takes a refused delete for done once the key is gone, and mustn't be remembered.
     if let (Cas::Conflict, Some(state)) = (answer.context(refusal)?, state) {
         state.answered.get_or_init(|| type_of(asked));
     }
