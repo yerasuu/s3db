@@ -135,9 +135,8 @@
 //!
 //! **It takes conditional deletes**, or a lock could never be released: [`run_update`] checks for them
 //! before it writes anything. The drivers of this crate always have them for this. A
-//! [`Backend`] from outside of it is asked to delete an object that isn't there,
-//! `.conf/txn-update/.delete-check.json`. An answer other than an error is remembered, for as long as
-//! it is the same object in memory, for this and for [`crate::txn::run`].
+//! [`Backend`] from outside of it is asked each time to delete an object that isn't there,
+//! `.conf/txn-update/.delete-check.json`: one request more for each call.
 //!
 //! **Rolling forward stops where the locks do.** A record can outlive its
 //! transaction (its final delete is best-effort), and by then its keys may hold

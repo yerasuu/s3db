@@ -6,7 +6,7 @@ use s3db::LocalBackend;
 #[allow(dead_code)]
 mod faulty;
 
-use faulty::{Fault, Faulty, Op, Unconditional};
+use faulty::{Fault, Faulty, Marking, Op, Unconditional};
 use s3db::txn::{self, TxnOp};
 use s3db::{Backend, Cas, ErrorKind, UpdateOp, list_all_keys, run_update};
 
@@ -38,7 +38,7 @@ async fn neither_starts_where_nothing_is_deleted_on_condition() {
     assert!(stored(&backend).await.is_empty());
 }
 
-/// Nothing is known then, and nothing is remembered.
+/// Nothing is known then.
 #[tokio::test]
 async fn one_that_gives_no_answer_is_asked_again() {
     let dir = tempfile::tempdir().unwrap();
@@ -50,12 +50,30 @@ async fn one_that_gives_no_answer_is_asked_again() {
     assert!(!backend.has_faults(), "it was asked");
     assert!(stored(&*backend).await.is_empty());
     assert!(run_update(&*backend, &cipher, ops()).await.unwrap().is_committed());
-    // Not once more.
-    backend.next(Op::DeleteCas, UPDATE_CHECK, Fault::Fail);
-    let created = vec![TxnOp::create("data/b".into(), &1u32).unwrap()];
-    assert_eq!(txn::run(&*backend, &cipher, created).await.unwrap(), Cas::Ok);
-    let again = vec![UpdateOp::create("data/c".into(), &1u32).unwrap()];
-    assert!(run_update(&*backend, &cipher, again).await.unwrap().is_committed());
+}
+
+/// It was known by its address, and passed for the one that had answered there before it.
+#[tokio::test]
+async fn one_in_the_place_of_another_is_asked_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let (faulty, cipher) = Faulty::new(dir.path());
+    let mut backend = Marking::new(&faulty, "");
+    assert!(run_update(&backend, &cipher, ops()).await.is_ok());
+    let before = stored(&backend).await;
+    let address = std::ptr::from_ref(&backend);
+
+    backend = Marking::new(&faulty, "no key has this");
+
+    assert!(std::ptr::eq(address, &backend));
+    let update = vec![UpdateOp::create("data/b".into(), &1u32).unwrap()];
+    let create = vec![TxnOp::create("data/c".into(), &1u32).unwrap()];
+    for refused in [
+        run_update(&backend, &cipher, update).await.unwrap_err(),
+        txn::run(&backend, &cipher, create).await.unwrap_err(),
+    ] {
+        assert_eq!(ErrorKind::of(&refused), ErrorKind::Refused, "{refused:#}");
+    }
+    assert_eq!(stored(&backend).await, before);
 }
 
 /// A decorator that passes itself off as the driver it wraps.
