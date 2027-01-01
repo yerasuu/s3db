@@ -64,36 +64,6 @@ fn it_is_only_turned_on_by_its_name_and_only_for_s3() {
     assert!(toml::from_str::<BackendConfig>(&format!("{r2}{MODE}")).is_err());
 }
 
-/// A delivery sends again what may have been stored already.
-#[tokio::test]
-async fn nothing_is_queued_nor_delivered_from_a_queue() {
-    let fake = start().await;
-    let dir = tempfile::tempdir().unwrap();
-    // One queued for the same bucket without ballots stays where it is.
-    let plain = spooling(fake.connect(), dir.path());
-    plain
-        .spool
-        .unwrap()
-        .enqueue("queued", b"v".to_vec(), None)
-        .await
-        .unwrap();
-    fake.seen.lock().unwrap().clear();
-
-    let stack = spooling(connect(&fake), dir.path());
-    let bare = Arc::new(s3db::SpooledBackend::new(connect(&fake), dir.path().join("spool")));
-    for spool in [stack.spool.unwrap(), bare] {
-        refused(&spool.enqueue("k", b"v".to_vec(), None).await.unwrap_err(), NAME);
-        refused(&spool.recover_pending().await.unwrap_err(), NAME);
-    }
-    assert_eq!(fake.count(""), 0);
-
-    // What isn't queued goes through.
-    create(&*stack.backend, "k", b"v").await;
-    assert_eq!(read(&*stack.backend, "k").await.as_deref(), Some(&b"v"[..]));
-    assert_eq!(stack.backend.delete("k").await.unwrap().confirmed, 1);
-    assert_eq!(read(&*stack.backend, "k").await, None);
-}
-
 #[tokio::test]
 async fn a_bucket_with_anything_else_in_it_is_refused_and_left_alone() {
     let fake = start().await;

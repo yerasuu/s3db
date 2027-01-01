@@ -417,12 +417,6 @@ impl S3Backend {
         &self.spool_owner
     }
 
-    /// Whether what [`crate::spool`] has queued can be delivered here. Not with ballots yet: it sends a write again that
-    /// may have been carried out, and would have to find out first.
-    pub(crate) fn takes_queued(&self) -> bool {
-        self.ballots.is_none()
-    }
-
     /// Sends the `GET` of a streaming download and returns once its headers are
     /// in, the body still to be read.
     #[cfg(feature = "streaming")]

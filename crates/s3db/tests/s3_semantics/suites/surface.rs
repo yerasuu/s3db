@@ -64,6 +64,8 @@ mod s3;
 mod sharded_index;
 #[path = "../../surface/snapshot.rs"]
 mod snapshot;
+#[path = "../../surface/spool.rs"]
+mod spool;
 #[path = "../../surface/ttl.rs"]
 mod ttl;
 #[allow(deprecated)] // as_atomic differs between the two local engines

@@ -434,6 +434,9 @@ seguir escribiendo con la vieja.
 - Una creación encolada puede seguir resucitando una clave borrada, como dice `spool.rs`: es de la cola, no del
   servidor.
 
+Hecho. `spool_owner` ya incluía el modo; solo quedaba quitar el rechazo. Una entrega cortada en cualquier petición la
+termina la siguiente, y lo que otro haya escrito encima se queda (`tests/s3_semantics/ballots/queueing.rs`).
+
 ### 8.4 Reloj
 
 - Ninguno de los dos protocolos usa la hora: ni para ordenar, ni para caducar, ni para dar a nadie por muerto.
@@ -654,7 +657,7 @@ Cada uno se puede integrar solo, y nada se puede activar hasta el 6.
    y se abre una base. De cuándo se guardó cada clave los listados no dicen nada todavía (8.4, paso 9).
 8. `put_stream` y las descargas. Hecho, en `s3/ballots/streams.rs`. Lo subido que deja un proceso muerto, o una llamada que
    se abandona cuando ya se ha subido todo, se queda en `.s3db-ballots-data/` hasta que lo quite `sweep`.
-9. Spool, `forget_key`, reloj y `sweep`. Hecho, menos el spool y el reloj.
+9. Spool, `forget_key`, reloj y `sweep`. Hecho, menos el reloj.
 10. Las pruebas que ya hay, con el modo. Después, el servidor real, en `rtx` y durante horas.
 11. Documentación: la guía de configuración, `measurements-s3.md` y las notas de versión.
 

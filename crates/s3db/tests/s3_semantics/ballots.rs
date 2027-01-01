@@ -21,6 +21,8 @@ mod late;
 mod listing;
 #[path = "ballots/mode.rs"]
 mod mode;
+#[path = "ballots/queueing.rs"]
+mod queueing;
 #[cfg(feature = "streaming")]
 #[path = "ballots/streams.rs"]
 mod streams;

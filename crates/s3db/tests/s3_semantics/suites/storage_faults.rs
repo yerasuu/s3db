@@ -62,6 +62,8 @@ mod rewrite_records;
 mod sharded_index;
 #[path = "../../storage_faults/snapshots.rs"]
 mod snapshots;
+#[path = "../../storage_faults/spool_replay.rs"]
+mod spool_replay;
 #[path = "../../storage_faults/tombstone_forgets.rs"]
 mod tombstone_forgets;
 #[path = "../../storage_faults/tombstone_marks.rs"]

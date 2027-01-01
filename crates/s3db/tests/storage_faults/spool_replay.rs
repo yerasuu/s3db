@@ -1,7 +1,7 @@
 //! That nothing is written later of a write or a transaction whose caller got an error, and
 //! what becomes of a queued one.
 
-use crate::faulty::{Fault, Faulty, Op};
+use super::faulty::{Fault, Faulty, Op};
 use s3db::txn::{self, TxnOp};
 use s3db::{
     Backend, CachedBackend, Cas, Cipher, NoopMetrics, RecoveryReport, RequestCache, ResilienceConfig, ResilientBackend,

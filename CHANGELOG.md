@@ -839,8 +839,9 @@
   servers such as MEGA S4, which store all the conditional writes that arrive at the same moment, and which the driver
   refuses to write to. It decides with listings instead of conditions: see
   [the design](docs/s3db-slot-arbitration.md). It is never turned on by itself.
-  - **It isn't finished.** `get`, `get_range`, `put_cas`, deletes, listings and streamed uploads and downloads work, and
-    with them collections, keyrings and databases. The write queue fails with `ErrorKind::Refused` and does nothing.
+  - Everything that goes through a `Backend` works with it: collections, blobs, keyrings, databases and the write queue.
+    What was queued without the mode is not delivered with it, nor the other way round: **deliver it all before you copy
+    the data to the new bucket.**
   - `forget_key` first sees to it that nothing that a process sent before it died can still be stored, from whatever
     machine, so a write without an answer doesn't make it wait 31 minutes. It goes over the whole bucket twice more, and needs to be able to
     write to it.
