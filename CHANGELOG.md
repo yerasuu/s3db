@@ -841,10 +841,13 @@
   [the design](docs/s3db-slot-arbitration.md). It is never turned on by itself.
   - **It isn't finished.** `get`, `get_range`, `put_cas`, deletes, listings and streamed uploads and downloads work, and
     with them collections, keyrings and databases. The write queue and `forget_key` fail with `ErrorKind::Refused` and do
-    nothing. What a process that dies leaves of a key stays until the key is written again.
+    nothing.
+  - **Run `s3db::arbitration::sweep` now and then**, once a day for example. It removes what processes that died have left:
+    old values, deletions that weren't finished, and files that were uploaded and never came to a key. It goes by the
+    clock of the store, and leaves for a day what somebody may still be writing. What it couldn't do, and damaged objects, are in
+    the `BallotSweep` that it returns.
   - `put_stream` uploads the file under `.s3db-ballots-data/` and has the server copy it to its key, so the key has what it
-    had until all of the file is there, and the bucket needs room for it twice meanwhile. What a process that dies leaves
-    there isn't removed yet. It can be deleted by hand when nothing is uploading.
+    had until all of the file is there, and the bucket needs room for it twice meanwhile.
   - Everything takes more requests: 5 to write or delete a key, also in `delete_many`, and a listing has 499 keys in each.
   - **It loses writes without a sign if the server ever lists less than it has stored**, which MEGA doesn't promise
     that it never does. Don't keep there the only copy of anything. Each backend that is opened says so in the log.

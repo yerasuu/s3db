@@ -11,7 +11,7 @@ const OLD: &[u8] = b"old";
 const NEW: &[u8] = b"new";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Change {
+pub(super) enum Change {
     Create,
     Replace,
     DeleteCas,
@@ -24,7 +24,7 @@ enum Change {
 
 /// What a call said.
 #[derive(Debug, PartialEq)]
-enum Said {
+pub(super) enum Said {
     Done,
     /// That nothing was written, nor will be.
     NotDone,
@@ -32,7 +32,7 @@ enum Said {
 }
 
 impl Change {
-    const ALL: &[Change] = &[
+    pub(super) const ALL: &[Change] = &[
         Change::Create,
         Change::Replace,
         Change::DeleteCas,
@@ -43,7 +43,7 @@ impl Change {
         Change::ReplaceFromFile,
     ];
 
-    fn before(self) -> Option<&'static [u8]> {
+    pub(super) fn before(self) -> Option<&'static [u8]> {
         match self {
             Change::Create => None,
             #[cfg(feature = "streaming")]
@@ -52,7 +52,7 @@ impl Change {
         }
     }
 
-    fn after(self) -> Option<&'static [u8]> {
+    pub(super) fn after(self) -> Option<&'static [u8]> {
         (!matches!(self, Change::DeleteCas | Change::Delete)).then_some(NEW)
     }
 
@@ -66,7 +66,7 @@ impl Change {
         }
     }
 
-    async fn run(self, backend: &dyn Backend) -> Said {
+    pub(super) async fn run(self, backend: &dyn Backend) -> Said {
         let old = md5_of(OLD);
         let changed = match self {
             Change::Create => backend.put_cas(KEY, NEW.to_vec(), None).await,
@@ -108,7 +108,7 @@ fn said_of(error: &anyhow::Error) -> Said {
 }
 
 /// A key with what `change` begins with, and somebody who can change it.
-async fn prepared(change: Change) -> (Arc<Fake>, Arc<dyn Backend>) {
+pub(super) async fn prepared(change: Change) -> (Arc<Fake>, Arc<dyn Backend>) {
     let fake = start().await;
     let s3 = ready(&fake).await;
     if let Some(old) = change.before() {
@@ -125,7 +125,7 @@ async fn requests_of(change: Change) -> usize {
 }
 
 /// Each request of each change, with each of `kinds`.
-async fn every_request<K: Copy>(kinds: &[K]) -> Vec<(Change, usize, K)> {
+pub(super) async fn every_request<K: Copy>(kinds: &[K]) -> Vec<(Change, usize, K)> {
     let mut cases = Vec::new();
     for &change in Change::ALL {
         for at in 0..requests_of(change).await {

@@ -149,6 +149,28 @@ impl Objects {
         self.claims().next().map(|(ballot, _)| ballot)
     }
 
+    /// What a new ballot has to be above, so that its claim is in the first page.
+    pub(super) fn ceiling(&self) -> Option<Ballot> {
+        match self.is_cut {
+            // Values without their claims take room too.
+            true => self.entries.keys().next_back().copied(),
+            false => self.highest_claim(),
+        }
+    }
+
+    /// Whether all that a sweep has to do here is to remove what nobody needs: what is below a firm value, or everything,
+    /// if nothing that is left can count again. Any deletion isn't enough: only who wrote it removes it.
+    pub(super) fn is_settled(&self) -> bool {
+        if self.highest_claim().is_none() {
+            return !self.is_cut;
+        }
+        let view = self.view();
+        let lowest = self.entries.keys().next().copied();
+        // With so many claims above it, what is below isn't even in the page.
+        let is_out_of_reach = self.is_cut && view.ballot() == lowest;
+        view.is_firm && view.content().is_some() && !is_out_of_reach
+    }
+
     pub(super) fn has_claim(&self, ballot: Ballot) -> bool {
         self.entries.get(&ballot).is_some_and(|entry| entry.claim.is_some())
     }
@@ -175,6 +197,14 @@ impl Objects {
         entries
             .filter(|(other, entry)| **other < ballot || entry.claim.is_none())
             .flat_map(|(other, entry)| Self::names(key, *other, entry))
+            .collect()
+    }
+
+    /// The names of all of them, none of which has a claim.
+    pub(super) fn strays(&self, key: &Key) -> Vec<String> {
+        let entries = self.entries.iter();
+        entries
+            .flat_map(|(ballot, entry)| Self::names(key, *ballot, entry))
             .collect()
     }
 

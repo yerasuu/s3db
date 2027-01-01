@@ -37,6 +37,7 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("s3db supports Linux only: no other target_os can be built");
 
+pub mod arbitration;
 pub mod atomic;
 pub mod backend;
 pub mod backup;

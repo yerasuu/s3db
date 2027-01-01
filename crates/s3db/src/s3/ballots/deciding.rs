@@ -29,7 +29,13 @@ const MAX_DOUBLINGS: u32 = 5;
 
 pub(super) enum Goal<'a> {
     Read,
-    Write { expected: Expected<'a>, new: New },
+    Write {
+        expected: Expected<'a>,
+        new: New,
+    },
+    /// What a sweep does to a key that takes a ballot: its last value, or that there is none, goes on top under one of
+    /// this call, which then can take the rest away. It answers as a read.
+    Settle,
 }
 
 /// What a key is to have.
@@ -139,6 +145,14 @@ pub(super) struct Left {
 }
 
 impl Left {
+    /// Of a key whose firm value is somebody else's. Not for a deletion: see [`S3Backend::clean`].
+    pub(super) fn of_a_value(objects: Objects) -> Option<Self> {
+        let view = objects.view();
+        view.content().filter(|_| view.is_firm)?;
+        let ballot = view.ballot()?;
+        Some(Left { objects, ballot })
+    }
+
     fn is_of_a_deletion(&self) -> bool {
         let settled = self.objects.settled(self.ballot);
         settled.is_some_and(|value| value.content.is_none())
@@ -244,7 +258,7 @@ impl Call<'_> {
         let retries = match self.goal {
             Goal::Read => Retries::LeftAbove,
             // Nobody above can go on from here.
-            Goal::Write { .. } => Retries::OfTheSdk,
+            Goal::Write { .. } | Goal::Settle => Retries::OfTheSdk,
         };
         self.driver.list_ballots(self.key, retries).await
     }
@@ -255,8 +269,10 @@ impl Call<'_> {
             return Ok(None);
         }
         let view = objects.view();
-        let Goal::Write { expected, new } = self.goal else {
-            return Ok(view.is_firm.then(|| Answer::Found(view.content().cloned())));
+        let (expected, new) = match self.goal {
+            Goal::Read => return Ok(view.is_firm.then(|| Answer::Found(view.content().cloned()))),
+            Goal::Settle => return Ok(objects.is_settled().then(|| Answer::Found(view.content().cloned()))),
+            Goal::Write { expected, new } => (expected, new),
         };
         if let Some(sent) = &self.sent {
             if sent.is_lost(objects, &view) {
@@ -279,12 +295,12 @@ impl Call<'_> {
                 "{key}: others kept taking the turn, or the store didn't answer"
             );
         }
-        if matches!(self.goal, Goal::Read) {
+        if !matches!(self.goal, Goal::Write { .. }) {
             self.driver.prepare_to_write().await?;
         }
         self.ballots_left -= 1;
         let view = objects.view();
-        let ballot = Ballot::above(objects.highest_claim(), key)?;
+        let ballot = Ballot::above(objects.ceiling(), key)?;
         let claim = Part::Claim(view.ballot().filter(|_| view.is_firm));
         match self.driver.put_once(key, key.name(ballot, &claim), Bytes::new()).await {
             Ok(()) => Ok(Some(ballot)),
@@ -308,7 +324,7 @@ impl Call<'_> {
         }
         let view = objects.view();
         let then = match self.goal {
-            Goal::Read => Then::Read,
+            Goal::Read | Goal::Settle => Then::Read,
             Goal::Write { expected, new } => {
                 if self.sent.as_ref().is_some_and(|sent| sent.is_lost(objects, &view)) {
                     return Err(self.lost_track());
@@ -334,7 +350,7 @@ impl Call<'_> {
                 }
             }
         };
-        if view.is_firm && !is_gathered {
+        if view.is_firm && !is_gathered && !matches!(self.goal, Goal::Settle) {
             return Ok(Turn::Over(then));
         }
         // What took several pages goes on top also if it is firm, so that whoever comes next finds it in the first.
@@ -439,7 +455,7 @@ impl Call<'_> {
 
     /// What a read says if it can't make firm what it found. It has no value to give then.
     fn of_finishing(&self, error: anyhow::Error) -> anyhow::Error {
-        if matches!(self.goal, Goal::Write { .. }) || is_corrupt(&error) {
+        if !matches!(self.goal, Goal::Read) || is_corrupt(&error) {
             return error;
         }
         ErrorKind::Unconfirmed.tag(error.context(format!(
@@ -464,6 +480,15 @@ impl S3Backend {
     /// knows that of the deletes of others.
     async fn clean(&self, key: &Key, left: Left) {
         in_time(key, self.try_clean(key, left)).await;
+    }
+
+    /// [`Self::clean`] for who has nothing else to do.
+    ///
+    /// # Errors
+    ///
+    /// If something may be left.
+    pub(super) async fn sweep_below(&self, key: &Key, left: Left) -> Result<()> {
+        self.try_clean(key, left).await
     }
 
     /// [`Self::clean`] of several keys with the same requests.

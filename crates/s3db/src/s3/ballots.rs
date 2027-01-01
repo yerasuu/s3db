@@ -35,6 +35,7 @@ mod probe;
 mod requests;
 #[cfg(feature = "streaming")]
 mod streams;
+mod sweep;
 
 use super::probing::Probing;
 use super::{S3Backend, ensure_listable, expected_etag};

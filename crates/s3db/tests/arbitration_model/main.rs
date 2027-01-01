@@ -15,7 +15,7 @@ mod random;
 mod store;
 
 use history::{Answer, Call, Expected, History};
-use model::{EXPLAINED, KeyIndex, SWEPT, Scenario, State, Task};
+use model::{CLOSED, EXPLAINED, KeyIndex, SWEPT, Scenario, State, Task};
 use stateright::{Checker, HasDiscoveries, Model};
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -77,6 +77,11 @@ pub enum Bug {
     /// A write that finds that there is nothing where it expected a value, and has to go over several pages for it, leaves
     /// a deletion with the name that its own value would have.
     SettlesAbsenceInItsOwnName,
+    /// To close a key, the claims above its last value are left as they are, as a sweep does.
+    ClosesOnlyWhatASweepWould,
+    /// Somebody removed what was to be copied, and it is taken for a write that wasn't done, without minding that an
+    /// earlier copy got no answer.
+    GoneUploadTakenForFailure,
     /// The store shows what there was before the last request that it answered.
     ListingsLagBehind,
 }
@@ -295,10 +300,28 @@ fn small_pages() -> Scenario {
 /// Hole B4: the claims of dead processes leave no room for the value in the first page.
 fn buried(tasks: &[(Task, u8)]) -> Scenario {
     Scenario {
-        page: 2,
-        abandoned: 2,
+        page: 3,
+        abandoned: 3,
         timeouts: 0,
         ..scenario(A, tasks)
+    }
+}
+
+/// A key is closed once whoever was writing it is over, at any point of it.
+fn closing(tasks: &[(Task, u8)]) -> Scenario {
+    let mut tasks = tasks.to_vec();
+    tasks.push((Task::Close(0), 2));
+    Scenario {
+        crashes: 1,
+        ..scenario(A, &tasks)
+    }
+}
+
+/// What a write copies is taken for abandoned, and removed.
+fn losing_uploads() -> Scenario {
+    Scenario {
+        loses_uploads: true,
+        ..scenario(A, &[(Task::Upload(0, B), 2), (Task::Read(0), 1)])
     }
 }
 
@@ -478,6 +501,39 @@ fn abandoned_claims_bury_a_value() {
         initial: None,
         ..buried(&[(Task::Read(0), 1), (replace(None, B), 1)])
     });
+}
+
+#[test]
+fn nothing_comes_to_a_closed_key() {
+    holds(closing(&[(replace(A, B), 2)]));
+    holds(closing(&[(replace(A, None), 2)]));
+    holds(Scenario {
+        timeouts: 0,
+        ..closing(&[(replace(A, None), 1), (replace(None, B), 1)])
+    });
+    holds(Scenario {
+        page: 3,
+        ..closing(&[(replace(A, B), 2)])
+    });
+}
+
+#[test]
+fn the_claims_above_a_value_are_closed_too() {
+    let scenario = Scenario {
+        bug: Some(Bug::ClosesOnlyWhatASweepWould),
+        ..closing(&[(replace(A, B), 2)])
+    };
+    assert!(is_broken(scenario, CLOSED));
+}
+
+#[test]
+fn an_upload_that_is_removed_stores_nothing_or_all_of_it() {
+    holds(losing_uploads());
+}
+
+#[test]
+fn a_removed_upload_says_nothing_of_the_copy_before() {
+    breaks(losing_uploads(), Bug::GoneUploadTakenForFailure);
 }
 
 #[test]

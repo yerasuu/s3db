@@ -453,6 +453,22 @@ lenta puede seguir viva: un día, por la hora del servidor. Una `p` sin valor de
 la ausencia, nunca borrándola directamente. Un `a` sin su `p`, en cambio, se borra sin más, también si es lo único que
 hay. Pero el último nombre de una página cortada no dice nada: su `p` puede ser el primero de la siguiente.
 
+Es [`arbitration::sweep`](../crates/s3db/src/arbitration.rs), y lo hace [`s3/ballots/sweep.rs`](../crates/s3db/src/s3/ballots/sweep.rs),
+página a página. Lo que no estaba decidido arriba:
+
+- **Un turno quita el suyo a quien esté escribiendo**, y a este se le puede acabar contestando `Unconfirmed`. No se pierde
+  nada, pero no hace falta: una clave que necesita papeleta (borrado, a medias o con `p` de más) también espera un día
+  desde su objeto más reciente. Lo que no necesita papeleta se borra sin mirar la edad, como hace cualquier escritura.
+- **La edad de una subida** es de un día más lo que puede tardar en llegar al ritmo más lento que el driver aguanta
+  (16 KiB/s): hay servidores en los que `LastModified` es el momento en que empezó, y 5 GiB son casi cuatro días. La hora
+  es la de `store_clock::listed`: si el servidor no la dice, no dice cuándo se guardó, o los relojes no concuerdan, se
+  queda.
+- **Si la fuente desaparece bajo una copia viva**, `CopyObject` contesta que no existe y no guarda nada: la escritura falla
+  sin haberse hecho. Salvo que otra copia anterior se quedara sin respuesta: entonces no se sabe. Está en el modelo.
+- **Con más `p` por encima del valor que objetos en una página**, lo de debajo no sale en ella: se toma una papeleta y se
+  propone el mismo valor, como en B4.
+- **Una clave dañada** se deja como está y se cuenta, y no impide limpiar las demás.
+
 **Subidas.** Cuando `C(n)` está guardada:
 
 1. Abortar **todas** las `U(n, i)`, y comprobar con `ListParts` que ya no están.
@@ -525,8 +541,9 @@ recorren los casos más pequeños en medio minuto; los demás están en las que 
   y mirar en él la propia `p`; limpiar solo tras el paso 5; no borrar las `p` mayores que el último valor; la Q; borrar
   los `a` sin su `p`; esperar a los borrados menores, los de todas las páginas; no tomar por ausente una página cortada y
   sin valor; leer las demás páginas solo después de la propia `p`; dar un `o` nuevo a la ausencia que deja quien no
-  encuentra nada; volver a listar una clave partida entre
-  dos páginas; y S1.
+  encuentra nada; no dar por no hecha una copia cuya fuente ha desaparecido si otra anterior no tuvo respuesta; volver a
+  listar una clave partida entre dos páginas; y S1.
+- También con páginas en las que no cabe la clave, un proceso solo puede usarla siempre y `sweep` la limpia.
 - En la regla R, una clave ausente no es «la misma escritura» que otra ausencia anterior.
 - La comprobación del paso 3 de que no hay papeleta mayor solo ahorra peticiones: el paso 5 ve lo mismo.
 - Crear sin el listado del paso 1 (4 peticiones, sección 6) no añade fallos.
@@ -628,8 +645,8 @@ Cada uno se puede integrar solo, y nada se puede activar hasta el 6.
 7. `list_page`, `list_prefix` y `delete_many`. Hecho, en `s3/ballots/listing.rs` y `batch.rs`. Con ellos se crea un llavero
    y se abre una base. De cuándo se guardó cada clave los listados no dicen nada todavía (8.4, paso 9).
 8. `put_stream` y las descargas. Hecho, en `s3/ballots/streams.rs`. Lo subido que deja un proceso muerto, o una llamada que
-   se abandona cuando ya se ha subido todo, se queda en `.s3db-ballots-data/` hasta que lo quite `sweep` (paso 9).
-9. Spool, `forget_key`, reloj y `sweep`.
+   se abandona cuando ya se ha subido todo, se queda en `.s3db-ballots-data/` hasta que lo quite `sweep`.
+9. Spool, `forget_key`, reloj y `sweep`. `sweep`, hecho.
 10. Las pruebas que ya hay, con el modo. Después, el servidor real, en `rtx` y durante horas.
 11. Documentación: la guía de configuración, `measurements-s3.md` y las notas de versión.
 

@@ -81,7 +81,7 @@ when they were stored are visible.
 | `.conf/snapshots/`, `.conf/snapshots-unreadable/` | read snapshot leases |
 | `.conf/backups/<id>/` | backups |
 | `.conf/reencrypted/` | records of `reencrypt` |
-| `.conf/s3-arbitration.json`, `.s3db-ballots/`, `.s3db-ballots-data/` | only with the experimental `experimental_arbitration`, where every key is under the second one, and files are under the third while they are uploaded: [design](../s3db-slot-arbitration.md) |
+| `.conf/s3-arbitration.json`, `.s3db-ballots/`, `.s3db-ballots-data/` | only with the experimental `experimental_arbitration`, where every key is under the second one, and files are under the third while they are uploaded. What processes that died left there goes with `s3db::arbitration::sweep`: [design](../s3db-slot-arbitration.md) |
 | `.conf/s3-delete-probe/` | probe objects of the `s3`/`r2` drivers: conditional writes and deletes, and listings of nested keys |
 
 On stores without conditional deletes, an object holding just `s3db deleted object` and a newline is

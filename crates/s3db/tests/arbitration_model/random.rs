@@ -125,6 +125,7 @@ fn task(dice: &mut Dice, keys: usize, bodies: usize) -> Task {
         5..=13 => Task::WriteOverSeen(key, body(dice)),
         14..=15 => Task::Write(key, Expected::Is(body(dice)), body(dice)),
         16..=17 => Task::Write(key, Expected::Any, body(dice)),
+        18 if dice.hits(500) => Task::Close(key),
         18 => Task::Sweep(key),
         _ => Task::Scan,
     }

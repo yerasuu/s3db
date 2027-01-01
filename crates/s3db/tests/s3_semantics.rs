@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -261,6 +261,8 @@ struct Fake {
     /// When each was stored, by the clock of here, which listings only say if this is on.
     stored_at: Mutex<BTreeMap<String, SystemTime>>,
     says_stored_at: AtomicBool,
+    /// How many seconds before that they say it was.
+    seems_older: AtomicU64,
     writes: AtomicUsize,
     /// Keys with a `PUT` under way.
     writing: Mutex<HashSet<String>>,
@@ -296,6 +298,7 @@ impl Fake {
             old: Mutex::default(),
             stored_at: Mutex::default(),
             says_stored_at: AtomicBool::new(false),
+            seems_older: AtomicU64::new(0),
             writes: AtomicUsize::new(1),
             writing: Mutex::default(),
             clock: Mutex::default(),
@@ -372,7 +375,8 @@ impl Fake {
     }
 
     fn last_modified(&self, key: &str) -> String {
-        let at = aws_sdk_s3::primitives::DateTime::from(self.stored_at.lock().unwrap()[key]);
+        let older = Duration::from_secs(self.seems_older.load(Ordering::Relaxed));
+        let at = aws_sdk_s3::primitives::DateTime::from(self.stored_at.lock().unwrap()[key] - older);
         at.fmt(aws_sdk_s3::primitives::DateTimeFormat::DateTime).unwrap()
     }
 
