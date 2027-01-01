@@ -261,7 +261,8 @@ async fn credentials_that_can_not_reach_the_probes_can_not_write() {
             text.contains(".conf/s3-delete-probe/") && text.contains("AccessDenied"),
             "{text}"
         );
-        assert_eq!(fake.count(""), asked, "one request, with nothing to clean up");
+        let others = fake.count("") - fake.count(&format!("GET {MARK}"));
+        assert_eq!(others, asked, "one request, with nothing to clean up");
     }
 }
 

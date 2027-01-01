@@ -65,6 +65,9 @@ async fn server(reply: impl Fn(usize) -> (u16, String) + Send + 'static) -> (S3B
                 *writes += usize::from(line.starts_with("PUT") && !is_stale);
                 etag = format!("etag: \"probe-{writes}\"\r\n");
                 (if is_stale { 412 } else { 200 }, String::new())
+            } else if line.contains("/.conf/s3-arbitration.json") {
+                // The driver asks for it before its first write. It isn't in the log either.
+                (404, "<Error><Code>NoSuchKey</Code></Error>".to_string())
             } else {
                 let n = {
                     let mut log = log.lock().unwrap();

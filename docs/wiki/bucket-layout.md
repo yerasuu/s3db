@@ -81,6 +81,7 @@ when they were stored are visible.
 | `.conf/snapshots/`, `.conf/snapshots-unreadable/` | read snapshot leases |
 | `.conf/backups/<id>/` | backups |
 | `.conf/reencrypted/` | records of `reencrypt` |
+| `.conf/s3-arbitration.json`, `.s3db-ballots/` | only with the experimental `experimental_arbitration`, where every key is under the second one: [design](../s3db-slot-arbitration.md) |
 | `.conf/s3-delete-probe/` | probe objects of the `s3`/`r2` drivers: conditional writes and deletes, and listings of nested keys |
 
 On stores without conditional deletes, an object holding just `s3db deleted object` and a newline is

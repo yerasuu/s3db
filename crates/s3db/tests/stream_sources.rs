@@ -228,6 +228,9 @@ fn answer(mut socket: TcpStream, uploads: &Mutex<Vec<bool>>, stored: &Mutex<u64>
         let length = number("content-length").unwrap_or(0);
         std::io::copy(&mut (&socket).take(length), &mut std::io::sink()).ok()?;
         "HTTP/1.1 200 OK\r\nETag: \"1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+    } else if head.contains("/.conf/s3-arbitration.json") {
+        // Asked for before the first upload: whether the bucket is written in another way.
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
     } else if head.starts_with("put") {
         let at = {
             let mut uploads = uploads.lock().unwrap();

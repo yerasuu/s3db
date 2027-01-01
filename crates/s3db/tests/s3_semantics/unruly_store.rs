@@ -6,7 +6,7 @@ use aws_sdk_s3::error::ProvideErrorMetadata;
 use tokio::sync::oneshot;
 
 /// Every object of the fake at one moment, key to body and version.
-pub(super) type Snapshot = BTreeMap<String, (Vec<u8>, usize)>;
+pub(super) type Snapshot = BTreeMap<String, (Vec<u8>, u128)>;
 
 /// The fake's end of a [`Held`] request.
 pub(super) struct Hold {
@@ -27,42 +27,49 @@ impl Hold {
 }
 
 /// A request that the fake has not carried out yet. Dropped, it never is.
-struct Held {
+pub(super) struct Held {
     arrived: oneshot::Receiver<()>,
     release: oneshot::Sender<()>,
     applied: oneshot::Receiver<u16>,
 }
 
 impl Held {
-    async fn arrived(&mut self) {
+    pub(super) async fn arrived(&mut self) {
         (&mut self.arrived).await.unwrap();
     }
 
     /// Lets the request be carried out, against what is stored by now, and returns the status
     /// it got.
-    async fn release(self) -> u16 {
+    pub(super) async fn release(self) -> u16 {
         self.release.send(()).unwrap();
         self.applied.await.unwrap()
     }
 }
 
+/// For a [`Mishap`], and for the test that lets the request go.
+pub(super) fn hold() -> (Hold, Held) {
+    let (arrived, has_arrived) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    let (applied, was_applied) = oneshot::channel();
+    let hold = Hold {
+        arrived,
+        release: released,
+        applied,
+    };
+    let held = Held {
+        arrived: has_arrived,
+        release,
+        applied: was_applied,
+    };
+    (hold, held)
+}
+
 impl Fake {
     /// Keeps the next `request` from being carried out until the [`Held`] is released.
-    fn hold(&self, request: &str) -> Held {
-        let (arrived, has_arrived) = oneshot::channel();
-        let (release, released) = oneshot::channel();
-        let (applied, was_applied) = oneshot::channel();
-        let hold = Hold {
-            arrived,
-            release: released,
-            applied,
-        };
+    pub(super) fn hold(&self, request: &str) -> Held {
+        let (hold, held) = hold();
         self.next(request, Mishap::Hold(hold));
-        Held {
-            arrived: has_arrived,
-            release,
-            applied: was_applied,
-        }
+        held
     }
 
     pub(super) fn snapshot(&self) -> Snapshot {

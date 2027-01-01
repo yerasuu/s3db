@@ -1,0 +1,231 @@
+//! Writing to a server that takes all the conditional writes of the same moment, as MEGA S4 does, with
+//! `experimental_arbitration = "ballots"`.
+//!
+//! No condition is sent. Each key is a few objects under `.s3db-ballots/` whose names are never used twice, and which one
+//! counts is told by a listing of them: whoever wants to write first leaves a claim under a *ballot* of its own, higher
+//! than all there are, and only goes on if nobody has taken a higher one by then. It is Paxos over a shared disk. The
+//! protocol, why it is safe and where it isn't are in `docs/s3db-slot-arbitration.md`.
+//!
+//! **Everything rests on a listing showing what was stored before it was asked for.** MEGA was measured to, and doesn't
+//! say so in its documentation. If one listing doesn't, a confirmed write is lost without a sign.
+//!
+//! Requests without others about, after the first write of a backend, which takes about 40 more:
+//!
+//! | | |
+//! |---|---|
+//! | read | 1 listing and 1 `GET`, or only the listing if the key is absent |
+//! | create | 3 listings and 2 `PUT` |
+//! | replace | the same and 1 batch delete |
+//! | delete | 3 listings, 2 `PUT` and 2 batch deletes |
+//! | a conflict that is there already | 1 listing |
+//!
+//! What isn't here yet is refused, and nothing is sent: see [`unavailable`].
+
+mod deciding;
+mod mode;
+mod names;
+mod objects;
+mod probe;
+mod requests;
+
+use super::probing::Probing;
+use super::{S3Backend, ensure_listable, expected_etag};
+use crate::backend::{Cas, DeleteOutcome, is_permanent, is_undecided, permanent, unsent};
+use crate::error::{fail, is_corrupt};
+use anyhow::Result;
+use bytes::Bytes;
+use deciding::{Answer, Expected, Goal};
+use names::Key;
+use objects::Content;
+use probe::Verdict;
+use requests::Range;
+use std::sync::OnceLock;
+
+/// How often a read begins again because what it had found was replaced, and removed, before it got there.
+const MAX_LOOKS: usize = 8;
+
+/// What a backend remembers of its bucket and its endpoint.
+#[derive(Debug, Default)]
+pub(super) struct Ballots {
+    /// Once the bucket is known to be written like this.
+    is_marked: OnceLock<()>,
+    verdict: OnceLock<Verdict>,
+    /// Once both are as they have to be.
+    is_ready: OnceLock<()>,
+    probing: Probing,
+}
+
+/// The error of what can't be done with ballots yet. Done as without them, it would be on other objects.
+pub(super) fn unavailable(what: &str) -> anyhow::Error {
+    permanent(anyhow::anyhow!(
+        "{what} can't be done yet with `experimental_arbitration`. Nothing was done"
+    ))
+}
+
+impl S3Backend {
+    /// The last value of `key`, made firm if it wasn't.
+    async fn find(&self, key: &Key) -> Result<Option<Content>> {
+        match self.decide(key, &Goal::Read).await? {
+            Answer::Found(found) => Ok(found),
+            Answer::Written | Answer::Conflict => fail!(Other, "{key}: a read ended as a write"),
+        }
+    }
+
+    pub(super) async fn get_by_ballots(&self, state: &Ballots, name: &str) -> Result<(Vec<u8>, Option<String>)> {
+        if crate::backend::is_before_forgetting() {
+            return Err(unavailable("forgetting a data key"));
+        }
+        let key = Key::new(name)?;
+        self.ensure_bucket_of_ballots(state).await?;
+        let limit = crate::backend::get_limit(self.max_get_bytes);
+        for _ in 0..MAX_LOOKS {
+            match self.find(&key).await? {
+                Some(content) => {
+                    if let Some((body, etag)) = self.fetch(&key, &content, limit).await? {
+                        self.notice_late(&key).await?;
+                        return Ok((body, Some(etag)));
+                    }
+                }
+                None if self.stays_absent(&key).await? => {
+                    if crate::backend::is_before_creating() {
+                        ensure_listable(name)?;
+                    }
+                    self.notice_late(&key).await?;
+                    return Ok((Vec::new(), None));
+                }
+                None => {}
+            }
+        }
+        fail!(Unconfirmed, "{key} was replaced each time it was about to be read")
+    }
+
+    pub(super) async fn get_range_by_ballots(
+        &self,
+        state: &Ballots,
+        name: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>> {
+        let key = Key::new(name)?;
+        self.ensure_bucket_of_ballots(state).await?;
+        let range = Range { offset, len };
+        for _ in 0..MAX_LOOKS {
+            let Some(content) = self.find(&key).await? else {
+                return Err(requests::absent(&key));
+            };
+            if let Some(bytes) = self.fetch_range(&key, &content, &range).await? {
+                return Ok(bytes);
+            }
+        }
+        fail!(Unconfirmed, "{key} was replaced each time it was about to be read")
+    }
+
+    /// Whether a read that found nothing at `key` can say so to a removal, which takes that for its end: what somebody is
+    /// about to write would bring the key back. So if anybody may be, a deletion goes over it.
+    async fn stays_absent(&self, key: &Key) -> Result<bool> {
+        if !crate::backend::is_before_removing() {
+            return Ok(true);
+        }
+        let objects = self.list_ballots(key, super::Retries::LeftAbove).await?;
+        if objects.view().content().is_some() {
+            return Ok(false);
+        }
+        if !objects.has_open_claim() {
+            return Ok(true);
+        }
+        self.prepare_to_write().await?;
+        let goal = Goal::Write {
+            expected: Expected::Absent,
+            new: None,
+        };
+        Ok(matches!(self.decide(key, &goal).await?, Answer::Written))
+    }
+
+    /// Tells a caller that asks for it whether a value may still come over the last one.
+    async fn notice_late(&self, key: &Key) -> Result<()> {
+        if crate::backend::is_noticing_late() {
+            let objects = self.list_ballots(key, super::Retries::LeftAbove).await?;
+            if objects.highest_claim() > objects.view().ballot() {
+                crate::backend::notice_late();
+            }
+        }
+        Ok(())
+    }
+
+    /// # Errors
+    ///
+    /// An [`undecided`](crate::backend::undecided) one if it may have been written, and after any other it wasn't.
+    pub(super) async fn put_by_ballots(&self, name: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        let key = Key::new(name)?;
+        let expected = match expected_etag {
+            Some(etag) => {
+                expected_etag::ensure_one_version(name, etag)?;
+                Expected::Version(etag)
+            }
+            None => {
+                ensure_listable(name)?;
+                Expected::Absent
+            }
+        };
+        let body = Bytes::from(body);
+        let goal = Goal::Write {
+            expected,
+            new: Some(body.clone()),
+        };
+        let written = self.change(&key, &goal).await;
+        written.map_err(|error| {
+            if is_undecided(&error) {
+                crate::doubt::notice_doubt(body.to_vec());
+                return error;
+            }
+            // Whoever sends it again needn't look for what came of this one.
+            match is_permanent(&error) || is_corrupt(&error) {
+                true => error,
+                false => unsent(format!("{error:#}")),
+            }
+        })
+    }
+
+    /// # Errors
+    ///
+    /// As [`Self::put_by_ballots`].
+    pub(super) async fn delete_cas_by_ballots(&self, name: &str, expected_etag: &str) -> Result<Cas> {
+        let key = Key::new(name)?;
+        expected_etag::ensure_one_version(name, expected_etag)?;
+        let goal = Goal::Write {
+            expected: Expected::Version(expected_etag),
+            new: None,
+        };
+        self.change(&key, &goal).await
+    }
+
+    pub(super) async fn delete_by_ballots(&self, name: &str) -> Result<DeleteOutcome> {
+        let key = Key::new(name)?;
+        self.prepare_to_write().await?;
+        let goal = Goal::Write {
+            expected: Expected::Anything,
+            new: None,
+        };
+        let Err(error) = self.decide(&key, &goal).await else {
+            return Ok(DeleteOutcome::new(1, 1));
+        };
+        if is_permanent(&error) || is_corrupt(&error) {
+            return Err(error);
+        }
+        // To delete again what may be deleted already could take what somebody has written since.
+        if !is_undecided(&error) {
+            crate::backend::report_transient_delete(name);
+        }
+        tracing::warn!(target: "s3db::s3", %key, cause = %crate::redact::cause(error.as_ref()), "couldn't delete object from S3");
+        Ok(DeleteOutcome::new(1, 0))
+    }
+
+    async fn change(&self, key: &Key, goal: &Goal<'_>) -> Result<Cas> {
+        self.prepare_to_write().await?;
+        match self.decide(key, goal).await? {
+            Answer::Written => Ok(Cas::Ok),
+            Answer::Conflict => Ok(Cas::Conflict),
+            Answer::Found(_) => fail!(Other, "{key}: a write ended as a read"),
+        }
+    }
+}

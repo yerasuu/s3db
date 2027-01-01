@@ -458,6 +458,14 @@ mod streaming {
 
     async fn serve(mut socket: TcpStream, object: Arc<Mutex<Vec<u8>>>) {
         while let Some((head, sent)) = read_request(&mut socket).await {
+            // Asked for before the first upload: whether the bucket is written in another way.
+            if head.contains("/.conf/s3-arbitration.json") {
+                let answer = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+                if socket.write_all(answer).await.is_err() {
+                    return;
+                }
+                continue;
+            }
             let mut reply = Vec::new();
             if head.starts_with("put") {
                 *object.lock().unwrap() = sent;

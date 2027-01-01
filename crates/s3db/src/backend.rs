@@ -241,6 +241,34 @@ pub(crate) fn is_unsent(err: &anyhow::Error) -> bool {
     crate::error::find::<Unsent>(err).is_some()
 }
 
+/// The error of a change that may have been carried out, by a driver that has already done what there is to find out.
+/// Nobody may send it again: what it expected to find may be there once more, and it would be done twice.
+///
+/// It isn't a [`permanent`] one, which says that nothing was done.
+#[derive(Debug)]
+struct Undecided(String);
+
+impl std::fmt::Display for Undecided {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Undecided {}
+
+/// An error of class [`ErrorKind::Unconfirmed`] that [`is_undecided`] tells from the rest. Of `err` only the text stays,
+/// as it may be marked with what holds for the last request alone.
+pub(crate) fn undecided(what: &str, err: &anyhow::Error) -> anyhow::Error {
+    ErrorKind::Unconfirmed.tag(anyhow::Error::new(Undecided(format!(
+        "couldn't tell whether {what} landed: {err:#}"
+    ))))
+}
+
+/// `true` if `err` was made by [`undecided`].
+pub(crate) fn is_undecided(err: &anyhow::Error) -> bool {
+    crate::error::find::<Undecided>(err).is_some()
+}
+
 /// `true` for an HTTP status a driver already checked that retrying will
 /// never fix: the request itself is at fault (4xx) or asks for something the
 /// server doesn't implement (501) -- as opposed to a timeout (408), a clash

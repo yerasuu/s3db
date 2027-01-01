@@ -1,0 +1,384 @@
+//! Reads, writes and deletes one key, among any number of processes that do the same.
+//!
+//! It is section 4.2 of `docs/s3db-slot-arbitration.md`, and its rules are those of `tests/arbitration_model`, which tries
+//! them in every order: what looks like one listing or one check too many here loses a write there.
+
+use super::super::{Retries, S3Backend};
+use super::names::{Ballot, Key, Origin, Part};
+use super::objects::{Content, Objects, View};
+use super::requests::Copied;
+use crate::backend::{is_permanent, undecided};
+use crate::error::{ErrorKind, fail, is_corrupt};
+use crate::resilience::full_jitter_backoff;
+use anyhow::Result;
+use bytes::Bytes;
+use std::time::Duration;
+use tokio::time::Instant;
+
+/// How many ballots one call takes before it gives up. Each leaves a claim behind until somebody writes the key.
+const MAX_BALLOTS: u32 = 8;
+/// How long a call goes on taking them. More than one request without an answer takes.
+const MAX_TIME: Duration = Duration::from_secs(120);
+/// How often a reader looks again at a value that isn't firm, which mostly is of somebody halfway, before it finishes it.
+const PATIENT_LOOKS: u32 = 3;
+/// What the wait after a lost turn grows from: about what a request takes.
+const FIRST_WAIT: Duration = Duration::from_millis(100);
+/// The longest wait is this many doublings of it.
+const MAX_DOUBLINGS: u32 = 5;
+
+pub(super) enum Goal<'a> {
+    Read,
+    Write {
+        expected: Expected<'a>,
+        /// `None` to delete the key.
+        new: Option<Bytes>,
+    },
+}
+
+pub(super) enum Expected<'a> {
+    Anything,
+    Absent,
+    /// With this etag.
+    Version(&'a str),
+}
+
+impl Expected<'_> {
+    fn is_met(&self, found: Option<&Content>) -> bool {
+        match (self, found) {
+            (Expected::Anything, _) | (Expected::Absent, None) => true,
+            (Expected::Version(etag), Some(content)) => bare(etag) == bare(&content.etag),
+            (Expected::Absent, Some(_)) | (Expected::Version(_), None) => false,
+        }
+    }
+}
+
+/// An etag as it is without what servers and proxies add to it or take off.
+pub(super) fn bare(etag: &str) -> &str {
+    etag.strip_prefix("W/").unwrap_or(etag).trim_matches('"')
+}
+
+pub(super) enum Answer {
+    /// What a read found, which is firm.
+    Found(Option<Content>),
+    Written,
+    Conflict,
+}
+
+/// The last value of its own that a call sent.
+struct Sent {
+    origin: Origin,
+    ballot: Ballot,
+    /// The write that it was to replace.
+    over: Option<Origin>,
+}
+
+impl Sent {
+    /// Whether it may have counted, and been replaced since. To write again then would be to do it twice.
+    fn is_lost(&self, objects: &Objects, view: &View<'_>) -> bool {
+        let last = view.origin();
+        if last == Some(self.origin) {
+            return false;
+        }
+        // An absent key isn't "the same one" as when it was absent before.
+        let is_over_the_same = last.is_some() && last == self.over;
+        let can_still_count =
+            objects.has_claim(self.ballot) && view.ballot().is_none_or(|ballot| ballot <= self.ballot);
+        !is_over_the_same && !can_still_count
+    }
+}
+
+/// What to answer once the value that was sent is firm.
+enum Then {
+    Read,
+    Written,
+    Conflict,
+    Undecided,
+}
+
+enum Turn {
+    Over(Then),
+    Sent(Then),
+    Lost,
+}
+
+struct Call<'a> {
+    driver: &'a S3Backend,
+    key: &'a Key,
+    goal: &'a Goal<'a>,
+    sent: Option<Sent>,
+    ballots_left: u32,
+    waits: u32,
+    began: Instant,
+}
+
+impl S3Backend {
+    /// # Errors
+    ///
+    /// For a write, one that [`undecided`] made if it may have been carried out. After any other nothing was written,
+    /// and nothing of it can land any more.
+    pub(super) async fn decide(&self, key: &Key, goal: &Goal<'_>) -> Result<Answer> {
+        let mut call = Call {
+            driver: self,
+            key,
+            goal,
+            sent: None,
+            ballots_left: MAX_BALLOTS,
+            waits: 0,
+            began: Instant::now(),
+        };
+        let decided = call.run().await;
+        decided.map_err(|error| match call.sent {
+            Some(_) => undecided(&format!("the change of {key}"), &error),
+            None => error,
+        })
+    }
+}
+
+impl Call<'_> {
+    async fn run(&mut self) -> Result<Answer> {
+        let mut looks = 0;
+        loop {
+            let objects = self.list().await?;
+            if let Some(answer) = self.look(&objects)? {
+                return Ok(answer);
+            }
+            if matches!(self.goal, Goal::Read) && looks < PATIENT_LOOKS {
+                looks += 1;
+                self.wait().await;
+                continue;
+            }
+            let Some(ballot) = self.claim(&objects).await.map_err(|error| self.of_finishing(error))? else {
+                self.wait().await;
+                continue;
+            };
+            let objects = self.list().await?;
+            let turn = self.take_turn(&objects, ballot).await;
+            let then = match turn.map_err(|error| self.of_finishing(error))? {
+                Turn::Over(then) => return self.answer(then, objects.view().content()),
+                Turn::Sent(then) => then,
+                Turn::Lost => {
+                    self.wait().await;
+                    continue;
+                }
+            };
+            let objects = self.list().await?;
+            if let Some(value) = objects.settled(ballot) {
+                let content = value.content.clone();
+                self.driver.clean(self.key, objects, ballot).await;
+                return self.answer(then, content.as_ref());
+            }
+            if objects.highest_claim().is_some_and(|highest| highest > ballot) {
+                self.wait().await;
+            }
+        }
+    }
+
+    async fn list(&self) -> Result<Objects> {
+        let retries = match self.goal {
+            Goal::Read => Retries::LeftAbove,
+            // Nobody above can go on from here.
+            Goal::Write { .. } => Retries::OfTheSdk,
+        };
+        self.driver.list_ballots(self.key, retries).await
+    }
+
+    /// The answer, if what is listed gives it.
+    fn look(&self, objects: &Objects) -> Result<Option<Answer>> {
+        let view = objects.view();
+        let key = self.key;
+        if objects.is_cut && view.top.is_none() {
+            fail!(
+                Unconfirmed,
+                "{key} has more abandoned ballots than a page of a listing takes"
+            );
+        }
+        let Goal::Write { expected, new } = self.goal else {
+            return Ok(view.is_firm.then(|| Answer::Found(view.content().cloned())));
+        };
+        if let Some(sent) = &self.sent {
+            if sent.is_lost(objects, &view) {
+                return Err(self.lost_track());
+            }
+            return Ok((view.is_firm && view.origin() == Some(sent.origin)).then_some(Answer::Written));
+        }
+        if view.is_firm && !expected.is_met(view.content()) {
+            return Ok(Some(Answer::Conflict));
+        }
+        Ok((new.is_none() && objects.is_empty()).then_some(Answer::Written))
+    }
+
+    /// Takes a ballot above all there are. `None` if its claim got no answer: whether it is there or not, it isn't used.
+    async fn claim(&mut self, objects: &Objects) -> Result<Option<Ballot>> {
+        let key = self.key;
+        if self.ballots_left == 0 || self.began.elapsed() > MAX_TIME {
+            fail!(
+                Unconfirmed,
+                "{key}: others kept taking the turn, or the store didn't answer"
+            );
+        }
+        if matches!(self.goal, Goal::Read) {
+            self.driver.prepare_to_write().await?;
+        }
+        self.ballots_left -= 1;
+        let view = objects.view();
+        let ballot = Ballot::above(objects.highest_claim(), key)?;
+        let claim = Part::Claim(view.ballot().filter(|_| view.is_firm));
+        match self.driver.put_once(key, key.name(ballot, &claim), Bytes::new()).await {
+            Ok(()) => Ok(Some(ballot)),
+            Err(error) if is_permanent(&error) => Err(error),
+            Err(error) => {
+                tracing::debug!(target: "s3db::s3", %key, error = %error, "a claim got no answer");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Sends a value under `ballot`, now that its claim is among the `objects`: its own, or the last one if it isn't firm
+    /// and nothing can go over it before it is.
+    async fn take_turn(&mut self, objects: &Objects, ballot: Ballot) -> Result<Turn> {
+        let view = objects.view();
+        if objects.highest_claim() != Some(ballot) || objects.is_cut && view.top.is_none() {
+            return Ok(Turn::Lost);
+        }
+        let then = match self.goal {
+            Goal::Read => Then::Read,
+            Goal::Write { expected, new } => {
+                if self.sent.as_ref().is_some_and(|sent| sent.is_lost(objects, &view)) {
+                    return Err(self.lost_track());
+                }
+                let known = self.sent.as_ref().map(|sent| sent.origin);
+                if let Some(origin) = known.filter(|known| view.origin() == Some(*known)) {
+                    self.send_own(ballot, origin, new.clone()).await?;
+                    return Ok(Turn::Sent(Then::Written));
+                }
+                if expected.is_met(view.content()) {
+                    let origin = known.unwrap_or(ballot.random);
+                    self.send_own(ballot, origin, new.clone()).await?;
+                    self.sent = Some(Sent {
+                        origin,
+                        ballot,
+                        over: view.origin(),
+                    });
+                    return Ok(Turn::Sent(Then::Written));
+                }
+                match known {
+                    Some(_) => Then::Undecided,
+                    None => Then::Conflict,
+                }
+            }
+        };
+        let Some((_, last)) = view.top.filter(|_| !view.is_firm) else {
+            return Ok(Turn::Over(then));
+        };
+        // Under the name of who wrote it, who may be looking for it.
+        let sent = match &last.content {
+            None => {
+                let name = self.key.name(ballot, &Part::Deletion(last.origin));
+                self.driver.put_once(self.key, name, Bytes::new()).await
+            }
+            Some(content) => {
+                let name = self.key.name(ballot, &Part::Value(last.origin));
+                match self.driver.copy_once(self.key, content, name).await {
+                    // Something else is firm by now.
+                    Ok(Copied::SourceGone) => return Ok(Turn::Lost),
+                    copied => copied.map(|_| ()),
+                }
+            }
+        };
+        self.unless_turned_down(sent)?;
+        Ok(Turn::Sent(then))
+    }
+
+    /// # Errors
+    ///
+    /// Only if it can't have been stored. Without an answer it may have been, and the next listing tells.
+    async fn send_own(&self, ballot: Ballot, origin: Origin, body: Option<Bytes>) -> Result<()> {
+        let (part, body) = match body {
+            Some(body) => (Part::Value(origin), body),
+            None => (Part::Deletion(origin), Bytes::new()),
+        };
+        let name = self.key.name(ballot, &part);
+        self.unless_turned_down(self.driver.put_once(self.key, name, body).await)
+    }
+
+    fn unless_turned_down(&self, sent: Result<()>) -> Result<()> {
+        match sent {
+            Err(error) if !is_permanent(&error) => {
+                tracing::debug!(target: "s3db::s3", key = %self.key, error = %error, "a value got no answer");
+                Ok(())
+            }
+            known => known,
+        }
+    }
+
+    fn answer(&self, then: Then, found: Option<&Content>) -> Result<Answer> {
+        Ok(match then {
+            Then::Read => Answer::Found(found.cloned()),
+            Then::Written => Answer::Written,
+            Then::Conflict => Answer::Conflict,
+            Then::Undecided => return Err(self.lost_track()),
+        })
+    }
+
+    fn lost_track(&self) -> anyhow::Error {
+        anyhow::anyhow!("{} was written since by somebody else", self.key)
+    }
+
+    /// What a read says if it can't make firm what it found. It has no value to give then.
+    fn of_finishing(&self, error: anyhow::Error) -> anyhow::Error {
+        if matches!(self.goal, Goal::Write { .. }) || is_corrupt(&error) {
+            return error;
+        }
+        ErrorKind::Unconfirmed.tag(error.context(format!(
+            "{}: its last value may not be stored for good, and to finish it takes writing to the bucket",
+            self.key
+        )))
+    }
+
+    async fn wait(&mut self) {
+        let wait = full_jitter_backoff(FIRST_WAIT, self.waits.min(MAX_DOUBLINGS));
+        self.waits += 1;
+        tokio::time::sleep(wait).await;
+    }
+}
+
+impl S3Backend {
+    /// Removes what the value of `ballot`, which this call has just seen to be firm in `objects`, leaves without use.
+    /// Nobody depends on it, so a failure is only logged.
+    ///
+    /// Only whoever wrote a deletion takes it away, which is why `ballot` has to be of this call: until all the deletes
+    /// that it sent are confirmed it covers the claims they name, one of which may be of somebody about to write. Nobody
+    /// knows that of the deletes of others.
+    async fn clean(&self, key: &Key, objects: Objects, ballot: Ballot) {
+        let cleaning = tokio::time::timeout(super::super::REMOVAL_TIMEOUT, self.try_clean(key, objects, ballot));
+        let error = match cleaning.await {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => error,
+            Err(late) => anyhow::Error::new(late),
+        };
+        tracing::warn!(
+            target: "s3db::s3",
+            %key,
+            cause = %crate::redact::cause(error.as_ref()),
+            "couldn't remove what a write replaced or a deletion left, which stays in the bucket until the next write"
+        );
+    }
+
+    async fn try_clean(&self, key: &Key, mut objects: Objects, ballot: Ballot) -> Result<()> {
+        let is_deletion = objects.settled(ballot).is_some_and(|value| value.content.is_none());
+        loop {
+            self.remove_objects(key, &objects.outdated(key, ballot)).await?;
+            if !is_deletion {
+                return Ok(());
+            }
+            if !objects.is_cut {
+                return self.remove_objects(key, &objects.names_of(key, ballot)).await;
+            }
+            objects = self.list_ballots(key, Retries::OfTheSdk).await?;
+            let view = objects.view();
+            if !view.is_firm || view.ballot() != Some(ballot) {
+                return Ok(());
+            }
+        }
+    }
+}

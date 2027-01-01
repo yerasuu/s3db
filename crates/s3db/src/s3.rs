@@ -20,6 +20,11 @@
 //! if it can't have one. The credentials need write access to
 //! that prefix, and delete access or the object stays there.
 //!
+//! Before that, and before the first `delete_cas` and the opening of a database, one `GET` more looks for
+//! `.conf/s3-arbitration.json`. A bucket that has it is written with
+//! [`experimental_arbitration`](crate::S3Params::experimental_arbitration), and to a backend without it each of those
+//! fails with [`ErrorKind::Config`]: the bucket would look empty to it. Credentials that can't read that key go on.
+//!
 //! [`Backend::delete_cas`] is `DeleteObject` with `If-Match`, which AWS S3
 //! honours on general-purpose buckets. Other endpoints ignore the header,
 //! delete whatever is there and answer `204` exactly as if the etag had
@@ -168,6 +173,7 @@
 
 mod answer_limit;
 mod attempts;
+mod ballots;
 mod body;
 mod clients;
 mod conditional_delete;
@@ -194,7 +200,7 @@ use crate::blocking;
 #[cfg(feature = "streaming")]
 use crate::blocking::Replacement;
 use crate::config::{
-    MIN_MAX_GET_BYTES, MIN_MAX_LIST_BYTES, R2Params, S3Params, ensure_max_get_bytes, ensure_max_list_bytes,
+    Arbitration, MIN_MAX_GET_BYTES, MIN_MAX_LIST_BYTES, R2Params, S3Params, ensure_max_get_bytes, ensure_max_list_bytes,
 };
 use crate::error::ErrorKind;
 use crate::store_clock::{Readings, StoreClock, TimeServer};
@@ -296,6 +302,10 @@ pub struct S3Backend {
     /// and downloads are checked against the ETag, as those have none.
     uses_md5: bool,
     unanswered: Unanswered,
+    /// With `experimental_arbitration`: then nothing is written or read but by way of them.
+    ballots: Option<ballots::Ballots>,
+    /// Once the bucket is known not to be one of those.
+    is_plain: OnceLock<()>,
 }
 
 /// Written out rather than derived: the client's own `Debug` is pages of SDK
@@ -311,6 +321,7 @@ impl std::fmt::Debug for S3Backend {
             .field("conditional_put", &self.conditional_put)
             .field("conditional_delete", &self.conditional_delete)
             .field("hides_nested_keys", &self.hides_nested_keys)
+            .field("ballots", &self.ballots)
             .finish_non_exhaustive()
     }
 }
@@ -322,7 +333,7 @@ impl S3Backend {
 
     pub fn new(cfg: &S3Params) -> Result<Self> {
         let region = cfg.region.clone().unwrap_or_else(|| DEFAULT_REGION.to_string());
-        Self::from_parts(
+        Ok(Self::from_parts(
             aws_sdk_s3::Config::builder().region(Region::new(region)),
             &cfg.bucket,
             &cfg.access_key_id,
@@ -332,7 +343,27 @@ impl S3Backend {
             cfg.allow_insecure_http,
         )?
         .limit_reads(cfg.max_get_bytes, cfg.max_list_bytes)?
-        .with_time_servers(&cfg.time_servers)
+        .with_time_servers(&cfg.time_servers)?
+        .arbitrate(cfg))
+    }
+
+    fn arbitrate(self, cfg: &S3Params) -> Self {
+        match cfg.experimental_arbitration {
+            None => self,
+            Some(Arbitration::Ballots) => {
+                tracing::warn!(
+                    target: "s3db::s3",
+                    bucket = self.bucket,
+                    "opened with experimental_arbitration: it loses writes without a sign if the server ever lists \
+                     less than it has stored, so don't have here the only copy of anything"
+                );
+                S3Backend {
+                    ballots: Some(ballots::Ballots::default()),
+                    spool_owner: spool_owner(cfg.endpoint_url.as_deref(), &format!("{}\0ballots", self.bucket)),
+                    ..self
+                }
+            }
+        }
     }
 
     /// R2's own S3-compatible endpoint is derived from the account id
@@ -386,6 +417,12 @@ impl S3Backend {
         &self.spool_owner
     }
 
+    /// Whether what [`crate::spool`] has queued can be delivered here. Not with ballots yet: it sends a write again that
+    /// may have been carried out, and would have to find out first.
+    pub(crate) fn takes_queued(&self) -> bool {
+        self.ballots.is_none()
+    }
+
     /// Sends the `GET` of a streaming download and returns once its headers are
     /// in, the body still to be read.
     #[cfg(feature = "streaming")]
@@ -402,7 +439,7 @@ impl S3Backend {
 
     /// What a download can be checked against, if anything.
     fn expected_md5(&self, object: &GetObjectOutput) -> Option<content_md5::Expected> {
-        content_md5::Expected::of(object).filter(|_| self.uses_md5)
+        content_md5::Expected::of(object).filter(|_| self.uses_md5 || self.ballots.is_some())
     }
 
     /// [`Backend::get_range`] of no bytes, which no `Range` header can ask for:
@@ -437,11 +474,12 @@ impl S3Backend {
         Ok(Vec::new())
     }
 
-    /// The page, and when the store sent it.
+    /// The page, and when the store sent it. `what` is for the error.
     async fn send_listing(
         &self,
-        prefix: &str,
+        what: &str,
         req: ListObjectsV2FluentBuilder,
+        retries: Retries,
     ) -> Result<(ListObjectsV2Output, Option<DateTime>)> {
         let first_page = req.get_continuation_token().is_none();
         let answered_at = marker::AnsweredAt::default();
@@ -450,7 +488,7 @@ impl S3Backend {
         self.clock.tell();
         // A retry from above starts again from the first page: without the
         // SDK's own, a long listing would need every page to work first time.
-        if first_page {
+        if first_page && retries == Retries::LeftAbove {
             req = Self::leave_retries_above(req);
         }
         let page = req.send().await.or_else(|err| {
@@ -459,7 +497,7 @@ impl S3Backend {
             let permanent = is_too_long || status_is_permanent(&err);
             tag_if(
                 permanent,
-                Err(err).with_context(|| format!("listing {prefix} in {}", self.bucket)),
+                Err(err).with_context(|| format!("listing {what} in {}", self.bucket)),
             )
         })?;
         Ok((page, answered_at.get()))
@@ -517,6 +555,8 @@ impl S3Backend {
             max_list_bytes: MIN_MAX_LIST_BYTES,
             uses_md5: false,
             unanswered: Unanswered::default(),
+            ballots: None,
+            is_plain: OnceLock::new(),
         })
     }
 
@@ -543,7 +583,12 @@ impl S3Backend {
 
     /// What is stored at `key`, a [`marker`] included. No body if it is longer than `limit`.
     async fn read(&self, key: &str, limit: u64) -> Result<(Option<Vec<u8>>, Option<String>)> {
-        let req = self.client().get_object().bucket(&self.bucket).key(key).customize();
+        self.read_named(key, key, limit).await
+    }
+
+    /// [`Self::read`] of the object `name`, which errors call `key`.
+    async fn read_named(&self, name: &str, key: &str, limit: u64) -> Result<(Option<Vec<u8>>, Option<String>)> {
+        let req = self.client().get_object().bucket(&self.bucket).key(name).customize();
         match Self::leave_retries_above(req).send().await {
             Ok(out) => {
                 // Returned as `None` it would read as "no such key", and a
@@ -571,7 +616,7 @@ impl S3Backend {
                 let permanent = status_is_permanent(&err);
                 // Asked all the same, in case the endpoint takes longer keys
                 // and an earlier version stored one.
-                let never_stored = permanent && rejects_key(key, &err);
+                let never_stored = permanent && rejects_key(name, &err);
                 let err = anyhow::Error::new(err).context(format!("couldn't read {key} from S3"));
                 if never_stored {
                     return Err(crate::backend::refused(err));
@@ -714,6 +759,13 @@ impl S3Backend {
         })
     }
 
+    fn ensure_without_ballots(&self, what: &str) -> Result<()> {
+        match self.ballots {
+            None => Ok(()),
+            Some(_) => Err(ballots::unavailable(what)),
+        }
+    }
+
     /// [`Backend::delete`] of a key that a creation without an answer could bring back otherwise.
     async fn delete_leaving_marker(&self, key: &str) -> DeleteOutcome {
         let marked = self.mark_whatever_is_there(key).await;
@@ -761,6 +813,15 @@ impl S3Backend {
             req
         }
     }
+}
+
+/// Who sends the first page of a listing again.
+#[derive(Clone, Copy, PartialEq)]
+enum Retries {
+    /// A decorator, if there is one that does.
+    LeftAbove,
+    /// For what can't be begun again from above.
+    OfTheSdk,
 }
 
 /// [`S3Backend::spool_owner`]: a digest, since it goes into a file name.
@@ -812,6 +873,12 @@ impl Backend for S3Backend {
     }
 
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        if let Some(ballots) = &self.ballots {
+            return self.get_by_ballots(ballots, key).await;
+        }
+        if crate::backend::is_for_database() {
+            self.ensure_plain_bucket().await?;
+        }
         let is_forgetting = crate::backend::is_before_forgetting();
         if is_forgetting || crate::backend::is_noticing_late() || crate::backend::is_before_removing() {
             self.unanswered.look().await;
@@ -850,6 +917,9 @@ impl Backend for S3Backend {
     }
 
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        if let Some(ballots) = &self.ballots {
+            return self.get_range_by_ballots(ballots, key, offset, len).await;
+        }
         if len == 0 {
             return self.empty_range(key, offset).await;
         }
@@ -927,6 +997,9 @@ impl Backend for S3Backend {
     }
 
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        if self.ballots.is_some() {
+            return self.put_by_ballots(key, body, expected_etag).await;
+        }
         ensure_fits(key)?;
         match expected_etag {
             Some(etag) => expected_etag::ensure_one_version(key, etag)?,
@@ -963,6 +1036,9 @@ impl Backend for S3Backend {
     }
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        if self.ballots.is_some() {
+            return self.delete_by_ballots(key).await;
+        }
         self.unanswered.look().await;
         if self.unanswered.removal(key)? == Removal::LeavingMarker {
             return Ok(self.delete_leaving_marker(key).await);
@@ -998,6 +1074,9 @@ impl Backend for S3Backend {
     /// `Conflict` like a mismatched etag: the version the caller meant to
     /// delete is not there either way.
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        if self.ballots.is_some() {
+            return self.delete_cas_by_ballots(key, expected_etag).await;
+        }
         let may_mark = crate::backend::may_mark_deleted();
         expected_etag::ensure_one_version(key, expected_etag)?;
         self.unanswered.look().await;
@@ -1046,6 +1125,7 @@ impl Backend for S3Backend {
     /// deleted: it is [`ErrorKind::Unconfirmed`] instead if the SDK had sent the request
     /// before, as an attempt without an answer may have been carried out.
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        self.ensure_without_ballots("a batch delete")?;
         // The batch request names its keys in XML; one XML can't carry would
         // get the whole batch rejected, so it goes on its own, in the URL.
         // So does one that needs a marker in its place. If any can't be deleted now, none is.
@@ -1119,6 +1199,7 @@ impl Backend for S3Backend {
     /// carries, so neither this process nor the wire moves more than one
     /// page.
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<crate::backend::ListPage> {
+        self.ensure_without_ballots("a listing")?;
         // A later page is of a listing for which it was done.
         if after.is_none() {
             self.before_listing(prefix).await?;
@@ -1138,7 +1219,7 @@ impl Backend for S3Backend {
                 // value; ask for the clamped number rather than pretending a
                 // bigger page was honoured.
                 .max_keys(limit.clamp(1, 1000) as i32);
-            let (out, sent_at) = self.send_listing(prefix, req).await?;
+            let (out, sent_at) = self.send_listing(prefix, req, Retries::LeftAbove).await?;
             let listed = listed_entries(&out)?;
             // `is_truncated` is S3's own answer to "is there more", which is
             // more reliable than comparing the page's length against a
@@ -1178,6 +1259,10 @@ impl Backend for S3Backend {
 
     /// Asked of the endpoint once. A probe that fails is an error and isn't remembered.
     async fn hides_nested_keys(&self) -> Result<bool> {
+        // No object is below another one there.
+        if self.ballots.is_some() {
+            return Ok(false);
+        }
         if let Some(&known) = self.hides_nested_keys.get() {
             return Ok(known);
         }
@@ -1193,6 +1278,7 @@ impl Backend for S3Backend {
     }
 
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.ensure_without_ballots("a listing")?;
         self.before_listing(prefix).await?;
         let mut objects = Vec::new();
         let mut listing = listing::Listing::new(&self.bucket, prefix, None);
@@ -1204,7 +1290,7 @@ impl Backend for S3Backend {
                 .bucket(&self.bucket)
                 .prefix(prefix)
                 .set_continuation_token(listing.token().map(str::to_string));
-            let (out, sent_at) = self.send_listing(prefix, req).await?;
+            let (out, sent_at) = self.send_listing(prefix, req, Retries::LeftAbove).await?;
             let listed = listed_entries(&out)?;
             let has_more = listing.advance(&out, &listed)?;
             let mut seen = self.look_over(listed, sent_at).await?;
@@ -1228,6 +1314,7 @@ impl Backend for S3Backend {
 
     #[cfg(feature = "streaming")]
     async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
+        self.ensure_without_ballots("a streamed upload")?;
         ensure_fits(key)?;
         ensure_listable(key)?;
         // Opened once, so that every attempt reads the same file, whatever the path names by then.
@@ -1249,6 +1336,9 @@ impl Backend for S3Backend {
         let mut attempts_left = MAX_RETRY_ATTEMPTS;
         self.unanswered.look().await;
         self.unanswered.ensure_would_stay(key)?;
+        self.ensure_plain_bucket()
+            .await
+            .with_context(|| format!("couldn't upload {key} to S3"))?;
         // Also if it can't be told: the upload goes on as it can, and is noted if it gets no answer.
         let honours_conditions = self.ensure_conditional_put().await.is_ok();
         let mut conflicts = 0;
@@ -1378,6 +1468,7 @@ impl Backend for S3Backend {
 
     #[cfg(feature = "streaming")]
     async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
+        self.ensure_without_ballots("a streamed download")?;
         let mut attempts_left = MAX_RETRY_ATTEMPTS;
         loop {
             // Before creating `dest`, so that a missing key doesn't leave a file.
@@ -1401,6 +1492,7 @@ impl Backend for S3Backend {
 
     #[cfg(feature = "streaming")]
     async fn get_stream_to(&self, key: &str, dest: &mut (dyn AsyncWrite + Send + Unpin)) -> Result<()> {
+        self.ensure_without_ballots("a streamed download")?;
         let object = self.start_download(key).await?;
         let md5 = self.expected_md5(&object);
         match copy_body(key, object, md5, dest, "to the given writer").await? {
