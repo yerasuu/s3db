@@ -6,11 +6,6 @@
 //! larger ones in random runs. [`Bug`] has the rules of the protocol, each one left out: a model that
 //! didn't notice would prove nothing about the rest.
 //!
-//! **The design has a hole**, which `a_second_cleaner_loses_a_confirmed_write` shows: when somebody
-//! other than who deleted a key cleans up behind the deletion, a write that was confirmed can get
-//! lost. Everything else holds, also with a sweep that takes a turn of its own first
-//! ([`Scenario::sweeps_in_turn`]), which the design doesn't say yet.
-//!
 //! What it takes for granted is what the design does: that a listing is one instant, and shows
 //! whatever was answered before it was asked for.
 
@@ -20,8 +15,7 @@ mod random;
 mod store;
 
 use history::{Answer, Call, Expected, History};
-use model::{EXPLAINED, KeyIndex, Scenario, State, Task};
-use random::{Rules, Sweeps};
+use model::{EXPLAINED, KeyIndex, SWEPT, Scenario, State, Task};
 use stateright::{Checker, HasDiscoveries, Model};
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -63,8 +57,13 @@ pub enum Bug {
     ClaimNotLookedForAgain,
     /// Step 6 before knowing that the value is firm.
     CleansWithoutConfirming,
-    /// Taking a deletion away takes the claims above it too.
+    /// Cleaning takes the claims above the last value too.
     CleansClaimsAbove,
+    /// A sweep takes away the deletion that another wrote, without putting its own over it first.
+    SweepsTheDeletionOfAnother,
+    /// Cleaning leaves a content that came after its claim was deleted, unless it is below the last
+    /// value.
+    LeavesContentWithoutClaim,
     /// It doesn't wait until what is below has gone.
     DeletionGoesWithTheRest,
     /// It waits for what was in one page, and there was more.
@@ -75,8 +74,9 @@ pub enum Bug {
     ListingsLagBehind,
 }
 
-/// Everything that loses, repeats or undoes a write. The two others are in [`NOT_NEEDED`].
-const HARMFUL: [Bug; 20] = [
+/// Everything that loses, repeats or undoes a write. Of the others, two are in [`NOT_NEEDED`], and
+/// [`Bug::LeavesContentWithoutClaim`] leaves deleted content in the bucket.
+const HARMFUL: [Bug; 21] = [
     Bug::ValueCountsWithoutClaim,
     Bug::WritesAgainWithoutLooking,
     Bug::AbsentTakenForSameAbsent,
@@ -93,6 +93,7 @@ const HARMFUL: [Bug; 20] = [
     Bug::ClaimNotLookedForAgain,
     Bug::CleansWithoutConfirming,
     Bug::CleansClaimsAbove,
+    Bug::SweepsTheDeletionOfAnother,
     Bug::DeletionGoesWithTheRest,
     Bug::DeletionGoesAfterOnePage,
     Bug::JoinsPagesOfAKey,
@@ -245,6 +246,24 @@ fn two_deletions() -> Scenario {
     scenario
 }
 
+/// Two sweeps of the same deletion, whose owner may have died at any point of taking it away.
+fn two_sweeps() -> Scenario {
+    let mut scenario = two_cleaners_and_a_blind_writer();
+    scenario.processes.push(vec![Task::Sweep(0)]);
+    scenario.ballots.push(1);
+    scenario.timeouts = 0;
+    scenario
+}
+
+/// One writes over the deletion, and cleans it up as the rest that is below, while the other is late.
+fn written_over_a_deletion() -> Scenario {
+    let mut scenario = two_cleaners_and_a_blind_writer();
+    scenario.processes.push(vec![replace(None, C)]);
+    scenario.ballots.push(1);
+    scenario.timeouts = 0;
+    scenario
+}
+
 /// The objects of the key don't fit in a page.
 fn small_pages() -> Scenario {
     Scenario {
@@ -299,7 +318,8 @@ fn threads() -> usize {
 
 fn holds(scenario: Scenario) {
     let start = Instant::now();
-    let checker = scenario.checker().threads(threads()).spawn_bfs().join();
+    // Going deep first keeps few states in memory, and there is no shortest way to look for.
+    let checker = scenario.checker().threads(threads()).spawn_dfs().join();
     println!(
         "{} states, {} steps deep, {:.1?}",
         checker.unique_state_count(),
@@ -309,14 +329,14 @@ fn holds(scenario: Scenario) {
     checker.assert_properties();
 }
 
-/// Looks for answers that can't be explained, and prints the steps that lead there.
-fn is_broken(scenario: Scenario) -> bool {
+/// Looks for a state where `property` doesn't hold, and prints the steps that lead there.
+fn is_broken(scenario: Scenario, property: &'static str) -> bool {
     let scenario = Scenario {
         reaches: Vec::new(),
         ..scenario
     };
     let bug = scenario.bug;
-    let expected = HasDiscoveries::AllOf(BTreeSet::from([EXPLAINED]));
+    let expected = HasDiscoveries::AllOf(BTreeSet::from([property]));
     let checker = scenario
         .checker()
         .threads(threads())
@@ -324,7 +344,7 @@ fn is_broken(scenario: Scenario) -> bool {
         .spawn_bfs()
         .join();
     println!("without {bug:?}, {} states:", checker.unique_state_count());
-    let path = checker.discovery(EXPLAINED);
+    let path = checker.discovery(property);
     let is_broken = path.is_some();
     for action in path.into_iter().flat_map(stateright::Path::into_actions) {
         println!("  {action:?}");
@@ -334,56 +354,43 @@ fn is_broken(scenario: Scenario) -> bool {
 
 fn breaks(scenario: Scenario, bug: Bug) {
     let bug = Some(bug);
-    assert!(is_broken(Scenario { bug, ..scenario }), "{bug:?} went unnoticed");
+    assert!(
+        is_broken(Scenario { bug, ..scenario }, EXPLAINED),
+        "{bug:?} went unnoticed"
+    );
 }
 
-fn walks(runs: u64, sweeps: Sweeps) {
+fn walks(runs: u64) {
     let start = Instant::now();
-    let rules = Rules { bug: None, sweeps };
-    let (found, totals) = random::search(0..runs, rules, threads());
+    let (found, totals) = random::search(0..runs, None, threads());
     println!("{runs} runs: {totals:?}, {:.1?}", start.elapsed());
     if let Some(seed) = found {
-        for action in random::run(seed, rules).actions {
+        for action in random::run(seed, None).actions {
             println!("  {action:?}");
         }
         panic!("the answers of seed {seed} can't be explained");
     }
 }
 
-/// A hole in the design, with all its rules on. The deletion is firm, and two processes clean up: one
-/// listed before the claim of a slow writer arrived, and the other one after. The first takes the
-/// deletion away without knowing of the claim. The writer sees no key, writes and is told that it
-/// did. Then the delete that the second sent for its claim arrives, and by rule V the value goes.
-///
-/// It has to fail once the design is mended.
-#[test]
-fn a_second_cleaner_loses_a_confirmed_write() {
-    assert!(is_broken(two_cleaners()));
-    assert!(is_broken(two_cleaners_and_a_blind_writer()));
-}
-
-/// What would mend it: a deletion is only taken away by who put it there, whose ballot stops
-/// everybody until all the deletes that it sent are done.
-#[test]
-fn a_sweep_with_its_own_ballot_loses_nothing() {
-    holds(Scenario {
-        sweeps_in_turn: true,
-        ..two_cleaners_and_a_blind_writer()
-    });
-    holds(Scenario {
-        sweeps_in_turn: true,
-        ..sweeping()
-    });
-}
+// The scenarios that the tests without `ignore` leave out are in those `for_longer`: all the others
+// together have to take clearly less than a minute in a debug build.
 
 #[test]
 fn a_write_meets_a_deletion() {
-    holds(write_against_delete());
+    for ballots in [[1, 2], [2, 1]] {
+        holds(Scenario {
+            ballots: ballots.to_vec(),
+            ..write_against_delete()
+        });
+    }
 }
 
 #[test]
 fn two_writers_meet_a_deletion() {
-    holds(race([1, 1, 1]));
+    holds(Scenario {
+        timeouts: 0,
+        ..race([1, 1, 1])
+    });
 }
 
 #[test]
@@ -394,7 +401,7 @@ fn a_created_key_is_deleted_under_its_writer() {
 
 #[test]
 fn the_same_content_comes_back() {
-    holds(same_content_again([2, 1, 1]));
+    holds(same_content_again([1, 1, 1]));
 }
 
 #[test]
@@ -404,12 +411,16 @@ fn a_reader_finishes_what_it_finds() {
 
 #[test]
 fn whatever_there_is_gets_deleted() {
-    holds(unconditional_delete());
+    holds(Scenario {
+        ballots: vec![1, 1, 1],
+        ..unconditional_delete()
+    });
 }
 
 #[test]
 fn a_deleted_key_is_swept() {
     holds(sweeping());
+    holds(two_cleaners_and_a_blind_writer());
 }
 
 #[test]
@@ -422,30 +433,33 @@ fn a_key_is_split_between_pages() {
     holds(listing_keys());
 }
 
-/// Creating without listing first and cleaning up the values without a claim aren't in section 4.
+/// Creating without listing first isn't in section 4.
 #[test]
 fn a_key_is_created_blindly() {
     holds(Scenario {
         creates_blindly: true,
-        cleans_strays: true,
         ..created_and_deleted([1, 1, 1])
     });
 }
 
 #[test]
-fn random_runs_hold_without_sweeps() {
-    walks(25_000, Sweeps::Never);
+fn random_runs_hold() {
+    walks(25_000);
 }
 
 #[test]
-fn random_runs_hold_with_sweeps_in_turn() {
-    walks(25_000, Sweeps::InTurn);
+#[ignore = "takes a minute: for a stress run"]
+fn a_lost_answer_gets_in_the_way_for_longer() {
+    holds(write_against_delete());
+    holds(race([1, 1, 1]));
+    holds(same_content_again([2, 1, 1]));
+    holds(unconditional_delete());
 }
 
 #[test]
-#[ignore = "takes minutes and gigabytes: for a stress run"]
+#[ignore = "takes minutes: for a stress run"]
 fn two_writers_meet_a_deletion_for_longer() {
-    // With a lost answer as well it went past 15 GB without an end.
+    // With a lost answer as well it was never run to its end.
     holds(Scenario {
         timeouts: 0,
         ..race([1, 1, 2])
@@ -453,27 +467,25 @@ fn two_writers_meet_a_deletion_for_longer() {
 }
 
 #[test]
-#[ignore = "takes minutes and gigabytes: for a stress run"]
+#[ignore = "takes minutes: for a stress run"]
 fn deleted_keys_come_back_for_longer() {
     holds(created_and_deleted([2, 2, 1]));
     holds(same_content_again([2, 2, 1]));
 }
 
 #[test]
-#[ignore = "takes minutes and gigabytes: for a stress run"]
+#[ignore = "takes minutes: for a stress run"]
 fn two_clean_up_for_longer() {
+    holds(two_sweeps());
+    holds(written_over_a_deletion());
     holds(two_deletions());
-    holds(Scenario {
-        sweeps_in_turn: true,
-        ..two_cleaners()
-    });
+    holds(two_cleaners());
 }
 
 #[test]
 #[ignore = "takes minutes: for a stress run"]
 fn random_runs_hold_for_longer() {
-    walks(3_000_000, Sweeps::Never);
-    walks(3_000_000, Sweeps::InTurn);
+    walks(6_000_000);
 }
 
 #[test]
@@ -481,36 +493,30 @@ fn some_rules_only_save_requests() {
     for bug in NOT_NEEDED {
         let mended = Scenario {
             bug: Some(bug),
-            sweeps_in_turn: true,
             ..sweeping()
         };
-        assert!(!is_broken(mended), "{bug:?}");
-        let rules = Rules {
-            bug: Some(bug),
-            sweeps: Sweeps::InTurn,
-        };
-        assert_eq!(random::search(0..10_000, rules, threads()).0, None, "{bug:?}");
+        assert!(!is_broken(mended, EXPLAINED), "{bug:?}");
+        assert_eq!(random::search(0..10_000, Some(bug), threads()).0, None, "{bug:?}");
     }
 }
 
 /// The random runs would prove little if they only went where nothing goes wrong.
 #[test]
 fn random_runs_find_most_of_it() {
-    // Both need a late request to come in one of very few places.
-    let rare = [Bug::SendsTheClaimAgain, Bug::ClaimNotLookedForAgain];
-    // It is about what a sweep doesn't do in turns.
-    let with_sweeps = [Bug::CleansClaimsAbove];
+    // They need a late request to come in one of very few places.
+    let rare = [
+        Bug::SendsTheClaimAgain,
+        Bug::ClaimNotLookedForAgain,
+        Bug::SweepsTheDeletionOfAnother,
+    ];
     for bug in HARMFUL.into_iter().filter(|bug| !rare.contains(bug)) {
-        let sweeps = if with_sweeps.contains(&bug) {
-            Sweeps::AsDesigned
-        } else {
-            Sweeps::Never
-        };
-        let rules = Rules { bug: Some(bug), sweeps };
-        let (found, _) = random::search(0..100_000, rules, threads());
+        let (found, _) = random::search(0..100_000, Some(bug), threads());
         let seed = found.unwrap_or_else(|| panic!("{bug:?} went unnoticed"));
-        let same_without = random::run(seed, Rules { bug: None, sweeps });
-        assert!(same_without.is_explained, "{bug:?} isn't what broke seed {seed}");
+        println!("{bug:?}: seed {seed}");
+        assert!(
+            random::run(seed, None).is_explained,
+            "{bug:?} isn't what broke seed {seed}"
+        );
     }
 }
 
@@ -587,12 +593,40 @@ fn a_write_is_confirmed_with_its_claim() {
 
 #[test]
 fn cleaning_waits_for_a_firm_value() {
-    breaks(sweeping(), Bug::CleansWithoutConfirming);
+    breaks(write_against_delete(), Bug::CleansWithoutConfirming);
 }
 
 #[test]
-fn claims_above_a_deletion_stay() {
+fn claims_above_a_firm_value_stay() {
     breaks(sweeping(), Bug::CleansClaimsAbove);
+}
+
+/// Hole B9. The deletion is firm, and two processes clean up: one listed before the claim of a slow
+/// writer arrived, and the other one after. The first takes the deletion away without knowing of the
+/// claim. The writer sees no key, writes and is told that it did. Then the delete that the second
+/// sent for its claim arrives, and by rule V the value goes.
+#[test]
+fn a_deletion_is_taken_away_by_who_wrote_it() {
+    breaks(two_cleaners_and_a_blind_writer(), Bug::SweepsTheDeletionOfAnother);
+}
+
+/// The same, when whoever creates the key lists it first.
+#[test]
+#[ignore = "takes a quarter of a minute: for a stress run"]
+fn a_deletion_is_taken_away_by_who_wrote_it_for_longer() {
+    breaks(two_cleaners(), Bug::SweepsTheDeletionOfAnother);
+}
+
+/// The value of a write that was given up comes after its key was deleted. The counters have started
+/// again, so its ballot is above whatever is written next.
+#[test]
+fn a_value_that_comes_after_its_claim_is_gone_goes_too() {
+    let bug = Some(Bug::LeavesContentWithoutClaim);
+    let scenario = Scenario {
+        bug,
+        ..write_against_delete()
+    };
+    assert!(is_broken(scenario, SWEPT));
 }
 
 #[test]

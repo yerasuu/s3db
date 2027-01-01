@@ -3,10 +3,6 @@
 > **Estado: diseño, sin código.** Para servidores como MEGA S4, que aceptan todas las escrituras condicionales que
 > llegan a la vez ([medidas](measurements-s3.md)) y en los que hoy el driver `s3` se niega a escribir. Lo que falta por
 > decidir está en la [sección 13](#13-decisiones-del-dueño).
->
-> **Parado en el paso 1.** El [modelo en Rust](../crates/s3db/tests/arbitration_model/main.rs) ha encontrado que el
-> borrado completo de la sección 4.3 **pierde una escritura confirmada** si limpia alguien que no es quien borró (B9).
-> Falta decidir el arreglo (D9).
 
 ## 1. Conclusión
 
@@ -190,7 +186,9 @@ Si no hay ningún `a` válido, la clave está ausente, y eso también es firme.
 4. **Escribir `a(b, o)`.** Sin respuesta, se sigue igual: el listado dirá si está.
 5. **Listar.** Si `a(b)` y `p(b)` están y no hay papeleta mayor, está hecho: `Ok`. Si no, no se sabe todavía: paso 1,
    con la regla R.
-6. **Limpiar**, después de contestar: borrar todo lo de papeleta menor que `b`.
+6. **Limpiar**, después de contestar: borrar todo lo de papeleta menor que `b`, y **todo `a` sin su `p` en ese mismo
+   listado, tenga la papeleta que tenga**. Ese no cuenta ni puede volver a contar, así que borrarlo no quita nada a
+   nadie. Si se deja, puede quedarse para siempre (B5).
 
 **Regla R** (contra A3). Quien ya ha enviado algún `a` propio solo puede volver a proponer su cambio si se cumple una de
 estas; si no, `Unconfirmed`:
@@ -216,14 +214,26 @@ Supóngase que en el instante `t` un listado enseña `a(b)`, `p(b)` y ninguna pa
 
 El instante en que ocurre la escritura es el primero en que se cumple la condición de arriba, lo vea o no alguien.
 
-**Borrar del todo.** Un borrado firme `a(t)` se puede quitar del bucket: primero todo lo de papeleta menor, y solo
-cuando esos borrados están confirmados, `a(t)` y `p(t)`. Los contadores empiezan entonces otra vez, y podría parecer
-que una papeleta vieja gana a una nueva. No puede: para escribir su `a`, el atrasado escribió antes su `p`, que se ha
-borrado, y por la regla V no cuenta. Una `p` **mayor** que el último valor firme no se borra nunca, porque puede ser de
-alguien vivo.
+**Borrar del todo.** Quien ha escrito un borrado firme `a(t)` lo puede quitar del bucket: primero todo lo de papeleta
+menor, y solo cuando esos borrados están confirmados, `a(t)` y `p(t)`. Si alguno se queda sin respuesta, se repite o el
+borrado se deja. Los contadores empiezan entonces otra vez, y podría parecer que una papeleta vieja gana a una nueva. No
+puede: para escribir su `a`, el atrasado escribió antes su `p`, que se ha borrado, y por la regla V no cuenta. Una `p`
+**mayor** que el último valor firme no se borra nunca, porque puede ser de alguien vivo.
 
-**Esto solo es cierto si `a(t)` lo quita quien lo escribió.** Que estén confirmados los borrados propios no dice nada de
-los de otro que también esté limpiando: B9.
+**Regla Q.** Un borrado firme **solo lo quita quien lo escribió**, la misma llamada y con su propia papeleta. Que estén
+confirmados los `DELETE` propios no dice nada de los de otro que también esté limpiando: B9. Para todos los demás:
+
+- Quien lee no lo toca: la clave está ausente, y ya está.
+- Quien escribe encima deja un valor con una papeleta mayor, y en el paso 6 lo quita como cualquier otro resto: lo que
+  tapa ahora es su valor.
+- `sweep`, y quien encuentre el de un proceso muerto y lo quiera quitar, escribe antes **su propio borrado encima**, con
+  los pasos 2 a 5, y quita ese.
+
+Con ella ningún `DELETE` de una papeleta viva queda suelto. Quien limpia por debajo de `b`, suya o la de un valor firme
+de otro, solo nombra lo que había en un listado en el que no contaba nada por encima. Mientras `b` esté, tapa todo eso.
+Y `b` solo desaparece de dos formas: la quita su dueño, que ha esperado a sus `DELETE`, o queda por debajo de una `d`
+mayor, que listó después y vio todo lo que siguiera ahí. Si `d` es un borrado, su dueño espera también a eso antes de
+quitarlo.
 
 A diferencia de las marcas de hoy ([`s3/marker.rs`](../crates/s3db/src/s3/marker.rs)), aquí no queda nada en el sitio de
 lo borrado, ni hay que esperar 31 minutos.
@@ -236,19 +246,19 @@ lo borrado, ni hay que esperar 31 minutos.
 | B2 | Una `p(b)` duplicada por un proxy llega después de que se borre, **y** también llega tarde su `a(b)`, con la clave borrada del todo entre medias. El valor viejo reaparece | Un solo intento por papeleta y no reutilizar ninguna. Queda el duplicado de un tercero |
 | B3 | Escritores que se quitan el turno unos a otros sin acabar. Con 8 y sin esperas, de 10 a 14 s por escritura (p50) | Espera aleatoria creciente: con 8, baja a 1,4 y 2,4 s para quien gana, pero **entre todos sale una escritura cada 9 s**, peor que los 4,6 s sin ella. Con 2, una cada 0,8 s; con 4, cada 2,9 s. No hay cota. Vale para claves con uno o dos escritores a la vez; para más hay que ajustar las esperas o turnarse con un cerrojo, que solo sería una ayuda y no la garantía |
 | B4 | Más de 1 000 objetos por encima del último valor: no caben en la página que se lee | Orden inverso en los nombres, para que lo mayor salga primero. Si aun así no se llega a un `a` válido y la página está cortada, error |
-| B5 | Tras una limpieza que no llegó a hacerse, el contenido anterior o borrado sigue en el bucket | La siguiente escritura lo quita. Si no la hay, `sweep` (sección 9). **Falta un caso:** un `a` que llega cuando ya se ha borrado su `p` no cuenta, pero si los contadores han vuelto a empezar puede tener una papeleta mayor que las nuevas, y entonces nadie lo quita nunca. Un `a` sin su `p` en el mismo listado se puede borrar siempre, tenga la papeleta que tenga |
+| B5 | Tras una limpieza que no llegó a hacerse, el contenido anterior o borrado sigue en el bucket | La siguiente escritura lo quita. Si no la hay, `sweep` (sección 9). Un `a` que llega cuando ya se ha borrado su `p` no cuenta, pero si los contadores han vuelto a empezar puede tener una papeleta mayor que las nuevas: por eso los `a` sin su `p` se borran tengan la papeleta que tengan (paso 6). Hasta que alguien limpie, ese contenido sigue ahí |
 | B6 | Más respuestas `Unconfirmed` que con un servidor normal: hasta 13 por cada 24 aceptadas con 8 escritores | Las trata [`doubt.rs`](../crates/s3db/src/doubt.rs). Se pueden reducir añadiendo al nombre de `a` la escritura a la que sustituye; eso no está en el modelo |
 | B7 | Un proceso sin el modo activado, o una versión anterior, escribe en el bucket | Sección 5.2. No se puede impedir a quien tiene credenciales |
 | B8 | Leer puede necesitar escribir | Documentarlo. Con solo lectura, error tras unos intentos |
-| B9 | Dos procesos limpian detrás de un mismo borrado firme. **Se pierde una escritura confirmada, con todas las reglas puestas y el servidor perfecto.** Abajo, paso a paso | **Sin decidir (D9)** |
+| B9 | Dos procesos limpian detrás de un mismo borrado firme, y uno lo quita mientras queda en camino un `DELETE` del otro. **Se pierde una escritura confirmada, con el servidor perfecto.** Abajo, paso a paso | Regla Q: solo lo quita quien lo escribió (D9) |
 
-**B9, paso a paso.** La clave no existe.
+**B9, paso a paso, sin la regla Q.** La clave no existe.
 
 1. `W` quiere crearla. Lista, no ve nada y envía `p(1w)`, que tarda en llegar.
 2. Otro la crea con la papeleta 1, y `D` la borra con la 2. El borrado `a(2)` es firme. `D` ha listado `p(1)` y `a(1)`,
    los borra y lo ve confirmado.
 3. Llega `p(1w)`.
-4. `S`, un `sweep` u otro que lista la clave y termina el borrado (sección 7), ve el borrado firme y `p(1w)` por debajo.
+4. `S`, un `sweep` u otro que lista la clave y quiere terminar el borrado, ve el borrado firme y `p(1w)` por debajo.
    Envía el `DELETE` de `p(1w)`, que tarda en llegar.
 5. `D` quita `a(2)` y `p(2)`: todo lo que él vio ya no está.
 6. `W` lista. No hay valor y su papeleta es la mayor: escribe `a(1w)`, vuelve a listar, están las dos y ninguna mayor.
@@ -259,11 +269,9 @@ lo borrado, ni hay que esperar 31 minutos.
 Volver a listar antes del paso 5 no basta: `p(1w)` y el listado de `S` pueden caer justo después. Lo que falla es que
 queda en camino un `DELETE` de una papeleta viva cuando desaparece el borrado que la tapaba.
 
-Lo que lo cerraría: **un borrado firme solo lo quita quien lo escribió, con su propia papeleta.** Un `sweep` que
-encuentra uno ajeno propone la ausencia por encima con la suya, y quita la suya cuando sus propios `DELETE` están
-confirmados. Mientras haya un `DELETE` de alguien en camino, su papeleta sigue tapando. Cuesta a `sweep` 2 `PUT` y 2
-`LIST` más por cada borrado que encuentre. El modelo no encuentra fallos con esta regla (sección 11), pero no es parte
-del diseño hasta que se decida.
+La regla Q lo cierra: en el paso 4, `S` propone la ausencia con su papeleta, mayor que la 2, y solo después envía el
+`DELETE` de `p(1w)`. Hasta que ese `DELETE` esté confirmado, `S` no quita su borrado, y `W` ve en el paso 6 una papeleta
+mayor que la suya. Cuesta a `sweep` 2 `PUT` y 2 `LIST` más por cada borrado que encuentre.
 
 ## 5. Disposición en el bucket
 
@@ -312,7 +320,7 @@ En los dos protocolos, `L` es el listado de una clave. Lo que hace hoy el driver
 | `get`, `get_uncached` | `L`, y `GET` del objeto. Si el `GET` da `404`, alguien lo ha sustituido y limpiado: otra vez desde `L`, con un límite. El `etag` es el MD5, entre comillas, como hoy. `max_get_bytes` se comprueba con el tamaño del listado, antes de descargar |
 | `get_range` | Igual, con `Range` sobre el objeto, que tiene los mismos desplazamientos porque el cuerpo no lleva envoltorio. Cada bloque de una SST cuesta un `L` más. No se puede recordar el nombre sin más: durante la limpieza se leería una versión sustituida |
 | `put_cas` | Sección 4.2 (o 3.2). `None` es «ausente». `expected_etag::ensure_one_version` sigue delante. Los de un ETag igual por tener el mismo cuerpo se comportan como en S3 |
-| `delete_cas` | Lo mismo, proponiendo la ausencia, y después se quita del todo (4.3). No usa `marker.rs`, y vale para todos, no solo para `delete_marking` |
+| `delete_cas` | Lo mismo, proponiendo la ausencia, y después quien lo ha escrito lo quita del todo (4.3, regla Q). No usa `marker.rs`, y vale para todos, no solo para `delete_marking` |
 | `delete` | Un borrado sin condición: propone la ausencia sobre lo que haya. Sin objetos, no hace nada más. Si solo hay una `p` de alguien, propone igual: así su valor ya no puede aparecer después |
 | `delete_many` | `delete` de cada clave, con hasta 16 a la vez, y los borrados físicos juntos en `DeleteObjects`. **Mucho más caro que hoy**: unas 6 peticiones por clave en vez de una por cada 1 000. Para lo que tiene nombre propio y nunca se reescribe (`sst/`, `blob/`, `ckpt/`, trozos) valdría borrar los objetos listados sin más, con un aviso interno como `never_deleted`. Es una mejora aparte |
 | `put_stream` | Se sube a `.s3db-ballots-data/<azar>`, y con eso hecho se pide turno y se copia con `CopyObject` a `a(b)`: durante una subida de minutos cualquiera quitaría el turno. Luego se borra. Sin condición: sustituye a lo que haya. Copiar objetos grandes no está medido; si no vale, el valor sería una referencia, y entonces cambian la limpieza y `get` |
@@ -356,8 +364,8 @@ Con papeletas. Un `PUT` sin respuesta puede llegar mucho después o nunca.
 | `a(b)` sin respuesta | Quizá el valor, quizá más tarde | El escritor lista. Si está y nadie le supera, `Ok`. Si no, vuelve a intentarlo con otra papeleta: el que llegue tarde tiene una menor, y no cuenta |
 | Muerte tras `a(b)` | El valor, puede que ya firme | Lo termina la siguiente lectura o escritura. Quien llamó no recibió respuesta: pudo ocurrir |
 | `LIST` sin respuesta | Nada | Se repite: no cambia nada |
-| Muerte antes o durante la limpieza | Objetos de papeletas menores | No cuentan. Los quita la siguiente escritura o `sweep` |
-| Muerte al borrar del todo | Lo menor se borra primero, así que el borrado sigue ahí | Quien liste la clave termina, y ahí está B9 |
+| Muerte antes o durante la limpieza | Objetos de papeletas menores | No cuentan. Los quita la siguiente escritura o `sweep`, también un `a` que llegue después de que se borre su `p` |
+| Muerte al borrar del todo | Lo menor se borra primero, así que el borrado sigue ahí, y quizá algún `DELETE` en camino | La clave está ausente y nadie termina el borrado de otro (regla Q). Lo quita la siguiente escritura, que queda encima, o `sweep`, con uno suyo |
 | Un `DELETE` que llega tarde | Nada | Solo nombra objetos que no se vuelven a escribir. Hoy un `DELETE` tardío se lleva lo que haya |
 | Un proceso parado horas entre 3 y 4 | Un `a(b)` viejo | Su `p` se ha borrado o hay papeletas mayores. En los dos casos no cuenta, y al listar lo ve |
 
@@ -388,7 +396,9 @@ puede, así que **no hay nada que rechazar durante 31 minutos** por ellas, y tam
 
 Una excepción: `forget_key` tiene que saber que nada sellado con la clave vieja va a aparecer. Un `a(b)` tardío que
 cuenta (su `p` está y nadie la ha superado) puede. Se conserva `ensure_nothing_to_store` para lo de esta máquina, y
-además se cierra toda `p` sin valor que haya en el bucket, que es un recorrido entero.
+además se cierra toda `p` sin valor que haya en el bucket, que es un recorrido entero. Se cierra como en `sweep`, con
+una ausencia propia encima, también si lo que la tapa es un borrado firme de otro: su dueño puede quitarlo sin haber
+visto esa `p` (regla Q).
 
 ### 8.3 Spool
 
@@ -418,13 +428,14 @@ del modo es una copia lógica a otro bucket, nunca un cambio en el sitio.
 
 ## 9. Limpieza
 
-**Papeletas.** Tras cada escritura, lo de papeleta menor. Tras un borrado, todo, en dos lotes y con el primero
-confirmado. Aquí no basta una página: si el listado está cortado, hay que seguir hasta que no quede nada menor, o al
-quitar el borrado reaparece un valor viejo. Y si limpian dos a la vez se puede perder una escritura (B9). Un `sweep`
-nuevo, que recorre la raíz, para lo que dejen los procesos muertos: papeletas menores que un valor firme, borrados
-firmes, y datos de `put_stream` sin usar. Este último es lo único que necesita edad, porque una subida lenta puede
-seguir viva: un día, por la hora del servidor. Una `p` sin valor de una clave ausente se quita proponiendo la ausencia,
-nunca borrándola directamente.
+**Papeletas.** Tras cada escritura, lo de papeleta menor. Tras un borrado, lo hace quien lo ha escrito: todo, en dos
+lotes y con el primero confirmado. Aquí no basta una página: si el listado está cortado, hay que seguir hasta que no
+quede nada menor, o al quitar el borrado reaparece un valor viejo. Un `sweep` nuevo, que recorre la raíz, para lo que
+dejen los procesos muertos: papeletas menores que un valor firme, `a` sin su `p`, borrados firmes, siempre con uno
+propio encima (regla Q), y datos de `put_stream` sin usar. Este último es lo único que necesita edad, porque una subida
+lenta puede seguir viva: un día, por la hora del servidor. Una `p` sin valor de una clave ausente se quita proponiendo
+la ausencia, nunca borrándola directamente. Un `a` sin su `p`, en cambio, se borra sin más, también si es lo único que
+hay. Pero el último nombre de una página cortada no dice nada: su `p` puede ser el primero de la siguiente.
 
 **Subidas.** Cuando `C(n)` está guardada:
 
@@ -486,16 +497,20 @@ Después, el mismo protocolo de papeletas **en Rust**, en
 todos los órdenes de llegada, dos procesos con dos papeletas cada uno o tres con una o dos, y una petición sin
 respuesta. Los grandes, al azar: de 3 a 5 procesos con cuatro operaciones, una o dos claves, páginas pequeñas,
 contenidos que se repiten, borrados sin condición, `sweep` y listados de varias claves. Tras cada petición que llega se
-comprueba también lo que leería cualquiera en ese instante.
+comprueba también lo que leería cualquiera en ese instante. Y cuando todos acaban, que un `sweep` no deja más contenido
+que el último valor, ni nada de una clave borrada, aunque lo que siga en camino no llegue nunca. Las pruebas de siempre
+recorren los casos más pequeños en medio minuto; los demás están en las que acaban en `for_longer`, con `--ignored`.
 
-- Sin `sweep` no aparece ningún fallo. Con el `sweep` de la sección 9 aparece **B9**, con cuatro procesos y sin que se
-  pierda ninguna respuesta. Al azar es raro: la primera vez salió en la ejecución 245 318.
+- Con todas las reglas no aparece ningún fallo.
+- **B9** lo encontró el modelo: la primera versión de este diseño dejaba que cualquiera quitara un borrado firme. Hacen
+  falta cuatro procesos, y ninguna respuesta perdida. Al azar es raro: la primera vez salió en la ejecución 245 318.
 - Al quitar cualquiera de estas reglas, falla: la V; la R, y cada una de sus condiciones por separado; no reenviar una
   `p`; nombrar en `c` solo lo firme; el listado del paso 3; conservar `o` al terminar lo de otro; el listado del paso 5,
-  y mirar en él la propia `p`; limpiar solo tras el paso 5; no borrar las `p` mayores que un borrado; esperar a los
-  borrados menores, los de todas las páginas; volver a listar una clave partida entre dos páginas; y S1.
+  y mirar en él la propia `p`; limpiar solo tras el paso 5; no borrar las `p` mayores que el último valor; la Q; borrar
+  los `a` sin su `p`; esperar a los borrados menores, los de todas las páginas; volver a listar una clave partida entre
+  dos páginas; y S1.
 - En la regla R, una clave ausente no es «la misma escritura» que otra ausencia anterior.
-- La comprobación del paso 3 de que no hay papeleta mayor solo ahorra peticiones, con B9 cerrado: el paso 5 ve lo mismo.
+- La comprobación del paso 3 de que no hay papeleta mayor solo ahorra peticiones: el paso 5 ve lo mismo.
 - Crear sin el listado del paso 1 (4 peticiones, sección 6) no añade fallos.
 
 **No es una demostración.** El de Python es al azar y no exhaustivo, con una sola clave, supone S1 a S6 ciertas, y no
@@ -575,16 +590,15 @@ terminar.
 | D4 | Bucket con la marca y modo sin activar | a) Fallar solo al escribir y al abrir una base. b) También en la primera lectura, un `GET` más por backend para todos | **a)** |
 | D5 | Formato | a) Raíz propia y bucket vacío para empezar. b) Convivir con objetos normales | **a)**. Queda fuera de la promesa de compatibilidad mientras sea experimental, con versión en la marca |
 | D6 | Alcance | a) Todo `Backend`. b) Solo lo que el motor de `db` necesita | **a)**, pero sin la mejora de `delete_many`, que va aparte. Un `Backend` a medias es una trampa |
-| D7 | Versión | a) 0.9.0. b) Después, en una 0.9.z | **b)**: es una función nueva que no rompe nada, y no debe retrasar el motor |
+| D7 | Versión | a) 0.9.0. b) Después, en una 0.9.z | Decidido por el dueño: **a)**, la 0.9.0 espera a que este modo esté terminado y validado |
 | D8 | Qué se promete | a) «Experimental, no lo uses como única copia». b) Lo mismo que en los demás | **a)**, en la documentación y con un aviso en el registro cada vez que se abre |
-| D9 | Quién quita un borrado firme (B9) | a) Solo quien lo escribió; `sweep` pone antes el suyo encima. b) Nadie: el borrado se queda para siempre, dos objetos vacíos por clave borrada (sin probar en el modelo). c) Lo del diseño, que pierde datos | **a)**. b) es lo más simple si a) no convence |
+| D9 | Quién quita un borrado firme (B9) | a) Solo quien lo escribió; `sweep` pone antes el suyo encima. b) Nadie: el borrado se queda para siempre, dos objetos vacíos por clave borrada (sin probar en el modelo). c) Lo del diseño, que pierde datos | **a), aceptada**: es la regla Q |
 
 ## 14. Pasos
 
 Cada uno se puede integrar solo, y nada se puede activar hasta el 6.
 
-1. El modelo en Rust, con las reglas V y R y el borrado completo. **Si encuentra algo, se para aquí.** Hecho, y ha
-   encontrado B9: hace falta D9 para seguir.
+1. El modelo en Rust, con las reglas V, R y Q y el borrado completo. Hecho: encontró B9, y la regla Q lo cierra.
 2. Los nombres: papeletas, escapado y su lectura estricta. Funciones puras, con pruebas por la API que se decida.
 3. El falso servidor: `PUT` tardíos, listados atrasados y `CopyObject`.
 4. Decidir sobre una clave: listar, dejar firme, proponer, limpiar. Sin conectar.

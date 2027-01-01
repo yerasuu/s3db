@@ -6,7 +6,7 @@
 use crate::Bug;
 use crate::history::{Answer, Expected};
 use crate::model::{Action, Scenario, Shown, State, Task};
-use crate::store::{Request, Value};
+use crate::store::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Ends a run in which processes keep taking the turn from each other.
@@ -44,40 +44,15 @@ struct Rates {
 pub struct Run {
     pub actions: Vec<Action>,
     pub is_explained: bool,
-    /// Values without a claim that were left in a key after it was deleted.
-    pub strays: usize,
     pub unconfirmed: usize,
 }
 
-/// What the runs of a search have in common.
-#[derive(Debug, Clone, Copy)]
-pub struct Rules {
-    pub bug: Option<Bug>,
-    pub sweeps: Sweeps,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Sweeps {
-    Never,
-    AsDesigned,
-    /// See `Scenario::sweeps_in_turn`.
-    InTurn,
-}
-
-pub fn run(seed: u64, rules: Rules) -> Run {
+pub fn run(seed: u64, bug: Option<Bug>) -> Run {
     let mut dice = Dice(seed);
-    let mut scenario = Scenario {
-        bug: rules.bug,
-        sweeps_in_turn: rules.sweeps == Sweeps::InTurn,
+    let scenario = Scenario {
+        bug,
         ..scenario(&mut dice)
     };
-    if rules.sweeps == Sweeps::Never {
-        for task in scenario.processes.iter_mut().flatten() {
-            if let Task::Sweep(key) = *task {
-                *task = Task::Read(key);
-            }
-        }
-    }
     let rates = Rates {
         unanswered: dice.pick(&[0, 50, 200]),
         late: dice.pick(&[20, 150, 400]),
@@ -99,15 +74,12 @@ pub fn run(seed: u64, rules: Rules) -> Run {
         }
         walk.go_on(&left, &rates, &mut dice);
     }
-    let strays = if walk.state.is_explained() && walk.scenario.page == usize::MAX && rules.bug.is_none() {
-        walk.go_alone(last)
-    } else {
-        0
-    };
+    if walk.state.is_explained() && walk.scenario.page == usize::MAX && bug.is_none() {
+        walk.go_alone(last);
+    }
     Run {
         is_explained: walk.state.is_explained(),
         actions: walk.actions,
-        strays,
         unconfirmed: walk.unconfirmed,
     }
 }
@@ -139,7 +111,6 @@ fn scenario(dice: &mut Dice) -> Scenario {
         timeouts: u8::MAX,
         crashes: u8::MAX,
         fetches: true,
-        cleans_strays: dice.hits(500),
         creates_blindly,
         ..Scenario::default()
     }
@@ -203,35 +174,18 @@ impl Walk {
     }
 
     /// Whatever the others left, one process that nobody gets in the way of has to manage: the dead
-    /// don't block a key.
-    fn go_alone(&mut self, who: usize) -> usize {
-        while !self.scenario.is_over(&self.state, who) {
-            match self.state.awaited(who) {
-                Some((key, request)) => self.take(Action::Arrive(key, request)),
-                None => {
-                    self.take(Action::Step(who, self.new_tie(), Shown::Now));
-                    let answer = self.state.processes[who].last_answer;
-                    assert!(
-                        matches!(answer, None | Some(Answer::Value(_) | Answer::Written)),
-                        "alone, it got {answer:?}"
-                    );
-                }
-            }
-        }
-        loop {
-            let is_delete = |request: &&Request| matches!(request, Request::Delete(_));
-            let delete = self.state.keys[0].on_their_way.iter().find(is_delete).copied();
-            let next = delete.map(|request| Action::Arrive(0, request));
-            let Some(action) = next.or_else(|| Scenario::cleanings(&self.state).next()) else {
-                break;
-            };
+    /// don't block a key. It deletes the first one in the end, and nothing of it may be left.
+    fn go_alone(&mut self, who: usize) {
+        while let Some(action) = self.scenario.next_alone(&self.state, who, self.new_tie()) {
             self.take(action);
+            let answer = self.state.processes[who].last_answer;
+            assert!(
+                matches!(answer, None | Some(Answer::Value(_) | Answer::Written)),
+                "alone, it got {answer:?}"
+            );
         }
         let left = &self.state.keys[0].objects;
-        assert_eq!(left.claims().count(), 0, "a deleted key left claims: {left:?}");
-        let strays = left.names().count();
-        assert!(strays == 0 || !self.scenario.cleans_strays, "strays are left: {left:?}");
-        strays
+        assert!(left.0.is_empty(), "a deleted key left {left:?}");
     }
 }
 
@@ -239,11 +193,10 @@ impl Walk {
 pub struct Totals {
     pub actions: AtomicU64,
     pub unconfirmed: AtomicU64,
-    pub with_strays: AtomicU64,
 }
 
 /// The first seed found whose answers can't be explained.
-pub fn search(seeds: std::ops::Range<u64>, rules: Rules, threads: usize) -> (Option<u64>, Totals) {
+pub fn search(seeds: std::ops::Range<u64>, bug: Option<Bug>, threads: usize) -> (Option<u64>, Totals) {
     let next = AtomicU64::new(seeds.start);
     let found = AtomicU64::new(u64::MAX);
     let totals = Totals::default();
@@ -255,12 +208,9 @@ pub fn search(seeds: std::ops::Range<u64>, rules: Rules, threads: usize) -> (Opt
                     if seed >= seeds.end {
                         break;
                     }
-                    let run = run(seed, rules);
+                    let run = run(seed, bug);
                     totals.actions.fetch_add(run.actions.len() as u64, Ordering::Relaxed);
                     totals.unconfirmed.fetch_add(run.unconfirmed as u64, Ordering::Relaxed);
-                    totals
-                        .with_strays
-                        .fetch_add(u64::from(run.strays > 0), Ordering::Relaxed);
                     if !run.is_explained {
                         found.fetch_min(seed, Ordering::Relaxed);
                     }
