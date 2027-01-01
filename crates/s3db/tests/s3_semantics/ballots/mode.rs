@@ -64,34 +64,6 @@ fn it_is_only_turned_on_by_its_name_and_only_for_s3() {
     assert!(toml::from_str::<BackendConfig>(&format!("{r2}{MODE}")).is_err());
 }
 
-/// Done as without ballots, each would be on other objects than the values.
-#[cfg(feature = "streaming")]
-#[tokio::test]
-async fn what_is_not_there_yet_is_refused_and_sends_nothing() {
-    let fake = start().await;
-    let s3 = ready(&fake).await;
-    create(&*s3, "k", b"v").await;
-    let before = fake.snapshot();
-    requests(&fake);
-
-    let dir = tempfile::tempdir().unwrap();
-    let (source, dest) = (dir.path().join("source"), dir.path().join("dest"));
-    std::fs::write(&source, b"new").unwrap();
-    let errors = [
-        s3.put_stream("k", &source).await.unwrap_err(),
-        s3.put_stream("new", &source).await.unwrap_err(),
-        s3.get_stream("k", &dest).await.unwrap_err(),
-        s3.get_stream_to("k", &mut Vec::new()).await.unwrap_err(),
-    ];
-    assert!(!dest.exists());
-    for error in &errors {
-        refused(error, "experimental_arbitration");
-    }
-    assert!(!s3.hides_nested_keys().await.unwrap());
-    assert_eq!(requests(&fake), sent(0, 0, 0, 0));
-    assert!(fake.snapshot() == before);
-}
-
 /// A delivery sends again what may have been stored already.
 #[tokio::test]
 async fn nothing_is_queued_nor_delivered_from_a_queue() {

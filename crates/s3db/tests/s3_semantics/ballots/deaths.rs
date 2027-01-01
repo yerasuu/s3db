@@ -16,6 +16,10 @@ enum Change {
     Replace,
     DeleteCas,
     Delete,
+    #[cfg(feature = "streaming")]
+    CreateFromFile,
+    #[cfg(feature = "streaming")]
+    ReplaceFromFile,
 }
 
 /// What a call said.
@@ -28,14 +32,38 @@ enum Said {
 }
 
 impl Change {
-    const ALL: [Change; 4] = [Change::Create, Change::Replace, Change::DeleteCas, Change::Delete];
+    const ALL: &[Change] = &[
+        Change::Create,
+        Change::Replace,
+        Change::DeleteCas,
+        Change::Delete,
+        #[cfg(feature = "streaming")]
+        Change::CreateFromFile,
+        #[cfg(feature = "streaming")]
+        Change::ReplaceFromFile,
+    ];
 
     fn before(self) -> Option<&'static [u8]> {
-        (self != Change::Create).then_some(OLD)
+        match self {
+            Change::Create => None,
+            #[cfg(feature = "streaming")]
+            Change::CreateFromFile => None,
+            _ => Some(OLD),
+        }
     }
 
     fn after(self) -> Option<&'static [u8]> {
-        matches!(self, Change::Create | Change::Replace).then_some(NEW)
+        (!matches!(self, Change::DeleteCas | Change::Delete)).then_some(NEW)
+    }
+
+    /// The first of its requests that stores the value where others see it. Before it there are two listings and a claim,
+    /// and of a file also its upload, and what checks it.
+    fn sends_value_at(self) -> usize {
+        match self {
+            #[cfg(feature = "streaming")]
+            Change::CreateFromFile | Change::ReplaceFromFile => 5,
+            _ => 3,
+        }
     }
 
     async fn run(self, backend: &dyn Backend) -> Said {
@@ -48,6 +76,13 @@ impl Change {
                 1 => Ok(Cas::Ok),
                 _ => return Said::Unknown,
             },
+            #[cfg(feature = "streaming")]
+            Change::CreateFromFile | Change::ReplaceFromFile => {
+                let source = tempfile::NamedTempFile::new().unwrap();
+                std::fs::write(source.path(), NEW).unwrap();
+                let stored = backend.put_stream(KEY, source.path()).await;
+                stored.map(|()| Cas::Ok)
+            }
         };
         match changed {
             Ok(Cas::Ok) => Said::Done,
@@ -92,7 +127,7 @@ async fn requests_of(change: Change) -> usize {
 /// Each request of each change, with each of `kinds`.
 async fn every_request<K: Copy>(kinds: &[K]) -> Vec<(Change, usize, K)> {
     let mut cases = Vec::new();
-    for change in Change::ALL {
+    for &change in Change::ALL {
         for at in 0..requests_of(change).await {
             cases.extend(kinds.iter().map(|kind| (change, at, *kind)));
         }
@@ -216,6 +251,8 @@ async fn without_an_answer(change: Change, at: usize, cut: Cut, is_retried: bool
         Said::NotDone => vec![change.before()],
         Said::Unknown => vec![change.before(), change.after()],
     };
+    // Only what lands once its caller has gone stays.
+    assert_eq!(uploads(&fake), Vec::<String>::new(), "{case}");
     let late = async {
         if is_late {
             held.release().await;
@@ -258,8 +295,8 @@ async fn a_change_whose_store_stops_answering_says_what_it_knows() {
                 Said::NotDone => vec![change.before()],
                 Said::Unknown => vec![change.before(), change.after()],
             };
-            // The value is the fourth request, and until the listing after it nobody can tell.
-            let has_sent = at >= 3;
+            // Until the listing after it nobody can tell.
+            let has_sent = at >= change.sends_value_at();
             match change {
                 Change::Delete => assert_eq!(said == Said::Done, at >= 5, "{case}"),
                 _ => assert_eq!(said == Said::NotDone, !has_sent, "{case}"),
@@ -331,7 +368,7 @@ async fn a_read_finishes_what_was_left_halfway() {
 #[tokio::test]
 async fn a_read_that_finishes_a_write_can_be_cut_anywhere() {
     let mut cases = Vec::new();
-    for change in Change::ALL {
+    for &change in Change::ALL {
         let (fake, s3) = reader_of_halfway(change).await;
         read(&*s3, KEY).await;
         for at in 0..fake.count("") {

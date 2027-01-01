@@ -6,9 +6,9 @@
 use super::super::{Retries, S3Backend};
 use super::names::{Ballot, Key, Origin, Part};
 use super::objects::{Content, Objects, View};
-use super::requests::Copied;
+use super::requests::{Copied, copy_time};
 use crate::backend::{is_permanent, undecided};
-use crate::error::{ErrorKind, fail, is_corrupt};
+use crate::error::{ErrorKind, check, fail, is_corrupt};
 use crate::resilience::full_jitter_backoff;
 use anyhow::Result;
 use bytes::Bytes;
@@ -29,11 +29,17 @@ const MAX_DOUBLINGS: u32 = 5;
 
 pub(super) enum Goal<'a> {
     Read,
-    Write {
-        expected: Expected<'a>,
-        /// `None` to delete the key.
-        new: Option<Bytes>,
-    },
+    Write { expected: Expected<'a>, new: New },
+}
+
+/// What a key is to have.
+pub(super) enum New {
+    /// Nothing: to delete it.
+    Nothing,
+    Body(Bytes),
+    /// What is under this name, which nobody else knows.
+    #[cfg(feature = "streaming")]
+    Uploaded(Content),
 }
 
 impl Goal<'_> {
@@ -41,7 +47,19 @@ impl Goal<'_> {
     pub(super) fn deletion() -> Self {
         Goal::Write {
             expected: Expected::Anything,
-            new: None,
+            new: New::Nothing,
+        }
+    }
+
+    /// What is to be copied to the key.
+    fn uploaded(&self) -> Option<&Content> {
+        match self {
+            #[cfg(feature = "streaming")]
+            Goal::Write {
+                new: New::Uploaded(source),
+                ..
+            } => Some(source),
+            _ => None,
         }
     }
 }
@@ -202,6 +220,16 @@ impl Call<'_> {
             let objects = self.list().await?;
             if let Some(value) = objects.settled(ballot) {
                 let content = value.content.clone();
+                if let (Some(source), Some(stored)) = (self.goal.uploaded(), &content) {
+                    check!(
+                        Unconfirmed,
+                        stored.size == source.size,
+                        "the store says that it copied {}, and has {} bytes of {}",
+                        self.key,
+                        stored.size,
+                        source.size
+                    );
+                }
                 self.left = Some(Left { objects, ballot });
                 return self.answer(then, content.as_ref());
             }
@@ -242,13 +270,13 @@ impl Call<'_> {
         if view.is_firm && !expected.is_met(view.content()) {
             return Ok(Some(Answer::Conflict));
         }
-        Ok((new.is_none() && objects.is_empty()).then_some(Answer::Written))
+        Ok((matches!(new, New::Nothing) && objects.is_empty()).then_some(Answer::Written))
     }
 
     /// Takes a ballot above all there are. `None` if its claim got no answer: whether it is there or not, it isn't used.
     async fn claim(&mut self, objects: &Objects) -> Result<Option<Ballot>> {
         let key = self.key;
-        if self.ballots_left == 0 || self.began.elapsed() > MAX_TIME {
+        if self.ballots_left == 0 || self.began.elapsed() > self.max_time() {
             fail!(
                 Unconfirmed,
                 "{key}: others kept taking the turn, or the store didn't answer"
@@ -286,12 +314,12 @@ impl Call<'_> {
                 }
                 let known = self.sent.as_ref().map(|sent| sent.origin);
                 if let Some(origin) = known.filter(|known| view.origin() == Some(*known)) {
-                    self.send_own(ballot, origin, new.clone()).await?;
+                    self.send_own(ballot, origin, new).await?;
                     return Ok(Turn::Sent(Then::Written));
                 }
                 if expected.is_met(view.content()) {
                     let origin = known.unwrap_or(ballot.random);
-                    self.send_own(ballot, origin, new.clone()).await?;
+                    self.send_own(ballot, origin, new).await?;
                     self.sent = Some(Sent {
                         origin,
                         ballot,
@@ -330,10 +358,23 @@ impl Call<'_> {
     /// # Errors
     ///
     /// Only if it can't have been stored. Without an answer it may have been, and the next listing tells.
-    async fn send_own(&self, ballot: Ballot, origin: Origin, body: Option<Bytes>) -> Result<()> {
-        let (part, body) = match body {
-            Some(body) => (Part::Value(origin), body),
-            None => (Part::Deletion(origin), Bytes::new()),
+    async fn send_own(&self, ballot: Ballot, origin: Origin, new: &New) -> Result<()> {
+        let (part, body) = match new {
+            New::Nothing => (Part::Deletion(origin), Bytes::new()),
+            New::Body(body) => (Part::Value(origin), body.clone()),
+            #[cfg(feature = "streaming")]
+            New::Uploaded(source) => {
+                let name = self.key.name(ballot, &Part::Value(origin));
+                let copied = self.driver.copy_once(self.key, source, name).await;
+                if let Ok(Copied::SourceGone) = copied {
+                    fail!(
+                        Unconfirmed,
+                        "what was uploaded for {} is gone: somebody else deleted it",
+                        self.key
+                    );
+                }
+                return self.unless_turned_down(copied.map(|_| ()));
+            }
         };
         let name = self.key.name(ballot, &part);
         self.unless_turned_down(self.driver.put_once(self.key, name, body).await)
@@ -347,6 +388,13 @@ impl Call<'_> {
             }
             known => known,
         }
+    }
+
+    /// Enough for another turn after a copy that got no answer.
+    fn max_time(&self) -> Duration {
+        self.goal
+            .uploaded()
+            .map_or(MAX_TIME, |source| MAX_TIME + copy_time(source.size))
     }
 
     fn answer(&self, then: Then, found: Option<&Content>) -> Result<Answer> {

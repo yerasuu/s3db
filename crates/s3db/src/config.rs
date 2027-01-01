@@ -133,8 +133,9 @@ pub struct S3Params {
     /// be found out. A server with conditional writes, as AWS S3, R2 or MinIO, needs none of this.
     ///
     /// Each operation takes several requests, a batch delete as many for each key, and reading or listing may have to
-    /// write. Streams, the queue of [`crate::SpooledBackend::enqueue`] and [`crate::key_rotation::forget_key`] can't be used
-    /// with it yet: they fail with [`crate::ErrorKind::Refused`].
+    /// write. The queue of [`crate::SpooledBackend::enqueue`] and [`crate::key_rotation::forget_key`] can't be used with it
+    /// yet: they fail with [`crate::ErrorKind::Refused`]. A [`crate::Backend::put_stream`] that is dropped, or whose process
+    /// dies, can leave its file under `.s3db-ballots-data/`, where nobody reads it and nothing removes it yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub experimental_arbitration: Option<Arbitration>,
 }

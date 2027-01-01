@@ -15,6 +15,9 @@ use std::cmp::Reverse;
 use std::fmt::{self, Display, Formatter};
 
 pub(super) const ROOT: &str = ".s3db-ballots/";
+/// Where what is being uploaded is until it is copied to its key: not under [`ROOT`], where it would be taken for a key.
+#[cfg(feature = "streaming")]
+const UPLOADS: &str = ".s3db-ballots-data/";
 /// Comes after every key. Nothing up to [`ESCAPE`] is left as it is in one, so keys are listed in their own order.
 const SEPARATOR: char = '!';
 const ESCAPE: char = '"';
@@ -134,6 +137,18 @@ pub(super) fn past_objects(key: &str) -> String {
     format!("{}{SEPARATOR}~", before_objects(key))
 }
 
+/// Of an object for one attempt to upload a file.
+#[cfg(feature = "streaming")]
+pub(super) fn upload_name() -> Result<String> {
+    Ok(format!("{UPLOADS}{:032x}", random()?))
+}
+
+fn random() -> Result<u128> {
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).context("generating a name")?;
+    Ok(u128::from_be_bytes(random))
+}
+
 /// Taken by one attempt to write a key, and never again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Ballot {
@@ -169,11 +184,9 @@ impl Ballot {
     pub(super) fn above(highest: Option<Ballot>, key: &Key) -> Result<Self> {
         let counter = highest.map_or(0, |ballot| ballot.counter) + 1;
         check!(Corrupt, counter <= MAX_COUNTER, "{key}: its ballots are used up");
-        let mut random = [0u8; 16];
-        getrandom::fill(&mut random).context("generating a ballot")?;
         Ok(Ballot {
             counter,
-            random: u128::from_be_bytes(random),
+            random: random()?,
         })
     }
 

@@ -7,6 +7,7 @@
 mod real_s3_server;
 
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
+use aws_sdk_s3::primitives::ByteStream;
 use futures::StreamExt;
 use futures::future::join_all;
 use real_s3_server::params;
@@ -15,7 +16,14 @@ use s3db::key_rotation::get_or_create_keyring;
 use s3db::{Arbitration, Backend, Cas, ErrorKind, RetryBackend, S3Backend};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::io::Write;
+#[cfg(feature = "streaming")]
+use std::os::unix::fs::FileExt;
+#[cfg(feature = "streaming")]
+use std::pin::Pin;
 use std::sync::Arc;
+#[cfg(feature = "streaming")]
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 /// One test at a time: each has the whole bucket.
@@ -35,8 +43,8 @@ async fn everything() -> Vec<String> {
     listed.into_iter().map(|(key, _)| key).collect()
 }
 
-/// This crate doesn't delete anything of such a bucket without the mode, as long as the mark is there.
-async fn remove_everything() {
+/// With nothing of this crate's.
+fn client() -> (aws_sdk_s3::Client, String) {
     let params = params();
     let credentials = Credentials::new(params.access_key_id, &*params.secret_access_key, None, None, "test");
     let config = aws_sdk_s3::Config::builder()
@@ -48,9 +56,14 @@ async fn remove_everything() {
         Some(url) => config.endpoint_url(url).build(),
         None => config.build(),
     };
-    let client = aws_sdk_s3::Client::from_conf(config);
+    (aws_sdk_s3::Client::from_conf(config), params.bucket)
+}
+
+/// This crate doesn't delete anything of such a bucket without the mode, as long as the mark is there.
+async fn remove_everything() {
+    let (client, bucket) = client();
     let deletes = everything().await.into_iter().map(|key| {
-        let delete = client.delete_object().bucket(&params.bucket).key(key);
+        let delete = client.delete_object().bucket(&bucket).key(key);
         async move { delete.send().await.map(|_| ()) }
     });
     let deletes: Vec<_> = futures::stream::iter(deletes.collect::<Vec<_>>())
@@ -343,6 +356,247 @@ async fn a_keyring_and_a_database_are_created_and_opened() {
         for n in 0..3u8 {
             assert!(snapshot.get("t", [n]).await.unwrap().is_some(), "{n}");
         }
+    })
+    .await;
+}
+
+/// What an upload rests on: a `CopyObject` of any size stores all of it or nothing, also if nobody waits for it or its
+/// source is deleted meanwhile, and nobody sees a part of it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a real S3 server, see S3DB_REAL_S3_ENDPOINT"]
+async fn a_large_copy_is_seen_whole_or_not_at_all() {
+    const PART: usize = 64 << 20;
+    // With 80, the 5 GiB that one upload and one copy take at most.
+    const PARTS: usize = 16;
+    on_an_empty_bucket(async {
+        let (client, bucket) = client();
+        let bucket = &bucket;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        for part in 0..PARTS {
+            file.write_all(&pattern(PART, part)).unwrap();
+        }
+        let size = (PART * PARTS) as i64;
+        let listed = async |key: &str| {
+            let list = client.list_objects_v2().bucket(bucket).prefix(key);
+            let object = list.send().await.unwrap().contents.unwrap_or_default().pop();
+            object.map(|object| (object.size.unwrap(), object.e_tag.unwrap()))
+        };
+        let copy = |from: &str, to: &str| {
+            let copy = client.copy_object().bucket(bucket).key(to);
+            copy.copy_source(format!("{bucket}/{from}")).send()
+        };
+        let body = ByteStream::from_path(file.path()).await.unwrap();
+        let put = client.put_object().bucket(bucket).key("source").body(body);
+        put.send().await.unwrap();
+        let (_, etag) = listed("source").await.unwrap();
+        for meanwhile in ["nothing", "nobody waits", "source deleted"] {
+            let (from, to) = (format!("from/{meanwhile}"), format!("to/{meanwhile}"));
+            copy("source", &from).await.unwrap();
+            let began = Instant::now();
+            let copying = tokio::spawn(copy(&from, &to));
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            match meanwhile {
+                "nobody waits" => copying.abort(),
+                "source deleted" => {
+                    client.delete_object().bucket(bucket).key(&from).send().await.unwrap();
+                }
+                _ => {}
+            }
+            let mut seen = None;
+            while seen.is_none() && began.elapsed() < Duration::from_secs(20) {
+                seen = listed(&to).await;
+            }
+            println!("{meanwhile}: {seen:?} after {} ms", began.elapsed().as_millis());
+            assert!(seen.is_none_or(|seen| seen == (size, etag.clone())), "{meanwhile}");
+            if let Ok(copied) = copying.await {
+                assert!(copied.is_err() || listed(&to).await.is_some(), "{meanwhile}");
+            }
+        }
+    })
+    .await;
+}
+
+/// The same only with the same `seed`.
+fn pattern(len: usize, seed: usize) -> Vec<u8> {
+    (0..len).map(|at| ((at ^ (at >> 11)) % 251 + seed) as u8).collect()
+}
+
+/// The most memory that this process has had since it was asked last.
+#[cfg(feature = "streaming")]
+fn peak_memory() -> usize {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let peak = status.lines().find_map(|line| line.strip_prefix("VmHWM:")).unwrap();
+    std::fs::write("/proc/self/clear_refs", "5").unwrap();
+    peak.trim().trim_end_matches(" kB").parse::<usize>().unwrap() * 1024
+}
+
+/// Takes what it is given at the pace of a slow consumer.
+#[cfg(feature = "streaming")]
+struct Slow {
+    taken: Vec<u8>,
+    began: Option<tokio::sync::oneshot::Sender<()>>,
+    until: tokio::sync::oneshot::Receiver<()>,
+    is_held: bool,
+}
+
+#[cfg(feature = "streaming")]
+impl tokio::io::AsyncWrite for Slow {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, part: &[u8]) -> Poll<std::io::Result<usize>> {
+        if let Some(began) = self.began.take() {
+            began.send(()).unwrap();
+        }
+        if self.is_held {
+            let _ = std::task::ready!(Pin::new(&mut self.until).poll(cx));
+            self.is_held = false;
+        }
+        self.taken.extend_from_slice(part);
+        Poll::Ready(Ok(part.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(feature = "streaming")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a real S3 server, see S3DB_REAL_S3_ENDPOINT"]
+async fn a_large_file_is_stored_replaced_and_read_without_taking_it_into_memory() {
+    const LARGE: usize = 256 << 20;
+    /// Of sockets, of the client and of the parts on their way.
+    const MOST: usize = 48 << 20;
+    on_an_empty_bucket(async {
+        let s3 = Arc::new(connect());
+        let dir = tempfile::tempdir().unwrap();
+        let (large, other, copy) = (
+            dir.path().join("large"),
+            dir.path().join("other"),
+            dir.path().join("copy"),
+        );
+        std::fs::File::create(&large).unwrap().set_len(LARGE as u64).unwrap();
+        for part in 0..LARGE >> 20 {
+            let file = std::fs::File::options().write(true).open(&large).unwrap();
+            file.write_all_at(&pattern(1 << 20, part), (part << 20) as u64).unwrap();
+        }
+        std::fs::write(&other, b"other").unwrap();
+        s3.put_stream("k", &other).await.unwrap();
+
+        peak_memory();
+        let before = peak_memory();
+        let began = Instant::now();
+        s3.put_stream("k", &large).await.unwrap();
+        println!("put_stream of {} MiB: {} ms", LARGE >> 20, began.elapsed().as_millis());
+        let uploaded = peak_memory();
+        let began = Instant::now();
+        connect().get_stream("k", &copy).await.unwrap();
+        println!("get_stream of it: {} ms", began.elapsed().as_millis());
+        let downloaded = peak_memory();
+        println!("most memory: {before} bytes before, {uploaded} with the upload, {downloaded} with the download");
+        assert!(uploaded.max(downloaded) - before < MOST);
+        let same = std::process::Command::new("cmp")
+            .arg(&large)
+            .arg(&copy)
+            .status()
+            .unwrap();
+        assert!(same.success());
+        // The mark, and two objects of the key.
+        assert_eq!(everything().await.len(), 3, "{:?}", everything().await);
+
+        // Whoever uploads gives up halfway.
+        let (uploading, path) = (Arc::clone(&s3), large.clone());
+        let call = tokio::spawn(async move { uploading.put_stream("k", &path).await });
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(everything().await.len(), 3, "{:?}", everything().await);
+        assert_eq!(s3.list_prefix("").await.unwrap(), [("k".to_string(), LARGE as u64)]);
+
+        // The value is replaced, and its object deleted, while somebody is reading it.
+        let (began, has_begun) = tokio::sync::oneshot::channel();
+        let (go_on, until) = tokio::sync::oneshot::channel();
+        let mut slow = Slow {
+            taken: Vec::with_capacity(LARGE),
+            began: Some(began),
+            until,
+            is_held: true,
+        };
+        let reading = tokio::spawn(async move {
+            let done = connect().get_stream_to("k", &mut slow).await;
+            (done, slow.taken)
+        });
+        has_begun.await.unwrap();
+        s3.put_stream("k", &other).await.unwrap();
+        assert_eq!(everything().await.len(), 3, "{:?}", everything().await);
+        go_on.send(()).unwrap();
+        let (done, taken) = reading.await.unwrap();
+        println!("read while it was replaced: {} bytes, {done:?}", taken.len());
+        let whole = std::fs::read(&large).unwrap();
+        assert!(whole.starts_with(&taken), "of another version");
+        assert_eq!(done.is_ok(), taken.len() == LARGE);
+        let mut last = Vec::new();
+        s3.get_stream_to("k", &mut last).await.unwrap();
+        assert_eq!(last, b"other");
+        assert_eq!(s3.delete("k").await.unwrap().confirmed, 1);
+        let error = s3.get_stream_to("k", &mut last).await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::NotFound, "{error:#}");
+        assert_eq!(everything().await, [".conf/s3-arbitration.json"]);
+    })
+    .await;
+}
+
+/// Several that replace the same key with files of their own, and one that reads it all the time.
+#[cfg(feature = "streaming")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a real S3 server, see S3DB_REAL_S3_ENDPOINT"]
+async fn a_file_that_several_replace_is_never_a_mix_of_two() {
+    const LEN: usize = 2 << 20;
+    on_an_empty_bucket(async {
+        let store = |seed: usize| async move {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), vec![seed as u8; LEN]).unwrap();
+            connect().put_stream("k", file.path()).await
+        };
+        store(0).await.unwrap();
+        let writers: Vec<_> = (1..=3usize)
+            .map(|writer| {
+                tokio::spawn(async move {
+                    let mut said = BTreeMap::new();
+                    for n in 0..4 {
+                        let kind = match store(writer * 4 + n).await {
+                            Ok(()) => "stored",
+                            Err(error) if format!("{error:#}").contains("couldn't tell whether") => "in doubt",
+                            Err(error) => {
+                                println!("not stored: {error:#}");
+                                "not stored"
+                            }
+                        };
+                        *said.entry(kind).or_insert(0usize) += 1;
+                    }
+                    said
+                })
+            })
+            .collect();
+        let (s3, mut reads, mut failed) = (connect(), 0, 0);
+        while !writers.iter().all(|writer| writer.is_finished()) {
+            let mut found = Vec::new();
+            match s3.get_stream_to("k", &mut found).await {
+                Ok(()) => assert!(found.len() == LEN && found.iter().all(|byte| *byte == found[0])),
+                Err(error) => {
+                    println!("read: {error:#}");
+                    failed += 1;
+                }
+            }
+            reads += 1;
+        }
+        println!("{reads} reads, {failed} failed; {:?}", join_all(writers).await);
+        // One more, so that nothing of the others is left.
+        store(99).await.unwrap();
+        assert_eq!(everything().await.len(), 3, "{:?}", everything().await);
     })
     .await;
 }

@@ -20,6 +20,8 @@
 //! | a conflict that is there already | 1 listing |
 //! | delete many | for each key 3 listings and 2 `PUT`, and for every 100 of them 2 batch deletes |
 //! | list | 1 listing for every 499 keys |
+//! | upload a file | what a create or a replace takes, with a copy as one of the `PUT`, and 1 `PUT`, 1 `HEAD` and 1 batch delete |
+//! | download to a file or a writer | as a read |
 //!
 //! What isn't here yet is refused, and nothing is sent: see [`unavailable`].
 
@@ -31,6 +33,8 @@ mod names;
 mod objects;
 mod probe;
 mod requests;
+#[cfg(feature = "streaming")]
+mod streams;
 
 use super::probing::Probing;
 use super::{S3Backend, ensure_listable, expected_etag};
@@ -38,7 +42,7 @@ use crate::backend::{Cas, DeleteOutcome, is_permanent, is_undecided, permanent, 
 use crate::error::{fail, is_corrupt};
 use anyhow::Result;
 use bytes::Bytes;
-use deciding::{Answer, Expected, Goal};
+use deciding::{Answer, Expected, Goal, New};
 use names::Key;
 use objects::Content;
 use probe::Verdict;
@@ -154,7 +158,7 @@ impl S3Backend {
         self.prepare_to_write().await?;
         let goal = Goal::Write {
             expected: Expected::Absent,
-            new: None,
+            new: New::Nothing,
         };
         Ok(matches!(self.decide(key, &goal).await?, Answer::Written))
     }
@@ -188,7 +192,7 @@ impl S3Backend {
         let body = Bytes::from(body);
         let goal = Goal::Write {
             expected,
-            new: Some(body.clone()),
+            new: New::Body(body.clone()),
         };
         let written = self.change(&key, &goal).await;
         written.map_err(|error| {
@@ -212,7 +216,7 @@ impl S3Backend {
         expected_etag::ensure_one_version(name, expected_etag)?;
         let goal = Goal::Write {
             expected: Expected::Version(expected_etag),
-            new: None,
+            new: New::Nothing,
         };
         self.change(&key, &goal).await
     }

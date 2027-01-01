@@ -1,22 +1,26 @@
 //! The requests that the ballots take. None has a condition, and no object is written twice.
 
 use super::super::{
-    DELETE_BATCH_SIZE, Retries, S3Backend, body, is_not_found, listed_entries, listing, no_such_object, past_the_end,
-    raw_status, rejects_key, status_is_permanent, tag_if,
+    DELETE_BATCH_SIZE, RESPONSE_TIMEOUT, Retries, S3Backend, attempts_of, body, is_not_found, listed_entries, listing,
+    no_such_object, past_the_end, raw_status, rejects_key, status_is_permanent, tag_if,
 };
 use super::deciding::bare;
 use super::names::Key;
 use super::objects::{Content, Objects};
 use crate::error::{check, fail};
 use anyhow::{Context, Result};
+use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{Delete, ObjectIdentifier};
 use bytes::Bytes;
 use std::collections::HashSet;
 use std::fmt::Display;
+use std::time::Duration;
 
 /// As many as a page can have. Those of one key have to fit in it.
 const PAGE: i32 = 1000;
+/// The slowest copy that isn't taken for a hung one.
+const MIN_COPY_BYTES_PER_SEC: u64 = 8 << 20;
 
 pub(super) enum Copied {
     Done,
@@ -73,7 +77,10 @@ impl S3Backend {
     pub(super) async fn copy_once(&self, key: &Key, source: &Content, name: String) -> Result<Copied> {
         let copy = self.client().copy_object().bucket(&self.bucket).key(name);
         let copy = copy.copy_source(url_encoded(&format!("{}/{}", self.bucket, source.name)));
-        match copy.customize().config_override(Self::conditional_call(0)).send().await {
+        let limit = aws_sdk_s3::Config::builder()
+            .retry_config(RetryConfig::disabled())
+            .timeout_config(attempts_of(copy_time(source.size), 1));
+        match copy.customize().config_override(limit).send().await {
             Ok(_) => Ok(Copied::Done),
             Err(err) if is_not_found(&err) => Ok(Copied::SourceGone),
             Err(err) => {
@@ -179,6 +186,11 @@ impl S3Backend {
 
 pub(super) fn absent(key: &Key) -> anyhow::Error {
     no_such_object(&key.to_string())
+}
+
+/// How long the store may take to copy so many bytes before it is taken for one that doesn't answer.
+pub(super) fn copy_time(size: u64) -> Duration {
+    RESPONSE_TIMEOUT + Duration::from_secs(size / MIN_COPY_BYTES_PER_SEC)
 }
 
 /// For `x-amz-copy-source`, which the SDK sends as it is given.

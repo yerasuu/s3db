@@ -150,7 +150,8 @@ async fn client(fake: Arc<Fake>, recorded: Arc<Recorded>, mut random: Random) {
         recorded.end(id, Answer::Value(found));
         let expected = Expected::Is(found);
         let body = u8::try_from(recorded.values.fetch_add(1, Ordering::Relaxed)).unwrap();
-        let (id, said) = match (random.below(4), &etag) {
+        let kinds = if cfg!(feature = "streaming") { 5 } else { 4 };
+        let (id, said) = match (random.below(kinds), &etag) {
             (0, _) => {
                 let call = Call::Write {
                     expected: Expected::Any,
@@ -168,6 +169,17 @@ async fn client(fake: Arc<Fake>, recorded: Arc<Recorded>, mut random: Random) {
             (1, Some(etag)) => {
                 let id = recorded.begin(Call::Write { expected, new: None });
                 (id, answer(s3.delete_cas("k", etag).await))
+            }
+            #[cfg(feature = "streaming")]
+            (4, _) => {
+                let source = tempfile::NamedTempFile::new().unwrap();
+                std::fs::write(source.path(), [body]).unwrap();
+                let id = recorded.begin(Call::Write {
+                    expected: Expected::Any,
+                    new: Some(body),
+                });
+                let stored = s3.put_stream("k", source.path()).await;
+                (id, answer(stored.map(|()| Cas::Ok)))
             }
             _ => {
                 let id = recorded.begin(Call::Write {

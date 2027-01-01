@@ -211,6 +211,27 @@ objeto, 37 ms (p95 38); borrado, 96 ms (p95 1 086).
 No se ha probado desde otra red ni otra región, ni durante horas, ni con el servidor degradado. Nada de esto demuestra
 las propiedades: solo que no se han visto fallar.
 
+### Copiar objetos grandes
+
+Fecha: 2027-01-01. Mismo servidor y mismo bucket, con `a_large_copy_is_seen_whole_or_not_at_all` de
+[`real_s3_ballots.rs`](../crates/s3db/tests/real_s3_ballots.rs). Una copia de cada clase por tamaño, listando el destino sin parar
+hasta verlo. Se vio siempre con el tamaño y el `ETag` del original, nunca a medias.
+
+| Tamaño | `CopyObject` contestado | Nadie espera la respuesta | Se borra el original a los 100 ms |
+|---|---|---|---|
+| 64 MiB | 107 ms | Está entera | Está entera |
+| 1 GiB | 140 ms | Está entera | Está entera |
+| 5 GiB, lo máximo | 121 ms | Está entera | Está entera |
+
+El tiempo no depende del tamaño, así que parece que el servidor no copia los datos. Como tarda tan poco, lo de borrar el
+original pudo llegar con la copia ya hecha. El `ETag` de un objeto de 256 MiB subido de una vez y copiado es su MD5.
+
+Otras cosas que se vieron:
+
+- Quien está descargando un objeto de 256 MiB lo recibe entero aunque se borre a mitad.
+- Una subida de 256 MiB que se corta a los 2 s no deja nada.
+- `UploadPartCopy` de un objeto entero de 64 MiB da `501 NotImplemented`.
+
 ## Horas seguidas desde dos máquinas
 
 31 de diciembre de 2026 y 1 de enero de 2027, este equipo y una segunda máquina (probablemente la misma conexión), unas

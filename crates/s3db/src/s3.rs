@@ -427,6 +427,9 @@ impl S3Backend {
     /// in, the body still to be read.
     #[cfg(feature = "streaming")]
     async fn start_download(&self, key: &str) -> Result<GetObjectOutput> {
+        if let Some(ballots) = &self.ballots {
+            return Box::pin(self.start_download_by_ballots(ballots, key)).await;
+        }
         match self.client().get_object().bucket(&self.bucket).key(key).send().await {
             Ok(object) if marker::has_size(object.content_length()) && self.marker_at(key).await?.is_some() => {
                 crate::error::fail!(NotFound, "{key} doesn't exist in S3")
@@ -772,14 +775,6 @@ impl S3Backend {
         })
     }
 
-    #[cfg(feature = "streaming")]
-    fn ensure_without_ballots(&self, what: &str) -> Result<()> {
-        match self.ballots {
-            None => Ok(()),
-            Some(_) => Err(ballots::unavailable(what)),
-        }
-    }
-
     /// [`Backend::delete`] of a key that a creation without an answer could bring back otherwise.
     async fn delete_leaving_marker(&self, key: &str) -> DeleteOutcome {
         let marked = self.mark_whatever_is_there(key).await;
@@ -872,6 +867,11 @@ pub(crate) fn spool_owner_in(name: &str) -> Option<&str> {
 /// distinct value, and this one varies with the size of the body.
 fn call_timeouts(body_len: u64, attempts: u32) -> TimeoutConfig {
     let attempt = RESPONSE_TIMEOUT + Duration::from_secs(body_len / MIN_UPLOAD_BYTES_PER_SEC);
+    attempts_of(attempt, attempts)
+}
+
+/// Time limits for a call of so many attempts, each of which may take as long as `attempt`.
+fn attempts_of(attempt: Duration, attempts: u32) -> TimeoutConfig {
     TimeoutConfig::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .operation_attempt_timeout(attempt)
@@ -1339,21 +1339,12 @@ impl Backend for S3Backend {
 
     #[cfg(feature = "streaming")]
     async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
-        self.ensure_without_ballots("a streamed upload")?;
+        if self.ballots.is_some() {
+            return Box::pin(self.put_stream_by_ballots(key, source)).await;
+        }
         ensure_fits(key)?;
         ensure_listable(key)?;
-        // Opened once, so that every attempt reads the same file, whatever the path names by then.
-        let (file, expected_len) = open_upload(key, source).await?;
-        if expected_len > MAX_SINGLE_PUT_BYTES {
-            return Err(crate::backend::refused(anyhow::anyhow!(
-                "{key}: {} is {expected_len} bytes, and one upload to S3 takes at most 5 GiB",
-                source.display()
-            )));
-        }
-        let checked = Arc::clone(&file);
-        if !blocking::run_io(move || blocking::ends_at(&checked, expected_len)).await? {
-            return Err(upload_changed(key, source));
-        }
+        let (file, expected_len) = open_for_one_put(key, source).await?;
         // Set by the body, which then fails before its last part: the store never has the whole of it.
         let changed = Arc::new(AtomicBool::new(false));
         // Whether an attempt before the last one may have stored the file, without telling.
@@ -1493,7 +1484,6 @@ impl Backend for S3Backend {
 
     #[cfg(feature = "streaming")]
     async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
-        self.ensure_without_ballots("a streamed download")?;
         let mut attempts_left = MAX_RETRY_ATTEMPTS;
         loop {
             // Before creating `dest`, so that a missing key doesn't leave a file.
@@ -1517,7 +1507,6 @@ impl Backend for S3Backend {
 
     #[cfg(feature = "streaming")]
     async fn get_stream_to(&self, key: &str, dest: &mut (dyn AsyncWrite + Send + Unpin)) -> Result<()> {
-        self.ensure_without_ballots("a streamed download")?;
         let object = self.start_download(key).await?;
         let md5 = self.expected_md5(&object);
         match copy_body(key, object, md5, dest, "to the given writer").await? {
@@ -1526,6 +1515,24 @@ impl Backend for S3Backend {
             Copied::Damaged => Err(damaged(key)),
         }
     }
+}
+
+/// Opens the file of an upload, and says how long it is. It is opened once, so that every attempt reads the same file,
+/// whatever the path names by then.
+#[cfg(feature = "streaming")]
+async fn open_for_one_put(key: &str, source: &Path) -> Result<(Arc<std::fs::File>, u64)> {
+    let (file, len) = open_upload(key, source).await?;
+    if len > MAX_SINGLE_PUT_BYTES {
+        return Err(crate::backend::refused(anyhow::anyhow!(
+            "{key}: {} is {len} bytes, and one upload to S3 takes at most 5 GiB",
+            source.display()
+        )));
+    }
+    let checked = Arc::clone(&file);
+    if !blocking::run_io(move || blocking::ends_at(&checked, len)).await? {
+        return Err(upload_changed(key, source));
+    }
+    Ok((file, len))
 }
 
 /// What has to be at a key for an upload to be stored.

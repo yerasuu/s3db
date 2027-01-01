@@ -157,6 +157,9 @@ const MARK: &str = ".conf/s3-arbitration.json";
 /// time to arrive meanwhile, also on a busy machine.
 const WRITE_TAKES: Duration = Duration::from_millis(100);
 
+/// More than the sockets between the driver and the fake can hold.
+const ROOM: usize = 16 << 20;
+
 /// Keys the fake puts in one page of a listing.
 const PAGE: usize = 2;
 
@@ -215,11 +218,22 @@ enum Mishap {
     KeepKeys,
     /// A listing leaves these out.
     ListWithout(Vec<String>),
+    /// Of what a `PUT` was to store only the first half is, and the answer is that all went well.
+    #[cfg(feature = "streaming")]
+    StoreHalf,
+    /// Only the first half of the body arrives, before the connection is closed.
+    #[cfg(feature = "streaming")]
+    CutBody,
+    /// The second half of the body comes once the test lets it, or not at all if it drops it.
+    #[cfg(feature = "streaming")]
+    PauseBody(unruly_store::Hold),
 }
 
 struct Fake {
     addr: SocketAddr,
     endpoint: Endpoint,
+    /// Keeps the next request with a longer body than sockets have room for from being read past its head.
+    before_body: Mutex<Option<unruly_store::Hold>>,
     /// The next one of each request, once.
     mishaps: Mutex<Vec<(String, Mishap)>>,
     /// Key to body and version, the version being its etag.
@@ -261,6 +275,7 @@ impl Fake {
         let fake = Arc::new(Fake {
             addr,
             endpoint,
+            before_body: Mutex::default(),
             mishaps: Mutex::default(),
             objects: Mutex::default(),
             before: Mutex::default(),
@@ -391,7 +406,7 @@ impl Fake {
     }
 
     async fn serve(self: Arc<Self>, mut socket: TcpStream) {
-        while let Some(request) = read_request(&mut socket).await {
+        while let Some(request) = read_request(&mut socket, &self.before_body).await {
             self.seen
                 .lock()
                 .unwrap()
@@ -459,6 +474,12 @@ impl Fake {
             if matches!(mishap, Some(Mishap::LoseReply)) {
                 response = error(500, "InternalError");
             }
+            #[cfg(feature = "streaming")]
+            if matches!(mishap, Some(Mishap::StoreHalf)) {
+                let mut objects = self.objects.lock().unwrap();
+                let (body, _) = objects.get_mut(&request.key).unwrap();
+                body.truncate(body.len() / 2);
+            }
             if let Some(applied) = applied {
                 // The test may have stopped waiting for it.
                 let _ = applied.send(response.status);
@@ -485,6 +506,20 @@ impl Fake {
                 out.push_str(&format!("Content-Length: {content_length}\r\n"));
             }
             out.push_str("\r\n");
+            #[cfg(feature = "streaming")]
+            if matches!(mishap, Some(Mishap::CutBody | Mishap::PauseBody(_))) {
+                let (first, second) = response.body.split_at(content_length / 2);
+                if socket.write_all(&[out.as_bytes(), first].concat()).await.is_err() {
+                    return;
+                }
+                let Some(Mishap::PauseBody(hold)) = mishap else { return };
+                let Some(report) = hold.wait().await else { return };
+                let _ = report.send(response.status);
+                if socket.write_all(second).await.is_err() {
+                    return;
+                }
+                continue;
+            }
             if socket
                 .write_all(&[out.as_bytes(), &response.body].concat())
                 .await
@@ -774,7 +809,23 @@ fn percent_decoded(text: &str) -> String {
     String::from_utf8(bytes).unwrap()
 }
 
-async fn read_request(socket: &mut TcpStream) -> Option<Request> {
+/// What a streamed upload carries: parts, each after its length in hexadecimal, and a checksum after the last, which has
+/// none.
+fn unframed(mut framed: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    loop {
+        let end = framed.windows(2).position(|end| end == b"\r\n").unwrap();
+        let length = str::from_utf8(&framed[..end]).unwrap().split(';').next().unwrap();
+        let (part, rest) = framed[end + 2..].split_at(usize::from_str_radix(length, 16).unwrap());
+        if part.is_empty() {
+            return body;
+        }
+        body.extend_from_slice(part);
+        framed = rest.strip_prefix(b"\r\n").unwrap();
+    }
+}
+
+async fn read_request(socket: &mut TcpStream, before_body: &Mutex<Option<unruly_store::Hold>>) -> Option<Request> {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         head.push(socket.read_u8().await.ok()?);
@@ -796,7 +847,19 @@ async fn read_request(socket: &mut TcpStream) -> Option<Request> {
         .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_string()))
         .collect();
     let mut body = vec![0; headers.get("content-length").map_or(0, |len| len.parse().unwrap())];
+    if body.len() > ROOM {
+        let hold = before_body.lock().unwrap().take();
+        if let Some(hold) = hold {
+            hold.wait().await?;
+        }
+    }
     socket.read_exact(&mut body).await.ok()?;
+    if headers
+        .get("content-encoding")
+        .is_some_and(|encoding| encoding == "aws-chunked")
+    {
+        body = unframed(&body);
+    }
     Some(Request {
         method,
         key,

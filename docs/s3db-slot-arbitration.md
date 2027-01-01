@@ -1,7 +1,7 @@
 # Escribir en un servidor sin condiciones atómicas: diseño
 
-> **Estado: a medias.** Están hechos los pasos 1 a 7 de la [sección 14](#14-pasos), con papeletas: leer, escribir, borrar
-> y listar claves. Lo demás se rechaza sin tocar nada. Para servidores como MEGA S4, que aceptan todas las escrituras condicionales que
+> **Estado: a medias.** Están hechos los pasos 1 a 8 de la [sección 14](#14-pasos), con papeletas: leer, escribir, borrar
+> y listar claves, también sin tenerlas enteras en memoria. Lo demás se rechaza sin tocar nada. Para servidores como MEGA S4, que aceptan todas las escrituras condicionales que
 > llegan a la vez ([medidas](measurements-s3.md)) y en los que hoy el driver `s3` se niega a escribir. Lo que falta por
 > decidir está en la [sección 13](#13-decisiones-del-dueño).
 
@@ -327,8 +327,8 @@ En los dos protocolos, `L` es el listado de una clave. Lo que hace hoy el driver
 | `delete_cas` | Lo mismo, proponiendo la ausencia, y después quien lo ha escrito lo quita del todo (4.3, regla Q). No usa `marker.rs`, y vale para todos, no solo para `delete_marking` |
 | `delete` | Un borrado sin condición: propone la ausencia sobre lo que haya. Sin objetos, no hace nada más. Si solo hay una `p` de alguien, propone igual: así su valor ya no puede aparecer después |
 | `delete_many` | `delete` de cada clave, con hasta 16 a la vez, y los borrados físicos de cada 100 claves juntos: un `DeleteObjects` para lo de debajo de todas y, solo con ese confirmado entero, otro para los borrados firmes. **Mucho más caro que hoy**: 5 peticiones por clave en vez de una por cada 1 000. Si de 100 claves no se puede borrar ninguna, el resto no se intenta. Para lo que tiene nombre propio y nunca se reescribe (`sst/`, `blob/`, `ckpt/`, trozos) valdría borrar los objetos listados sin más, con un aviso interno como `never_deleted`. Es una mejora aparte |
-| `put_stream` | Se sube a `.s3db-ballots-data/<azar>`, y con eso hecho se pide turno y se copia con `CopyObject` a `a(b)`: durante una subida de minutos cualquiera quitaría el turno. Luego se borra. Sin condición: sustituye a lo que haya. Copiar objetos grandes no está medido; si no vale, el valor sería una referencia, y entonces cambian la limpieza y `get` |
-| `get_stream`, `get_stream_to` | `L` y la descarga de hoy del objeto que diga |
+| `put_stream` | Se sube a `.s3db-ballots-data/<azar>` con un solo `PutObject`, y con eso hecho se pide turno y se copia con `CopyObject` a `a(b)`: durante una subida de minutos cualquiera quitaría el turno. Sin condición: sustituye a lo que haya. Cada intento de subir va a otro nombre, para que uno que llegue tarde no cambie lo que se está copiando, y antes de pedir turno un `HEAD` comprueba que está entero. Al acabar se borra todo lo subido, salga bien o mal; una copia sin respuesta que llegue después guarda el valor entero o nada. El tope es el de siempre, 5 GiB, que también es el de `CopyObject`, así que no hay subidas por partes. Lo que tarda una copia antes de darla por perdida crece con el tamaño |
+| `get_stream`, `get_stream_to` | `L` y la descarga de hoy del objeto que diga. Con un `404` se empieza otra vez desde `L`, antes de haber escrito nada. Una vez empezada, es de un solo objeto, cuyo nombre no se repite: o acaba entera, aunque la clave ya sea otra, o falla. Tamaño y `ETag` tienen que ser los del listado, y el MD5 se comprueba |
 | `list_prefix`, `list_page` | Listado de la raíz más el prefijo escapado, agrupado por clave. Dos objetos por clave, así que el doble de páginas. La regla V necesita un solo listado, así que de la última clave de una página cortada no se lee nada: la página siguiente empieza por ella, o se lista sola si llena la página. Lo que no sea firme se resuelve como al leer. Los borrados no salen. Un nombre que no es de ninguna clave hace fallar el listado entero, con `Corrupt`. `next_after` es la clave de verdad, y el siguiente listado empieza tras todos sus objetos |
 | `max_list_bytes` | Sin cambios; cuenta las claves de verdad |
 | `hides_nested_keys` | `false` sin sondear |
@@ -577,6 +577,7 @@ Papeletas, sin disputa. «Antes» es lo que hace el driver en un servidor con co
 | Crear | 1 `PUT` | Lo mismo que sustituir | El doble |
 | `Conflict` conocido | 1 `PUT` | 1 `LIST` | 1 `LIST` |
 | Borrar | 1 `DELETE` | 3 `LIST`, 2 `PUT`, 2 `DeleteObjects` | Como sustituir, y la clave conserva sus subidas |
+| Subir un fichero (`put_stream`) | 1 `PUT` y 1 `HEAD`, con lo que se pregunta antes | Lo de crear o sustituir, con una copia en vez del segundo `PUT`, y 1 `PUT`, 1 `HEAD` y 1 `DeleteObjects` más | Sin calcular |
 | Borrar 100 claves juntas | 1 `DeleteObjects` | 300 `LIST`, 200 `PUT`, 2 `DeleteObjects` | Como borrarlas una a una |
 | Listar 1 000 claves | 1 página | 3 páginas, de 499 claves | 1 página o más |
 | En reposo, por clave | 1 objeto | 2 objetos, uno vacío | 2 objetos y 3 subidas sin terminar |
@@ -612,7 +613,8 @@ Cada uno se puede integrar solo, y nada se puede activar hasta el 6.
 6. La opción pública, la marca del modo y el sondeo. Hecho. Con el modo, la marca también se comprueba al leer.
 7. `list_page`, `list_prefix` y `delete_many`. Hecho, en `s3/ballots/listing.rs` y `batch.rs`. Con ellos se crea un llavero
    y se abre una base. De cuándo se guardó cada clave los listados no dicen nada todavía (8.4, paso 9).
-8. `put_stream` y las descargas.
+8. `put_stream` y las descargas. Hecho, en `s3/ballots/streams.rs`. Lo subido que deja un proceso muerto, o una llamada que
+   se abandona cuando ya se ha subido todo, se queda en `.s3db-ballots-data/` hasta que lo quite `sweep` (paso 9).
 9. Spool, `forget_key`, reloj y `sweep`.
 10. Las pruebas que ya hay, con el modo. Después, el servidor real, en `rtx` y durante horas.
 11. Documentación: la guía de configuración, `measurements-s3.md` y las notas de versión.
@@ -621,7 +623,8 @@ Cada uno se puede integrar solo, y nada se puede activar hasta el 6.
 
 - S1 y S2 desde redes o regiones distintas, durante horas o con el servidor degradado. **Es de lo que depende todo.**
 - Si una página de un listado es de verdad un instante mientras otros escriben y borran en ese prefijo.
-- `CopyObject` con objetos grandes, y si es todo o nada.
+- `CopyObject` desde otra región o con el servidor degradado. En condiciones normales es todo o nada hasta 5 GiB
+  ([medidas](measurements-s3.md#copiar-objetos-grandes)).
 - Qué esperas dan un ritmo aceptable con más de dos escritores por clave.
 - Límites de ritmo: el prototipo no pasó de unas pocas peticiones por segundo y clave.
 - Cuánto dura una subida sin terminar, cuántas puede haber y qué cuestan.

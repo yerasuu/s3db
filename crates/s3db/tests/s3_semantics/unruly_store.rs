@@ -34,6 +34,12 @@ pub(super) struct Held {
 }
 
 impl Held {
+    /// [`Self::release`] of one whose status nobody tells.
+    #[cfg(feature = "streaming")]
+    pub(super) fn let_go(self) {
+        self.release.send(()).unwrap();
+    }
+
     pub(super) async fn arrived(&mut self) {
         (&mut self.arrived).await.unwrap();
     }

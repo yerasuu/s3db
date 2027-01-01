@@ -207,6 +207,15 @@ fn unconditional_delete() -> Scenario {
     }
 }
 
+/// A write that takes whatever there is, as that of a file.
+fn unconditional_write() -> Scenario {
+    let write = Task::Write(0, Expected::Any, C);
+    Scenario {
+        reaches: vec![("a value was finished by another", has_finished_value)],
+        ..scenario(A, &[(write, 2), (replace(A, B), 1), (Task::Read(0), 1)])
+    }
+}
+
 /// Somebody else cleans up behind a deletion while the key is created again.
 fn sweeping() -> Scenario {
     let tasks = [(replace(A, None), 1), (Task::Sweep(0), 1), (replace(None, B), 1)];
@@ -418,6 +427,14 @@ fn whatever_there_is_gets_deleted() {
 }
 
 #[test]
+fn whatever_there_is_gets_replaced() {
+    holds(Scenario {
+        ballots: vec![1, 1, 1],
+        ..unconditional_write()
+    });
+}
+
+#[test]
 fn a_deleted_key_is_swept() {
     holds(sweeping());
     holds(two_cleaners_and_a_blind_writer());
@@ -454,6 +471,7 @@ fn a_lost_answer_gets_in_the_way_for_longer() {
     holds(race([1, 1, 1]));
     holds(same_content_again([2, 1, 1]));
     holds(unconditional_delete());
+    holds(unconditional_write());
 }
 
 #[test]

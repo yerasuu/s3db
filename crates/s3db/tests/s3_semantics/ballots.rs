@@ -17,9 +17,14 @@ mod late;
 mod listing;
 #[path = "ballots/mode.rs"]
 mod mode;
+#[cfg(feature = "streaming")]
+#[path = "ballots/streams.rs"]
+mod streams;
 
 const MODE: &str = "experimental_arbitration = 'ballots'";
 const ROOT: &str = ".s3db-ballots/";
+/// Where files are until they are copied to their key.
+const UPLOADS: &str = ".s3db-ballots-data/";
 /// What is stored of a mark.
 const MARKED: &[u8] = b"{\"protocol\":\"ballots\",\"version\":1}\n";
 
@@ -58,6 +63,12 @@ fn md5_of(body: &[u8]) -> String {
 fn ballots(fake: &Fake) -> Vec<String> {
     let keys = fake.keys().into_iter();
     keys.filter(|key| key.starts_with(ROOT)).collect()
+}
+
+/// The names of all the files that were uploaded and not deleted since.
+fn uploads(fake: &Fake) -> Vec<String> {
+    let keys = fake.keys().into_iter();
+    keys.filter(|key| key.starts_with(UPLOADS)).collect()
 }
 
 /// The ballot with this counter, as names have it.
