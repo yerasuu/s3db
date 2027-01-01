@@ -117,12 +117,19 @@ fn unknown(key: &str, why: &anyhow::Error) -> anyhow::Error {
 }
 
 /// What became of `sealed`, a write of that entry that is in doubt. An error if there is no telling.
+///
+/// The live value is read before the history, and not after: one that is replaced in between was archived first, so it is
+/// found in one of them.
 async fn settle(
     backend: &dyn Backend,
     cipher: &Cipher,
     (collection, name, key): (&Collection, &str, &str),
     sealed: &[u8],
 ) -> Result<Cas> {
+    let live = backend.get_uncached(key).await;
+    if matches!(&live, Ok((live, Some(_))) if live == sealed) {
+        return Ok(Cas::Ok);
+    }
     let etag = md5_etag(sealed);
     // Also without history: a delete archives all the same. Uncached, as what is looked for is of a moment ago.
     if backend
@@ -137,7 +144,7 @@ async fn settle(
         return Ok(Cas::Ok);
     }
     anyhow::ensure!(collection.keeps_history(), "the collection keeps no history");
-    let (live, live_etag) = backend.get_uncached(key).await?;
+    let (live, live_etag) = live?;
     // `reencrypt` and a migration write over a value without archiving it, and leave this trace.
     if cipher.is_reseal_of_version(key, &live, &etag).unwrap_or(false) {
         return Ok(Cas::Ok);

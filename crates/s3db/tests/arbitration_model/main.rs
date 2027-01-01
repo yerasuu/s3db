@@ -15,7 +15,7 @@ mod random;
 mod store;
 
 use history::{Answer, Call, Expected, History};
-use model::{CLOSED, EXPLAINED, Fate, KeyIndex, SWEPT, Scenario, State, Task};
+use model::{CLOSED, EXPLAINED, Fate, KeyIndex, OVERTAKEN, SWEPT, Scenario, State, Task};
 use stateright::{Checker, HasDiscoveries, Model};
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -86,6 +86,12 @@ pub enum Bug {
     GoesByALooseValue,
     /// The same, only for a write that by then was never there, and once its turn has come.
     ForgetsOverALooseValue,
+    /// A write is said to be overtaken as soon as there is a value above it, and not once that one is firm: somebody who saw
+    /// it may still be finishing it under a higher ballot.
+    OvertakenByALooseValue,
+    /// A write that puts its own value under another ballot goes by that one from then on, in rule R. It may have counted
+    /// under the one before.
+    GoesByTheBallotItLastSent,
     /// Two writes that replaced nothing at all are taken to have replaced the same.
     NothingReplacedTakenForTheSame,
     /// A write that finds its own value there, and puts it under another ballot, says that it replaces what it last went
@@ -99,7 +105,7 @@ pub enum Bug {
 
 /// Everything that loses, repeats or undoes a write. Of the others, two are in [`NOT_NEEDED`], and
 /// [`Bug::LeavesContentWithoutClaim`] leaves deleted content in the bucket.
-const HARMFUL: [Bug; 27] = [
+const HARMFUL: [Bug; 29] = [
     Bug::ValueCountsWithoutClaim,
     Bug::WritesAgainWithoutLooking,
     Bug::AbsentTakenForSameAbsent,
@@ -125,6 +131,8 @@ const HARMFUL: [Bug; 27] = [
     Bug::SettlesAbsenceInItsOwnName,
     Bug::GoesByALooseValue,
     Bug::ForgetsOverALooseValue,
+    Bug::OvertakenByALooseValue,
+    Bug::GoesByTheBallotItLastSent,
     Bug::NothingReplacedTakenForTheSame,
     Bug::ListingsLagBehind,
 ];
@@ -465,7 +473,7 @@ fn walks(runs: u64) {
         for action in random::run(seed, None).actions {
             println!("  {action:?}");
         }
-        panic!("the answers of seed {seed} can't be explained");
+        panic!("the answers of seed {seed} aren't right");
     }
 }
 
@@ -723,10 +731,7 @@ fn random_runs_find_most_of_it() {
         let (found, _) = random::search(0..100_000, Some(bug), threads());
         let seed = found.unwrap_or_else(|| panic!("{bug:?} went unnoticed"));
         println!("{bug:?}: seed {seed}");
-        assert!(
-            random::run(seed, None).is_explained,
-            "{bug:?} isn't what broke seed {seed}"
-        );
+        assert!(random::run(seed, None).is_right, "{bug:?} isn't what broke seed {seed}");
     }
 }
 
@@ -764,6 +769,30 @@ fn a_write_that_lost_track_is_no_conflict() {
 #[test]
 fn only_a_firm_value_tells_what_it_replaced() {
     breaks(race([1, 1, 1]), Bug::GoesByALooseValue);
+}
+
+/// Two processes create a key, and a reader has seen the value of the first one when that of the second lands above it. What
+/// the reader sends comes last, and the value of the first one counts.
+fn finished_by_a_reader(initial: Value) -> Scenario {
+    let tasks = [(replace(initial, B), 1), (replace(initial, C), 1), (Task::Read(0), 1)];
+    Scenario {
+        timeouts: 0,
+        ..scenario(initial, &tasks)
+    }
+}
+
+/// Over a key with a value, the one above tells what became of the first once it is firm. Until then the first one only
+/// knows that it can't say, also if it runs out of ballots.
+#[test]
+fn only_under_a_firm_value_is_a_write_overtaken() {
+    for initial in [None, A] {
+        holds(finished_by_a_reader(initial));
+        let scenario = Scenario {
+            bug: Some(Bug::OvertakenByALooseValue),
+            ..finished_by_a_reader(initial)
+        };
+        assert!(is_broken(scenario, OVERTAKEN), "over {initial:?}");
+    }
 }
 
 #[test]

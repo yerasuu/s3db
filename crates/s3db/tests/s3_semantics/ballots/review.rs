@@ -35,12 +35,18 @@ enum Creates {
 /// Three processes, and no request fails. `slow` creates an entry, and by the time it looks for its value there is that of
 /// `other` above it, which isn't firm: a third one had seen the value of `slow` and is about to store it again, higher.
 ///
-/// `slow` is told that it was overtaken. It looks for its value in the history, where it isn't as nobody has replaced it,
-/// and then the third one's copy lands: the value of `slow` is the last one, and firm.
+/// If `slow` were told by then that it was overtaken, it would look for its value in the history, where it isn't as nobody
+/// has replaced it, and then the third one's copy lands: the value of `slow` is the last one, and firm.
 ///
 /// Gives back what `slow` is told, and what there is by then.
 async fn create_while_another_finishes_it(creates: Creates) -> (anyhow::Result<Cas>, Added) {
-    let fake = start().await;
+    write_while_another_finishes_it(start().await, creates, Mishap::Nothing).await
+}
+
+/// The same on `fake`, which may have the entry already. `turn` befalls the next ballot that `slow` takes, if it does.
+async fn write_while_another_finishes_it(fake: Served, creates: Creates, turn: Mishap) -> (anyhow::Result<Cas>, Added) {
+    let before = WIDGETS.get(&*connect(&fake), &cipher(), NAME).await.unwrap().0;
+    let before: Added = before.unwrap_or_default();
     let (slow, other, third) = (ready(&fake).await, ready(&fake).await, ready(&fake).await);
     let key = WIDGETS.key(NAME).unwrap();
     let puts = format!("PUT {ROOT}{key}!*");
@@ -72,6 +78,7 @@ async fn create_while_another_finishes_it(creates: Creates) -> (anyhow::Result<C
     other_value.release().await;
     other_looks.arrived().await;
 
+    fake.next(&puts, turn);
     // The version in the history, and the copy that a transaction would have kept.
     fake.next("GET ", Mishap::Nothing);
     fake.next("GET ", Mishap::Nothing);
@@ -80,7 +87,8 @@ async fn create_while_another_finishes_it(creates: Creates) -> (anyhow::Result<C
     slow_reads.arrived().await;
     copy.release().await;
     reading.await.unwrap().unwrap();
-    assert_eq!(added(&fake).await, ["slow"], "its value is the last one");
+    let by_slow: Added = before.into_iter().chain(["slow".to_string()]).collect();
+    assert_eq!(added(&fake).await, by_slow, "its value is the last one");
     slow_reads.release().await;
     let said = creating.await.unwrap();
 
@@ -89,7 +97,6 @@ async fn create_while_another_finishes_it(creates: Creates) -> (anyhow::Result<C
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "#845: a change is made twice, as its value is looked for in the history before what is above it is firm"]
 async fn an_update_that_somebody_else_finishes_is_made_once() {
     let (said, found) = create_while_another_finishes_it(Creates::Update).await;
     assert_eq!(said.unwrap(), Cas::Ok);
@@ -97,13 +104,39 @@ async fn an_update_that_somebody_else_finishes_is_made_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "#845: a value that is stored is answered with a conflict, as in the update that is made twice"]
 async fn a_put_that_somebody_else_finishes_is_no_conflict() {
     let (said, found) = create_while_another_finishes_it(Creates::Put).await;
     assert_eq!(found, ["slow"]);
     if let Ok(said) = said {
         assert_eq!(said, Cas::Ok, "its value is there");
     }
+}
+
+/// Over a value, the one above says that it replaced the same as that of `slow` was to, which only holds once it is firm.
+/// So nothing is known yet if the store turns down the ballot that would make it so.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_that_cannot_make_firm_what_is_above_it_is_made_once() {
+    let fake = start().await;
+    add(&*ready(&fake).await, "first").await.unwrap();
+    let turned_down = Mishap::Answer(403, "AccessDenied");
+    let (said, found) = write_while_another_finishes_it(fake, Creates::Update, turned_down).await;
+    assert_eq!(said.unwrap(), Cas::Ok);
+    assert_eq!(found, ["first", "slow"]);
+}
+
+/// It is there, and the listing that would have said so fails. The driver can't tell then, but whoever looks for it in the
+/// history looks at what the key has too.
+#[tokio::test]
+async fn a_put_whose_value_is_there_is_done_though_the_driver_cannot_tell() {
+    let fake = start().await;
+    let s3 = ready(&fake).await;
+    let puts = format!("PUT {ROOT}{}!*", WIDGETS.key(NAME).unwrap());
+    fake.next(&puts, Mishap::Nothing);
+    let failed = ("GET ".to_string(), Mishap::Answer(403, "AccessDenied"));
+    fake.next(&puts, Mishap::Then(vec![failed]));
+    let put = WIDGETS.put(&*s3, &cipher(), NAME, &vec!["slow"], None).await;
+    assert_eq!(put.unwrap(), Cas::Ok);
+    assert_eq!(added(&fake).await, ["slow"]);
 }
 
 /// The listing that confirms a value also has its size. An upload of a file is checked like that, and its error is the one

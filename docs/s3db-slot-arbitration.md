@@ -197,7 +197,8 @@ estas; si no, `Unconfirmed`:
 
 - El último valor tiene su propio `o`: su escritura está ahí. La deja firme y contesta `Ok`.
 - El último valor viene de la misma escritura `o` que cuando lo intentó: nadie ha partido del suyo.
-- Su `p(b)` sigue ahí y no hay ningún valor por encima.
+- Su `p(b)` sigue ahí y no hay ningún valor por encima. Si al ver su propio valor lo vuelve a
+  proponer con otra papeleta, `b` sigue siendo la de antes: con ella pudo contar.
 
 **Regla O** (contra B6). Cuando la regla R no deja seguir, el último valor puede decir qué fue del propio, y entonces no hay
 `Unconfirmed`. Solo si es **firme**; si no lo es, antes se deja firme con los pasos 2 a 5:
@@ -206,7 +207,10 @@ estas; si no, `Unconfirmed`:
 - Su `r` es el mismo `o` al que iba a sustituir la propia: la propia no ha contado ni contará. Se olvida, y se vuelve al
   paso 1 como si no se hubiera enviado nada, con un `o` nuevo.
 - Cualquier otra cosa, y también si los dos no sustituyeron a nada: no se sabe. Una clave ausente no es «la misma» que
-  otra ausencia anterior.
+  otra ausencia anterior. Que no se sabe también se contesta solo cuando el último valor es firme: hasta entonces el propio
+  aún puede acabar contando (sección 8.1).
+
+Antes de tomar una papeleta para eso se vuelve a listar unas pocas veces, como al leer: suele ser alguien a medias.
 
 Quien vuelve a escribir un valor con otra papeleta, suyo o de otro, conserva su `r` igual que su `o`.
 
@@ -422,12 +426,18 @@ de este modo son esos MD5, así que sirve sin cambios. `noticing_doubt` depende 
 avisar también desde el driver cuando es él quien duda.
 
 Hecho. Las dudas de la regla R que no aclara la regla O salen con varios escritores aunque no falle ninguna petición, y
-dicen más que las demás: si el cambio no ha contado ya, **no contará nunca**, porque su `p` no está o tiene encima el
-valor de otro. El error lo lleva marcado (`is_overtaken`, en `backend.rs`), y está en el modelo como `Overtaken`. Con
-eso:
+dicen más que las demás: si el cambio no ha contado ya, **no contará nunca**, porque tiene encima el valor **firme** de
+otro. El error lo lleva marcado (`is_overtaken`, en `backend.rs`), y está en el modelo como `Overtaken`.
 
-- `put_entry` contesta `Conflict` si el historial no tiene la escritura, y `Collection::update` vuelve a hacer el cambio.
-  Si la tiene, `Ok`, como antes.
+No basta con que haya encima un valor cualquiera, como decía aquí la primera versión. `W` escribe `a(b)`; `E`, que lee,
+lo ve sin ser firme y va a terminarlo con `e`, mayor; llega `a(z)` de otro, con `z` entre las dos, y `W` lo ve encima. Si se
+da por superado, no encuentra su valor en el historial, porque nadie lo ha sustituido, y entonces llega `a(e)` con él: es el
+último valor, `W` repite el cambio y **queda hecho dos veces**, sin que falle ninguna petición. El modelo no lo veía: solo
+pedía que la respuesta tuviera explicación, y «ya se había escrito» lo es. Ahora también pide que lo superado no vuelva a
+ser nunca el último valor, que es lo que necesita quien lo busca después en el historial. Con eso:
+
+- `put_entry` contesta `Conflict` si ni la clave ni el historial tienen la escritura, y `Collection::update` vuelve a hacer
+  el cambio. Si la tienen, `Ok`. Mira primero la clave: lo que se sustituya entre las dos lecturas ya está archivado.
 - Quien tras un `Conflict` vuelve a leer y decide por lo que hay usa `or_look_again`: el historial y sus horas, las
   lápidas, los borrados de una colección, `MultiIndex::add`, las liberaciones de índices y el arrendamiento de una
   tabla.
@@ -587,8 +597,9 @@ recorren los casos más pequeños en medio minuto; los demás están en las que 
   sin valor; leer las demás páginas solo después de la propia `p`; dar un `o` nuevo a la ausencia que deja quien no
   encuentra nada; no dar por no hecha una copia cuya fuente ha desaparecido si otra anterior no tuvo respuesta; volver a
   listar una clave partida entre dos páginas; cerrar también las `p` por encima del valor antes de olvidar una clave de
-  datos; en la regla O, esperar a que el valor sea firme, también con el turno ya tomado, y no tomar por la misma dos
-  ausencias; y S1.
+  datos; en la regla O, esperar a que el valor sea firme, también con el turno ya tomado y para contestar que no se sabe, y
+  no tomar por la misma dos ausencias; en la R, no cambiar de papeleta por volver a proponer el valor propio que ya se ve; y
+  S1.
 - En la regla O, perder el `r` de un valor al volver a escribirlo no da respuestas falsas, solo menos.
 - También con páginas en las que no cabe la clave, un proceso solo puede usarla siempre y `sweep` la limpia.
 - En la regla R, una clave ausente no es «la misma escritura» que otra ausencia anterior.

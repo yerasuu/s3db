@@ -105,14 +105,18 @@ pub(super) enum Answer {
 /// The last value of its own that a call sent.
 struct Sent {
     origin: Origin,
+    /// The last one that it was sent under before it was seen to be there. It stays when its call puts it under another
+    /// then, as it may have counted under this one.
     ballot: Ballot,
     /// The write that it was to replace.
     over: Option<Origin>,
 }
 
 impl Sent {
-    /// Whether it may have counted, and been replaced since. To write again then would be to do it twice. If it hasn't
-    /// counted by now it never will: its claim has gone, or there is a value above it that whoever comes next goes by.
+    /// Whether it may have counted, and been replaced since. To write again then would be to do it twice.
+    ///
+    /// It can still come to count, until what is above it is firm: somebody who saw it there may be about to store it again
+    /// under a ballot that is higher still.
     fn is_lost(&self, objects: &Objects, view: &View<'_>) -> bool {
         let last = view.origin();
         if last == Some(self.origin) {
@@ -143,6 +147,8 @@ enum Fate {
     Landed,
     /// The last value took the place of what it was to replace.
     Missed,
+    /// Nothing tells until the last value is firm.
+    Untold,
 }
 
 /// What to answer once the value that was sent is firm.
@@ -193,7 +199,8 @@ struct Call<'a> {
     waits: u32,
     began: Instant,
     left: Option<Left>,
-    /// Whether what it sent [is lost](Sent::is_lost). From then on it can't come to count, whatever fails.
+    /// Whether what it sent [is lost](Sent::is_lost) under a value that was firm. From then on it can't come to count,
+    /// whatever fails.
     is_overtaken: bool,
 }
 
@@ -241,7 +248,9 @@ impl Call<'_> {
             if let Some(answer) = self.look(&objects)? {
                 return Ok(answer);
             }
-            let may_end_on_its_own = matches!(self.goal, Goal::Read) && !objects.is_short_of_a_value();
+            // To take the turn of whoever is about to make its value firm would be to begin again.
+            let waits_for_another = matches!(self.goal, Goal::Read) || self.has_lost(&objects, &objects.view());
+            let may_end_on_its_own = waits_for_another && !objects.is_short_of_a_value();
             if may_end_on_its_own && looks < PATIENT_LOOKS {
                 looks += 1;
                 self.wait().await;
@@ -278,6 +287,7 @@ impl Call<'_> {
                 }
                 self.left = Some(Left { objects, ballot });
                 if matches!(then, Then::LookAgain) {
+                    self.is_overtaken = true;
                     continue;
                 }
                 return self.answer(then, content.as_ref());
@@ -311,11 +321,10 @@ impl Call<'_> {
             }
             Goal::Write { expected, new } => (expected, new),
         };
-        match self.fate(objects, &view)? {
-            Some(Fate::Landed) if view.is_firm => return Ok(Some(Answer::Written)),
-            Some(Fate::Missed) if view.is_firm => self.forget(),
-            // It takes a ballot to know.
-            Some(_) => return Ok(None),
+        match self.fate(objects, &view, view.is_firm)? {
+            Some(Fate::Landed) => return Ok(Some(Answer::Written)),
+            Some(Fate::Missed) => self.forget(),
+            Some(Fate::Untold) => return Ok(None),
             None => {}
         }
         if let Some(sent) = &self.sent {
@@ -369,13 +378,14 @@ impl Call<'_> {
             Goal::Write { expected, new } => {
                 // Firm by what several pages say isn't enough: they are of different moments.
                 let is_sure = view.is_firm && !is_gathered;
-                let has_to_wait = match self.fate(objects, &view)? {
-                    Some(Fate::Landed) if is_sure => return Ok(Turn::Over(Then::Written)),
-                    Some(Fate::Missed) if is_sure => {
+                let has_to_wait = match self.fate(objects, &view, is_sure)? {
+                    Some(Fate::Landed) => return Ok(Turn::Over(Then::Written)),
+                    Some(Fate::Missed) => {
                         self.forget();
                         false
                     }
-                    fate => fate.is_some(),
+                    Some(Fate::Untold) => true,
+                    None => false,
                 };
                 let known = self.sent.as_ref().map(|sent| sent.origin);
                 // Under any other ballot it still replaced the same.
@@ -507,20 +517,25 @@ impl Call<'_> {
         })
     }
 
-    /// What became of the value of the call, if it is lost. `None` if it isn't.
+    fn has_lost(&self, objects: &Objects, view: &View<'_>) -> bool {
+        self.sent.as_ref().is_some_and(|sent| sent.is_lost(objects, view))
+    }
+
+    /// What became of the value of the call, if it is lost. `None` if it isn't. `is_firm` is whether the last value is for
+    /// sure.
     ///
     /// # Errors
     ///
-    /// If nothing tells.
-    fn fate(&mut self, objects: &Objects, view: &View<'_>) -> Result<Option<Fate>> {
+    /// If nothing tells, and nothing will.
+    fn fate(&mut self, objects: &Objects, view: &View<'_>, is_firm: bool) -> Result<Option<Fate>> {
         let Some(sent) = self.sent.as_ref().filter(|sent| sent.is_lost(objects, view)) else {
             return Ok(None);
         };
-        let Some(fate) = view.top.and_then(|(_, last)| sent.fate(last)) else {
-            return Err(self.lost_track());
-        };
-        self.is_overtaken = true;
-        Ok(Some(fate))
+        match view.top.and_then(|(_, last)| sent.fate(last)) {
+            Some(fate) if is_firm => Ok(Some(fate)),
+            None if is_firm || self.is_overtaken => Err(self.lost_track()),
+            _ => Ok(Some(Fate::Untold)),
+        }
     }
 
     /// For a call whose value never counted and never will, which is then as one that has sent none.
@@ -529,7 +544,7 @@ impl Call<'_> {
         self.is_overtaken = false;
     }
 
-    /// For a call whose value may have counted before that of somebody else, and can't any more.
+    /// For a call whose value may have counted before that of somebody else, which is firm, and can't any more.
     fn lost_track(&mut self) -> anyhow::Error {
         self.is_overtaken = true;
         anyhow::anyhow!("{} was written since by somebody else", self.key)

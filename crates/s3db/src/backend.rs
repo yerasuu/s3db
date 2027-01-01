@@ -284,8 +284,11 @@ pub(crate) fn is_undecided(err: &anyhow::Error) -> bool {
     crate::error::find::<Undecided>(err).is_some()
 }
 
-/// `true` if `err` was made by [`overtaken`]: the key has had a change of somebody else since, and this one either was
-/// carried out before that or never will be. So what is found out about it from now on stays true.
+/// `true` if `err` was made by [`overtaken`]: the key has had a change of somebody else since, which is there for good, and
+/// this one either was carried out before that or never will be. So what is found out about it from now on stays true.
+///
+/// It isn't enough that there is another value above: until that one is firm, a third process that saw this one may be
+/// about to store it again, over both.
 pub(crate) fn is_overtaken(err: &anyhow::Error) -> bool {
     crate::error::find::<Undecided>(err).is_some_and(|undecided| undecided.is_overtaken)
 }
