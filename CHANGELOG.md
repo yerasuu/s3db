@@ -843,12 +843,12 @@
     What was queued without the mode is not delivered with it, nor the other way round: **deliver it all before you copy
     the data to the new bucket.**
   - `forget_key` first sees to it that nothing that a process sent before it died can still be stored, from whatever
-    machine, so a write without an answer doesn't make it wait 31 minutes. It goes over the whole bucket twice more, and needs to be able to
-    write to it.
+    machine, so a write without an answer doesn't make it wait 31 minutes. It goes over the whole bucket twice more, and
+    needs to be able to write to it.
   - **Run `s3db::arbitration::sweep` now and then**, once a day for example. It removes what processes that died have left:
     old values, deletions that weren't finished, and files that were uploaded and never came to a key. It goes by the
-    clock of the store, and leaves for a day what somebody may still be writing. What it couldn't do, and damaged objects, are in
-    the `BallotSweep` that it returns.
+    clock of the store, and leaves for a day what somebody may still be writing. What it couldn't do, and damaged
+    objects, are in the `BallotSweep` that it returns.
   - `put_stream` uploads the file under `.s3db-ballots-data/` and has the server copy it to its key, so the key has what it
     had until all of the file is there, and the bucket needs room for it twice meanwhile.
   - Everything takes more requests: 5 to write or delete a key, also in `delete_many`, and a listing has 499 keys in each.
