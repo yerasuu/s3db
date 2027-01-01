@@ -372,14 +372,25 @@ fn walks(runs: u64) {
     }
 }
 
+// The scenarios that the tests without `ignore` leave out are in those `for_longer`: all the others
+// together have to take clearly less than a minute in a debug build.
+
 #[test]
 fn a_write_meets_a_deletion() {
-    holds(write_against_delete());
+    for ballots in [[1, 2], [2, 1]] {
+        holds(Scenario {
+            ballots: ballots.to_vec(),
+            ..write_against_delete()
+        });
+    }
 }
 
 #[test]
 fn two_writers_meet_a_deletion() {
-    holds(race([1, 1, 1]));
+    holds(Scenario {
+        timeouts: 0,
+        ..race([1, 1, 1])
+    });
 }
 
 #[test]
@@ -390,7 +401,7 @@ fn a_created_key_is_deleted_under_its_writer() {
 
 #[test]
 fn the_same_content_comes_back() {
-    holds(same_content_again([2, 1, 1]));
+    holds(same_content_again([1, 1, 1]));
 }
 
 #[test]
@@ -400,7 +411,10 @@ fn a_reader_finishes_what_it_finds() {
 
 #[test]
 fn whatever_there_is_gets_deleted() {
-    holds(unconditional_delete());
+    holds(Scenario {
+        ballots: vec![1, 1, 1],
+        ..unconditional_delete()
+    });
 }
 
 #[test]
@@ -430,13 +444,22 @@ fn a_key_is_created_blindly() {
 
 #[test]
 fn random_runs_hold() {
-    walks(50_000);
+    walks(25_000);
 }
 
 #[test]
-#[ignore = "takes minutes and gigabytes: for a stress run"]
+#[ignore = "takes a minute: for a stress run"]
+fn a_lost_answer_gets_in_the_way_for_longer() {
+    holds(write_against_delete());
+    holds(race([1, 1, 1]));
+    holds(same_content_again([2, 1, 1]));
+    holds(unconditional_delete());
+}
+
+#[test]
+#[ignore = "takes minutes: for a stress run"]
 fn two_writers_meet_a_deletion_for_longer() {
-    // With a lost answer as well it went past 15 GB without an end.
+    // With a lost answer as well it was never run to its end.
     holds(Scenario {
         timeouts: 0,
         ..race([1, 1, 2])
@@ -444,14 +467,14 @@ fn two_writers_meet_a_deletion_for_longer() {
 }
 
 #[test]
-#[ignore = "takes minutes and gigabytes: for a stress run"]
+#[ignore = "takes minutes: for a stress run"]
 fn deleted_keys_come_back_for_longer() {
     holds(created_and_deleted([2, 2, 1]));
     holds(same_content_again([2, 2, 1]));
 }
 
 #[test]
-#[ignore = "takes minutes and gigabytes: for a stress run"]
+#[ignore = "takes minutes: for a stress run"]
 fn two_clean_up_for_longer() {
     holds(two_sweeps());
     holds(written_over_a_deletion());
@@ -584,8 +607,14 @@ fn claims_above_a_firm_value_stay() {
 /// sent for its claim arrives, and by rule V the value goes.
 #[test]
 fn a_deletion_is_taken_away_by_who_wrote_it() {
-    breaks(two_cleaners(), Bug::SweepsTheDeletionOfAnother);
     breaks(two_cleaners_and_a_blind_writer(), Bug::SweepsTheDeletionOfAnother);
+}
+
+/// The same, when whoever creates the key lists it first.
+#[test]
+#[ignore = "takes a quarter of a minute: for a stress run"]
+fn a_deletion_is_taken_away_by_who_wrote_it_for_longer() {
+    breaks(two_cleaners(), Bug::SweepsTheDeletionOfAnother);
 }
 
 /// The value of a write that was given up comes after its key was deleted. The counters have started

@@ -498,7 +498,8 @@ todos los órdenes de llegada, dos procesos con dos papeletas cada uno o tres co
 respuesta. Los grandes, al azar: de 3 a 5 procesos con cuatro operaciones, una o dos claves, páginas pequeñas,
 contenidos que se repiten, borrados sin condición, `sweep` y listados de varias claves. Tras cada petición que llega se
 comprueba también lo que leería cualquiera en ese instante. Y cuando todos acaban, que un `sweep` no deja más contenido
-que el último valor, ni nada de una clave borrada, aunque lo que siga en camino no llegue nunca.
+que el último valor, ni nada de una clave borrada, aunque lo que siga en camino no llegue nunca. Las pruebas de siempre
+recorren los casos más pequeños en medio minuto; los demás están en las que acaban en `for_longer`, con `--ignored`.
 
 - Con todas las reglas no aparece ningún fallo.
 - **B9** lo encontró el modelo: la primera versión de este diseño dejaba que cualquiera quitara un borrado firme. Hacen
