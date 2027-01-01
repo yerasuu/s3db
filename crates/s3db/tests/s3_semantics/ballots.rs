@@ -88,9 +88,14 @@ fn ballot(counter: u64, random: u128) -> String {
     format!("{:016x}-{random:032x}", u64::MAX - counter)
 }
 
-/// What the name of a value (`a`) or a deletion (`d`) ends with.
+/// What the name of a value (`a`) or a deletion (`d`) ends with, if the key had nothing before.
 fn of(kind: char, origin: u128) -> String {
-    format!(".{kind}{origin:032x}")
+    format!(".{kind}{origin:032x}--")
+}
+
+/// The same of one that replaced another.
+fn of_over(kind: char, origin: u128, replaced: u128) -> String {
+    format!(".{kind}{origin:032x}-{replaced:032x}")
 }
 
 /// Of an object of `key`, which has nothing that is escaped.
@@ -202,6 +207,14 @@ async fn two_objects_are_left_of_a_key_and_their_names_are_as_designed() {
     let fake = start().await;
     let s3 = connect(&fake);
     create(&*s3, "a/b c", b"one").await;
+    let first = ballots(&fake).remove(0);
+    let first = first
+        .split_once(".a")
+        .unwrap()
+        .1
+        .strip_suffix("--")
+        .unwrap()
+        .to_string();
     let etag = md5_of(b"one");
     assert_eq!(
         s3.put_cas("a/b c", b"two".to_vec(), Some(&etag)).await.unwrap(),
@@ -214,8 +227,10 @@ async fn two_objects_are_left_of_a_key_and_their_names_are_as_designed() {
     };
     // The counter is the second one, inverted.
     let start = format!("{ROOT}a/b\"Pc!fffffffffffffffd-");
-    let (random, origin) = value.strip_prefix(&start).unwrap().split_once(".a").unwrap();
+    let (random, source) = value.strip_prefix(&start).unwrap().split_once(".a").unwrap();
+    let (origin, replaced) = source.split_once('-').unwrap();
     assert_eq!(random, origin, "nobody else finished it");
+    assert_eq!(replaced, first);
     let named = claim.strip_prefix(&format!("{start}{random}.p")).unwrap();
     assert!(named.starts_with("fffffffffffffffe-"), "{named}");
     let objects = fake.snapshot();
@@ -307,7 +322,7 @@ async fn a_key_whose_names_would_be_too_long_is_refused_before_anything_is_sent(
     let fake = start().await;
     let s3 = ready(&fake).await;
     // Each `!` takes two bytes.
-    let longest = format!("{}!", "k".repeat(1024 - ROOT.len() - 1 - 100 - 2));
+    let longest = format!("{}!", "k".repeat(1024 - ROOT.len() - 1 - 116 - 2));
     create(&*s3, &longest, b"v").await;
     let replaced = s3.put_cas(&longest, b"w".to_vec(), Some(&md5_of(b"v"))).await.unwrap();
     assert_eq!(replaced, Cas::Ok);

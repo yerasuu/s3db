@@ -8,7 +8,7 @@ pub type Value = Option<u8>;
 
 /// Names one call of one process. A value keeps the name of the write it comes from (`o` in the
 /// design) when somebody else finishes it.
-pub type CallId = u8;
+pub type CallId = u16;
 
 /// Never used twice. `tie` stands for the random half of the name: it may put a ballot before or
 /// after any other with the same counter.
@@ -21,6 +21,8 @@ pub struct Ballot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Written {
     pub by: CallId,
+    /// The write that it was to replace (`r` in the design). `None` if there was none at all.
+    pub over: Option<CallId>,
     pub body: Value,
 }
 
@@ -75,6 +77,10 @@ impl View {
 
     pub fn by(&self) -> Option<CallId> {
         self.top.map(|(_, written)| written.by)
+    }
+
+    pub fn over(&self) -> Option<CallId> {
+        self.top.and_then(|(_, written)| written.over)
     }
 }
 

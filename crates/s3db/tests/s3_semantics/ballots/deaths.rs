@@ -314,6 +314,14 @@ pub(super) fn cut(is_carried_out: bool) -> Mishap {
     }
 }
 
+/// How what `change` writes is named by [`leave_halfway`].
+fn halfway(kind: char, change: Change) -> String {
+    match change.before() {
+        Some(_) => of_over(kind, 2, 1),
+        None => of(kind, 2),
+    }
+}
+
 /// What `change` leaves if its process dies with the value stored, and somebody else had already taken the next turn:
 /// nobody knows yet whether it counts.
 fn leave_halfway(fake: &Fake, change: Change) {
@@ -329,8 +337,8 @@ fn leave_halfway(fake: &Fake, change: Change) {
     };
     fake.store(&name(KEY, &ballot(2, 2), &firm), b"");
     match change.after() {
-        Some(new) => fake.store(&name(KEY, &ballot(2, 2), &of('a', 2)), new),
-        None => fake.store(&name(KEY, &ballot(2, 2), &of('d', 2)), b""),
+        Some(new) => fake.store(&name(KEY, &ballot(2, 2), &halfway('a', change)), new),
+        None => fake.store(&name(KEY, &ballot(2, 2), &halfway('d', change)), b""),
     };
     fake.store(&name(KEY, &ballot(3, 3), &firm), b"");
 }
@@ -348,12 +356,13 @@ async fn a_read_finishes_what_was_left_halfway() {
     each(Change::ALL.to_vec(), |change| async move {
         let (fake, s3) = reader_of_halfway(change).await;
         assert_eq!(read(&*s3, KEY).await.as_deref(), change.after(), "{change:?}");
-        // Whoever wrote it may still be looking for it, under the name of its first ballot.
+        // Whoever wrote it may still be looking for it, under the name of its first ballot, and whoever wrote what it
+        // replaced too.
         let left = ballots(&fake);
         match change.after() {
             Some(_) => {
                 assert_eq!(left.len(), 2, "{left:?}");
-                assert!(left[0].ends_with(&of('a', 2)), "{left:?}");
+                assert!(left[0].ends_with(&halfway('a', change)), "{left:?}");
             }
             None => assert_eq!(left, Vec::<String>::new()),
         }

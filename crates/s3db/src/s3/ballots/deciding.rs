@@ -4,8 +4,8 @@
 //! them in every order: what looks like one listing or one check too many here loses a write there.
 
 use super::super::{Retries, S3Backend};
-use super::names::{Ballot, Key, Origin, Part};
-use super::objects::{Content, Objects, View};
+use super::names::{Ballot, Key, Origin, Part, Source};
+use super::objects::{Content, Objects, Value, View};
 use super::requests::{Copied, copy_time};
 use crate::backend::{is_permanent, overtaken, undecided};
 use crate::error::{ErrorKind, check, fail, is_corrupt};
@@ -124,6 +124,25 @@ impl Sent {
             objects.has_claim(self.ballot) && view.ballot().is_none_or(|ballot| ballot <= self.ballot);
         !is_over_the_same && !can_still_count
     }
+
+    /// What `last`, the last value, says of this one, which [`Self::is_lost`]. `None` if nothing: others came in between, or
+    /// went over a key without anything, of which there can have been several.
+    ///
+    /// It only holds once `last` is firm. Until then that of somebody who saw this one there can still come above it.
+    fn fate(&self, last: &Value) -> Option<Fate> {
+        let replaced = last.source.replaced?;
+        if replaced == self.origin {
+            return Some(Fate::Landed);
+        }
+        (Some(replaced) == self.over).then_some(Fate::Missed)
+    }
+}
+
+enum Fate {
+    /// The last value took its place.
+    Landed,
+    /// The last value took the place of what it was to replace.
+    Missed,
 }
 
 /// What to answer once the value that was sent is firm.
@@ -132,6 +151,8 @@ enum Then {
     Written,
     Conflict,
     Undecided,
+    /// Nothing yet: it tells what became of the value of the call itself.
+    LookAgain,
 }
 
 enum Turn {
@@ -172,7 +193,7 @@ struct Call<'a> {
     waits: u32,
     began: Instant,
     left: Option<Left>,
-    /// Set by [`Self::lost_track`].
+    /// Whether what it sent [is lost](Sent::is_lost). From then on it can't come to count, whatever fails.
     is_overtaken: bool,
 }
 
@@ -243,7 +264,9 @@ impl Call<'_> {
             let objects = self.list().await?;
             if let Some(value) = objects.settled(ballot) {
                 let content = value.content.clone();
-                if let (Some(source), Some(stored)) = (self.goal.uploaded(), &content) {
+                // Of its own: what it makes firm of somebody else has the length that it has.
+                let uploaded = self.goal.uploaded().filter(|_| matches!(then, Then::Written));
+                if let (Some(source), Some(stored)) = (uploaded, &content) {
                     check!(
                         Unconfirmed,
                         stored.size == source.size,
@@ -254,6 +277,9 @@ impl Call<'_> {
                     );
                 }
                 self.left = Some(Left { objects, ballot });
+                if matches!(then, Then::LookAgain) {
+                    continue;
+                }
                 return self.answer(then, content.as_ref());
             }
             if objects.highest_claim().is_some_and(|highest| highest > ballot) {
@@ -285,10 +311,14 @@ impl Call<'_> {
             }
             Goal::Write { expected, new } => (expected, new),
         };
+        match self.fate(objects, &view)? {
+            Some(Fate::Landed) if view.is_firm => return Ok(Some(Answer::Written)),
+            Some(Fate::Missed) if view.is_firm => self.forget(),
+            // It takes a ballot to know.
+            Some(_) => return Ok(None),
+            None => {}
+        }
         if let Some(sent) = &self.sent {
-            if sent.is_lost(objects, &view) {
-                return Err(self.lost_track());
-            }
             return Ok((view.is_firm && view.origin() == Some(sent.origin)).then_some(Answer::Written));
         }
         if view.is_firm && !expected.is_met(view.content()) {
@@ -337,27 +367,39 @@ impl Call<'_> {
         let then = match self.goal {
             Goal::Read | Goal::Settle | Goal::Close => Then::Read,
             Goal::Write { expected, new } => {
-                if self.sent.as_ref().is_some_and(|sent| sent.is_lost(objects, &view)) {
-                    return Err(self.lost_track());
-                }
+                // Firm by what several pages say isn't enough: they are of different moments.
+                let is_sure = view.is_firm && !is_gathered;
+                let has_to_wait = match self.fate(objects, &view)? {
+                    Some(Fate::Landed) if is_sure => return Ok(Turn::Over(Then::Written)),
+                    Some(Fate::Missed) if is_sure => {
+                        self.forget();
+                        false
+                    }
+                    fate => fate.is_some(),
+                };
                 let known = self.sent.as_ref().map(|sent| sent.origin);
-                if let Some(origin) = known.filter(|known| view.origin() == Some(*known)) {
-                    self.send_own(ballot, origin, new).await?;
+                // Under any other ballot it still replaced the same.
+                let own = view.top.map(|(_, last)| last.source);
+                if let Some(source) = own.filter(|source| known == Some(source.origin)) {
+                    self.send_own(ballot, source, new).await?;
                     return Ok(Turn::Sent(Then::Written));
                 }
-                if expected.is_met(view.content()) {
+                if has_to_wait {
+                    Then::LookAgain
+                } else if expected.is_met(view.content()) {
                     let origin = known.unwrap_or(ballot.random);
-                    self.send_own(ballot, origin, new).await?;
+                    let replaced = view.origin();
+                    self.send_own(ballot, Source { origin, replaced }, new).await?;
                     self.sent = Some(Sent {
                         origin,
                         ballot,
-                        over: view.origin(),
+                        over: replaced,
                     });
                     return Ok(Turn::Sent(Then::Written));
-                }
-                match known {
-                    Some(_) => Then::Undecided,
-                    None => Then::Conflict,
+                } else if known.is_some() {
+                    Then::Undecided
+                } else {
+                    Then::Conflict
                 }
             }
         };
@@ -368,17 +410,21 @@ impl Call<'_> {
         // What took several pages goes on top also if it is firm, so that whoever comes next finds it in the first.
         let Some((_, last)) = view.top else {
             // Not as the write of this call, which may still have another to send.
-            self.send_own(ballot, ballot.random, &New::Nothing).await?;
+            let source = Source {
+                origin: ballot.random,
+                replaced: None,
+            };
+            self.send_own(ballot, source, &New::Nothing).await?;
             return Ok(Turn::Sent(then));
         };
-        // Under the name of who wrote it, who may be looking for it.
+        // Under the name of who wrote it, who may be looking for it, as whoever wrote what it replaced.
         let sent = match &last.content {
             None => {
-                let name = self.key.name(ballot, &Part::Deletion(last.origin));
+                let name = self.key.name(ballot, &Part::Deletion(last.source));
                 self.driver.put_once(self.key, name, Bytes::new()).await
             }
             Some(content) => {
-                let name = self.key.name(ballot, &Part::Value(last.origin));
+                let name = self.key.name(ballot, &Part::Value(last.source));
                 match self.driver.copy_once(self.key, content, name).await {
                     // Something else is firm by now.
                     Ok(Copied::SourceGone) => return Ok(Turn::Lost),
@@ -413,14 +459,14 @@ impl Call<'_> {
     /// # Errors
     ///
     /// Only if it can't have been stored. Without an answer it may have been, and the next listing tells.
-    async fn send_own(&self, ballot: Ballot, origin: Origin, new: &New) -> Result<()> {
+    async fn send_own(&self, ballot: Ballot, source: Source, new: &New) -> Result<()> {
         let (part, body) = match new {
-            New::Nothing => (Part::Deletion(origin), Bytes::new()),
-            New::Body(body) => (Part::Value(origin), body.clone()),
+            New::Nothing => (Part::Deletion(source), Bytes::new()),
+            New::Body(body) => (Part::Value(source), body.clone()),
             #[cfg(feature = "streaming")]
-            New::Uploaded(source) => {
-                let name = self.key.name(ballot, &Part::Value(origin));
-                let copied = self.driver.copy_once(self.key, source, name).await;
+            New::Uploaded(uploaded) => {
+                let name = self.key.name(ballot, &Part::Value(source));
+                let copied = self.driver.copy_once(self.key, uploaded, name).await;
                 if let Ok(Copied::SourceGone) = copied {
                     fail!(
                         Unconfirmed,
@@ -457,8 +503,30 @@ impl Call<'_> {
             Then::Read => Answer::Found(found.cloned()),
             Then::Written => Answer::Written,
             Then::Conflict => Answer::Conflict,
-            Then::Undecided => return Err(self.lost_track()),
+            Then::Undecided | Then::LookAgain => return Err(self.lost_track()),
         })
+    }
+
+    /// What became of the value of the call, if it is lost. `None` if it isn't.
+    ///
+    /// # Errors
+    ///
+    /// If nothing tells.
+    fn fate(&mut self, objects: &Objects, view: &View<'_>) -> Result<Option<Fate>> {
+        let Some(sent) = self.sent.as_ref().filter(|sent| sent.is_lost(objects, view)) else {
+            return Ok(None);
+        };
+        let Some(fate) = view.top.and_then(|(_, last)| sent.fate(last)) else {
+            return Err(self.lost_track());
+        };
+        self.is_overtaken = true;
+        Ok(Some(fate))
+    }
+
+    /// For a call whose value never counted and never will, which is then as one that has sent none.
+    fn forget(&mut self) {
+        self.sent = None;
+        self.is_overtaken = false;
     }
 
     /// For a call whose value may have counted before that of somebody else, and can't any more.

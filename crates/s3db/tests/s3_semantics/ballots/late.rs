@@ -92,9 +92,8 @@ async fn a_write_that_lost_its_turn_while_its_value_was_on_the_way_finds_it_out(
                     Cas::Ok
                 );
                 assert_eq!(held.release().await, 200);
-                // It was carried out by nobody, or so it seems: it may have been replaced.
-                let error = call.await.unwrap().unwrap_err();
-                assert!(deaths::said_by(&error), "{error:#}");
+                // The other one replaced the same, so this one never was there.
+                assert_eq!(call.await.unwrap().unwrap(), Cas::Conflict);
                 assert_eq!(read(&*other, KEY).await.as_deref(), Some(&b"other"[..]));
             }
             false => {

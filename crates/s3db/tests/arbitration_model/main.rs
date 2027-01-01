@@ -15,7 +15,7 @@ mod random;
 mod store;
 
 use history::{Answer, Call, Expected, History};
-use model::{CLOSED, EXPLAINED, KeyIndex, SWEPT, Scenario, State, Task};
+use model::{CLOSED, EXPLAINED, Fate, KeyIndex, SWEPT, Scenario, State, Task};
 use stateright::{Checker, HasDiscoveries, Model};
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -82,13 +82,24 @@ pub enum Bug {
     /// Somebody removed what was to be copied, and it is taken for a write that wasn't done, without minding that an
     /// earlier copy got no answer.
     GoneUploadTakenForFailure,
+    /// What the value above says that it replaced is gone by before that value is firm, and it may never count.
+    GoesByALooseValue,
+    /// The same, only for a write that by then was never there, and once its turn has come.
+    ForgetsOverALooseValue,
+    /// Two writes that replaced nothing at all are taken to have replaced the same.
+    NothingReplacedTakenForTheSame,
+    /// A write that finds its own value there, and puts it under another ballot, says that it replaces what it last went
+    /// over, instead of what that value says.
+    WritesAgainOverWhatItLastSaw,
+    /// Whoever finishes a value of another leaves out what it replaced.
+    FinishesWithoutWhatItReplaced,
     /// The store shows what there was before the last request that it answered.
     ListingsLagBehind,
 }
 
 /// Everything that loses, repeats or undoes a write. Of the others, two are in [`NOT_NEEDED`], and
 /// [`Bug::LeavesContentWithoutClaim`] leaves deleted content in the bucket.
-const HARMFUL: [Bug; 24] = [
+const HARMFUL: [Bug; 27] = [
     Bug::ValueCountsWithoutClaim,
     Bug::WritesAgainWithoutLooking,
     Bug::AbsentTakenForSameAbsent,
@@ -112,12 +123,20 @@ const HARMFUL: [Bug; 24] = [
     Bug::TakesACutPageForAll,
     Bug::GathersBeforeClaiming,
     Bug::SettlesAbsenceInItsOwnName,
+    Bug::GoesByALooseValue,
+    Bug::ForgetsOverALooseValue,
+    Bug::NothingReplacedTakenForTheSame,
     Bug::ListingsLagBehind,
 ];
 
 /// Leaving these out breaks nothing else. The first saves requests, since step 5 finds the same, and
-/// the second is an answer that says less than is known.
-const NOT_NEEDED: [Bug; 2] = [Bug::WritesOutOfTurn, Bug::ConflictAfterSending];
+/// the others are answers that say less than is known.
+const NOT_NEEDED: [Bug; 4] = [
+    Bug::WritesOutOfTurn,
+    Bug::ConflictAfterSending,
+    Bug::WritesAgainOverWhatItLastSaw,
+    Bug::FinishesWithoutWhatItReplaced,
+];
 
 const A: Value = Some(1);
 const B: Value = Some(2);
@@ -335,7 +354,33 @@ fn listing_keys() -> Scenario {
     }
 }
 
+/// Somebody writes over the same version as the first one does, or over the value of the first one.
+fn overtaking(ballots: u8, over: Value, new: Value) -> Scenario {
+    scenario(A, &[(replace(A, B), ballots), (replace(over, new), 1)])
+}
+
 const FIRST: KeyIndex = 0;
+
+fn is_told_that_it_landed(_: &Scenario, state: &State) -> bool {
+    let first = &state.processes[0];
+    (first.told, first.last_answer) == (Some(Fate::Landed), Some(Answer::Written))
+}
+
+fn is_told_that_it_missed(_: &Scenario, state: &State) -> bool {
+    let first = &state.processes[0];
+    (first.told, first.last_answer) == (Some(Fate::Missed), Some(Answer::Conflict))
+}
+
+/// The version that it expected is there again, and it writes over it.
+fn misses_and_writes(_: &Scenario, state: &State) -> bool {
+    let first = &state.processes[0];
+    (first.told, first.last_answer) == (Some(Fate::Missed), Some(Answer::Written))
+}
+
+fn is_told_nothing(_: &Scenario, state: &State) -> bool {
+    let first = &state.processes[0];
+    (first.told, first.last_answer) == (None, Some(Answer::Overtaken))
+}
 
 fn has_loose_value(_: &Scenario, state: &State) -> bool {
     !state.keys[FIRST].objects.view(None).is_firm
@@ -537,6 +582,51 @@ fn a_removed_upload_says_nothing_of_the_copy_before() {
 }
 
 #[test]
+fn the_next_write_tells_whether_one_was_there() {
+    holds(Scenario {
+        reaches: vec![
+            ("it was there", is_told_that_it_landed),
+            ("it is there no more", has_finished_value),
+        ],
+        ..overtaking(2, B, C)
+    });
+    holds(Scenario {
+        reaches: vec![("it never was", is_told_that_it_missed)],
+        ..overtaking(2, A, C)
+    });
+    holds(Scenario {
+        reaches: vec![
+            ("it never was, and was written then", misses_and_writes),
+            ("a write told it that it was there", is_told_that_it_landed),
+        ],
+        ..scenario(A, &[(replace(A, B), 3), (Task::Write(0, Expected::Any, A), 1)])
+    });
+    // A deletion goes too, and with it what it says.
+    holds(Scenario {
+        reaches: vec![
+            ("it was there", is_told_that_it_landed),
+            ("nobody knows", is_told_nothing),
+        ],
+        ..overtaking(2, B, None)
+    });
+}
+
+/// What was replaced is mostly gone by the time that somebody reads it, and somebody may have broken the name.
+#[test]
+fn a_value_can_say_that_it_replaced_anything() {
+    const OF_NOBODY: u16 = 127;
+    const ITSELF: u16 = 0;
+    for initial_over in [None, Some(OF_NOBODY), Some(ITSELF)] {
+        for (over, new) in [(A, C), (B, C), (B, None)] {
+            holds(Scenario {
+                initial_over,
+                ..overtaking(2, over, new)
+            });
+        }
+    }
+}
+
+#[test]
 fn a_page_without_any_value_is_not_an_absent_key() {
     breaks(buried(&[(Task::Read(0), 1)]), Bug::TakesACutPageForAll);
 }
@@ -672,6 +762,17 @@ fn a_write_that_lost_track_is_no_conflict() {
 }
 
 #[test]
+fn only_a_firm_value_tells_what_it_replaced() {
+    breaks(race([1, 1, 1]), Bug::GoesByALooseValue);
+}
+
+#[test]
+fn two_that_replaced_nothing_did_not_replace_the_same() {
+    let scenario = created_and_deleted([2, 1, 1]);
+    breaks(scenario, Bug::NothingReplacedTakenForTheSame);
+}
+
+#[test]
 fn a_timeout_is_no_failure() {
     breaks(write_against_delete(), Bug::TimeoutTakenForFailure);
 }
@@ -770,7 +871,7 @@ fn a_store_that_lags_behind_loses_writes() {
     breaks(same_content_again([1, 1, 1]), Bug::ListingsLagBehind);
 }
 
-fn history_of(calls: &[(u8, Expected, Value)]) -> History {
+fn history_of(calls: &[(u16, Expected, Value)]) -> History {
     let mut history = History::new(A);
     for (id, expected, new) in calls {
         history.begin(

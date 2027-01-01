@@ -277,7 +277,7 @@ async fn a_listing_finishes_what_was_left_halfway() {
 #[tokio::test]
 async fn an_object_that_is_of_no_key_makes_the_listing_corrupt() {
     let good = format!("{}{}", ballot(1, 1), of('a', 1));
-    let long = "k".repeat(1024 - ROOT.len() - 1 - ballot(1, 1).len() - ".p-".len());
+    let long = "k".repeat(1024 - ROOT.len() - 1 - ballot(1, 1).len() - of('a', 1).len());
     let hostile_names = [
         // No key at all, or nothing after it.
         "k".to_string(),
@@ -298,7 +298,7 @@ async fn an_object_that_is_of_no_key_makes_the_listing_corrupt() {
         format!("k\"ñ!{good}"),
         format!("k\"\u{130}!{good}"),
         // One that can't have been written.
-        format!("{long}!{}.p-", ballot(1, 1)),
+        format!("{long}!{good}"),
     ];
     deaths::each(hostile_names.to_vec(), |hostile| async move {
         let fake = start().await;

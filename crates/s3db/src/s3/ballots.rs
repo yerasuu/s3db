@@ -69,6 +69,15 @@ fn is_turned_down(error: &anyhow::Error) -> bool {
     is_permanent(error) || is_corrupt(error)
 }
 
+/// For the error of a conditional change that isn't [`is_undecided`], after which nothing of it was written nor will be:
+/// whoever sends it again needn't look for what came of this one, nor take for it what somebody else did.
+fn marked_unsent(error: anyhow::Error) -> anyhow::Error {
+    match is_turned_down(&error) {
+        true => error,
+        false => unsent(format!("{error:#}")),
+    }
+}
+
 /// Of a delete that only its outcome tells of.
 fn note_failed_delete(name: &str, key: &Key, error: &anyhow::Error) {
     // To delete again what may be deleted already could take what somebody has written since.
@@ -194,11 +203,7 @@ impl S3Backend {
                 crate::doubt::notice_doubt(body.to_vec());
                 return error;
             }
-            // Whoever sends it again needn't look for what came of this one.
-            match is_turned_down(&error) {
-                true => error,
-                false => unsent(format!("{error:#}")),
-            }
+            marked_unsent(error)
         })
     }
 
@@ -212,7 +217,11 @@ impl S3Backend {
             expected: Expected::Version(expected_etag),
             new: New::Nothing,
         };
-        self.change(&key, &goal).await
+        let deleted = self.change(&key, &goal).await;
+        deleted.map_err(|error| match is_undecided(&error) {
+            true => error,
+            false => marked_unsent(error),
+        })
     }
 
     pub(super) async fn delete_by_ballots(&self, name: &str) -> Result<DeleteOutcome> {
