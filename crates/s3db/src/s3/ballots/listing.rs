@@ -9,7 +9,7 @@ use super::deciding::Goal;
 use super::names::{Key, before_objects, past_objects};
 use super::objects::{Content, Objects};
 use super::{Ballots, MAX_LOOKS};
-use crate::backend::{ListPage, is_before_removing, is_noticing_creations, notice_creations};
+use crate::backend::{ListPage, is_before_removing, is_noticing_creations, notice_creations, tell_stored_time};
 use crate::error::fail;
 use crate::gathered::Gathered;
 use anyhow::{Context, Result};
@@ -190,7 +190,10 @@ impl S3Backend {
             true => found.objects.view().content().cloned(),
             false => self.find_to_list(&found.key).await?,
         };
-        Ok(content.map(|content| (found.name, content.size)))
+        Ok(content.map(|content| {
+            tell_stored_time(&found.name, || content.stored_at);
+            (found.name, content.size)
+        }))
     }
 
     /// The last value of `key`, from a listing of its own.

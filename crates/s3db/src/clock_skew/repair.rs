@@ -166,7 +166,8 @@ pub enum WhyLeft {
     /// The clock of the store isn't proven to be right, or not to have been then: see
     /// [`RepairOptions::is_store_always_right`].
     StoreClock,
-    /// The store doesn't say when it was stored, as the `local` engines.
+    /// The store doesn't say when it was stored, as the `local` engines. Nor does it with
+    /// [`crate::S3Params::experimental_arbitration`] if another process finished what one left halfway.
     NotSaid,
     /// It was given as a date, which may have come from anywhere, or set by a release up to 0.8.1, which didn't record
     /// what it counted from.

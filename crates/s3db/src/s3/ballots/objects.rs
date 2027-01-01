@@ -2,6 +2,7 @@
 
 use super::super::Listed;
 use super::names::{Ballot, Key, Origin, Part, parse};
+use crate::backend::StoredAt;
 use crate::error::check;
 use anyhow::Result;
 use std::collections::BTreeMap;
@@ -27,6 +28,9 @@ pub(super) struct Content {
     pub(super) name: String,
     pub(super) size: u64,
     pub(super) etag: String,
+    /// When the store says that it was written. `None` also if somebody other than its writer finished it, who may have
+    /// come much later: the time of the object is theirs then.
+    pub(super) stored_at: Option<StoredAt>,
 }
 
 impl Value {
@@ -87,7 +91,7 @@ impl Objects {
                 Part::Claim(firm) => entry.claim.replace(firm).is_some(),
                 Part::Deletion(origin) => entry.value.replace(Value { origin, content: None }).is_some(),
                 Part::Value(origin) => {
-                    let content = Some(content(key, object)?);
+                    let content = Some(content(key, object, origin == ballot.random)?);
                     entry.value.replace(Value { origin, content }).is_some()
                 }
             };
@@ -226,7 +230,8 @@ impl Objects {
     }
 }
 
-fn content(key: &Key, object: Listed) -> Result<Content> {
+fn content(key: &Key, object: Listed, is_of_its_writer: bool) -> Result<Content> {
+    let stored_at = object.stored_at().filter(|_| is_of_its_writer);
     let Some(etag) = object.etag else {
         // As for a read without one: whoever writes next would have nothing to go by.
         return Err(crate::backend::permanent(anyhow::anyhow!(
@@ -237,5 +242,6 @@ fn content(key: &Key, object: Listed) -> Result<Content> {
         name: object.key,
         size: u64::try_from(object.size).unwrap_or(0),
         etag,
+        stored_at,
     })
 }

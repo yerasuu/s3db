@@ -447,6 +447,9 @@ termina la siguiente, y lo que otro haya escrito encima se queda (`tests/s3_sema
   papeleta de `a` es la de origen; si no, no se dice ninguna, como ya hacen los motores locales. Para saberlo desde el
   nombre, `o` tiene que ser la parte al azar de la papeleta con la que se escribió por primera vez.
 
+Hecho, en `Content::stored_at` (`s3/ballots/objects.rs`). `repair` deja lo que otro terminó como `WhyLeft::NotSaid`, sin
+tocarlo. Lo que su propio escritor tuvo que volver a proponer tampoco dice la hora.
+
 ### 8.5 Copias, migraciones y otras herramientas
 
 Van por `Backend`, y no notan nada. Copiar el bucket con `rclone` u otra vale si nadie escribe mientras. Entrar o salir
@@ -654,10 +657,10 @@ Cada uno se puede integrar solo, y nada se puede activar hasta el 6.
 5. `get`, `get_range`, `put_cas`, `delete_cas` y `delete`, con el error de duda y su paso por `RetryBackend`. Hecho.
 6. La opción pública, la marca del modo y el sondeo. Hecho. Con el modo, la marca también se comprueba al leer.
 7. `list_page`, `list_prefix` y `delete_many`. Hecho, en `s3/ballots/listing.rs` y `batch.rs`. Con ellos se crea un llavero
-   y se abre una base. De cuándo se guardó cada clave los listados no dicen nada todavía (8.4, paso 9).
+   y se abre una base.
 8. `put_stream` y las descargas. Hecho, en `s3/ballots/streams.rs`. Lo subido que deja un proceso muerto, o una llamada que
    se abandona cuando ya se ha subido todo, se queda en `.s3db-ballots-data/` hasta que lo quite `sweep`.
-9. Spool, `forget_key`, reloj y `sweep`. Hecho, menos el reloj.
+9. Spool, `forget_key`, reloj y `sweep`. Hecho.
 10. Las pruebas que ya hay, con el modo. Después, el servidor real, en `rtx` y durante horas.
 11. Documentación: la guía de configuración, `measurements-s3.md` y las notas de versión.
 

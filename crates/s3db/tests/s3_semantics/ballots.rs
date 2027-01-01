@@ -23,6 +23,8 @@ mod listing;
 mod mode;
 #[path = "ballots/queueing.rs"]
 mod queueing;
+#[path = "ballots/stored_times.rs"]
+mod stored_times;
 #[cfg(feature = "streaming")]
 #[path = "ballots/streams.rs"]
 mod streams;
