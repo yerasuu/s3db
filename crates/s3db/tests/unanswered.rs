@@ -437,13 +437,14 @@ async fn a_dropped_delete_keeps_its_key_from_being_written() {
 /// It never got anywhere, so nothing can come of it.
 #[tokio::test]
 async fn a_delete_that_found_no_connection_keeps_nobody_from_its_key() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    drop(listener);
+    // Bound and not listening: connections are refused, and no other run can take the port and answer them.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = socket.local_addr().unwrap();
     let s3 = connect(address);
     assert_eq!(s3.delete("k").await.unwrap(), DeleteOutcome::new(1, 0));
 
-    let store = Store::serve(Endpoint::default(), TcpListener::bind(address).await.unwrap());
+    let store = Store::serve(Endpoint::default(), socket.listen(64).unwrap());
     assert_eq!(s3.put_cas("k", b"new".to_vec(), None).await.unwrap(), Cas::Ok);
     assert_eq!(store.stored("k").unwrap(), b"new");
 }
