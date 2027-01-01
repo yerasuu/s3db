@@ -2,6 +2,7 @@
 //! directory. Every call is passed on, those that `Backend` would answer by itself too.
 
 use anyhow::Result;
+use s3db::arbitration::sweep;
 use s3db::atomic::AtomicBackend;
 use s3db::range::RangeBackend;
 use s3db::{Backend, Cas, DeleteOutcome, ListPage, LocalParams, SpooledBackend, build_backend};
@@ -10,7 +11,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio::runtime::Runtime;
@@ -82,95 +83,108 @@ async fn held<T>(call: impl Future<Output = T>) -> T {
 
 const UNDER_WAY: Duration = Duration::from_millis(250);
 
+/// One of every so many reads has a sweep before it, which nothing that a suite does may notice.
+const READS_PER_SWEEP: usize = 16;
+
 #[derive(Debug)]
-pub(super) struct LocalBackend(Arc<dyn Backend>);
+pub(super) struct LocalBackend {
+    s3: Arc<dyn Backend>,
+    reads: AtomicUsize,
+}
 
 impl LocalBackend {
     /// The engine that `params` asks for is of no account here.
     pub(super) fn new(params: &LocalParams) -> Self {
         let config = config_at(bucket_of(&params.bucket), &[], "experimental_arbitration = 'ballots'");
-        LocalBackend(build_backend(&config).unwrap())
+        LocalBackend {
+            s3: build_backend(&config).unwrap(),
+            reads: AtomicUsize::new(0),
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl Backend for LocalBackend {
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
-        held(self.0.get(key)).await
+        if self.reads.fetch_add(1, Ordering::Relaxed) % READS_PER_SWEEP == READS_PER_SWEEP - 1 {
+            let swept = held(sweep(&*self.s3)).await?;
+            assert!(swept.is_complete(), "{swept:?}");
+        }
+        held(self.s3.get(key)).await
     }
 
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
-        held(self.0.put_cas(key, body, expected_etag)).await
+        held(self.s3.put_cas(key, body, expected_etag)).await
     }
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
-        held(self.0.delete(key)).await
+        held(self.s3.delete(key)).await
     }
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
-        held(self.0.delete_many(keys)).await
+        held(self.s3.delete_many(keys)).await
     }
 
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
-        held(self.0.delete_cas(key, expected_etag)).await
+        held(self.s3.delete_cas(key, expected_etag)).await
     }
 
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
-        held(self.0.list_prefix(prefix)).await
+        held(self.s3.list_prefix(prefix)).await
     }
 
     fn max_list_bytes(&self) -> u64 {
-        self.0.max_list_bytes()
+        self.s3.max_list_bytes()
     }
 
     async fn hides_nested_keys(&self) -> Result<bool> {
-        held(self.0.hides_nested_keys()).await
+        held(self.s3.hides_nested_keys()).await
     }
 
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
-        held(self.0.get_range(key, offset, len)).await
+        held(self.s3.get_range(key, offset, len)).await
     }
 
     #[cfg(feature = "streaming")]
     async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
-        held(self.0.put_stream(key, source)).await
+        held(self.s3.put_stream(key, source)).await
     }
 
     #[cfg(feature = "streaming")]
     async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
-        held(self.0.get_stream(key, dest)).await
+        held(self.s3.get_stream(key, dest)).await
     }
 
     #[cfg(feature = "streaming")]
     async fn get_stream_to(&self, key: &str, dest: &mut (dyn tokio::io::AsyncWrite + Send + Unpin)) -> Result<()> {
-        held(self.0.get_stream_to(key, dest)).await
+        held(self.s3.get_stream_to(key, dest)).await
     }
 
     fn evict(&self, key: &str) {
-        self.0.evict(key);
+        self.s3.evict(key);
     }
 
     async fn get_uncached(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
-        held(self.0.get_uncached(key)).await
+        held(self.s3.get_uncached(key)).await
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
-        self.0.as_any()
+        self.s3.as_any()
     }
 
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<ListPage> {
-        held(self.0.list_page(prefix, after, limit)).await
+        held(self.s3.list_page(prefix, after, limit)).await
     }
 
     fn as_atomic(&self) -> Option<&dyn AtomicBackend> {
-        self.0.as_atomic()
+        self.s3.as_atomic()
     }
 
     fn as_range(&self) -> Option<&dyn RangeBackend> {
-        self.0.as_range()
+        self.s3.as_range()
     }
 
     fn as_spool(&self) -> Option<&SpooledBackend> {
-        self.0.as_spool()
+        self.s3.as_spool()
     }
 }
