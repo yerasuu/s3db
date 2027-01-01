@@ -1,4 +1,4 @@
-//! What the review before 0.9.0 (#845) found wrong. Each fails until that is fixed, and is ignored until then.
+//! What the review before 0.9.0 (#845) found wrong.
 
 use super::*;
 use s3db::cipher::{Cipher, SALT_LEN};
@@ -143,7 +143,6 @@ async fn a_put_whose_value_is_there_is_done_though_the_driver_cannot_tell() {
 /// that `a_copy_that_is_cut_short_is_an_error` has.
 #[cfg(feature = "streaming")]
 #[tokio::test]
-#[ignore = "#845: a value that the store cut short is said to be stored, and what it replaced is deleted"]
 async fn a_value_that_the_store_cuts_short_is_not_said_to_be_stored() {
     let fake = start().await;
     let s3 = ready(&fake).await;
@@ -158,7 +157,6 @@ async fn a_value_that_the_store_cuts_short_is_not_said_to_be_stored() {
 /// The one that it was copied from is whole, and is deleted for being below.
 #[cfg(feature = "streaming")]
 #[tokio::test]
-#[ignore = "#845: finishing what a dead process wrote can replace a whole value by half of it"]
 async fn a_read_that_finishes_a_value_keeps_the_whole_one_if_the_copy_is_cut_short() {
     let fake = start().await;
     let s3 = ready(&fake).await;
@@ -173,4 +171,104 @@ async fn a_read_that_finishes_a_value_keeps_the_whole_one_if_the_copy_is_cut_sho
         is_left,
         "nothing has the whole value any more, and the read said {got:?}"
     );
+}
+
+/// A value under ballot 1, and above it half of it, which whoever was finishing it left there before it died.
+async fn with_half_a_copy() -> Served {
+    let fake = start().await;
+    fake.store(MARK, MARKED);
+    for (counter, body) in [(1, &b"value"[..]), (2, b"va")] {
+        fake.store(&name("k", &ballot(counter, counter.into()), ".p-"), b"");
+        fake.store(&name("k", &ballot(counter, counter.into()), &of('a', 1)), body);
+    }
+    fake
+}
+
+/// All that is stored as a value of a key.
+fn values(fake: &Fake) -> Vec<Vec<u8>> {
+    let objects = fake.snapshot().into_iter();
+    let values = objects.filter(|(name, _)| name.starts_with(ROOT) && name.contains(".a"));
+    values.map(|(_, (body, _))| body).collect()
+}
+
+#[tokio::test]
+async fn half_a_copy_that_a_dead_process_left_is_not_the_value() {
+    let fake = with_half_a_copy().await;
+    assert_eq!(read(&*connect(&fake), "k").await.as_deref(), Some(&b"value"[..]));
+    assert_eq!(values(&fake), [b"value"]);
+
+    let fake = with_half_a_copy().await;
+    let listed = connect(&fake).list_prefix("").await.unwrap();
+    assert_eq!(listed, [("k".to_string(), 5)]);
+    assert_eq!(values(&fake), [b"value"]);
+
+    let fake = with_half_a_copy().await;
+    let s3 = connect(&fake);
+    let halved = s3.put_cas("k", b"w".to_vec(), Some(&md5_of(b"va"))).await.unwrap();
+    assert_eq!(halved, Cas::Conflict);
+    let put = s3.put_cas("k", b"w".to_vec(), Some(&md5_of(b"value"))).await.unwrap();
+    assert_eq!(put, Cas::Ok);
+    assert_eq!(values(&fake), [b"w"]);
+
+    let fake = with_half_a_copy().await;
+    age(&fake, Duration::from_secs(2 * 24 * 60 * 60));
+    let swept = s3db::arbitration::sweep(&*connect(&fake)).await.unwrap();
+    assert!(swept.is_complete(), "{swept:?}");
+    assert_eq!(values(&fake), [b"value"]);
+}
+
+/// It can't be finished then, and it is all still there for when it can.
+#[cfg(feature = "streaming")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_that_cuts_every_copy_short_takes_nothing_away() {
+    let fake = with_half_a_copy().await;
+    let s3 = ready(&fake).await;
+    for _ in 0..8 {
+        fake.next(&format!("PUT {ROOT}*"), Mishap::Nothing);
+        fake.next(&format!("PUT {ROOT}*"), Mishap::StoreHalf);
+    }
+    s3.get("k").await.unwrap_err();
+    assert!(values(&fake).contains(&b"value".to_vec()), "{:?}", values(&fake));
+    assert_eq!(read(&*s3, "k").await.as_deref(), Some(&b"value"[..]));
+    assert_eq!(values(&fake), [b"value"]);
+}
+
+/// The whole one is further down than the page goes, so only who copied it knows that there is one.
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn half_a_copy_of_a_value_that_is_not_in_the_page_is_copied_again() {
+    let fake = start().await;
+    fake.page.store(10, Ordering::Relaxed);
+    fake.store(MARK, MARKED);
+    fake.store(&name("k", &ballot(1, 1), ".p-"), b"");
+    fake.store(&name("k", &ballot(1, 1), &of('a', 1)), b"value");
+    for counter in 2..27 {
+        fake.store(&name("k", &ballot(counter, 1), ".p-"), b"");
+    }
+    let s3 = ready(&fake).await;
+    fake.next(&format!("PUT {ROOT}*"), Mishap::Nothing);
+    fake.next(&format!("PUT {ROOT}*"), Mishap::StoreHalf);
+    assert_eq!(read(&*s3, "k").await.as_deref(), Some(&b"value"[..]));
+    assert_eq!(values(&fake), [b"value"]);
+}
+
+/// Its writer finds it there finished by somebody else, who copied what there was.
+#[cfg(feature = "streaming")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_cut_short_that_somebody_else_finishes_is_not_said_to_be_stored() {
+    let fake = start().await;
+    let (slow, other) = (ready(&fake).await, ready(&fake).await);
+    let puts = format!("PUT {ROOT}*");
+    fake.next(&puts, Mishap::Nothing);
+    fake.next(&puts, Mishap::StoreHalf);
+    fake.next("GET ", Mishap::Nothing);
+    fake.next("GET ", Mishap::Nothing);
+    let mut looks = fake.hold("GET ");
+    let putting = tokio::spawn(async move { slow.put_cas("k", b"value".to_vec(), None).await });
+    looks.arrived().await;
+    fake.store(&name("k", &ballot(50, 1), ".p-"), b"");
+    assert_eq!(other.list_prefix("").await.unwrap(), [("k".to_string(), 2)]);
+    looks.release().await;
+    let error = putting.await.unwrap().unwrap_err();
+    assert!(deaths::said_by(&error), "{error:#}");
 }

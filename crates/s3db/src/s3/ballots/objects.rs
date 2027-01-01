@@ -1,6 +1,7 @@
 //! What one listing of a key says of it.
 
 use super::super::Listed;
+use super::deciding::bare;
 use super::names::{Ballot, Key, Origin, Part, Source, parse};
 use crate::backend::StoredAt;
 use crate::error::check;
@@ -33,6 +34,15 @@ pub(super) struct Content {
     pub(super) stored_at: Option<StoredAt>,
 }
 
+impl Content {
+    /// Whether both have the same bytes, going by what the store says of them.
+    pub(super) fn is_like(&self, other: &Content) -> bool {
+        // Only an upload can come without one.
+        let is_known = !self.etag.is_empty() && !other.etag.is_empty();
+        self.size == other.size && (!is_known || bare(&self.etag) == bare(&other.etag))
+    }
+}
+
 impl Value {
     fn part(&self) -> Part {
         match self.content {
@@ -48,18 +58,23 @@ pub(super) struct Objects {
     entries: BTreeMap<Ballot, Entry>,
     /// Whether the page had no room for the rest, which are those of the lowest ballots.
     pub(super) is_cut: bool,
+    /// See [`Self::recall`].
+    recalled: Option<(Origin, Content)>,
 }
 
 pub(super) struct View<'a> {
     /// The last value that counts.
     pub(super) top: Option<(Ballot, &'a Value)>,
-    /// Whether nothing can come to take its place without having seen it. So is a key without any value.
+    /// All of it: see [`Objects::whole`].
+    whole: Option<&'a Content>,
+    /// Whether nothing can come to take its place without having seen it. So is a key without any value. Not if it isn't
+    /// whole, or what it was copied from would be removed for being below.
     pub(super) is_firm: bool,
 }
 
 impl<'a> View<'a> {
     pub(super) fn content(&self) -> Option<&'a Content> {
-        self.top.and_then(|(_, value)| value.content.as_ref())
+        self.whole
     }
 
     pub(super) fn origin(&self) -> Option<Origin> {
@@ -97,7 +112,30 @@ impl Objects {
             };
             check!(Corrupt, !is_repeated, "{key}: one of its ballots was used twice");
         }
-        Ok(Objects { entries, is_cut })
+        Ok(Objects {
+            entries,
+            is_cut,
+            recalled: None,
+        })
+    }
+
+    /// Takes into account the content of a write that its caller has seen, and that may be further down than the page goes.
+    pub(super) fn recall(&mut self, seen: Option<(Origin, Content)>) {
+        self.recalled = seen;
+    }
+
+    /// What the write `origin` stored. Whoever finishes it copies it, and a store that cuts a copy short says all the same
+    /// that it is there: so of several that differ it is the longest, and if they are as long the first one, which the
+    /// others come from.
+    fn whole(&self, origin: Origin) -> Option<&Content> {
+        let values = self.entries.values().rev().filter_map(|entry| entry.value.as_ref());
+        let stored = values.filter(|value| value.source.origin == origin);
+        let stored = stored.filter_map(|value| value.content.as_ref());
+        let recalled = self.recalled.as_ref().filter(|(of, _)| *of == origin);
+        // The last one of the longest.
+        stored
+            .chain(recalled.map(|(_, content)| content))
+            .max_by_key(|content| content.size)
     }
 
     /// Adds those of the `next` page of the same key. They were there later than these, which only whoever has a claim
@@ -135,12 +173,19 @@ impl Objects {
         let top = claimed
             .filter_map(|(ballot, entry)| Some((*ballot, entry.value.as_ref()?)))
             .next();
-        let is_firm = top.is_none_or(|(top, _)| {
+        let stored = top.and_then(|(_, value)| value.content.as_ref());
+        let whole = stored.and(top).and_then(|(_, value)| self.whole(value.source.origin));
+        let is_whole = stored.zip(whole).is_none_or(|(stored, whole)| stored.is_like(whole));
+        let is_named = top.is_none_or(|(top, _)| {
             let above = self.claims().take_while(|(ballot, _)| *ballot > top);
             let mut named = above.map(|(_, firm)| firm == Some(top)).peekable();
             named.peek().is_none() || named.any(|is_it| is_it)
         });
-        View { top, is_firm }
+        View {
+            top,
+            whole,
+            is_firm: is_named && is_whole,
+        }
     }
 
     /// Each with the ballot that it names as firm, from the highest.

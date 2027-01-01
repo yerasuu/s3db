@@ -8,6 +8,7 @@ use super::names::{Ballot, Key, Origin, Part, Source};
 use super::objects::{Content, Objects, Value, View};
 use super::requests::{Copied, copy_time};
 use crate::backend::{is_permanent, overtaken, undecided};
+use crate::doubt::md5_etag;
 use crate::error::{ErrorKind, check, fail, is_corrupt};
 use crate::resilience::full_jitter_backoff;
 use anyhow::Result;
@@ -163,7 +164,8 @@ enum Then {
 
 enum Turn {
     Over(Then),
-    Sent(Then),
+    /// With what was copied, and the write that it is of, if it is a value of somebody else.
+    Sent(Then, Option<(Origin, Content)>),
     Lost,
 }
 
@@ -199,6 +201,8 @@ struct Call<'a> {
     waits: u32,
     began: Instant,
     left: Option<Left>,
+    /// What it copied last, if the store didn't keep all of it, and the write that it is of.
+    cut_short: Option<(Origin, Content)>,
     /// Whether what it sent [is lost](Sent::is_lost) under a value that was firm. From then on it can't come to count,
     /// whatever fails.
     is_overtaken: bool,
@@ -228,6 +232,7 @@ impl S3Backend {
             waits: 0,
             began: Instant::now(),
             left: None,
+            cut_short: None,
             is_overtaken: false,
         };
         let decided = call.run().await;
@@ -262,9 +267,9 @@ impl Call<'_> {
             };
             let mut objects = self.list().await?;
             let turn = self.take_turn(&mut objects, ballot).await;
-            let then = match turn.map_err(|error| self.of_finishing(error))? {
+            let (then, copied) = match turn.map_err(|error| self.of_finishing(error))? {
                 Turn::Over(then) => return self.answer(then, objects.view().content()),
-                Turn::Sent(then) => then,
+                Turn::Sent(then, copied) => (then, copied),
                 Turn::Lost => {
                     self.wait().await;
                     continue;
@@ -273,17 +278,22 @@ impl Call<'_> {
             let objects = self.list().await?;
             if let Some(value) = objects.settled(ballot) {
                 let content = value.content.clone();
-                // Of its own: what it makes firm of somebody else has the length that it has.
-                let uploaded = self.goal.uploaded().filter(|_| matches!(then, Then::Written));
-                if let (Some(source), Some(stored)) = (uploaded, &content) {
-                    check!(
-                        Unconfirmed,
-                        stored.size == source.size,
-                        "the store says that it copied {}, and has {} bytes of {}",
-                        self.key,
-                        stored.size,
-                        source.size
+                // What is below goes once this one is firm, so it has to be as good.
+                if let (Some((origin, source)), Some(stored)) = (copied, &content)
+                    && !stored.is_like(&source)
+                {
+                    tracing::warn!(
+                        target: "s3db::s3",
+                        key = %self.key,
+                        stored = stored.size,
+                        copied = source.size,
+                        "the store says that it copied a value, and doesn't have all of it: it is copied again"
                     );
+                    self.cut_short = Some((origin, source));
+                    continue;
+                }
+                if matches!(then, Then::Written) {
+                    self.ensure_own(content.as_ref())?;
                 }
                 self.left = Some(Left { objects, ballot });
                 if matches!(then, Then::LookAgain) {
@@ -304,7 +314,38 @@ impl Call<'_> {
             // Nobody above can go on from here.
             Goal::Write { .. } | Goal::Settle | Goal::Close => Retries::OfTheSdk,
         };
-        self.driver.list_ballots(self.key, retries).await
+        let mut objects = self.driver.list_ballots(self.key, retries).await?;
+        objects.recall(self.cut_short.clone());
+        Ok(objects)
+    }
+
+    /// # Errors
+    ///
+    /// If `stored`, which is there for the value of the call, isn't what it sent. A store has been seen to say that all was
+    /// stored when it wasn't.
+    fn ensure_own(&self, stored: Option<&Content>) -> Result<()> {
+        let (Goal::Write { new, .. }, Some(stored)) = (self.goal, stored) else {
+            return Ok(());
+        };
+        let (size, is_it) = match new {
+            New::Nothing => return Ok(()),
+            New::Body(body) => {
+                let size = body.len() as u64;
+                // The probe has seen that it is the MD5 in the listings of this store.
+                let is_it = stored.size == size && bare(&stored.etag) == bare(&md5_etag(body));
+                (size, is_it)
+            }
+            #[cfg(feature = "streaming")]
+            New::Uploaded(source) => (source.size, stored.is_like(source)),
+        };
+        check!(
+            Unconfirmed,
+            is_it,
+            "the store says that it stored {}, and has {} bytes of {size}, or others than those",
+            self.key,
+            stored.size
+        );
+        Ok(())
     }
 
     /// The answer, if what is listed gives it.
@@ -328,7 +369,11 @@ impl Call<'_> {
             None => {}
         }
         if let Some(sent) = &self.sent {
-            return Ok((view.is_firm && view.origin() == Some(sent.origin)).then_some(Answer::Written));
+            if !view.is_firm || view.origin() != Some(sent.origin) {
+                return Ok(None);
+            }
+            self.ensure_own(view.content())?;
+            return Ok(Some(Answer::Written));
         }
         if view.is_firm && !expected.is_met(view.content()) {
             return Ok(Some(Answer::Conflict));
@@ -392,7 +437,7 @@ impl Call<'_> {
                 let own = view.top.map(|(_, last)| last.source);
                 if let Some(source) = own.filter(|source| known == Some(source.origin)) {
                     self.send_own(ballot, source, new).await?;
-                    return Ok(Turn::Sent(Then::Written));
+                    return Ok(Turn::Sent(Then::Written, None));
                 }
                 if has_to_wait {
                     Then::LookAgain
@@ -405,7 +450,7 @@ impl Call<'_> {
                         ballot,
                         over: replaced,
                     });
-                    return Ok(Turn::Sent(Then::Written));
+                    return Ok(Turn::Sent(Then::Written, None));
                 } else if known.is_some() {
                     Then::Undecided
                 } else {
@@ -425,10 +470,10 @@ impl Call<'_> {
                 replaced: None,
             };
             self.send_own(ballot, source, &New::Nothing).await?;
-            return Ok(Turn::Sent(then));
+            return Ok(Turn::Sent(then, None));
         };
         // Under the name of who wrote it, who may be looking for it, as whoever wrote what it replaced.
-        let sent = match &last.content {
+        let sent = match view.content() {
             None => {
                 let name = self.key.name(ballot, &Part::Deletion(last.source));
                 self.driver.put_once(self.key, name, Bytes::new()).await
@@ -437,13 +482,17 @@ impl Call<'_> {
                 let name = self.key.name(ballot, &Part::Value(last.source));
                 match self.driver.copy_once(self.key, content, name).await {
                     // Something else is firm by now.
-                    Ok(Copied::SourceGone) => return Ok(Turn::Lost),
+                    Ok(Copied::SourceGone) => {
+                        self.cut_short = None;
+                        return Ok(Turn::Lost);
+                    }
                     copied => copied.map(|_| ()),
                 }
             }
         };
         self.unless_turned_down(sent)?;
-        Ok(Turn::Sent(then))
+        let copied = view.content().map(|content| (last.source.origin, content.clone()));
+        Ok(Turn::Sent(then, copied))
     }
 
     /// Goes over the next pages of a key whose first one only has claims, until there is a value or no more of it.

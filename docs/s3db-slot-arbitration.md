@@ -57,7 +57,7 @@ procesos y máquinas:
 |---|---|---|---|---|
 | S1 | Un `PUT` contestado se ve en el `GET` y en el `LIST` que se piden después, desde cualquier máquina. Lo mismo un `DELETE` | Sí | Sí | Medido, 0 fallos en 2 760 parejas entre dos máquinas. No documentado |
 | S2 | Una página de un listado es un instante: lo que hay en ella estaba a la vez | No | Sí | Sin medir. Solo se comprueba en parte con S1 |
-| S3 | Un objeto se ve entero o no se ve | Sí | Sí | Es el contrato de S3 |
+| S3 | Un objeto se ve entero o no se ve | Sí | Sí | Es el contrato de S3. Con papeletas se comprueba en el listado (B10) |
 | S4 | De varias subidas de la misma parte gana una | Sí | No | Medido. Que no se repite está documentado |
 | S5 | Una subida que contesta `NoSuchUpload` no vuelve | Sí | No | Medido, sin documentar |
 | S6 | `ListParts` enseña la parte ganada, y deja de enseñarla cuando la subida muere | Sí | No | Medido, sin documentar |
@@ -186,7 +186,7 @@ Si no hay ningún `a` válido, la clave está ausente, y eso también es firme.
      `Conflict`.
 4. **Escribir `a(b, o)`.** Sin respuesta, se sigue igual: el listado dirá si está.
 5. **Listar.** Si `a(b)` y `p(b)` están y no hay papeleta mayor, está hecho: `Ok`. Si no, no se sabe todavía: paso 1,
-   con la regla R.
+   con la regla R. Antes, el tamaño y el `ETag` de `a(b)` en ese mismo listado tienen que ser los de lo enviado (B10).
 6. **Limpiar**: borrar todo lo de papeleta menor que `b`, y **todo `a` sin su `p` en ese mismo
    listado, tenga la papeleta que tenga**. Ese no cuenta ni puede volver a contar, así que borrarlo no quita nada a
    nadie. Si se deja, puede quedarse para siempre (B5). El driver lo hace antes de contestar, con un tope de tiempo, y si
@@ -273,6 +273,17 @@ lo borrado, ni hay que esperar 31 minutos.
 | B7 | Un proceso sin el modo activado, o una versión anterior, escribe en el bucket | Sección 5.2. No se puede impedir a quien tiene credenciales |
 | B8 | Leer puede necesitar escribir | Documentarlo. Con solo lectura, error tras unos intentos |
 | B9 | Dos procesos limpian detrás de un mismo borrado firme, y uno lo quita mientras queda en camino un `DELETE` del otro. **Se pierde una escritura confirmada, con el servidor perfecto.** Abajo, paso a paso | Regla Q: solo lo quita quien lo escribió (D9) |
+| B10 | El servidor corta un valor al guardarlo o al copiarlo, y contesta que está bien | El listado del paso 5 lo dice, sin peticiones de más. Abajo |
+
+**B10.** El servidor dice que ha guardado un `a` y solo tiene parte. Se ha visto en subidas normales, así que S3 no se da
+por hecha.
+
+- **El propio:** `Unconfirmed`, y no se limpia, así que lo que había debajo sigue en el bucket hasta la escritura
+  siguiente. Pero la clave tiene el valor cortado, y quien la lea lo ve: los sellados no se abren.
+- **El de otro, al terminarlo:** no se limpia y se vuelve a copiar del original, mientras exista. Dos `a` con el mismo `o`
+  son la misma escritura, así que si no miden lo mismo **vale el más largo**, y el último valor no es firme hasta que lo
+  sea uno entero. Así lo arregla también cualquiera que llegue después, `sweep` incluido, si quien copiaba muere. Solo no
+  lo ve si el original no cabe en la página (B4); entonces lo sabe nada más quien hizo la copia.
 
 **B9, paso a paso, sin la regla Q.** La clave no existe.
 
@@ -542,6 +553,7 @@ de formas raras. Todo se comprueba una vez, al leer un listado:
 | Un nombre bajo la raíz con otra forma, un escapado que no es el único posible, un contador de más de 2⁴⁸ | `Corrupt` para esa clave. No se ignora: puede ser de una versión futura, y saltárselo sería perder una escritura. El límite del contador evita que uno inventado agote los números y deje la clave sin papeletas mayores |
 | Dos `a` con la misma papeleta | `Corrupt`: las papeletas no se repiten |
 | Un `a` cuyo `r` es su propio `o` | `Corrupt`: nadie se sustituye a sí mismo |
+| Dos `a` con el mismo `o` y distinto tamaño | El más largo es el valor, y se vuelve a copiar encima (B10) |
 | Un `r` que no es de ninguna escritura conocida | Normal: se ha limpiado. No aclara nada |
 | Una `p` con cuerpo, o un borrado con cuerpo | `Corrupt` |
 | `c` que nombra una papeleta que no está | Normal: se ha limpiado. Si es mayor que la suya, `Corrupt` |
