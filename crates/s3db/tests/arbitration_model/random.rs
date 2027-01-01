@@ -49,35 +49,12 @@ pub struct Run {
     pub unconfirmed: usize,
 }
 
-/// What the runs of a search have in common.
-#[derive(Debug, Clone, Copy)]
-pub struct Rules {
-    pub bug: Option<Bug>,
-    pub sweeps: Sweeps,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Sweeps {
-    Never,
-    AsDesigned,
-    /// See `Scenario::sweeps_in_turn`.
-    InTurn,
-}
-
-pub fn run(seed: u64, rules: Rules) -> Run {
+pub fn run(seed: u64, bug: Option<Bug>) -> Run {
     let mut dice = Dice(seed);
-    let mut scenario = Scenario {
-        bug: rules.bug,
-        sweeps_in_turn: rules.sweeps == Sweeps::InTurn,
+    let scenario = Scenario {
+        bug,
         ..scenario(&mut dice)
     };
-    if rules.sweeps == Sweeps::Never {
-        for task in scenario.processes.iter_mut().flatten() {
-            if let Task::Sweep(key) = *task {
-                *task = Task::Read(key);
-            }
-        }
-    }
     let rates = Rates {
         unanswered: dice.pick(&[0, 50, 200]),
         late: dice.pick(&[20, 150, 400]),
@@ -99,7 +76,7 @@ pub fn run(seed: u64, rules: Rules) -> Run {
         }
         walk.go_on(&left, &rates, &mut dice);
     }
-    let strays = if walk.state.is_explained() && walk.scenario.page == usize::MAX && rules.bug.is_none() {
+    let strays = if walk.state.is_explained() && walk.scenario.page == usize::MAX && bug.is_none() {
         walk.go_alone(last)
     } else {
         0
@@ -243,7 +220,7 @@ pub struct Totals {
 }
 
 /// The first seed found whose answers can't be explained.
-pub fn search(seeds: std::ops::Range<u64>, rules: Rules, threads: usize) -> (Option<u64>, Totals) {
+pub fn search(seeds: std::ops::Range<u64>, bug: Option<Bug>, threads: usize) -> (Option<u64>, Totals) {
     let next = AtomicU64::new(seeds.start);
     let found = AtomicU64::new(u64::MAX);
     let totals = Totals::default();
@@ -255,7 +232,7 @@ pub fn search(seeds: std::ops::Range<u64>, rules: Rules, threads: usize) -> (Opt
                     if seed >= seeds.end {
                         break;
                     }
-                    let run = run(seed, rules);
+                    let run = run(seed, bug);
                     totals.actions.fetch_add(run.actions.len() as u64, Ordering::Relaxed);
                     totals.unconfirmed.fetch_add(run.unconfirmed as u64, Ordering::Relaxed);
                     totals

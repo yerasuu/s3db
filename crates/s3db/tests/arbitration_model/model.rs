@@ -48,9 +48,6 @@ pub struct Scenario {
     pub fetches: bool,
     /// Whether values without a claim are cleaned up too, which the design doesn't say.
     pub cleans_strays: bool,
-    /// Whether a sweep takes a deletion away only after putting its own over it. The design lets
-    /// anybody take away the deletion of another, and a write can get lost that way.
-    pub sweeps_in_turn: bool,
     /// Whether creating a key skips the first listing, as when its place in a log is known to be free.
     pub creates_blindly: bool,
     pub bug: Option<Bug>,
@@ -70,7 +67,6 @@ impl Default for Scenario {
             crashes: 0,
             fetches: false,
             cleans_strays: false,
-            sweeps_in_turn: false,
             creates_blindly: false,
             bug: None,
             reaches: Vec::new(),
@@ -90,7 +86,8 @@ pub struct Key {
     ties: BTreeMap<u16, (i16, i16)>,
 }
 
-/// Takes a deleted key away.
+/// Takes a deletion away. Only who wrote it has one: until all that is below has gone, its ballot
+/// stands in the way of every claim that somebody may be deleting.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Cleaner {
     deletion: Ballot,
@@ -260,9 +257,7 @@ impl Key {
             .objects
             .names()
             .filter(|id| {
-                id.ballot < ballot
-                    || is_stray(id)
-                    || (bug == Some(Bug::CleansClaimsAbove) && body.is_none() && id.ballot > ballot)
+                id.ballot < ballot || is_stray(id) || (bug == Some(Bug::CleansClaimsAbove) && id.ballot > ballot)
             })
             .collect();
         for id in &below {
@@ -461,13 +456,14 @@ impl Scenario {
             (None, _)
                 if view.is_firm
                     && let Some((top, written)) = view.top
-                    && !(self.sweeps_in_turn && written.body.is_none()) =>
+                    && (written.body.is_some() || self.bug == Some(Bug::SweepsTheDeletionOfAnother)) =>
             {
                 key.clean(listing, top, written.body, self);
                 return Some(Done::Nothing);
             }
             (None, _) if view.is_firm => {
-                // A claim without a value is taken away by proposing that there is nothing.
+                // A claim without a value, or the deletion of another, goes by proposing over it
+                // that there is nothing.
                 let call = Call::Write {
                     expected: Expected::Is(None),
                     new: None,
