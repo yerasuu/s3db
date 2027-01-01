@@ -211,6 +211,19 @@ objeto, 37 ms (p95 38); borrado, 96 ms (p95 1 086).
 No se ha probado desde otra red ni otra región, ni durante horas, ni con el servidor degradado. Nada de esto demuestra
 las propiedades: solo que no se han visto fallar.
 
+## Horas seguidas desde dos máquinas
+
+31 de diciembre de 2026 y 1 de enero de 2027, este equipo y una segunda máquina (probablemente la misma conexión), unas
+5 horas en dos tramos. En cada sentido: una máquina crea, sustituye o borra una clave y la otra la pide y la lista en
+cuanto hay respuesta; y una máquina escribe 40 claves seguidas y luego las borra mientras la otra lista sin parar.
+
+| Comprobación | Resultado |
+|---|---|
+| `GET` y `LIST` de la otra máquina, al día tras cada respuesta | 32 880 comprobaciones, 0 fallos |
+| Cada página del listado es un instante (sin huecos entre las claves) | 198 640 páginas, 0 fallos |
+
+No prueba otra red, otra región ni un servidor degradado, y MEGA no documenta ninguna de las dos cosas.
+
 ## Repetirlo
 
 En un servidor que el driver rechaza, como este, la medida se para en la primera escritura (`Refused`). Las tablas de
