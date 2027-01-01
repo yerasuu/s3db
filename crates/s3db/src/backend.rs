@@ -235,8 +235,8 @@ pub(crate) fn unsent(message: String) -> anyhow::Error {
     ErrorKind::Unconfirmed.tag(anyhow::Error::new(Unsent(message)))
 }
 
-/// `true` if the `put_cas` that ended in `err` sent nothing, so that nothing of it can land.
-/// Only for that method: `RetryBackend` takes the mark off if it isn't so for all of its attempts,
+/// `true` if the `put_cas` or `delete_cas` that ended in `err` sent nothing, so that nothing of it can land.
+/// Only for those two: `RetryBackend` takes the mark off if it isn't so for all of their attempts,
 /// and doesn't for the others.
 pub(crate) fn is_unsent(err: &anyhow::Error) -> bool {
     crate::error::find::<Unsent>(err).is_some()

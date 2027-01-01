@@ -237,3 +237,20 @@ async fn a_conflict_that_cannot_be_read_back_is_no_refusal() {
 
     assert_in_doubt(retry.put_cas(KEY, b"new".to_vec(), None).await);
 }
+
+/// Nothing of this delete was sent before the refusal, so that the key isn't there is not its doing.
+#[tokio::test]
+async fn a_conditional_delete_refused_after_attempts_that_were_not_sent_is_a_refusal() {
+    let s = setup(false, None).await;
+    let config = s3db::ResilienceConfig::default();
+    let breaker = config.circuit_breaker.with_failure_threshold(1);
+    let config = config.with_circuit_breaker(breaker.with_open_duration(Duration::from_millis(100)));
+    let throttled = Arc::new(s3db::ThrottledBackend::new(s.store.clone(), &config));
+    throttled.delete_cas("other", "\"1\"").await.unwrap_err();
+
+    let retry = RetryBackend::new(throttled, 1000, Duration::from_millis(1));
+    let error = retry.delete_cas(KEY, "\"1\"").await.unwrap_err();
+
+    assert!(is_permanent(&error), "{error:#}");
+    assert_eq!(s.store.writes.load(Ordering::SeqCst), 2);
+}
