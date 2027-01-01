@@ -716,6 +716,35 @@ the store answers, since s3db deletes what is listed. A backend of your own can'
 nothing makes up there for [a wrong clock](history-ttl-gc.md#a-wrong-clock). A decorator around `s3` or `r2` lets the time
 through by forwarding `max_list_bytes`, also if it makes the requests from another task. See the trait's rustdoc for the contract of each method.
 
+### Asked once about conditional deletes
+
+Before each `txn::run` and `run_update`, a backend of your own gets one `delete_cas` of a key that isn't there, to find out
+whether it refuses. To get it only until the first answer, keep a `DeleteCasCheck` in the backend and give it:
+
+```rust
+use s3db::backend::DeleteCasCheck;
+
+#[derive(Debug)]
+struct MyBackend {
+    client: Client,
+    delete_cas_check: DeleteCasCheck, // DeleteCasCheck::default()
+}
+
+// In `impl Backend for MyBackend`:
+fn delete_cas_check(&self) -> Option<&DeleteCasCheck> {
+    Some(&self.delete_cas_check)
+}
+```
+
+- Only `Cas::Conflict`, the right answer for a key that isn't there, is remembered, and for as long as that backend exists.
+  After an error it is asked again.
+- It has to be a field of the backend itself. Behind an `Arc`, a `Box` or a `static` it isn't used, and the backend is
+  asked each time.
+- **A decorator doesn't forward it**, unlike the methods above: its own `delete_cas` may refuse where that of the backend
+  under it works. It keeps one of its own, or none. Around your backend, the decorators of this crate need nothing.
+- Don't move it into another backend, and replace it with a new one if `delete_cas` may refuse from then on. Leave it out
+  if `delete_cas` works for some keys only.
+
 ## Testing against your server
 
 `crates/s3db/tests/real_s3.rs` runs the `s3` driver against a real S3-compatible server: conditional writes and

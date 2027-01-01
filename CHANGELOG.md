@@ -29,8 +29,9 @@
   that failed stayed half applied. A decorator that forwards `delete_cas` to `s3` or `r2` from another task is one of those
   on R2, MinIO and other endpoints without conditional deletes: **forward it in the same task.** A `Backend` of
   your own gets one `delete_cas` more for each transaction, of a key that isn't there; the drivers and decorators of this
-  crate make the same requests as before. Keys that were left locked are freed by `recover_stale_updates` once `delete_cas`
-  works. [More in the wiki](docs/wiki/transactions.md#stores-without-conditional-deletes).
+  crate make the same requests as before. To get it only until the first answer, implement the new, optional
+  [`Backend::delete_cas_check`](docs/wiki/configuration-and-backends.md#asked-once-about-conditional-deletes). Keys that
+  were left locked are freed by `recover_stale_updates` once `delete_cas` works. [More in the wiki](docs/wiki/transactions.md#stores-without-conditional-deletes).
 - **`Backend::delete_cas` is a required method.** It had a body that always failed, and on a `Backend` of your own without
   it several deletes read the key again and then deleted it with no condition: **a write that landed in between was
   deleted, also one already reported as done.** That went for the release of index claims, `clear_unhashed`, undoing a

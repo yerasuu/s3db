@@ -4,10 +4,11 @@
 //! Every driver of this crate can carry out a [`delete_marking`], if need be with a marker, and its decorators
 //! forward it. So only what is from outside is asked, which costs a transaction a request there.
 //!
-//! It is asked each time: a `&dyn Backend` has nothing that tells it from another one for good. Not its address, which
-//! the next one may get, and one that always refuses would then pass for one that had answered.
+//! It is asked each time, unless it keeps a [`DeleteCasCheck`]: a `&dyn Backend` has nothing that tells it from another
+//! one for good. Not its address, which the next one may get, and one that always refuses would then pass for one that
+//! had answered.
 
-use crate::backend::{Backend, delete_marking, reaching_own_driver};
+use crate::backend::{Backend, Cas, delete_marking, reaching_own_driver};
 use crate::cache::CachedBackend;
 use crate::local::{FilesBackend, LocalBackend, RedbBackend};
 use crate::request_cache::RequestCache;
@@ -15,15 +16,46 @@ use crate::resilience::{MeteredBackend, RetryBackend, ThrottledBackend};
 use crate::s3::S3Backend;
 use crate::spool::SpooledBackend;
 use anyhow::{Context, Result};
+use std::any::{Any, TypeId};
+use std::sync::OnceLock;
 
 /// One that no object has. In the form of those of S3, which may turn down anything else as malformed.
 pub(crate) const NO_ETAG: &str = "\"00000000000000000000000000000000\"";
 
-/// `backend` as a `T`, if it seems to be one itself. A decorator from outside may forward [`Backend::as_any`] to what it
-/// wraps, which then has an address of its own, unless it is the first field.
+/// Where a [`Backend`] from outside this crate keeps that its [`Backend::delete_cas`] has been seen to work, so that it
+/// isn't asked again before every transaction. See [`Backend::delete_cas_check`].
+///
+/// Only this crate writes to it, and only once the backend has answered. It can't be cloned, since a copy would speak
+/// for a backend that nobody has asked.
+#[derive(Debug, Default)]
+pub struct DeleteCasCheck {
+    /// The type of the backend that answered: a newtype that gives the state of its only field has that one's address,
+    /// and a `delete_cas` of its own.
+    answered: OnceLock<TypeId>,
+}
+
+impl DeleteCasCheck {
+    /// The state of `backend`, if it is part of it. A decorator that gives the one of what it wraps would otherwise pass
+    /// for checked, with a `delete_cas` that may refuse all the same.
+    fn of(backend: &dyn Backend) -> Option<&Self> {
+        let check = backend.delete_cas_check()?;
+        let start = std::ptr::from_ref(backend).addr();
+        let offset = std::ptr::from_ref(check).addr().checked_sub(start)?;
+        (offset < size_of_val(backend)).then_some(check)
+    }
+}
+
+/// The type of `backend` itself, whatever its [`Backend::as_any`] gives.
+fn type_of(backend: &dyn Backend) -> TypeId {
+    let any: &dyn Any = backend;
+    any.type_id()
+}
+
+/// `backend` as a `T`, if it is one itself. Not by [`Backend::as_any`], which a decorator from outside may forward to what
+/// it wraps: its own `delete_cas` would be passed over.
 fn as_own<T: Backend>(backend: &dyn Backend) -> Option<&T> {
-    let own = backend.as_any().downcast_ref::<T>()?;
-    std::ptr::addr_eq(own, backend).then_some(own)
+    let any: &dyn Any = backend;
+    any.downcast_ref()
 }
 
 /// What `backend` wraps, if it is a decorator of this crate.
@@ -45,12 +77,12 @@ fn is_own_driver(backend: &dyn Backend) -> bool {
         || as_own::<RedbBackend>(backend).is_some()
 }
 
-/// Whether `backend` seems to be a driver of this crate, or to have only decorators of this crate between it and one.
-fn seems_all_own(mut backend: &dyn Backend) -> bool {
+/// What is left of `backend` without the decorators of this crate around it, which all pass a `delete_cas` on.
+fn undecorated(mut backend: &dyn Backend) -> &dyn Backend {
     while let Some(inner) = wrapped(backend) {
         backend = inner;
     }
-    is_own_driver(backend)
+    backend
 }
 
 /// Before a protocol that keeps its records under `prefix` writes the first of them. `refusal` says what it needs the
@@ -64,15 +96,24 @@ pub(crate) async fn ensure_conditional_deletes(
     prefix: &str,
     refusal: &'static str,
 ) -> Result<()> {
+    let asked = undecorated(backend);
+    let state = DeleteCasCheck::of(asked);
+    if state.is_some_and(|state| state.answered.get() == Some(&type_of(asked))) {
+        return Ok(());
+    }
     // Nothing is ever there. Whatever the answer, that there is one is what counts.
     let key = format!("{prefix}/.delete-check.json");
     let check = delete_marking(backend, &key, NO_ETAG);
-    let answer = if seems_all_own(backend) {
-        // Without a request if it is so, and otherwise one from outside that poses as its driver says what it does.
+    let answer = if is_own_driver(asked) {
+        // Without a request.
         reaching_own_driver(check).await
     } else {
         check.await
     };
-    let _ = answer.context(refusal)?;
+    // `RetryBackend` makes a `Cas::Ok` of a refusal that follows a failure, because the key is gone. That mustn't be
+    // remembered, and no driver has anything to delete there.
+    if let (Cas::Conflict, Some(state)) = (answer.context(refusal)?, state) {
+        state.answered.get_or_init(|| type_of(asked));
+    }
     Ok(())
 }

@@ -1,5 +1,6 @@
 #[cfg(feature = "streaming")]
 use crate::blocking;
+pub use crate::conditional_deletes::DeleteCasCheck;
 use crate::config::BackendConfig;
 use crate::error::ErrorKind;
 #[cfg(feature = "streaming")]
@@ -865,7 +866,7 @@ fn no_streaming(key: &str, method: &str) -> anyhow::Error {
 /// presign, multipart, versioning, or ACLs anywhere in the
 /// tree).
 #[async_trait::async_trait]
-pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
+pub trait Backend: std::any::Any + Send + Sync + std::fmt::Debug {
     /// Raw body + an opaque version token ("etag"), or empty bytes and
     /// `None` if `key` doesn't exist yet.
     ///
@@ -927,7 +928,7 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// - A driver whose store can't do it fails with a [`permanent`] error and deletes nothing. What needs it
     ///   isn't done there: no entry is deleted or expires, no index claim is released, [`crate::txn::run`] and
     ///   [`crate::run_update`] refuse to start, and a restore ends in an error. The error has to come for a key
-    ///   that isn't there too, since those two ask for one to be deleted to find out.
+    ///   that isn't there too, since those two ask for one to be deleted to find out. See [`Self::delete_cas_check`].
     ///
     /// Per driver: `local` (both engines) checks and removes under the same
     /// lock/transaction as [`Self::put_cas`]. `s3`/`r2` send `DeleteObject`
@@ -943,6 +944,37 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// A transport or storage failure leaves the outcome unknown: the key may
     /// or may not be gone. Re-read before deciding anything.
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas>;
+    /// Where this backend keeps that its [`Self::delete_cas`] works, if it does.
+    ///
+    /// [`crate::txn::run`] and [`crate::run_update`] can't clean up without conditional deletes, so before each
+    /// transaction they ask a backend from outside this crate to delete a key that isn't there. One that gives its state
+    /// here is asked until it answers [`Cas::Conflict`], and not again while it exists. An error isn't remembered. The
+    /// decorators of this crate need nothing: the backend under them is the one that counts.
+    ///
+    /// The provided body gives none, so it is asked each time. That is always right. To save the request:
+    ///
+    /// ```ignore
+    /// #[derive(Debug)]
+    /// struct MyBackend {
+    ///     client: Client,
+    ///     delete_cas_check: DeleteCasCheck, // DeleteCasCheck::default()
+    /// }
+    ///
+    /// fn delete_cas_check(&self) -> Option<&DeleteCasCheck> {
+    ///     Some(&self.delete_cas_check)
+    /// }
+    /// ```
+    ///
+    /// - It has to be a field of the backend itself. One behind a pointer (`Arc`, `Box`, a `static`) could be shared with
+    ///   another backend, so it isn't used, and the backend is asked each time.
+    /// - **A decorator doesn't forward this.** That what it wraps can delete says nothing of its own
+    ///   [`Self::delete_cas`], which may refuse, or make the call from another task. It has a state of its own or none.
+    /// - It is for one backend for good. Don't move it into another one, and put a new one in its place if
+    ///   [`Self::delete_cas`] may refuse from then on.
+    /// - Leave it out if [`Self::delete_cas`] works for some keys only: one answer stands for all.
+    fn delete_cas_check(&self) -> Option<&DeleteCasCheck> {
+        None
+    }
     /// Every `(key, size)` under `prefix`, fully paginated internally.
     ///
     /// Only keys that start with `prefix`, or an error, and the same goes for [`Self::list_page`]:

@@ -174,7 +174,8 @@ both fail with `ErrorKind::Refused` and write nothing. That goes too for a decor
 to the `s3` or `r2` driver from another task, on an endpoint without conditional deletes. To find out, they ask for an
 object that isn't there to be deleted, `.conf/txn/.delete-check.json` or `.conf/txn-update/.delete-check.json`: one
 `delete_cas` for each transaction on a `Backend` of your own, and none with the drivers and decorators of this crate. A
-`Backend` with a [native transaction](#one-native-transaction-redb) isn't asked, since it needs none of this.
+`Backend` with a [native transaction](#one-native-transaction-redb) isn't asked, since it needs none of this. Yours is asked
+only until it answers if it [keeps a `DeleteCasCheck`](configuration-and-backends.md#asked-once-about-conditional-deletes).
 
 ## One native transaction (`redb`)
 
