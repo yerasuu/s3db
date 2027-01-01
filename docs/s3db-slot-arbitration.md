@@ -308,8 +308,10 @@ bytes, así que da igual quién gane.
 - Si no está y el bucket tiene cualquier otro objeto que no sea de un sondeo, `Refused`: hay datos que este modo no
   vería.
 - Si está y el modo **no** está activado, también las lecturas tienen que fallar. Si no, el bucket parece vacío. Eso
-  cuesta un `GET` por backend y afecta a quien no usa el modo, así que solo se hace donde ya se paga un sondeo, y al
-  abrir una base. Es una decisión (D4).
+  cuesta un `GET` por backend y afecta a quien no usa el modo, así que solo se hace donde ya se paga un sondeo, antes de
+  borrar y al abrir una base. Es una decisión (D4). Un borrado es una escritura: sin esto, confirmaría que ya no está lo
+  que sigue en las papeletas. Por lo mismo se comprueba antes de la lectura o el listado del que parte un borrado, y
+  al olvidar una clave de datos: ahí «no hay nada» se toma por «ya está hecho».
 - Las versiones ya publicadas no la conocen. Leen el bucket como vacío y, hasta la 0.8.1, **escriben en él**.
 
 ## 6. Cada método

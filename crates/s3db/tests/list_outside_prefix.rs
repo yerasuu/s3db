@@ -12,7 +12,7 @@ use std::time::Duration;
 
 const STORED: [&str; 4] = [".conf/encryption.json", "a/kept.json", "work/1.json", "work0/kept.json"];
 
-/// Lists all of [`STORED`] whatever it is asked for, and keeps the request lines of anything else.
+/// Lists all of [`STORED`] whatever it is asked for, and keeps the request lines of anything that isn't a read.
 fn serve() -> (S3Params, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut params = S3Params::new("b", "AKIDEXAMPLE", "secret".to_string().into());
@@ -39,7 +39,7 @@ fn answer(mut socket: TcpStream, others: &Mutex<Vec<String>>) -> Option<()> {
     }
     let head = String::from_utf8(head).ok()?;
     let request = head.lines().next()?;
-    if !(request.starts_with("GET ") && request.contains("list-type=2")) {
+    if !request.starts_with("GET ") {
         others.lock().unwrap().push(request.to_string());
     }
     let mut body = "<ListBucketResult><IsTruncated>false</IsTruncated>".to_string();

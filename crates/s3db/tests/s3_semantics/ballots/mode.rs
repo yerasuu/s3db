@@ -3,6 +3,7 @@
 use super::*;
 use s3db::S3Backend;
 use s3db::db::{Database, NewDatabase, Options};
+use s3db::key_rotation::forget_key_unchecked;
 
 const NAME: &str = "experimental_arbitration";
 
@@ -269,6 +270,81 @@ async fn without_the_mode_a_bucket_that_has_it_is_not_written_nor_opened() {
     assert!(fake.snapshot() == before);
     // Reads aren't checked, and say what there is.
     assert_eq!(plain().get("k").await.unwrap(), (Vec::new(), None));
+}
+
+/// Each would say that it is gone, and leave it where nobody without ballots looks.
+#[tokio::test]
+async fn without_the_mode_nothing_of_such_a_bucket_is_said_to_be_deleted() {
+    const NOTES: Collection = Collection::new("notes");
+    let fake = start().await;
+    let s3 = connect(&fake);
+    create(&*s3, "notes/k.json", b"v").await;
+    let (_other, aws) = Fake::start(Endpoint::Aws).await;
+    let mut ring = get_or_create_keyring(&*aws, "p1", &HashMap::new()).await.unwrap();
+    let old = ring.active_key_id().to_string();
+    rotate(&*aws, &mut ring, "p2").await.unwrap();
+    let before = fake.snapshot();
+
+    let plain = || fake.connect();
+    let dir = tempfile::tempdir().unwrap();
+    let stacks: [Arc<dyn Backend>; 3] = [
+        plain(),
+        Arc::new(retrying(plain())),
+        spooling(plain(), dir.path()).backend,
+    ];
+    for backend in &stacks {
+        let keys = ["notes/k.json".to_string(), "notes/other".to_string()];
+        let errors = [
+            backend.delete(&keys[0]).await.map(|_| ()),
+            backend.delete_many(&keys).await.map(|_| ()),
+            backend.delete_many(&keys[..1]).await.map(|_| ()),
+            s3db::delete_object(&**backend, &keys[0]).await.map(|_| ()),
+            s3db::delete_prefix(&**backend, "notes/").await.map(|_| ()),
+            NOTES.delete(&**backend, &cipher(), "k").await.map(|_| ()),
+            forget_key(&**backend, &ring, &old).await,
+            forget_key_unchecked(&**backend, &ring, &old).await,
+        ];
+        for (call, said) in errors.into_iter().enumerate() {
+            let Err(error) = said else {
+                panic!("call {call} said that it was done")
+            };
+            assert_eq!(ErrorKind::of(&error), ErrorKind::Config, "call {call}: {error:#}");
+            assert!(format!("{error:#}").contains(NAME), "call {call}: {error:#}");
+        }
+    }
+    assert!(fake.snapshot() == before);
+}
+
+/// Nothing was deleted, and another attempt may do it.
+#[tokio::test]
+async fn without_the_mode_a_bucket_that_does_not_say_has_nothing_deleted() {
+    let asks = format!("GET {MARK}");
+    for is_batch in [false, true] {
+        let (fake, s3) = Fake::start(Endpoint::Aws).await;
+        fake.store("k", b"v");
+        // All the attempts of the driver.
+        for _ in 0..4 {
+            fake.next(&asks, Mishap::Fail);
+        }
+        let keys = ["k".to_string()];
+        if is_batch {
+            let error = s3.delete_many(&keys).await.unwrap_err();
+            assert!(!s3db::backend::is_permanent(&error), "{error:#}");
+        } else {
+            assert_eq!(s3.delete("k").await.unwrap().confirmed, 0);
+        }
+        assert_eq!(fake.keys(), ["k"]);
+
+        fake.next(&asks, Mishap::Fail);
+        let s3 = retrying(s3);
+        let outcome = match is_batch {
+            true => s3.delete_many(&keys).await,
+            false => s3.delete("k").await,
+        };
+        assert_eq!(outcome.unwrap().confirmed, 1);
+        assert_eq!(fake.keys(), [""; 0]);
+        assert_eq!(fake.count(&asks), 4 + 2, "once it is known, it isn't asked again");
+    }
 }
 
 /// Whether it is one of those can't be told, so nothing is written, and the next write asks again.

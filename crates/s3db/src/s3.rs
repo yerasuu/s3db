@@ -20,8 +20,8 @@
 //! if it can't have one. The credentials need write access to
 //! that prefix, and delete access or the object stays there.
 //!
-//! Before that, and before the first `delete_cas` and the opening of a database, one `GET` more looks for
-//! `.conf/s3-arbitration.json`. A bucket that has it is written with
+//! Before that, and before the first delete of any kind, the reads and listings that a removal goes by and the opening of
+//! a database, one `GET` more looks for `.conf/s3-arbitration.json`. A bucket that has it is written with
 //! [`experimental_arbitration`](crate::S3Params::experimental_arbitration), and to a backend without it each of those
 //! fails with [`ErrorKind::Config`]: the bucket would look empty to it. Credentials that can't read that key go on.
 //!
@@ -876,10 +876,11 @@ impl Backend for S3Backend {
         if let Some(ballots) = &self.ballots {
             return Box::pin(self.get_by_ballots(ballots, key)).await;
         }
-        if crate::backend::is_for_database() {
+        let is_forgetting = crate::backend::is_before_forgetting();
+        // What isn't here to such a caller is gone, and one of ballots is only somewhere else.
+        if crate::backend::is_for_database() || is_forgetting || crate::backend::is_before_removing() {
             self.ensure_plain_bucket().await?;
         }
-        let is_forgetting = crate::backend::is_before_forgetting();
         if is_forgetting || crate::backend::is_noticing_late() || crate::backend::is_before_removing() {
             self.unanswered.look().await;
         }
@@ -1039,6 +1040,14 @@ impl Backend for S3Backend {
         if self.ballots.is_some() {
             return Box::pin(self.delete_by_ballots(key)).await;
         }
+        if let Err(error) = self.ensure_plain_bucket().await {
+            if is_permanent(&error) {
+                return Err(error);
+            }
+            crate::backend::report_transient_delete(key);
+            tracing::warn!(target: "s3db::s3", key = %crate::redact::key(key), cause = %crate::redact::cause(error.as_ref()), "couldn't delete object from S3");
+            return Ok(DeleteOutcome::new(1, 0));
+        }
         self.unanswered.look().await;
         if self.unanswered.removal(key)? == Removal::LeavingMarker {
             return Ok(self.delete_leaving_marker(key).await);
@@ -1121,11 +1130,15 @@ impl Backend for S3Backend {
     ///
     /// # Errors
     ///
-    /// If the first request is a batch and fails. A permanent error means that nothing was
+    /// If the first request is a batch and fails, or the bucket isn't one for this backend or that can't be told. A
+    /// permanent error means that nothing was
     /// deleted: it is [`ErrorKind::Unconfirmed`] instead if the SDK had sent the request
     /// before, as an attempt without an answer may have been carried out.
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         self.ensure_without_ballots("a batch delete")?;
+        if !keys.is_empty() {
+            self.ensure_plain_bucket().await?;
+        }
         // The batch request names its keys in XML; one XML can't carry would
         // get the whole batch rejected, so it goes on its own, in the URL.
         // So does one that needs a marker in its place. If any can't be deleted now, none is.

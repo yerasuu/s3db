@@ -6,6 +6,8 @@
 
 mod real_s3_server;
 
+use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
+use futures::StreamExt;
 use futures::future::join_all;
 use real_s3_server::params;
 use s3db::{Arbitration, Backend, Cas, ErrorKind, RetryBackend, S3Backend};
@@ -25,14 +27,37 @@ fn connect() -> RetryBackend {
     RetryBackend::new(driver, 3, Duration::from_millis(200))
 }
 
-/// The bucket as it is, which ballots can't list yet.
-fn plain() -> S3Backend {
-    S3Backend::new(&params()).unwrap()
+/// The bucket as it is, with the objects that keys are made of.
+async fn everything() -> Vec<String> {
+    let listed = S3Backend::new(&params()).unwrap().list_prefix("").await.unwrap();
+    listed.into_iter().map(|(key, _)| key).collect()
 }
 
-async fn everything() -> Vec<String> {
-    let listed = plain().list_prefix("").await.unwrap();
-    listed.into_iter().map(|(key, _)| key).collect()
+/// This crate doesn't delete anything of such a bucket without the mode, as long as the mark is there.
+async fn remove_everything() {
+    let params = params();
+    let credentials = Credentials::new(params.access_key_id, &*params.secret_access_key, None, None, "test");
+    let config = aws_sdk_s3::Config::builder()
+        .behavior_version(BehaviorVersion::latest())
+        .region(Region::new(params.region.unwrap_or("us-east-1".to_string())))
+        .credentials_provider(credentials)
+        .force_path_style(params.path_style);
+    let config = match params.endpoint_url {
+        Some(url) => config.endpoint_url(url).build(),
+        None => config.build(),
+    };
+    let client = aws_sdk_s3::Client::from_conf(config);
+    let deletes = everything().await.into_iter().map(|key| {
+        let delete = client.delete_object().bucket(&params.bucket).key(key);
+        async move { delete.send().await.map(|_| ()) }
+    });
+    let deletes: Vec<_> = futures::stream::iter(deletes.collect::<Vec<_>>())
+        .buffer_unordered(16)
+        .collect()
+        .await;
+    for deleted in deletes {
+        deleted.unwrap();
+    }
 }
 
 async fn on_an_empty_bucket<F: Future<Output = ()> + Send + 'static>(test: F) {
@@ -40,12 +65,7 @@ async fn on_an_empty_bucket<F: Future<Output = ()> + Send + 'static>(test: F) {
     let found = everything().await.len();
     assert_eq!(found, 0, "the bucket isn't empty, so nothing was tried, nor removed");
     let outcome = tokio::spawn(test).await;
-    plain()
-        .delete_many(&everything().await)
-        .await
-        .unwrap()
-        .ensure_complete()
-        .unwrap();
+    remove_everything().await;
     assert_eq!(everything().await, Vec::<String>::new());
     if let Err(failed) = outcome {
         std::panic::resume_unwind(failed.into_panic());

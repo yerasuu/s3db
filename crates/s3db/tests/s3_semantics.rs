@@ -1500,7 +1500,10 @@ async fn an_upload_over_five_gibibytes_is_refused_before_it_is_sent() {
 #[tokio::test]
 async fn an_unconfirmed_delete_is_retried_when_that_may_help() {
     for (status, code, attempts) in [(409, "OperationAborted", 4), (403, "AccessDenied", 1)] {
-        let (fake, s3) = Fake::start(Endpoint::Fails(status, code)).await;
+        let (fake, s3) = Fake::start(Endpoint::Aws).await;
+        for _ in 0..4 {
+            fake.next("DELETE k", Mishap::Answer(status, code));
+        }
         let outcome = retrying(s3).delete("k").await.unwrap();
         assert_eq!((outcome.attempted, outcome.confirmed), (1, 0));
         assert_eq!(fake.count("DELETE k"), attempts, "{code}");

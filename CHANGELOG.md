@@ -846,9 +846,10 @@
     that it never does. Don't keep there the only copy of anything. Each backend that is opened says so in the log.
   - It needs a bucket of its own, empty to begin with, which it marks with `.conf/s3-arbitration.json`. Everything that uses
     the bucket has to turn it on and go through the same endpoint. Without it this release doesn't write to such a
-    bucket nor opens a database there (`ErrorKind::Config`); **older releases see it empty and do write**.
-  - Without the mode nothing else changes, but for one `GET` of that mark before the first write of each backend, and
-    before a database is opened.
+    bucket, delete anything there, forget a data key nor open a database (`ErrorKind::Config`); **older releases see it
+    empty and do write**.
+  - Without the mode nothing else changes, but for one `GET` of that mark before the first write or delete of each backend,
+    and before a database is opened.
 
 ### Migrating from `files`
 
