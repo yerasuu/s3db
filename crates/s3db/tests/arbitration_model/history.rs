@@ -35,6 +35,8 @@ pub enum Answer {
     Failed,
     /// It may have been written, or be written at any later moment.
     Unconfirmed,
+    /// It may have been written, and if it wasn't by now it never will be.
+    Overtaken,
 }
 
 /// Where a call may be, in one explanation.
@@ -110,7 +112,12 @@ impl History {
                 });
                 return;
             }
-            (Answer::Conflict | Answer::Unconfirmed, Call::Read) => {}
+            (Answer::Overtaken, Call::Write { .. }) => {
+                let unwritten = self.explanations.clone();
+                self.settle(|it| it.calls.get(&id) == Some(&Progress::Written));
+                self.explanations.extend(unwritten);
+            }
+            (Answer::Conflict | Answer::Unconfirmed | Answer::Overtaken, Call::Read) => {}
         }
         self.calls.remove(&id);
         self.update(|mut it| {

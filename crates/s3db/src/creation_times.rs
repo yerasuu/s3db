@@ -4,6 +4,7 @@
 use crate::backend::{Backend, Cas, delete_marking};
 use crate::cipher::Cipher;
 use crate::collection::{Collection, CreatedAt, MAX_UPDATE_ATTEMPTS};
+use crate::doubt::or_look_again;
 use crate::naming::validate_path;
 use crate::nesting::ENTRY_SUFFIX;
 use crate::payload::get_record;
@@ -135,7 +136,7 @@ impl Collection {
             };
             if stored.as_ref().is_none_or(|(stored, _)| *stored != merged) {
                 let stored_etag = stored.as_ref().map(|(_, etag)| etag.as_str());
-                if usual.put_here(backend, cipher, &merged, stored_etag).await? == Cas::Conflict {
+                if or_look_again(usual.put_here(backend, cipher, &merged, stored_etag).await)? == Cas::Conflict {
                     continue;
                 }
             }

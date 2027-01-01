@@ -86,6 +86,7 @@
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock;
+use crate::doubt::or_look_again;
 use crate::nesting::{ENTRY_SUFFIX, may_create, may_nest};
 use crate::payload::{get_record_or_default, open_record};
 use crate::record_format::RecordFormat;
@@ -210,7 +211,7 @@ async fn store(
     record: &LeaseRecord,
     expected_etag: Option<&str>,
 ) -> Result<(Vec<u8>, Option<String>)> {
-    let _ = backend.put_cas(key, seal(cipher, key, record)?, expected_etag).await?;
+    let _ = or_look_again(backend.put_cas(key, seal(cipher, key, record)?, expected_etag).await)?;
     backend.get_uncached(key).await
 }
 

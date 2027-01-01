@@ -7,7 +7,7 @@ use super::super::{Retries, S3Backend};
 use super::names::{Ballot, Key, Origin, Part};
 use super::objects::{Content, Objects, View};
 use super::requests::{Copied, copy_time};
-use crate::backend::{is_permanent, undecided};
+use crate::backend::{is_permanent, overtaken, undecided};
 use crate::error::{ErrorKind, check, fail, is_corrupt};
 use crate::resilience::full_jitter_backoff;
 use anyhow::Result;
@@ -111,7 +111,8 @@ struct Sent {
 }
 
 impl Sent {
-    /// Whether it may have counted, and been replaced since. To write again then would be to do it twice.
+    /// Whether it may have counted, and been replaced since. To write again then would be to do it twice. If it hasn't
+    /// counted by now it never will: its claim has gone, or there is a value above it that whoever comes next goes by.
     fn is_lost(&self, objects: &Objects, view: &View<'_>) -> bool {
         let last = view.origin();
         if last == Some(self.origin) {
@@ -171,6 +172,8 @@ struct Call<'a> {
     waits: u32,
     began: Instant,
     left: Option<Left>,
+    /// Set by [`Self::lost_track`].
+    is_overtaken: bool,
 }
 
 impl S3Backend {
@@ -197,9 +200,11 @@ impl S3Backend {
             waits: 0,
             began: Instant::now(),
             left: None,
+            is_overtaken: false,
         };
         let decided = call.run().await;
         let decided = decided.map_err(|error| match call.sent {
+            Some(_) if call.is_overtaken => overtaken(&format!("the change of {key}"), &error),
             Some(_) => undecided(&format!("the change of {key}"), &error),
             None => error,
         });
@@ -267,7 +272,7 @@ impl Call<'_> {
     }
 
     /// The answer, if what is listed gives it.
-    fn look(&self, objects: &Objects) -> Result<Option<Answer>> {
+    fn look(&mut self, objects: &Objects) -> Result<Option<Answer>> {
         if objects.is_short_of_a_value() {
             return Ok(None);
         }
@@ -447,7 +452,7 @@ impl Call<'_> {
             .map_or(MAX_TIME, |source| MAX_TIME + copy_time(source.size))
     }
 
-    fn answer(&self, then: Then, found: Option<&Content>) -> Result<Answer> {
+    fn answer(&mut self, then: Then, found: Option<&Content>) -> Result<Answer> {
         Ok(match then {
             Then::Read => Answer::Found(found.cloned()),
             Then::Written => Answer::Written,
@@ -456,7 +461,9 @@ impl Call<'_> {
         })
     }
 
-    fn lost_track(&self) -> anyhow::Error {
+    /// For a call whose value may have counted before that of somebody else, and can't any more.
+    fn lost_track(&mut self) -> anyhow::Error {
+        self.is_overtaken = true;
         anyhow::anyhow!("{} was written since by somebody else", self.key)
     }
 

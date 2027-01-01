@@ -73,6 +73,7 @@
 use crate::backend::{Backend, Cas, delete_marking, is_permanent, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, Tombstone};
+use crate::doubt::or_look_again;
 use crate::error::{is_corrupt, of_record, unreadable_record};
 use crate::gathered::Gathered;
 use crate::migrate::digest;
@@ -301,7 +302,7 @@ impl Filed {
                 purge_state: PurgeState::Purged,
                 ..record.clone()
             };
-            if put_json(backend, &self.key, &settled, filed.etag(), cipher).await? == Cas::Ok {
+            if or_look_again(put_json(backend, &self.key, &settled, filed.etag(), cipher).await)? == Cas::Ok {
                 return Ok(());
             }
             let Some(current) = self.read_again(backend, cipher).await? else {

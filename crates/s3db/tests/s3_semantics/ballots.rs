@@ -21,6 +21,8 @@ mod late;
 mod listing;
 #[path = "ballots/mode.rs"]
 mod mode;
+#[path = "ballots/overtaken.rs"]
+mod overtaken;
 #[path = "ballots/queueing.rs"]
 mod queueing;
 #[path = "ballots/stored_times.rs"]

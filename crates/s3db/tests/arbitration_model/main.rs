@@ -355,7 +355,7 @@ fn has_stray(_: &Scenario, state: &State) -> bool {
 
 fn has_unconfirmed(_: &Scenario, state: &State) -> bool {
     let mut processes = state.processes.iter();
-    processes.any(|process| process.last_answer == Some(Answer::Unconfirmed))
+    processes.any(|process| matches!(process.last_answer, Some(Answer::Unconfirmed | Answer::Overtaken)))
 }
 
 fn is_gone(_: &Scenario, state: &State) -> bool {
@@ -816,6 +816,15 @@ fn answers_that_cannot_be_are_noticed() {
     assert!(late.is_explained(), "it may be written after the answer");
     late.observe(A);
     assert!(!late.is_explained(), "and once only");
+
+    let mut overtaken = history_of(&both[..1]);
+    overtaken.answer(1, Answer::Overtaken);
+    let mut before = overtaken.clone();
+    before.observe(B);
+    assert!(before.is_explained(), "it may have been written");
+    overtaken.observe(A);
+    overtaken.observe(B);
+    assert!(!overtaken.is_explained(), "it was written after the answer");
 
     let mut stale = history_of(&[]);
     stale.begin(3, Call::Read);

@@ -7,7 +7,7 @@ use crate::backend::{Backend, Cas, before_removing, delete_marking, is_permanent
 use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::creation_times::EntryKeys;
-use crate::doubt::{put_entry, put_for_sure};
+use crate::doubt::{or_look_again, put_entry, put_for_sure};
 use crate::error::{ErrorKind, UnreadableObject, is_corrupt, of_record, unreadable_record};
 use crate::gathered::Gathered;
 use crate::history_times::{TimeRecord, dated_version};
@@ -575,7 +575,7 @@ async fn purge_generation(
     let key = &collection.key(name)?;
     let mut refusal = None;
     if let Some(deleted) = deleted {
-        match delete_marking(backend, key, deleted.etag).await {
+        match or_look_again(delete_marking(backend, key, deleted.etag).await) {
             Ok(Cas::Ok) => return Ok(Retried::Settled),
             Ok(Cas::Conflict) => {}
             // Nothing was deleted, and it doesn't say whether there was anything to
@@ -611,7 +611,7 @@ async fn purge_generation(
         }
     }
     // On a conflict it is somebody else's by now, or gone: the next retry looks.
-    Ok(match delete_marking(backend, key, &current).await? {
+    Ok(match or_look_again(delete_marking(backend, key, &current).await)? {
         Cas::Ok => Retried::Settled,
         Cas::Conflict => Retried::Owed,
     })
@@ -1049,7 +1049,7 @@ impl Collection {
                     corrected_from_ms: record.corrected_from_ms.filter(|_| !is_later),
                     ..record
                 };
-                if at.put(backend, cipher, &record, etag.as_deref()).await? == Cas::Ok {
+                if or_look_again(at.put(backend, cipher, &record, etag.as_deref()).await)? == Cas::Ok {
                     return Ok(());
                 }
                 tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
@@ -1144,10 +1144,10 @@ impl Collection {
                 return Ok(());
             }
             let written = match &found.etag {
-                Some(etag) => found.at.put(backend, cipher, &record, Some(etag)).await?,
-                None => self.store_creation(backend, cipher, name, &record).await?,
+                Some(etag) => found.at.put(backend, cipher, &record, Some(etag)).await,
+                None => self.store_creation(backend, cipher, name, &record).await,
             };
-            if written == Cas::Ok {
+            if or_look_again(written)? == Cas::Ok {
                 return Ok(());
             }
             tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
@@ -1384,7 +1384,7 @@ impl Collection {
     ) -> Result<bool> {
         let key = self.history_key(name, version)?;
         let sealed = cipher.seal(&key, plain, CompressionStrategy::None)?;
-        let found = match backend.put_cas(&key, sealed, None).await {
+        let found = match or_look_again(backend.put_cas(&key, sealed, None).await) {
             Ok(Cas::Ok) => return Ok(true),
             Ok(Cas::Conflict) => backend.get_uncached(&key).await.map(|(existing, _)| existing),
             Err(error) => Err(error),
@@ -1453,7 +1453,7 @@ impl Collection {
                 }
             }
             let resealed = cipher.seal(&key, plain, CompressionStrategy::None)?;
-            if backend.put_cas(&key, resealed, archive_etag.as_deref()).await? == Cas::Ok {
+            if or_look_again(backend.put_cas(&key, resealed, archive_etag.as_deref()).await)? == Cas::Ok {
                 return Ok(());
             }
             tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
@@ -1802,7 +1802,7 @@ impl Collection {
             return Ok(SoftPurge::Raced);
         }
 
-        let deleted = delete_marking(backend, &key, etag).await;
+        let deleted = or_look_again(delete_marking(backend, &key, etag).await);
         // The entry was there after its tombstone was stored, so this delete is
         // later than all of those listed. Whether or not it landed, `restore` is
         // to undo this one, and with no other left there is one object per name.
@@ -1842,7 +1842,7 @@ impl Collection {
             purge_state: PurgeState::Purged,
             ..pending
         };
-        match put_json(backend, tombstone_key, &purged, etag.as_deref(), cipher).await? {
+        match or_look_again(put_json(backend, tombstone_key, &purged, etag.as_deref(), cipher).await)? {
             Cas::Ok => Ok(PurgeState::Purged),
             Cas::Conflict => self.owed_purge(backend, cipher, name).await,
         }

@@ -15,6 +15,7 @@
 use crate::backend::{Backend, Cas, delete_marking, permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, cas_backoff};
+use crate::doubt::or_look_again;
 use crate::error::ErrorKind;
 use crate::index_hash::{HashedEntry, IndexHasher};
 use crate::naming::validate_segment;
@@ -540,7 +541,7 @@ impl SecondaryIndex {
             }
             // A conflict: released, confirmed, or rewritten
             // by `reencrypt` with the same pointer.
-            if delete_marking(backend, &key, &etag).await? == Cas::Ok {
+            if or_look_again(delete_marking(backend, &key, &etag).await)? == Cas::Ok {
                 return Ok(true);
             }
         }
@@ -716,7 +717,8 @@ impl SecondaryIndex {
     {
         let key = self.key(raw)?;
         for _ in 0..MAX_UPDATE_ATTEMPTS {
-            if self.claim_once(backend, cipher, raw, value).await? {
+            let claimed = self.put_raw(backend, cipher, raw, value, None).await;
+            if or_look_again(claimed)? == Cas::Ok {
                 return Ok(true);
             }
             let (sealed, etag) = backend.get_uncached(&key).await?;
@@ -737,7 +739,7 @@ impl SecondaryIndex {
                 &self.segment.entry(raw.as_bytes(), plain)?,
                 CompressionStrategy::None,
             )?;
-            if backend.put_cas(&key, with_value, Some(&etag)).await? == Cas::Ok {
+            if or_look_again(backend.put_cas(&key, with_value, Some(&etag)).await)? == Cas::Ok {
                 return Ok(true);
             }
         }

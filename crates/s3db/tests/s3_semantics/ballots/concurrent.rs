@@ -131,6 +131,10 @@ fn answer(said: anyhow::Result<Cas>) -> Answer {
     match said {
         Ok(Cas::Ok) => Answer::Written,
         Ok(Cas::Conflict) => Answer::Conflict,
+        // From then on it doesn't land any more, which whoever finds out what became of it relies on.
+        Err(error) if deaths::said_by(&error) && format!("{error:#}").ends_with("written since by somebody else") => {
+            Answer::Overtaken
+        }
         Err(error) if deaths::said_by(&error) => Answer::Unconfirmed,
         Err(_) => Answer::Failed,
     }

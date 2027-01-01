@@ -36,6 +36,7 @@
 use crate::backend::{Backend, Cas, delete_marking, is_permanent, is_refused};
 use crate::cipher::Cipher;
 use crate::collection::{Collection, HistoryTimestamp, StoredTimes};
+use crate::doubt::or_look_again;
 use crate::error::{is_corrupt, unreadable_record};
 use crate::naming::validate_segment;
 use crate::payload::{delete_confirmed, put_json};
@@ -229,6 +230,8 @@ impl Collection {
     /// conditional write can land on it, so it is deleted first, unless it can be read
     /// by now. Whoever is at the same record has seen the version there as well, before
     /// it is replaced, so whichever of the two times stays is not later than that.
+    ///
+    /// On [`Cas::Conflict`] this one may have been there for a moment: look at what is.
     pub(crate) async fn store_times(
         &self,
         backend: &dyn Backend,
@@ -241,7 +244,7 @@ impl Collection {
             key, etag: Some(etag), ..
         }) = replaced
         {
-            return put_json(backend, key, times, Some(etag), cipher).await;
+            return or_look_again(put_json(backend, key, times, Some(etag), cipher).await);
         }
         if let Some(TimeRecord { key, .. }) = replaced {
             match backend.get_uncached(key).await {
@@ -255,9 +258,9 @@ impl Collection {
         match put_json(backend, &key, times, None, cipher).await {
             Err(error) if is_refused(&error) => {
                 let key = self.short_timestamp_key(name, version)?;
-                put_json(backend, &key, times, None, cipher).await
+                or_look_again(put_json(backend, &key, times, None, cipher).await)
             }
-            stored => stored,
+            stored => or_look_again(stored),
         }
     }
 

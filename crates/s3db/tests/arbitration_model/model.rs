@@ -490,7 +490,7 @@ impl Scenario {
         if self.bug == Some(Bug::LostTrackTakenForConflict) {
             Answer::Conflict
         } else {
-            Answer::Unconfirmed
+            Answer::Overtaken
         }
     }
 
@@ -670,7 +670,7 @@ impl Scenario {
                     });
                     (Some(own), Answer::Written)
                 } else if has_sent && self.bug != Some(Bug::ConflictAfterSending) {
-                    (None, Answer::Unconfirmed)
+                    (None, Answer::Overtaken)
                 } else {
                     (None, Answer::Conflict)
                 }

@@ -171,7 +171,8 @@ impl Walk {
         }
         let shown = dice.pick(&[Shown::Now, Shown::Stale]);
         self.take(Action::Step(who, self.new_tie(), shown));
-        let is_unconfirmed = self.state.processes[who].last_answer == Some(Answer::Unconfirmed);
+        let answer = self.state.processes[who].last_answer;
+        let is_unconfirmed = matches!(answer, Some(Answer::Unconfirmed | Answer::Overtaken));
         self.unconfirmed += usize::from(is_unconfirmed && self.state.is_idle(who));
     }
 

@@ -12,7 +12,7 @@
 //! doesn't tell the collection nor the name, and what it replaces as the version it expects leaves no trace. But what it
 //! replaces without having expected it goes to a copy that is found by the key and the body, history or not.
 
-use crate::backend::{Backend, Cas, is_undecided};
+use crate::backend::{Backend, Cas, is_overtaken, is_undecided};
 use crate::cipher::Cipher;
 use crate::collection::Collection;
 use crate::resilience::in_doubt;
@@ -45,6 +45,18 @@ async fn noticing_doubt<F: Future>(write: F) -> (F::Output, Option<Vec<u8>>) {
 pub(crate) fn notice_doubt(body: Vec<u8>) {
     // Nobody is listening for any other write.
     let _ = IN_DOUBT.try_with(|noticed| noticed.replace(Some(body)));
+}
+
+/// `changed`, the answer to a conditional write or delete, with [`Cas::Conflict`] for one that [`is_overtaken`]. Over
+/// ballots that takes no more than several callers at once, without any request failing.
+///
+/// Only for who looks at the key again on a conflict and goes by what is there, whether its own change came and went or
+/// not, as [`crate::RetryBackend`] asks of it too. Never for who passes the conflict on as that nothing was done.
+pub(crate) fn or_look_again(changed: Result<Cas>) -> Result<Cas> {
+    match changed {
+        Err(error) if is_overtaken(&error) => Ok(Cas::Conflict),
+        changed => changed,
+    }
 }
 
 /// The etag of `body` on a store where it is the MD5 of it, quoted as S3 returns them.
@@ -88,10 +100,11 @@ pub(crate) async fn put_entry(
         (Ok(Cas::Conflict), Some(sealed)) => settle(backend, cipher, (collection, name, key), &sealed)
             .await
             .map_err(|error| unknown(key, &error)),
-        // That it can't be found doesn't say that it wasn't written: it may still land.
         (Err(error), Some(sealed)) if is_undecided(&error) => {
             match settle(backend, cipher, (collection, name, key), &sealed).await {
                 Ok(Cas::Ok) => Ok(Cas::Ok),
+                Ok(Cas::Conflict) if is_overtaken(&error) => Ok(Cas::Conflict),
+                // That it can't be found doesn't say that it wasn't written: it may still land.
                 Ok(Cas::Conflict) | Err(_) => Err(error),
             }
         }

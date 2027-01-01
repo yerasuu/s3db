@@ -852,6 +852,9 @@
   - `put_stream` uploads the file under `.s3db-ballots-data/` and has the server copy it to its key, so the key has what it
     had until all of the file is there, and the bucket needs room for it twice meanwhile.
   - Everything takes more requests: 5 to write or delete a key, also in `delete_many`, and a listing has 499 keys in each.
+  - Several processes that write one key at once can get `ErrorKind::Unconfirmed` even if no request fails: whoever is
+    written over before it sees its own value there can't tell whether it was. `Collection::put` and `update` find out
+    from the history. `put_cas`, `Singleton::update` and collections `without_history()` can't.
   - **It loses writes without a sign if the server ever lists less than it has stored**, which MEGA doesn't promise
     that it never does. Don't keep there the only copy of anything. Each backend that is opened says so in the log.
   - It needs a bucket of its own, empty to begin with, which it marks with `.conf/s3-arbitration.json`. Everything that uses

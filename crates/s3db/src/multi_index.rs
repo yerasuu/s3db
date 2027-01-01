@@ -45,6 +45,7 @@ use crate::backend::{Backend, Cas, ListPage};
 use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::Collection;
+use crate::doubt::or_look_again;
 use crate::gathered::Gathered;
 use crate::index::Segment;
 use crate::naming::validate_path;
@@ -165,7 +166,7 @@ impl MultiIndex {
             };
             if cas == Cas::Ok {
                 let sealed = cipher.seal(&key, &plain, CompressionStrategy::None)?;
-                if backend.put_cas(&key, sealed, expected.as_deref()).await? == Cas::Ok {
+                if or_look_again(backend.put_cas(&key, sealed, expected.as_deref()).await)? == Cas::Ok {
                     return Ok(());
                 }
             }

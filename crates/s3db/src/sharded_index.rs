@@ -65,6 +65,7 @@ use crate::backend::{Backend, Cas, before_removing, creations_ended, delete_mark
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS};
 use crate::conditional_deletes::NO_ETAG;
+use crate::doubt::or_look_again;
 use crate::error::is_corrupt;
 use crate::hashed_copy::clear::{Clear, Layout};
 use crate::hashed_copy::rehash::{Rehash, To, hasher_of};
@@ -1596,7 +1597,7 @@ async fn holds_own_write(backend: &dyn Backend, cipher: &Cipher, key: &str, own:
         if let Some(claim) = open_lenient(cipher, key, stored) {
             return Ok(own.include(&claim));
         }
-        if delete_marking(backend, key, &etag).await? == Cas::Ok {
+        if or_look_again(delete_marking(backend, key, &etag).await)? == Cas::Ok {
             return Ok(false);
         }
     }
@@ -1618,7 +1619,7 @@ async fn release_entry(backend: &dyn Backend, cipher: &Cipher, key: &str, releas
         if open_lenient(cipher, key, sealed).is_some_and(|claim| claim.value != releasing) {
             return Ok(());
         }
-        if delete_marking(backend, key, &etag).await? == Cas::Ok {
+        if or_look_again(delete_marking(backend, key, &etag).await)? == Cas::Ok {
             return Ok(());
         }
     }

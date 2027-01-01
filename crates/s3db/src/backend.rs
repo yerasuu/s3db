@@ -246,11 +246,15 @@ pub(crate) fn is_unsent(err: &anyhow::Error) -> bool {
 ///
 /// It isn't a [`permanent`] one, which says that nothing was done.
 #[derive(Debug)]
-struct Undecided(String);
+struct Undecided {
+    message: String,
+    /// See [`is_overtaken`].
+    is_overtaken: bool,
+}
 
 impl std::fmt::Display for Undecided {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -259,14 +263,30 @@ impl std::error::Error for Undecided {}
 /// An error of class [`ErrorKind::Unconfirmed`] that [`is_undecided`] tells from the rest. Of `err` only the text stays,
 /// as it may be marked with what holds for the last request alone.
 pub(crate) fn undecided(what: &str, err: &anyhow::Error) -> anyhow::Error {
-    ErrorKind::Unconfirmed.tag(anyhow::Error::new(Undecided(format!(
-        "couldn't tell whether {what} landed: {err:#}"
-    ))))
+    undecided_as(what, err, false)
+}
+
+/// [`undecided`] of a change that [`is_overtaken`].
+pub(crate) fn overtaken(what: &str, err: &anyhow::Error) -> anyhow::Error {
+    undecided_as(what, err, true)
+}
+
+fn undecided_as(what: &str, err: &anyhow::Error, is_overtaken: bool) -> anyhow::Error {
+    ErrorKind::Unconfirmed.tag(anyhow::Error::new(Undecided {
+        message: format!("couldn't tell whether {what} landed: {err:#}"),
+        is_overtaken,
+    }))
 }
 
 /// `true` if `err` was made by [`undecided`].
 pub(crate) fn is_undecided(err: &anyhow::Error) -> bool {
     crate::error::find::<Undecided>(err).is_some()
+}
+
+/// `true` if `err` was made by [`overtaken`]: the key has had a change of somebody else since, and this one either was
+/// carried out before that or never will be. So what is found out about it from now on stays true.
+pub(crate) fn is_overtaken(err: &anyhow::Error) -> bool {
+    crate::error::find::<Undecided>(err).is_some_and(|undecided| undecided.is_overtaken)
 }
 
 /// `true` for an HTTP status a driver already checked that retrying will
