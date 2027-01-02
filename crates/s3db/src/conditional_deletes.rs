@@ -88,6 +88,18 @@ fn undecorated(mut backend: &dyn Backend) -> &dyn Backend {
     backend
 }
 
+/// Asks whether `key`, at which nothing is ever stored, can be deleted conditionally.
+///
+/// Nothing has [`NO_ETAG`], so a `Cas::Ok` is never a true answer. A retry decorator from outside gives one if it takes a
+/// refusal that followed a failure for a delete that was done, since the key isn't there. So it is asked once more,
+/// and a refusal then counts.
+pub(crate) async fn ask_conditional_delete(backend: &dyn Backend, key: &str) -> Result<Cas> {
+    match delete_marking(backend, key, NO_ETAG).await? {
+        Cas::Ok => delete_marking(backend, key, NO_ETAG).await,
+        Cas::Conflict => Ok(Cas::Conflict),
+    }
+}
+
 /// Before a protocol that keeps its records under `prefix` writes the first of them. `refusal` says what it needs the
 /// deletes for.
 ///
@@ -106,15 +118,14 @@ pub(crate) async fn ensure_conditional_deletes(
     }
     // Nothing is ever there. Whatever the answer, that there is one is what counts.
     let key = format!("{prefix}/.delete-check.json");
-    let check = delete_marking(backend, &key, NO_ETAG);
+    let check = ask_conditional_delete(backend, &key);
     let answer = if is_own_driver(asked) {
         // Without a request.
         reaching_own_driver(check).await
     } else {
         check.await
     };
-    // Nothing is there to delete, so a `Cas::Ok` isn't the answer of a backend that compares etags. It may be that of a
-    // decorator from outside that takes a refused delete for done once the key is gone, and mustn't be remembered.
+    // A `Cas::Ok` given twice is let through, as one to turn down would be a guess, but it mustn't be remembered.
     if let (Cas::Conflict, Some(state)) = (answer.context(refusal)?, state) {
         state.answered.get_or_init(|| type_of(asked));
     }

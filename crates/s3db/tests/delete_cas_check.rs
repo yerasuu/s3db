@@ -345,3 +345,76 @@ async fn a_decorator_at_the_address_of_a_checked_backend_is_asked() {
     assert_eq!(backend.0.asked(), 1);
     assert_refused(&backend, &cipher).await;
 }
+
+/// A retry decorator from outside. After a failure that may pass, it takes a second one for a delete that was done if
+/// the key turns out to be gone.
+#[derive(Debug)]
+struct ReadsBack(Arc<Driver>);
+
+impl ReadsBack {
+    fn posed(&self) -> &dyn Any {
+        self
+    }
+    fn store(&self) -> &Driver {
+        &self.0
+    }
+    fn check(&self) -> Option<&DeleteCasCheck> {
+        None
+    }
+    async fn delete_if(&self, key: &str, expected_etag: &str) -> anyhow::Result<Cas> {
+        match self.0.delete_cas(key, expected_etag).await {
+            Err(first) if !format!("{first:#}").contains("no conditional delete") => {
+                match self.0.delete_cas(key, expected_etag).await {
+                    Err(_) if self.0.get(key).await?.1.is_none() => Ok(Cas::Ok),
+                    answer => answer,
+                }
+            }
+            answer => answer,
+        }
+    }
+}
+backend!(ReadsBack);
+
+/// Nothing has the etag that is asked for, so the decorator's `Cas::Ok` can't be true.
+#[tokio::test]
+async fn an_ok_from_a_decorator_that_reads_back_is_asked_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, cipher) = Faulty::new(dir.path());
+    let driver = Arc::new(Driver::new(&store, None));
+    driver.refuses.store(true, Ordering::Relaxed);
+    let reading = ReadsBack(driver.clone());
+
+    store.next(Op::DeleteCas, ANY_CHECK, Fault::Fail);
+    let updated = update(&reading, &cipher, "data/a").await;
+    store.next(Op::DeleteCas, ANY_CHECK, Fault::Fail);
+    let created = create(&reading, &cipher, "data/b").await;
+
+    let stored = s3db::list_all_keys(&*store, "").await.unwrap();
+    assert!(stored.is_empty(), "{updated:?} {created:?} {stored:?}");
+    for refused in [updated.unwrap_err(), created.unwrap_err()] {
+        assert_eq!(ErrorKind::of(&refused), ErrorKind::Refused, "{refused:#}");
+    }
+
+    let index = s3db::ShardedIndex::new("sharded", "email", s3db::Segment::Base64);
+    store.next(Op::DeleteCas, "sharded/*", Fault::Fail);
+    let refused = index.begin_rebalance(&reading, &cipher).await.unwrap_err();
+    assert!(!store.has_faults());
+    assert_eq!(ErrorKind::of(&refused), ErrorKind::Refused, "{refused:#}");
+}
+
+/// Asked again, one whose deletes work answers as it should. That is what it remembers, not the `Cas::Ok`.
+#[tokio::test]
+async fn a_working_backend_behind_one_is_not_turned_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, cipher) = Faulty::new(dir.path());
+    let driver = Arc::new(Driver::new(&store, None));
+    let reading = ReadsBack(driver.clone());
+
+    // Both attempts of the decorator fail, and it says `Cas::Ok`.
+    store.next(Op::DeleteCas, ANY_CHECK, Fault::Fail);
+    store.next(Op::DeleteCas, ANY_CHECK, Fault::Fail);
+    update(&reading, &cipher, "data/a").await.unwrap();
+
+    assert!(!store.has_faults());
+    assert_eq!(driver.asked(), 3);
+}

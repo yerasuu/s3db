@@ -824,6 +824,8 @@
   The refusal of the next attempt was taken for a delete that was done, since the key wasn't there. So `run_update` and
   `txn::run` started, the first leaving its keys locked, and `ShardedIndex::begin_rebalance` began what couldn't be
   completed. They now fail with `ErrorKind::Refused` and nothing written.
+  - The same goes behind a retry decorator of your own that reads the key back after a failure: a `Cas::Ok` of that
+    delete, which nothing can be the true answer to, is now asked about once more, at the cost of one request then.
 
 ### Data loss on some S3 servers
 

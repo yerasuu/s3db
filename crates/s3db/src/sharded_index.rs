@@ -64,7 +64,7 @@
 use crate::backend::{Backend, Cas, before_removing, creations_ended, delete_marking, is_permanent, is_unsent};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS};
-use crate::conditional_deletes::NO_ETAG;
+use crate::conditional_deletes::ask_conditional_delete;
 use crate::doubt::or_look_again;
 use crate::error::is_corrupt;
 use crate::hashed_copy::clear::{Clear, Layout};
@@ -1045,7 +1045,7 @@ impl ShardedIndex {
     async fn check_conditional_delete(&self, backend: &dyn Backend) -> Result<()> {
         let key = format!("{}{DELETE_CHECK}", self.directory());
         // Whatever the answer, that there is one is what counts.
-        let _ = delete_marking(backend, &key, NO_ETAG).await.with_context(|| {
+        let _ = ask_conditional_delete(backend, &key).await.with_context(|| {
             format!(
                 "{}/{} can't be rebalanced: moving its entries takes a conditional delete",
                 self.root, self.kind
