@@ -994,7 +994,8 @@ pub trait Backend: std::any::Any + Send + Sync + std::fmt::Debug {
     /// [`max_list_bytes`](crate::S3Params::max_list_bytes) of `s3`. The provided body gives 1 GiB. A
     /// decorator has to forward it, or the limit that the application has set isn't the one used. It is
     /// also how the `s3` and `r2` drivers let this crate know the time of the store, see
-    /// [`crate::clock_skew`]: without it, what is written has that of this machine, however wrong.
+    /// [`crate::clock_skew`]: without it, what is written has that of this machine, however wrong. And how they tell
+    /// [`crate::SpooledBackend`] which store its queue is for.
     fn max_list_bytes(&self) -> u64 {
         crate::config::DEFAULT_MAX_LIST_BYTES
     }

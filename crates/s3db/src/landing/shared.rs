@@ -41,28 +41,31 @@ const MAX_ATTEMPTS: u32 = 5;
 const ABANDONED_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 tokio::task_local! {
-    /// The root of the spool that is being put over a backend, and whether its driver has taken it.
-    static OFFERED: RefCell<(PathBuf, bool)>;
+    /// The root of the spool that is being put over a backend, and the stores of the drivers that have taken it.
+    static OFFERED: RefCell<(PathBuf, Vec<String>)>;
 }
 
-/// Tells the driver under `backend` that it can leave its notes in the spool directory `root`. `false` if it has none to
-/// leave, or doesn't hear of it.
+/// Tells the driver under `backend` that it can leave its notes in the spool directory `root`. What it gives back is the
+/// store that the driver writes to, and it is empty if it has no notes to leave, or doesn't hear of it. There are several
+/// if `backend` has several drivers under it.
 ///
 /// By way of [`Backend::max_list_bytes`], as [`crate::store_clock`] does, and for the same reasons: it gets through the
 /// decorators, which can't run it in another task.
-pub(crate) fn offer(root: &Path, backend: &dyn Backend) -> bool {
-    OFFERED.sync_scope(RefCell::new((root.to_path_buf(), false)), || {
+pub(crate) fn offer(root: &Path, backend: &dyn Backend) -> Vec<String> {
+    OFFERED.sync_scope(RefCell::new((root.to_path_buf(), Vec::new())), || {
         let _ = backend.max_list_bytes();
-        OFFERED.with(|offered| offered.borrow().1)
+        OFFERED.with(|offered| std::mem::take(&mut offered.borrow_mut().1))
     })
 }
 
-/// For a driver to call in [`Backend::max_list_bytes`]: the directory of [`offer`], if it comes from there.
-pub(crate) fn take() -> Option<PathBuf> {
+/// For a driver of `store` to call in [`Backend::max_list_bytes`]: the directory of [`offer`], if it comes from there.
+pub(crate) fn take(store: &str) -> Option<PathBuf> {
     let taken = OFFERED.try_with(|offered| {
-        let mut offered = offered.borrow_mut();
-        offered.1 = true;
-        offered.0.clone()
+        let (root, takers) = &mut *offered.borrow_mut();
+        if !takers.iter().any(|taker| taker == store) {
+            takers.push(store.to_string());
+        }
+        root.clone()
     });
     taken.ok()
 }

@@ -511,7 +511,9 @@ seguir escribiendo con la vieja.
   otra. La forma `s3-<16 hex>` no cambia, que es la que comprueba `spool_owner_in`: el protocolo entra en lo que se
   resume.
 - Las esperas de `SpooledBackend` por borrados siguen; sobran, y no hacen daño.
-- El driver tiene que seguir recogiendo el directorio en `max_list_bytes` (`landing::take`).
+- El driver tiene que seguir recogiendo el directorio en `max_list_bytes` (`landing::take`). Por ahí dice también su
+  `spool_owner`, que un decorador de fuera oculta con su tipo: sin él, lo encolado con uno y sin el modo se entregaba en
+  la otra disposición. Con un decorador que no reenvía `max_list_bytes` sigue sin saberse.
 - Una creación encolada puede seguir resucitando una clave borrada, como dice `spool.rs`: es de la cola, no del
   servidor.
 

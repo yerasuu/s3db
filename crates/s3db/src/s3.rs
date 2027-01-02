@@ -1281,7 +1281,7 @@ impl Backend for S3Backend {
 
     fn max_list_bytes(&self) -> u64 {
         self.clock.tell();
-        if let Some(root) = crate::landing::take() {
+        if let Some(root) = crate::landing::take(&self.spool_owner) {
             self.unanswered.share(&root, &self.spool_owner);
         }
         self.max_list_bytes

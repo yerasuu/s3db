@@ -2,6 +2,8 @@
 
 use super::deaths::{KEY, cut, each, nth};
 use super::*;
+use crate::wrong_clock::Decorator;
+use s3db::DeleteOutcome;
 use tokio::runtime::Runtime;
 
 const OLD: &[u8] = b"old";
@@ -72,6 +74,90 @@ async fn a_queued_write_is_delivered_once_and_only_where_it_was_for() {
     let before = fake.snapshot();
     assert_eq!(recover(fake.connect(), dir.path()).await.0, 0);
     assert!(file.exists() && fake.snapshot() == before);
+}
+
+/// `backend` inside one from outside the crate, if it `is_wrapped`.
+fn wrap(backend: Arc<dyn Backend>, is_wrapped: bool) -> Arc<dyn Backend> {
+    match is_wrapped {
+        true => Arc::new(Decorator {
+            inner: backend,
+            in_a_task: true,
+        }),
+        false => backend,
+    }
+}
+
+/// A decorator from outside hides the type of the driver, and with it which layout the writes are for.
+#[tokio::test]
+async fn what_is_queued_over_a_decorator_is_only_delivered_where_it_was_for() {
+    for is_by_ballots in [false, true] {
+        for (is_wrapped, is_taker_wrapped) in [(true, false), (true, true), (false, true)] {
+            let case = format!("ballots: {is_by_ballots}, wrapped: {is_wrapped}, then {is_taker_wrapped}");
+            let fake = start_as(Endpoint::Aws).await;
+            let driver = |by_ballots| match by_ballots {
+                true => connect(&fake),
+                false => fake.connect(),
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let owner = wrap(driver(is_by_ballots), is_wrapped);
+            let file = leave_a_pending_body(owner, dir.path(), KEY, QUEUED.to_vec()).await;
+
+            let other = wrap(driver(!is_by_ballots), is_taker_wrapped);
+            assert_eq!(recover(other, dir.path()).await, (0, 0), "{case}");
+            assert!(file.exists() && fake.keys().is_empty(), "{case}");
+
+            let same = wrap(driver(is_by_ballots), is_taker_wrapped);
+            assert_eq!(recover(same, dir.path()).await, (1, 0), "{case}");
+            let found = driver(is_by_ballots).get(KEY).await.unwrap().0;
+            assert_eq!(found, QUEUED, "{case}");
+        }
+    }
+}
+
+/// Two drivers, of which it is its own affair which one gets what.
+#[derive(Debug)]
+struct Both(Arc<dyn Backend>, Arc<dyn Backend>);
+
+#[async_trait::async_trait]
+impl Backend for Both {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn max_list_bytes(&self) -> u64 {
+        self.0.max_list_bytes().min(self.1.max_list_bytes())
+    }
+    async fn get(&self, key: &str) -> anyhow::Result<(Vec<u8>, Option<String>)> {
+        self.0.get(key).await
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, etag: Option<&str>) -> anyhow::Result<Cas> {
+        self.0.put_cas(key, body, etag).await
+    }
+    async fn delete(&self, key: &str) -> anyhow::Result<DeleteOutcome> {
+        self.0.delete(key).await
+    }
+    async fn delete_cas(&self, key: &str, etag: &str) -> anyhow::Result<Cas> {
+        self.0.delete_cas(key, etag).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> anyhow::Result<DeleteOutcome> {
+        self.0.delete_many(keys).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, u64)>> {
+        self.0.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> anyhow::Result<Vec<u8>> {
+        self.0.get_range(key, offset, len).await
+    }
+}
+
+/// Under the name of either, a backend of that one alone would take what may be for the other.
+#[tokio::test]
+async fn what_is_queued_over_two_drivers_has_the_name_of_neither() {
+    let (one, other) = (start().await, start().await);
+    let dir = tempfile::tempdir().unwrap();
+    let both = Arc::new(Both(connect(&one), connect(&other)));
+    let file = leave_a_pending_body(both, dir.path(), KEY, QUEUED.to_vec()).await;
+    let name = file.file_stem().unwrap().to_str().unwrap();
+    assert!(!name.contains('-'), "{name}");
 }
 
 /// Somebody has written the key since it was queued.

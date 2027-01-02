@@ -240,8 +240,11 @@
 //!
 //! Otherwise the directory belongs to exactly one backend: recovery delivers a
 //! sibling's writes to *this* instance's `inner`. That goes for a driver
-//! from outside this crate, for an `s3`/`r2` one wrapped before it gets here,
-//! and for files written before owners were named, which any backend adopts.
+//! from outside this crate, for a decorator from outside that changes the keys or
+//! the bodies, or has several drivers under it, and for files written before
+//! owners were named, which any backend adopts. An `s3`/`r2` driver under any
+//! other decorator is known by its endpoint and bucket if that one forwards
+//! [`Backend::max_list_bytes`], as it has to.
 
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome};
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage};
@@ -935,13 +938,13 @@ impl SpooledBackend {
     }
 
     /// [`Self::new`] for an `inner` that wraps the driver, which then can't be
-    /// asked for the owner.
+    /// asked for the owner by its type. Without an `owner` the driver says it if it hears of the spool.
     pub(crate) fn with_owner(inner: Arc<dyn Backend>, spool_root: impl Into<PathBuf>, owner: Option<String>) -> Self {
         let root = spool_root.into();
-        let noted_cut_offs = match crate::landing::offer(&root, inner.as_ref()) {
-            true => None,
-            false => Some(Arc::new(Shared::new(&root, CUT_OFF))),
-        };
+        let stores = crate::landing::offer(&root, inner.as_ref());
+        let noted_cut_offs = stores.is_empty().then(|| Arc::new(Shared::new(&root, CUT_OFF)));
+        // With several nobody can tell which of them a write would go to.
+        let owner = owner.or_else(|| <[String; 1]>::try_from(stores).ok().map(|[store]| store));
         SpooledBackend {
             inner,
             spool: Arc::new(WriteSpool::new(root, owner, noted_cut_offs)),

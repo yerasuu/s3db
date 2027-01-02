@@ -229,7 +229,8 @@ More on the queue:
 - A write the store can never hold (key too long) is set aside as well. Each file in `rejected` is JSON, with the key,
   the expected etag and the value; nothing delivers or deletes it. If it is still wanted, store it with `put_cas`, under
   the etag the key has now, and delete the file.
-- `s3`/`r2` backends may share a spool directory; any other backend needs its own.
+- `s3`/`r2` backends may share a spool directory, also inside a decorator of yours that forwards `max_list_bytes`. Any
+  other backend needs its own, and so does a decorator that changes the keys or the bodies, or has several drivers in it.
 - A queued creation that had landed is not brought back after a `Collection::delete` as long as history still holds
   its value, so let `GcConfig::history_max_age` outlast the time writes may stay queued.
 - The files set aside stay sealed under the data key; `key_rotation::reencrypt` moves them to a new one. Each
