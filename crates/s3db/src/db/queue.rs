@@ -64,7 +64,7 @@ struct Inner {
     waiters: usize,
     /// What the task had of callers who left when they did, with others still waiting.
     held: Vec<Held>,
-    /// Whether [`Queue::look`] is called every so often, for as long as there is something in `held`.
+    /// Whether [`Queue::look`](crate::pulse::Watched::look) is called every so often, for as long as there is something in `held`.
     is_watched: bool,
 }
 

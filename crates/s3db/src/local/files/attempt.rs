@@ -16,7 +16,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// What one job does of a call, and where locks are taken. See [`FilesBackend::attempt`].
+/// What one job does of a call, and where locks are taken. See [`FilesBackend::attempt`](super::FilesBackend::attempt).
 pub(super) struct Attempt {
     pub(super) files: Arc<Files>,
     pub(super) given_up: GivenUp,
@@ -198,7 +198,7 @@ impl Attempt {
     }
 
     /// Removes what is at `key` and lets go of its lock. The body goes before the counter: a crash
-    /// between the two leaves a key that [`Backend::get`] already reports as missing.
+    /// between the two leaves a key that [`Backend::get`](crate::backend::Backend::get) already reports as missing.
     pub(super) fn remove(&self, key: &str, lock_file: KeyLock) -> Result<()> {
         self.record_deleted_version(key)
             .context("recording the version being deleted")?;
@@ -217,11 +217,11 @@ impl Attempt {
     /// and the floor file itself is only ever replaced whole.
     ///
     /// A `current` above [`MAX_VERSION`] is taken for lost. What it was before the damage
-    /// is covered by [`Self::lost_version`] or, if it was ahead of the clock, the floor.
+    /// is covered by [`Files::lost_version`] or, if it was ahead of the clock, the floor.
     ///
     /// The floor goes up with every version that is ahead of the clock, as they are after
     /// that was set back. Should this key lose its counter, neither the clock nor
-    /// [`Self::lost_version`] would tell that it had them.
+    /// [`Files::lost_version`] would tell that it had them.
     pub(super) fn version_after(&self, key: &str, current: Option<u64>) -> Result<u64> {
         let previous = match current.filter(|version| *version <= MAX_VERSION) {
             Some(version) => version,
@@ -267,7 +267,7 @@ impl Attempt {
         Ok(floor)
     }
 
-    /// [`Self::raise_floor`] with whatever version `key` has, or [`Self::lost_version`].
+    /// [`Self::raise_floor`] with whatever version `key` has, or [`Files::lost_version`].
     /// An unreadable counter doesn't stop the delete, which is the only way to recover
     /// that key. One above [`MAX_VERSION`] would leave no version for the keys created later.
     fn record_deleted_version(&self, key: &str) -> Result<()> {

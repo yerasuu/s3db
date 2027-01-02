@@ -21,7 +21,7 @@
 //! transaction. No read or write sees the state in between, since they all take the
 //! `<key>.s3dblock`. A process that dies there does leave it, and so the counter goes
 //! first: what is left is the old body under a version that nobody has seen, never a new
-//! body under the version of the old one (see [`FilesBackend::store`]). Releases up to
+//! body under the version of the old one (see [`Attempt::store`]). Releases up to
 //! 0.7.1 wrote the body first, and nothing tells an object that one of them left like that.
 //!
 //! Nor is anything read that a power loss could still take back. A write holds the lock
@@ -63,7 +63,7 @@
 //! objects. Between a [`crate::run_update`] committing and writing its keys, a
 //! directory holds the place of `a/b`, and the transaction's lock that of `a`,
 //! which every writer looks at before making a directory: see
-//! [`FilesBackend::reserve`] and [`FilesBackend::create_parents`].
+//! [`Attempt::reserve`] and [`Attempt::create_parents`].
 //!
 //! A file whose name isn't UTF-8 is no object: this engine never makes one, and no key can
 //! name it. A copy that changed the encoding of the names leaves such files, though, and then
