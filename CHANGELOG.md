@@ -907,15 +907,24 @@
     object. With a fixed limit, many keys deleted together could leave objects for the next `sweep`.
   - Several processes that write one key at once can get `ErrorKind::Unconfirmed` even if no request fails, when a write
     is replaced before its writer sees it there. The next three writes to the key tell whether it was, and who waits for its
-    turn goes on looking meanwhile, with a listing every 50 ms. So that only happens if there have been more since, or if the
-    key was being created. `Collection::put` and `update` then find out from the history. `put_cas`, `Singleton::update` and
-    collections `without_history()` can't.
+    turn goes on looking meanwhile, with a listing every 50 ms, or as often as the server answers if that is sooner. So that
+    only happens if there have been more since. `Collection::put` and `update` then find out from the history. `put_cas`,
+    `Singleton::update` and collections `without_history()` can't.
+  - Of several processes that create one key at once, those that lose get `Cas::Conflict`, as from any other server. They
+    still get `ErrorKind::Unconfirmed` if the key was deleted and created again before they looked, if four or more writes
+    came first, or if more than three other processes were after it.
+  - `SecondaryIndex::claim_once` and `ShardedIndex::claim_once` then look at who has the value: `false` if it is claimed for
+    something else. Claims and rebalances of a `ShardedIndex` at the same time no longer fail because another rebalance
+    deleted or wrote the same entry first.
   - `Singleton::put` and `update` and `WriteCoalescer::write_confirmed` look at what the key has before they answer
     `ErrorKind::Unconfirmed`, and succeed if it is what they wrote. It takes one more read, only when in doubt.
   - Calls that others keep from going on, as with many writers of one key, don't count as failures for the circuit breaker:
     the store answered them all. By default, five in a row stopped every other read, write or listing for 10 seconds.
   - `Collection::put` and `update` don't take a write for one that was never there while another process may still be
     finishing it, which **made its change twice** without any request failing.
+  - A write whose value arrives late and is replaced, while the same write is being sent again, is no longer stored once
+    more on top. That **left the key unreadable**, with `ErrorKind::Corrupt`, or **made the change twice** if there had been
+    three other writes since. It took a request without an answer, two other processes and a reader at the same moment.
   - A value that the server stored cut short while it answered that all went well is never read: the key has what it had
     before, also if the process that was writing it dies then. Who wrote it sends it again, and if the server keeps cutting
     it short the write fails with `ErrorKind::Refused`, as nothing was written.

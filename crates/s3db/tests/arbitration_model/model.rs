@@ -219,6 +219,8 @@ struct Running {
     is_new: bool,
     ballots_left: u8,
     sent: Option<Sent>,
+    /// The claims that were there before anything that it sent could count, over a key without a value.
+    early: BTreeSet<Ballot>,
     /// Whether what it sent can't count any more, as what came above it is firm.
     is_overtaken: bool,
     told: Option<Fate>,
@@ -440,6 +442,13 @@ fn lost_track(sent: Sent, by: CallId, objects: &Objects, view: &View, bug: Optio
     !(is_over_the_same || has_claim && is_highest)
 }
 
+/// Whether the last value may have gone over one that was sent, though that one isn't [`lost_track`] of. Its last ballot is
+/// higher, but it was sent under another before, and who took one in between may have found it there.
+fn may_be_below(sent: Sent, by: CallId, view: &View, bug: Option<Bug>) -> bool {
+    let is_of_another = view.by().is_some_and(|last| last != by && Some(last) != sent.over);
+    sent.is_elsewhere && is_of_another && bug != Some(Bug::GoesByItsLastBallotAlone)
+}
+
 /// What the last value says of one that was sent, for which [`lost_track`]. It only holds once that value is firm: until
 /// then it may be the one that never counts.
 fn fate(sent: Sent, by: CallId, view: &View, bug: Option<Bug>) -> Option<Fate> {
@@ -456,11 +465,31 @@ fn fate(sent: Sent, by: CallId, view: &View, bug: Option<Bug>) -> Option<Fate> {
         false => (Some(other) == sent.over).then_some(Fate::Missed),
     });
     // With no key at all there is nothing to tell one absence from another.
-    let is_same_nothing = view.top.is_some() && view.over() == Replaced::only(sent.over);
+    let is_same_nothing = view.top.is_some() && view.over().iter().eq(sent.over);
     told.or((is_same_nothing && bug == Some(Bug::NothingReplacedTakenForTheSame)).then_some(Fate::Missed))
 }
 
 impl Scenario {
+    /// Rule N: whether the value above, which is firm, comes from a key that had nothing, and that nobody had cleared since
+    /// before the write of `running` could count. It says all that it replaced then, and that one isn't among it.
+    ///
+    /// To clear a key takes away all the claims that were there before the deletion was firm, and none comes back. So
+    /// there was no deletion of that write if one of those claims is still there, or if whoever found the key without
+    /// anything saw one.
+    fn never_counted(&self, running: &Running, objects: &Objects, view: &View) -> bool {
+        let over = view.over();
+        let has_room = over.iter().count() < self.remembers || self.bug == Some(Bug::CutNameTakenForAllThereWas);
+        let mut early = running.early.iter();
+        let was_there =
+            |claim: &Ballot| over.seen().any(|seen| seen == *claim) || objects.entry(*claim).claim.is_some();
+        view.top.is_some() && has_room && early.any(was_there)
+    }
+
+    fn fate(&self, running: &Running, sent: Sent, objects: &Objects, view: &View) -> Option<Fate> {
+        let told = fate(sent, running.by, view, self.bug);
+        told.or_else(|| self.never_counted(running, objects, view).then_some(Fate::Missed))
+    }
+
     fn begin(&self, state: &mut State, who: usize) -> Running {
         let process = &mut state.processes[who];
         let task = self.processes[who][process.next];
@@ -510,6 +539,7 @@ impl Scenario {
             is_new: true,
             ballots_left: self.ballots[who],
             sent: None,
+            early: BTreeSet::new(),
             is_overtaken: false,
             told: None,
             phase,
@@ -632,6 +662,7 @@ impl Scenario {
         let is_unknown = listing.is_cut && view.top.is_none() && self.bug != Some(Bug::TakesACutPageForAll);
         running.notice_garbled(&view, self.bug);
         running.notice_cut(objects, self.bug);
+        running.notice_late(objects, self.bug);
         let is_written = running.is_own(&view) && running.is_as_sent(&view, self.bug);
         let is_sure = view.is_firm || self.bug == Some(Bug::GoesByALooseValue);
         if let Some(sent) = running.sent
@@ -639,7 +670,7 @@ impl Scenario {
             && lost_track(sent, running.by, objects, &view, self.bug)
         {
             running.is_overtaken |= self.bug == Some(Bug::OvertakenByALooseValue);
-            match fate(sent, running.by, &view, self.bug) {
+            match self.fate(running, sent, objects, &view) {
                 None if is_sure || running.is_overtaken => return Some(Done::Answer(self.lost())),
                 Some(fate) if is_sure && sent.was_replaced_garbled(fate, self.bug) => {
                     return Some(Done::Answer(Answer::Overtaken));
@@ -780,14 +811,14 @@ impl Scenario {
         running.notice_garbled(&view, self.bug);
         running.notice_cut(objects, self.bug);
         // Whoever has nothing to write has come this far to leave something on top.
-        let settles = gathered || running.call.is_none();
+        let mut settles = gathered || running.call.is_none();
         let mut waits_for_another = false;
         if let Some(sent) = running.sent
             && lost_track(sent, running.by, objects, &view, self.bug)
         {
             running.is_overtaken |= self.bug == Some(Bug::OvertakenByALooseValue);
             let is_sure = view.is_firm && !gathered || self.bug == Some(Bug::GoesByALooseValue);
-            match fate(sent, running.by, &view, self.bug) {
+            match self.fate(running, sent, objects, &view) {
                 None if is_sure || running.is_overtaken => return Some(Done::Answer(self.lost())),
                 Some(fate) if is_sure && sent.was_replaced_garbled(fate, self.bug) => {
                     return Some(Done::Answer(Answer::Overtaken));
@@ -796,6 +827,13 @@ impl Scenario {
                 Some(Fate::Missed) if is_sure || self.bug == Some(Bug::ForgetsOverALooseValue) => running.forget(),
                 _ => waits_for_another = true,
             }
+        } else if running
+            .sent
+            .is_some_and(|sent| may_be_below(sent, running.by, &view, self.bug))
+        {
+            // Once that value is above all that it sent, it tells as any other.
+            waits_for_another = true;
+            settles = true;
         }
         let has_sent = running.sent.is_some_and(|sent| !sent.is_cut);
         let (written, then) = match running.call {
@@ -816,7 +854,11 @@ impl Scenario {
                             Replaced::only(sent.over)
                         }
                         (true, _) => view.over(),
-                        (false, _) => Replaced::by_what_goes_over(&view, self.remembers),
+                        (false, _) => {
+                            let claims = objects.claims().map(|(other, _)| other);
+                            let of_others: Vec<_> = claims.filter(|other| *other != ballot).collect();
+                            Replaced::by_what_goes_over(&view, &of_others, self.remembers)
+                        }
                     },
                     body: new,
                 };
@@ -828,6 +870,10 @@ impl Scenario {
                     }
                     (Some(own), Some(Answer::Written))
                 } else if is_own || !mends && expected.is_met(view.body()) {
+                    // Several pages are of different moments.
+                    if view.body().is_none() && !gathered {
+                        running.early.extend(objects.claims().map(|(ballot, _)| ballot));
+                    }
                     let before = running.sent.filter(|_| !is_own);
                     running.sent = Some(Sent {
                         ballot,
@@ -905,6 +951,7 @@ impl Scenario {
         let view = objects.view(self.bug);
         running.notice_garbled(&view, self.bug);
         running.notice_cut(objects, self.bug);
+        running.notice_late(objects, self.bug);
         let is_there = entry.value.is_some() && (!entry.is_cut() || self.bug == Some(Bug::CutValueCounts));
         // What is below goes now, and that may be the only good one.
         let hides_a_good_one = !view.is_firm && view.top.is_some_and(|(top, _)| top == ballot);
@@ -1215,6 +1262,12 @@ impl Running {
             let is_elsewhere = sent.is_elsewhere && bug != Some(Bug::CutOnceTakenForNeverThere);
             // What it mends did count.
             sent.is_cut |= !sent.mends && !is_elsewhere && objects.entry(sent.ballot).is_cut();
+        }
+    }
+
+    fn notice_late(&mut self, objects: &Objects, bug: Option<Bug>) {
+        if self.sent.is_some() && bug == Some(Bug::AnyClaimTakenForEarly) {
+            self.early.extend(objects.claims().map(|(ballot, _)| ballot));
         }
     }
 

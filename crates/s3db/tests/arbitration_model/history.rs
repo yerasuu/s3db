@@ -138,7 +138,11 @@ impl History {
             }
             (Answer::Overtaken, Call::Write { .. }) => {
                 let unwritten = self.explanations.clone();
-                self.settle(|it| it.calls.get(&id) == Some(&Progress::Written));
+                // It is also what is said of what the store made of a value, once somebody wrote over it.
+                self.settle(|it| {
+                    let progress = it.calls.get(&id);
+                    matches!(progress, Some(Progress::Written | Progress::GarbledAndReplaced))
+                });
                 self.explanations.extend(unwritten);
             }
             (Answer::Conflict | Answer::Unconfirmed | Answer::Overtaken, Call::Read) => {}

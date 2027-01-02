@@ -6,8 +6,9 @@
 use s3db::key_rotation::{get_or_create_keyring, rotate, scan_key_usage};
 use s3db::{
     Acknowledge, AtomicBackend, Backend, BackendConfig, BatchOp, BatchOutcome, CacheBacking, CacheConfig,
-    CachedBackend, Cas, Cipher, CipherAlgorithm, CompressionStrategy, FilesBackend, LocalBackend, LocalEngine,
-    LocalParams, RangeBackend, RedbBackend, S3Params, SpooledBackend, Table, TableConfig, WriterAccess, build_backend,
+    CachedBackend, Cas, Cipher, CipherAlgorithm, CompressionStrategy, ErrorKind, FilesBackend, LocalBackend,
+    LocalEngine, LocalParams, RangeBackend, RedbBackend, S3Params, SpooledBackend, Table, TableConfig, WriterAccess,
+    build_backend,
 };
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -287,8 +288,6 @@ fn a_table_is_written_flushed_and_opened_again() {
     });
 }
 
-crate::not_over_ballots! {
-    "over ballots a write fought over may end without knowing whether it was applied",
 /// More than are rescued at once, over one key: each has its turn, and its change is made once.
 #[test]
 fn many_callers_at_once_all_get_to_write_once() {
@@ -300,9 +299,18 @@ fn many_callers_at_once_all_get_to_write_once() {
         from_all_threads(CALLERS, async move |caller| {
             loop {
                 let (mut body, etag) = writing.get("n").await.unwrap();
-                body.push(u8::try_from(caller).unwrap());
-                if writing.put_cas("n", body, etag.as_deref()).await.unwrap() == Cas::Ok {
+                let caller = u8::try_from(caller).unwrap();
+                // By an earlier attempt that nobody could tell it of.
+                if body.contains(&caller) {
                     return;
+                }
+                body.push(caller);
+                match writing.put_cas("n", body, etag.as_deref()).await {
+                    Ok(Cas::Ok) => return,
+                    Ok(Cas::Conflict) => {}
+                    // Where others can write over it many times before it looks, as over ballots on a server that takes no
+                    // time to answer. They keep what it wrote.
+                    Err(error) => assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}"),
                 }
             }
         });
@@ -310,7 +318,6 @@ fn many_callers_at_once_all_get_to_write_once() {
         written.sort_unstable();
         assert!(written.into_iter().eq(0..CALLERS as u8), "{engine:?}");
     }
-}
 }
 
 /// Holds the only thread of `runtime` until what this returns is dropped.

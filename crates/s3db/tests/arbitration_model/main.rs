@@ -92,11 +92,18 @@ pub enum Bug {
     /// A write that puts its own value under another ballot goes by that one from then on, in rule R. It may have counted
     /// under the one before.
     GoesByTheBallotItLastSent,
+    /// In rule R, that its last claim is still there and there is no value above is enough for a write that was sent under
+    /// another ballot before, without minding that somebody in between may have gone over that one.
+    GoesByItsLastBallotAlone,
     /// That another write replaced the same as one was to replace is gone by, without looking first for that one among those
     /// that were replaced since.
     NotLookedForBeforeWhatItReplaced,
     /// Two writes that replaced nothing at all are taken to have replaced the same.
     NothingReplacedTakenForTheSame,
+    /// In rule N, the claims that were there when what it sent may have counted already are as good as the earlier ones.
+    AnyClaimTakenForEarly,
+    /// In rule N, a name without room for all that there was before it is taken to say all of it.
+    CutNameTakenForAllThereWas,
     /// A write that finds its own value there, and puts it under another ballot, says that it replaces what it last went
     /// over, instead of what that value says.
     WritesAgainOverWhatItLastSaw,
@@ -119,7 +126,7 @@ pub enum Bug {
 
 /// Everything that loses, repeats or undoes a write. Of the others, two are in [`NOT_NEEDED`], and
 /// [`Bug::LeavesContentWithoutClaim`] and [`Bug::LeavesCutContent`] leave content that nobody needs in the bucket.
-const HARMFUL: [Bug; 34] = [
+const HARMFUL: [Bug; 39] = [
     Bug::ValueCountsWithoutClaim,
     Bug::WritesAgainWithoutLooking,
     Bug::AbsentTakenForSameAbsent,
@@ -147,8 +154,13 @@ const HARMFUL: [Bug; 34] = [
     Bug::ForgetsOverALooseValue,
     Bug::OvertakenByALooseValue,
     Bug::GoesByTheBallotItLastSent,
+    Bug::GoesByItsLastBallotAlone,
     Bug::NotLookedForBeforeWhatItReplaced,
     Bug::NothingReplacedTakenForTheSame,
+    Bug::AnyClaimTakenForEarly,
+    Bug::CutNameTakenForAllThereWas,
+    Bug::WritesAgainOverWhatItLastSaw,
+    Bug::FinishesWithoutWhatItReplaced,
     Bug::GarbledValueTakenForSent,
     Bug::GarbledValueTakenForNone,
     Bug::CutValueCounts,
@@ -157,13 +169,8 @@ const HARMFUL: [Bug; 34] = [
 ];
 
 /// Leaving these out breaks nothing else. The first saves requests, since step 5 finds the same, and
-/// the others are answers that say less than is known.
-const NOT_NEEDED: [Bug; 4] = [
-    Bug::WritesOutOfTurn,
-    Bug::ConflictAfterSending,
-    Bug::WritesAgainOverWhatItLastSaw,
-    Bug::FinishesWithoutWhatItReplaced,
-];
+/// the other is an answer that says less than is known.
+const NOT_NEEDED: [Bug; 2] = [Bug::WritesOutOfTurn, Bug::ConflictAfterSending];
 
 const A: Value = Some(1);
 const B: Value = Some(2);
@@ -968,6 +975,7 @@ fn random_runs_find_most_of_it() {
         Bug::SendsTheClaimAgain,
         Bug::ClaimNotLookedForAgain,
         Bug::SweepsTheDeletionOfAnother,
+        Bug::GoesByItsLastBallotAlone,
     ];
     for bug in HARMFUL.into_iter().filter(|bug| !rare.contains(bug)) {
         let (found, _) = random::search(0..100_000, Some(bug), threads());
@@ -1001,6 +1009,16 @@ fn a_write_without_its_claim_is_not_repeated() {
 #[test]
 fn a_write_with_another_above_is_not_repeated() {
     breaks(there_and_back(), Bug::OwnClaimIsEnough);
+}
+
+/// The first value arrives late, and another writer goes over it. But meanwhile a reader finishes what there was before,
+/// under a ballot between both, so the first writer finds that again and sends its value once more. Then the value of the
+/// other one arrives, which is below that. It takes too many steps to try every order, and this is one that does it.
+#[test]
+fn a_write_that_was_sent_twice_looks_at_both() {
+    const SEED: u64 = 539_424;
+    assert!(!random::run(SEED, Some(Bug::GoesByItsLastBallotAlone)).is_right);
+    assert!(random::run(SEED, None).is_right);
 }
 
 #[test]
@@ -1041,6 +1059,42 @@ fn only_under_a_firm_value_is_a_write_overtaken() {
 fn two_that_replaced_nothing_did_not_replace_the_same() {
     let scenario = created_and_deleted([2, 1, 1]);
     breaks(scenario, Bug::NothingReplacedTakenForTheSame);
+}
+
+/// Another process creates the key first, and may be written over or deleted by the time that this one looks.
+fn creating_at_once(then: Value) -> Scenario {
+    let tasks = [(replace(None, B), 1), (replace(None, C), 1), (replace(C, then), 1)];
+    Scenario {
+        timeouts: 0,
+        ..scenario(None, &tasks)
+    }
+}
+
+/// There was nothing for either of them to replace, and it is by the claims that the one that lost knows that it did.
+#[test]
+fn of_two_that_created_a_key_one_is_told_that_it_missed() {
+    for then in [D, None] {
+        holds(Scenario {
+            reaches: vec![("it never was", is_told_that_it_missed)],
+            ..creating_at_once(then)
+        });
+    }
+}
+
+#[test]
+fn claims_that_came_after_a_write_counted_say_nothing_of_it() {
+    breaks(created_and_deleted([1, 1, 1]), Bug::AnyClaimTakenForEarly);
+}
+
+#[test]
+fn a_name_without_room_for_all_there_was_does_not_say_it() {
+    let tasks = [(replace(None, B), 1), (replace(B, C), 1), (replace(C, D), 1)];
+    let scenario = Scenario {
+        remembers: 1,
+        timeouts: 0,
+        ..scenario(None, &tasks)
+    };
+    breaks(scenario, Bug::CutNameTakenForAllThereWas);
 }
 
 #[test]

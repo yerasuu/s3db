@@ -8,6 +8,9 @@
 //!
 //! The counter is inverted, so that the highest ballot is listed first and one page is enough. The size is that of what
 //! was sent: stores have been seen to keep only part of it and say that all went well, and a listing tells it by that.
+//!
+//! What was replaced goes as far back as there is room for. If a key without anything comes before that, the `-` ahead of it
+//! is the number of them instead, 0 to 2, and the rest are claims that the first of those writes saw there.
 
 use super::super::{MAX_KEY_BYTES, MAX_SINGLE_PUT_BYTES};
 use crate::error::{check, fail};
@@ -241,13 +244,13 @@ pub(super) struct Source {
 
 impl Display for Source {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{:032x}-{}", self.origin, self.replaced)
+        write!(f, "{:032x}{}", self.origin, self.replaced)
     }
 }
 
 impl Source {
     fn parse(text: &str) -> Option<Self> {
-        let (origin, replaced) = text.split_once('-')?;
+        let (origin, replaced) = text.split_at_checked(RANDOM_DIGITS)?;
         let origin = hex(origin, RANDOM_DIGITS)?;
         let replaced = Replaced::parse(replaced)?;
         // No write goes over itself.
@@ -259,41 +262,81 @@ impl Source {
 /// The write that a value took the place of, the one that this one had taken the place of, and so on, as far back as names
 /// have room for. None if the key had nothing, not even a deletion. They are what tells the writer of one of them, if it was
 /// written over before it saw its value there.
+///
+/// Of two that find a key without anything, the one that loses isn't among them, and has nothing in common with the other
+/// but that both saw its claim. So what room is left is for the claims that there were.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct Replaced([Option<Replacement>; REMEMBERED]);
+pub(super) struct Replaced {
+    /// The writes, and then the claims.
+    all: [Option<Replacement>; REMEMBERED],
+    writes: usize,
+}
 
 impl Replaced {
-    /// For what goes over `last`, if there is any.
-    pub(super) fn by_what_goes_over(last: Option<Source>) -> Self {
-        let before = last.into_iter();
-        let mut before = before.flat_map(|last| iter::once(Replacement::of(last.origin)).chain(last.replaced.iter()));
-        Replaced(std::array::from_fn(|_| before.next()))
+    /// For what goes over `last`, if there is any, in a key that has the `claims` of others, from the lowest. Which of them
+    /// only matters without any value.
+    pub(super) fn by_what_goes_over(last: Option<Source>, claims: &[Ballot]) -> Self {
+        let Some(last) = last else {
+            // Whoever lost to this one had seen the first ones too, or sent its own shortly before.
+            let (first, rest) = claims.split_at(claims.len().min(1));
+            let mut seen = first.iter().chain(rest.iter().rev());
+            return Replaced {
+                all: std::array::from_fn(|_| seen.next().map(|claim| Replacement::of(claim.random))),
+                writes: 0,
+            };
+        };
+        let before = last.replaced.all.into_iter().flatten();
+        let mut all = iter::once(Replacement::of(last.origin)).chain(before);
+        Replaced {
+            all: std::array::from_fn(|_| all.next()),
+            writes: REMEMBERED.min(last.replaced.writes + 1),
+        }
+    }
+
+    /// Whether these are all that there were since the key had nothing. With no room left there may be more.
+    pub(super) fn are_all(self) -> bool {
+        self.writes < REMEMBERED
     }
 
     /// From the last one back.
     pub(super) fn iter(self) -> impl Iterator<Item = Replacement> {
-        self.0.into_iter().flatten()
+        self.all.into_iter().flatten().take(self.writes)
+    }
+
+    /// The claims that the first write saw in a key without anything, if there is room for any.
+    pub(super) fn claims(self) -> impl Iterator<Item = Replacement> {
+        self.all.into_iter().flatten().skip(self.writes)
     }
 
     fn parse(text: &str) -> Option<Self> {
-        let mut replaced = Self::default();
-        if text == "-" {
-            return Some(replaced);
+        if text == "--" {
+            return Some(Self::default());
         }
-        let parts = text.as_bytes().chunks(REPLACEMENT_CHARS);
+        let (writes, all) = text.split_at_checked(1)?;
+        let parts = all.as_bytes().chunks(REPLACEMENT_CHARS);
         (1..=REMEMBERED).contains(&parts.len()).then_some(())?;
-        for (place, part) in replaced.0.iter_mut().zip(parts) {
+        let writes = match writes {
+            "-" => parts.len(),
+            // Only as it is written here: where all are writes there is no number.
+            _ => (0..parts.len()).find(|number| number.to_string() == writes)?,
+        };
+        let mut all = [None; REMEMBERED];
+        for (place, part) in all.iter_mut().zip(parts) {
             *place = Some(Replacement::parse(part)?);
         }
-        Some(replaced)
+        Some(Replaced { all, writes })
     }
 }
 
 impl Display for Replaced {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self.iter().next() {
+        match self.claims().next() {
+            None => f.write_str("-")?,
+            Some(_) => write!(f, "{}", self.writes)?,
+        }
+        match self.all[0] {
             None => f.write_str("-"),
-            Some(_) => self.iter().try_for_each(|replacement| replacement.fmt(f)),
+            Some(_) => self.all.iter().flatten().try_for_each(|one| one.fmt(f)),
         }
     }
 }

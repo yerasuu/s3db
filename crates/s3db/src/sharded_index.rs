@@ -61,7 +61,9 @@
 //! reason about and CAS correctly than a family of them, and a rebalance is
 //! expected to be rare and short-lived, not a steady-state operation.
 
-use crate::backend::{Backend, Cas, before_removing, creations_ended, delete_marking, is_permanent, is_unsent};
+use crate::backend::{
+    Backend, Cas, before_removing, creations_ended, delete_marking, is_overtaken, is_permanent, is_unsent,
+};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS};
 use crate::conditional_deletes::ask_conditional_delete;
@@ -1162,7 +1164,7 @@ impl ShardedIndex {
             prev_prefix_bits: None,
             ..epoch
         };
-        match put_json(backend, &self.epoch_key(), &done, etag.as_deref(), cipher).await? {
+        match or_look_again(put_json(backend, &self.epoch_key(), &done, etag.as_deref(), cipher).await)? {
             Cas::Ok => {
                 *self.epoch_cache.lock().unwrap() = None;
                 self.remove_all_strays(backend, cipher, done).await;
@@ -1575,15 +1577,27 @@ async fn claim_key(
     let mut reservation = None;
     for _ in 0..MAX_UPDATE_ATTEMPTS {
         let is_taken = reservation.is_none() && own.may_nest && may_create(backend, key).await? == Cas::Conflict;
-        if !is_taken && backend.put_cas(key, sealed.to_vec(), reservation.as_deref()).await? == Cas::Ok {
-            return Ok(Claimed::Now);
+        let mut unknown = None;
+        if !is_taken {
+            match backend.put_cas(key, sealed.to_vec(), reservation.as_deref()).await {
+                Ok(Cas::Ok) => return Ok(Claimed::Now),
+                Ok(Cas::Conflict) => {}
+                // If it was there it isn't any more, and a copy that a rebalance made of it has its name. So it goes by what
+                // there is now, as after a conflict.
+                Err(error) if is_overtaken(&error) => unknown = Some(error),
+                Err(error) => return Err(error),
+            }
         }
         reservation = match read_uncached(backend, key).await? {
             None => None,
             Some((stored, etag)) => match open_lenient(cipher, key, stored) {
                 None => Some(etag),
                 Some(claim) if own.include(&claim) => return Ok(Claimed::Before),
-                Some(_) => return Ok(Claimed::ByAnother),
+                // With the same value it may be this claim, which somebody sealed again.
+                Some(claim) => match unknown.filter(|_| claim.value == own.value) {
+                    Some(error) => return Err(error),
+                    None => return Ok(Claimed::ByAnother),
+                },
             },
         };
     }
@@ -1635,7 +1649,10 @@ async fn release_entry(backend: &dyn Backend, cipher: &Cipher, key: &str, releas
 /// that write, and it is no longer this caller's to take back.
 async fn withdraw(backend: &dyn Backend, key: &str, sealed: &[u8]) -> Result<bool> {
     match read_uncached(backend, key).await? {
-        Some((stored, etag)) if stored == sealed => Ok(delete_marking(backend, key, &etag).await? == Cas::Ok),
+        // One that can't be told from that of a rebalance that had moved it counts as that: then the copy is looked for.
+        Some((stored, etag)) if stored == sealed => {
+            Ok(or_look_again(delete_marking(backend, key, &etag).await)? == Cas::Ok)
+        }
         _ => Ok(false),
     }
 }
@@ -1687,9 +1704,8 @@ async fn move_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_k
     };
 
     // Whether it lands or not: another run's reservation serves just as well.
-    let _ = backend
-        .put_cas(new_key, seal_reservation(cipher, new_key)?, None)
-        .await?;
+    let reservation = seal_reservation(cipher, new_key)?;
+    let _ = or_look_again(backend.put_cas(new_key, reservation, None).await)?;
     let Some((existing, new_etag)) = read_uncached(backend, new_key).await? else {
         return Ok(true); // released since, the next pass looks again
     };
@@ -1705,7 +1721,8 @@ async fn move_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_k
                 return Ok(true);
             }
             let copy = seal_claim(cipher, new_key, &claim)?;
-            if backend.put_cas(new_key, copy.clone(), Some(&new_etag)).await? == Cas::Conflict {
+            // Also if it was there and somebody replaced it since: the next pass goes by what there is then.
+            if or_look_again(backend.put_cas(new_key, copy.clone(), Some(&new_etag)).await)? == Cas::Conflict {
                 return Ok(true);
             }
             Some(copy)
@@ -1728,7 +1745,7 @@ async fn move_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_k
         claim.origin = None;
         let plain = seal_claim(cipher, new_key, &claim)?;
         // A `Conflict` is a release or a newer claim, which stand.
-        let _ = backend.put_cas(new_key, plain, Some(&etag)).await?;
+        let _ = or_look_again(backend.put_cas(new_key, plain, Some(&etag)).await)?;
     }
     Ok(true)
 }

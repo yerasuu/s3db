@@ -156,7 +156,7 @@ escribir usa una nueva. Debajo de cada clave solo hay dos clases de objeto:
 | Objeto | Qué es |
 |---|---|
 | `p(b, c)` | «Voy a escribir con la papeleta `b`». Vacío. `c` es la papeleta del valor que consta como firme, o nada |
-| `a(b, t, o, r)` | El valor, escrito con la papeleta `b`: el cuerpo tal cual, sin envoltorio. `t` es lo que mide lo enviado, mida lo que mida lo que haya guardado el servidor (B10). `o` identifica la escritura de la que viene, que cambia de papeleta si otro la termina. `r` son los últimos 9 bytes del `o` del valor al que sustituye, borrados incluidos, los del que este había sustituido, y así hasta tres, del último hacia atrás; o nada si no había ninguno. Solo sirve a la regla O; ni `t` ni `r` se escriben en el resto del documento |
+| `a(b, t, o, r)` | El valor, escrito con la papeleta `b`: el cuerpo tal cual, sin envoltorio. `t` es lo que mide lo enviado, mida lo que mida lo que haya guardado el servidor (B10). `o` identifica la escritura de la que viene, que cambia de papeleta si otro la termina. `r` son los últimos 9 bytes del `o` del valor al que sustituye, borrados incluidos, los del que este había sustituido, y así hasta tres, del último hacia atrás; o nada si no había ninguno. Si llega hasta una clave sin nada y queda sitio, lo ocupan papeletas que el primero de ellos vio allí (regla N). Solo sirve a las reglas O y N; ni `t` ni `r` se escriben en el resto del documento |
 
 Un borrado es un `a` marcado como ausencia, vacío.
 
@@ -199,6 +199,11 @@ estas; si no, `Unconfirmed`:
 - El último valor viene de la misma escritura `o` que cuando lo intentó: nadie ha partido del suyo.
 - Su `p(b)` sigue ahí y no hay ningún valor por encima. Si al ver su propio valor lo vuelve a
   proponer con otra papeleta, `b` sigue siendo la de antes: con ella pudo contar.
+  No basta si ya lo había enviado antes con otra papeleta menor y el último valor es de otra escritura que la que iba a
+  sustituir: quien tomó una entre las dos pudo encontrarlo con la primera y sustituirlo. Entonces se vuelve a escribir ese
+  último valor con la papeleta nueva, con su `o` y su `r`, y ya por encima de todo lo enviado contesta la regla O. Volver a
+  enviar el propio sería hacerlo dos veces, y con su `o` también en `r`, que es un nombre que nadie admite: la clave quedaría
+  sin poder leerse.
 
 **Regla O** (contra B6). Cuando la regla R no deja seguir, el último valor puede decir qué fue del propio, y entonces no hay
 `Unconfirmed`. Solo si es **firme**; si no lo es, antes se deja firme con los pasos 2 a 5:
@@ -209,14 +214,27 @@ Se recorre su `r` del último hacia atrás, hasta dar con el `o` propio o con el
 - El `o` al que iba a sustituir la propia: lo ha sustituido otra, así que la propia no ha contado ni contará. Se olvida, y
   se vuelve al paso 1 como si no se hubiera enviado nada, con un `o` nuevo. El orden importa: si la propia estuvo, los dos
   están en `r`, y ella sale antes.
-- Cualquier otra cosa, y también si los dos no sustituyeron a nada: no se sabe. Una clave ausente no es «la misma» que
-  otra ausencia anterior. Que no se sabe también se contesta solo cuando el último valor es firme: hasta entonces el propio
+- Cualquier otra cosa: no se sabe, salvo lo que aclara la regla N. Que los dos no sustituyeran a nada no dice nada: una clave
+  ausente no es «la misma» que otra ausencia anterior. Que no se sabe también se contesta solo cuando el último valor es firme: hasta entonces el propio
   aún puede acabar contando (sección 8.1).
 
 Antes de tomar una papeleta para eso se vuelve a listar unas pocas veces, como al leer: suele ser alguien a medias.
 
+**Regla N** (también contra B6). De dos que crean la misma clave a la vez, el que pierde no está en el `r` del otro, y tampoco
+había nada que sustituir con lo que comparar. Lo que tienen en común son las `p`. Quien escribe sobre una clave sin nada, ni un
+borrado, pone en el sitio que queda en `r` hasta tres de las `p` ajenas que ve al tomar el turno: la menor, la mayor y la
+siguiente a esta, con los 9 últimos bytes de su azar. Quien escribe después las conserva detrás de los `o` mientras quepan.
+
+El que pierde recuerda las `p` que había cuando envió su valor, la suya incluida, si la clave no tenía valor. Cuando el último
+valor es firme, su `r` llega hasta la clave sin nada y el `o` propio no está, no ha contado ni contará si se cumple una de estas:
+
+- Una de esas `p` está en `r`.
+- Una de esas `p` sigue en la clave.
+
+Se olvida entonces como en la regla O, y suele acabar en `Conflict`.
+
 `r` no llega más atrás de tres escrituras, y quien pierde el turno espera, a veces segundos. Si ya ha enviado su valor,
-mientras espera sigue listando, cada 50 ms, y deja de esperar en cuanto el último valor es firme y dice algo. Son solo listados:
+mientras espera sigue listando, cada 50 ms o lo que tarde un listado si es menos, y deja de esperar en cuanto el último valor es firme y dice algo. Son solo listados:
 no quita el turno a nadie.
 
 Quien vuelve a escribir un valor con otra papeleta, suyo o de otro, conserva su `r` igual que su `o`.
@@ -241,6 +259,12 @@ final de esa cadena: quien escribe pone el `o` de lo que sustituye y copia detr�
 repite, detrás de cada uno va uno solo: si el que va detrás de aquel al que se quería sustituir es otro, el propio no está en
 la cadena. De un valor que no es firme no se puede decir nada, porque otro con una papeleta mayor puede haber partido del
 propio y llegar después.
+
+De «Borrar del todo», aquí debajo, sale la regla N. Si el valor propio llegó a ser firme y ya no está en la cadena, es que la
+clave se ha borrado del todo después. Quien lo hizo listó cuando su borrado ya era firme, y antes de quitarlo quitó todas las
+`p` menores: también las que había cuando se envió el valor propio, que no vuelven. Así que si alguien ve una de ellas, la clave
+no se ha borrado del todo desde entonces, y si además no ve ningún valor es que el propio no había contado. Lo que esa persona
+escribe no lo sustituye, y lo que venga después está en la cadena.
 
 El instante en que ocurre la escritura es el primero en que se cumple la condición de arriba, lo vea o no alguien.
 
@@ -277,7 +301,7 @@ lo borrado, ni hay que esperar 31 minutos.
 | B3 | Escritores que se quitan el turno unos a otros sin acabar. Con 8 y sin esperas, de 10 a 14 s por escritura (p50) | Espera aleatoria creciente: con 8, baja a 1,4 y 2,4 s para quien gana, pero **entre todos sale una escritura cada 9 s**, peor que los 4,6 s sin ella. Con 2, una cada 0,8 s; con 4, cada 2,9 s. No hay cota. Vale para claves con uno o dos escritores a la vez; para más hay que ajustar las esperas o turnarse con un cerrojo, que solo sería una ayuda y no la garantía |
 | B4 | Más de 1 000 objetos por encima del último valor: no caben en la página que se lee | Orden inverso en los nombres, para que lo mayor salga primero. Si aun así no se llega a un `a` válido y la página está cortada, se pide turno y solo después se leen las páginas siguientes. Abajo |
 | B5 | Tras una limpieza que no llegó a hacerse, el contenido anterior o borrado sigue en el bucket | La siguiente escritura lo quita. Si no la hay, `sweep` (sección 9). Un `a` que llega cuando ya se ha borrado su `p` no cuenta, pero si los contadores han vuelto a empezar puede tener una papeleta mayor que las nuevas: por eso los `a` sin su `p` se borran tengan la papeleta que tengan (paso 6). Hasta que alguien limpie, ese contenido sigue ahí |
-| B6 | Más respuestas `Unconfirmed` que con un servidor normal: hasta 13 por cada 24 aceptadas con 8 escritores | La regla O aclara las que tienen encima hasta tres escrituras, y quien espera sigue mirando para que no haya más. Con 8 escritores y 200 cambios de un objeto sin historial, en el falso servidor, si tarda 30 ms por petición, quedaban de 14 a 18 dudas; mirando tres, de 4 a 6, y mirando también durante las esperas, ninguna o una, con un 14 % más de listados. Con 100 ms, de unas 20 a ninguna. Si contesta al instante, que es lo peor, de 19 a 34 quedan de 0 a 3. Si ha habido más, o la clave no existía, siguen sin saberse, y las trata [`doubt.rs`](../crates/s3db/src/doubt.rs), sección 8.1 |
+| B6 | Más respuestas `Unconfirmed` que con un servidor normal: hasta 13 por cada 24 aceptadas con 8 escritores | La regla O aclara las que tienen encima hasta tres escrituras, y quien espera sigue mirando para que no haya más. Con 8 escritores y 200 cambios de un objeto sin historial, en el falso servidor, si tarda 30 ms por petición, quedaban de 14 a 18 dudas; mirando tres, de 4 a 6, y mirando también durante las esperas, ninguna o una, con un 14 % más de listados. Con 100 ms, de unas 20 a ninguna. Si contesta al instante, que es lo peor, de 19 a 34 quedan de 0 a 3. De las que crean la clave, la regla N aclara casi todas: con 2, 4, 8 y 40 a la vez y 50 claves cada vez, en el falso servidor sin espera, de 7 dudas a ninguna; con 30 ms no había ninguna. Siguen sin saberse si ha habido más de tres escrituras encima, si la clave se ha borrado y creado otra vez, o si al crearla había más `p` de las que caben y ninguna en común; y las trata [`doubt.rs`](../crates/s3db/src/doubt.rs), sección 8.1 |
 | B7 | Un proceso sin el modo activado, o una versión anterior, escribe en el bucket | Sección 5.2. No se puede impedir a quien tiene credenciales |
 | B8 | Leer puede necesitar escribir | Documentarlo. Con solo lectura, error tras unos intentos |
 | B9 | Dos procesos limpian detrás de un mismo borrado firme, y uno lo quita mientras queda en camino un `DELETE` del otro. **Se pierde una escritura confirmada, con el servidor perfecto.** Abajo, paso a paso | Regla Q: solo lo quita quien lo escribió (D9) |
@@ -385,8 +409,8 @@ Con papeletas:
 
 ```text
 .s3db-ballots/<clave escapada>!<contador invertido, 16 hex>-<azar, 32 hex>.p<papeleta firme, o ->
-.s3db-ballots/<clave escapada>!<contador invertido, 16 hex>-<azar, 32 hex>.a<tamaño, 9 hex>-<origen, 32 hex>-<sustituidos, 12 en base 64 cada uno, o ->
-.s3db-ballots/<clave escapada>!<contador invertido, 16 hex>-<azar, 32 hex>.d<origen, 32 hex>-<sustituidos, 12 en base 64 cada uno, o ->
+.s3db-ballots/<clave escapada>!<contador invertido, 16 hex>-<azar, 32 hex>.a<tamaño, 9 hex>-<origen, 32 hex><cuántos sustituidos, o -><sustituidos y papeletas vistas, 12 en base 64 cada uno, o ->
+.s3db-ballots/<clave escapada>!<contador invertido, 16 hex>-<azar, 32 hex>.d<origen, 32 hex><lo mismo>
 ```
 
 - **Contador invertido** (`u64::MAX − n`): lo mayor sale primero, y basta una página. A igual contador gana el menor en
@@ -399,6 +423,8 @@ Con papeletas:
 - **Sustituidos**, de uno a tres, el último primero. De cada `o` van solo los 9 últimos bytes: enteros costarían casi el
   doble de clave. Para confundir dos hace falta que coincidan 72 bits al azar entre las pocas escrituras seguidas que se
   comparan.
+- **Papeletas vistas** (regla N), detrás de los sustituidos y con la misma forma. Si hay alguna, el `-` que va delante es el
+  número de sustituidos, de 0 a 2. Así no ocupan nada que no estuviera ya reservado, y la clave más larga es la misma.
 - **Clave más corta.** El nombre añade hasta 145 bytes, y S4 admite 1 024: quedan 879 para la clave ya escapada.
   Pasarse es `Refused`, como en `ensure_fits`.
 - **Una raíz propia.** Quien lea el bucket sin el modo no toma las papeletas por entradas.
@@ -521,7 +547,10 @@ ser nunca el último valor, que es lo que necesita quien lo busca después en el
 - Quien tras un `Conflict` vuelve a leer y decide por lo que hay usa `or_look_again`: el historial y sus horas, las
   lápidas, los borrados de una colección, `MultiIndex::add`, las liberaciones de índices y el arrendamiento de una
   tabla.
-- Quien entrega la respuesta a su llamante, como `put_cas`, sigue dando `Unconfirmed`, salvo lo que aclara la regla O.
+- Quien entrega la respuesta a su llamante, como `put_cas`, sigue dando `Unconfirmed`, salvo lo que aclaran las reglas O y N.
+- `claim_once` mira quién tiene el valor: si es para otra cosa, `false`, que es cierto aunque la reclamación propia haya estado
+  ahí, porque ya no va a volver. Si no lo tiene nadie, o es para lo mismo, `SecondaryIndex` da `Unconfirmed`; `ShardedIndex` en el
+  primer caso lo vuelve a intentar.
 - Lo que no tiene historial (`put_for_sure`: `Singleton` y `WriteCoalescer`) mira qué tiene la clave. Si es el propio
   cuerpo, `Ok`; si es otro, o no hay nada, `Unconfirmed`, porque ahí nada dice si llegó a estar. Nunca `Conflict`. Solo
   aclara dudas sin superar, como un listado que falla cuando el valor ya está: uno superado no vuelve a ser el último.
@@ -707,10 +736,12 @@ recorren los casos más pequeños en medio minuto; los demás están en las que 
   listar una clave partida entre dos páginas; no contar un valor cortado; no dar por enviado uno que se ve con otros bytes, ni
   por no escrito uno así que otro ha sustituido; no dar por no escrito lo que se ve cortado si antes se envió con
   otra papeleta; cerrar también las `p` por encima del valor antes de olvidar una clave de
-  datos; en la regla O, esperar a que el valor sea firme, también con el turno ya tomado y para contestar que no se sabe, y
+  datos; en la regla R, mirar también con qué papeletas se envió antes; en la regla O, esperar a que el valor sea firme, también con el turno ya tomado y para contestar que no se sabe, y
   no tomar por la misma dos ausencias, ni dar por no escrito el propio sin buscarlo antes en `r`; en la R, no
   cambiar de papeleta por volver a proponer el valor propio que ya se ve; y S1.
-- En la regla O, perder el `r` de un valor al volver a escribirlo no da respuestas falsas, solo menos.
+- También si se pierde el `r` de un valor al volver a escribirlo. Con la regla O sola no daba respuestas falsas, solo menos;
+  con la N, el que falta parece no haber existido. Y en la N, si se toman por anteriores las `p` que aparecen cuando el valor
+  propio ya puede haber contado, o si se toma por completo un `r` sin sitio para más.
 - El servidor puede cortar cualquier valor al llegar (B10), también con claves que no caben en una página. Nadie nombra nunca
   como firme uno cortado. Y puede cambiar sus bytes, esto solo con claves que caben en una página.
 - También con páginas en las que no cabe la clave, un proceso solo puede usarla siempre y `sweep` la limpia.

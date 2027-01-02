@@ -283,6 +283,12 @@ impl Objects {
         entries.filter_map(|(ballot, entry)| entry.claim.map(|firm| (*ballot, firm)))
     }
 
+    /// The ballots that have a claim, from the lowest.
+    pub(super) fn claimed(&self) -> impl Iterator<Item = Ballot> {
+        let entries = self.entries.iter();
+        entries.filter_map(|(ballot, entry)| entry.claim.map(|_| *ballot))
+    }
+
     pub(super) fn highest_claim(&self) -> Option<Ballot> {
         self.claims().next().map(|(ballot, _)| ballot)
     }

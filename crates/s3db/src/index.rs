@@ -12,7 +12,7 @@
 //! ([`crate::range::RangeBackend`]) underneath, which today only
 //! [`crate::local::RedbBackend`] gives.
 
-use crate::backend::{Backend, Cas, delete_marking, permanent};
+use crate::backend::{Backend, Cas, delete_marking, is_overtaken, permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, cas_backoff};
 use crate::doubt::or_look_again;
@@ -361,6 +361,11 @@ impl SecondaryIndex {
     /// Single-attempt CAS claim, no retry, no self-heal — correct when the
     /// key space can't meaningfully collide (a random uid) or the first
     /// claimant should simply win (a namespace reservation).
+    ///
+    /// # Errors
+    ///
+    /// Besides what [`Self::put_raw`] refuses, [`ErrorKind::Unconfirmed`] if `raw` may or may not be claimed. Not if somebody
+    /// else is seen to have it by then, which is `false`.
     pub async fn claim_once<T: Serialize>(
         &self,
         backend: &dyn Backend,
@@ -368,7 +373,28 @@ impl SecondaryIndex {
         raw: &str,
         value: &T,
     ) -> Result<bool> {
-        Ok(self.put_raw(backend, cipher, raw, value, None).await? == Cas::Ok)
+        self.claim(backend, cipher, (&self.key(raw)?, raw.as_bytes()), value)
+            .await
+    }
+
+    /// [`Self::claim_once`] of the value `raw`, whose entry is at `key`.
+    async fn claim<T: Serialize>(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        (key, raw): (&str, &[u8]),
+        value: &T,
+    ) -> Result<bool> {
+        match self.put(backend, cipher, (key, raw), value, None).await {
+            // It may have been there, and been released since. But it won't be there any more, so whoever has the value now
+            // has it against this claim.
+            Err(error) if is_overtaken(&error) => match is_of_another(backend, cipher, key, &encode(key, value)?).await
+            {
+                Ok(true) => Ok(false),
+                Ok(false) | Err(_) => Err(error),
+            },
+            claimed => Ok(claimed? == Cas::Ok),
+        }
     }
 
     /// Fire-and-forget claim: errors are swallowed. For reverse-lookup
@@ -400,7 +426,7 @@ impl SecondaryIndex {
         Fut: std::future::Future<Output = Result<bool>>,
     {
         let key = self.key(raw)?;
-        match self.put_raw(backend, cipher, raw, value, None).await? {
+        match or_look_again(self.put_raw(backend, cipher, raw, value, None).await)? {
             Cas::Ok => Ok(true),
             Cas::Conflict => {
                 let (existing, etag) = get_json::<T>(backend, &key, cipher).await?;
@@ -780,7 +806,7 @@ impl SecondaryIndex {
             crate::error::fail!(InvalidInput, "invalid index key: must not be empty");
         }
         let place = (self.key_typed(raw), raw.key_bytes());
-        Ok(self.put(backend, cipher, (&place.0, &place.1), value, None).await? == Cas::Ok)
+        self.claim(backend, cipher, (&place.0, &place.1), value).await
     }
 
     /// [`Self::resolve`], for an [`IndexKey`] `raw`.
@@ -944,4 +970,14 @@ impl SecondaryIndex {
             self.kind
         ))
     }
+}
+
+/// Whether the entry at `key` has anything but `value`, as it is stored. One that is gone hasn't.
+async fn is_of_another(backend: &dyn Backend, cipher: &Cipher, key: &str, value: &[u8]) -> Result<bool> {
+    let (sealed, etag) = backend.get_uncached(key).await?;
+    if etag.is_none() {
+        return Ok(false);
+    }
+    let plain = cipher.open(key, &sealed)?;
+    Ok(HashedEntry::parse(&plain)?.stored != value)
 }

@@ -15,6 +15,7 @@ use crate::error::{ErrorKind, fail, is_corrupt};
 use crate::resilience::full_jitter_backoff;
 use anyhow::Result;
 use bytes::Bytes;
+use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -28,8 +29,9 @@ const MAX_TIME: Duration = Duration::from_secs(120);
 const PATIENT_LOOKS: u32 = 3;
 /// What the wait after a lost turn grows from: about what a request takes.
 const FIRST_WAIT: Duration = Duration::from_millis(100);
-/// How often a call looks during a longer wait whether its value was replaced. To store one takes several requests, so there
-/// won't have been many since.
+/// How often a call looks at least, during a longer wait, whether its value was replaced. To store one takes several
+/// requests, so there won't have been many since. With a store that answers sooner than this, others need less for that too,
+/// and it waits no longer than the last answer took.
 const LOOK_EVERY: Duration = Duration::from_millis(50);
 /// The longest wait is this many doublings of it.
 const MAX_DOUBLINGS: u32 = 5;
@@ -162,8 +164,16 @@ impl Sent {
         !is_over_the_same && !can_still_count
     }
 
+    /// Whether the last value may have gone over this one, though it isn't [lost](Self::is_lost). Its last ballot is higher, but
+    /// it was sent under another before, and who took one in between may have found it there.
+    fn may_be_below(&self, view: &View<'_>) -> bool {
+        let is_of_another = |last| last != self.origin && Some(last) != self.over;
+        self.is_elsewhere && view.origin().is_some_and(is_of_another)
+    }
+
     /// What `last`, the last value, says of this one, which [`Self::is_lost`]. `None` if nothing: so many came in between that
-    /// it doesn't go that far back, or this one went over a key without anything, of which there can have been several.
+    /// it doesn't go that far back, or this one went over a key without anything, of which there can have been several, and
+    /// [`Call::never_counted`] tells more.
     ///
     /// It only holds once `last` is firm. Until then that of somebody who saw this one there can still come above it.
     fn fate(&self, last: &Value) -> Option<Fate> {
@@ -235,6 +245,9 @@ struct Call<'a> {
     sent: Option<Sent>,
     /// Of the body that it is to write, which several listings are compared with.
     etag: OnceLock<String>,
+    /// The claims that were there before anything that it sent could count, over a key without a value: see
+    /// [`Call::never_counted`].
+    early: BTreeSet<Ballot>,
     ballots_left: u32,
     waits: u32,
     began: Instant,
@@ -250,6 +263,8 @@ struct Call<'a> {
     /// Whether what it sent [is lost](Sent::is_lost) under a value that was firm. From then on it can't come to count,
     /// whatever fails.
     is_overtaken: bool,
+    /// How long the last listing took.
+    answers_in: Duration,
 }
 
 impl S3Backend {
@@ -273,6 +288,7 @@ impl S3Backend {
             goal,
             sent: None,
             etag: OnceLock::new(),
+            early: BTreeSet::new(),
             ballots_left: MAX_BALLOTS,
             waits: 0,
             began: Instant::now(),
@@ -282,6 +298,7 @@ impl S3Backend {
             has_failed: false,
             is_damaged: false,
             is_overtaken: false,
+            answers_in: Duration::ZERO,
         };
         let decided = call.run().await;
         let decided = decided.map_err(|error| match call.sent {
@@ -380,7 +397,9 @@ impl Call<'_> {
             // Nobody above can go on from here.
             Goal::Write { .. } | Goal::Settle | Goal::Close => Retries::OfTheSdk,
         };
+        let asked = Instant::now();
         let mut objects = self.driver.list_ballots(self.key, retries).await?;
+        self.answers_in = asked.elapsed();
         objects.recall(self.garbled.clone());
         let view = objects.view();
         // Now, as somebody may have replaced it and taken it away by the next one.
@@ -551,11 +570,16 @@ impl Call<'_> {
                 if has_to_wait {
                     Then::LookAgain
                 } else if own.is_some() || !mends && expected.is_met(view.content()) {
+                    // Several pages are of different moments.
+                    if view.content().is_none() && !is_gathered {
+                        self.early.extend(objects.claimed());
+                    }
                     let over = view.origin();
                     // What the store made of it may have been read, and written over. So what mends it is another write,
                     // which goes over it as over that of anybody else. Of one that is cut nobody has read anything.
                     let origin = known.filter(|known| over != Some(*known)).unwrap_or(ballot.random);
-                    let replaced = Replaced::by_what_goes_over(view.top.map(|(_, last)| last.source));
+                    let others: Vec<_> = objects.claimed().filter(|claim| *claim != ballot).collect();
+                    let replaced = Replaced::by_what_goes_over(view.top.map(|(_, last)| last.source), &others);
                     // What the call had sent before, if anything, is still what it has there.
                     if self.send_own(ballot, Source { origin, replaced }, new).await? == Delivery::Damaged {
                         return Ok(Turn::Lost);
@@ -578,7 +602,8 @@ impl Call<'_> {
                 }
             }
         };
-        let settles = is_gathered || matches!(self.goal, Goal::Settle | Goal::Close);
+        // One that it has to wait for goes above all that it sent, also if it is firm.
+        let settles = is_gathered || matches!(then, Then::LookAgain) || matches!(self.goal, Goal::Settle | Goal::Close);
         if view.is_firm && !settles {
             return Ok(Turn::Over(then));
         }
@@ -704,20 +729,28 @@ impl Call<'_> {
         self.sent.as_ref().is_some_and(|sent| sent.is_lost(objects, view))
     }
 
-    /// What became of the value of the call, if it is lost. `None` if it isn't. `is_firm` is whether the last value is for
-    /// sure.
+    /// What became of the value of the call, if it is lost or may be. `None` if it isn't. `is_firm` is whether the last value
+    /// is for sure.
     ///
     /// # Errors
     ///
     /// If nothing tells, and nothing will.
     fn fate(&mut self, objects: &Objects, view: &View<'_>, is_firm: bool) -> Result<Option<Fate>> {
-        let Some(sent) = self.sent.as_ref().filter(|sent| sent.is_lost(objects, view)) else {
+        let Some(sent) = &self.sent else {
             return Ok(None);
         };
+        if !sent.is_lost(objects, view) {
+            // Once the last value is above all that was sent, it tells as any other.
+            return Ok(sent.may_be_below(view).then_some(Fate::Untold));
+        }
         if sent.is_cut {
             return Ok(Some(Fate::Missed));
         }
-        match view.top.and_then(|(_, last)| sent.fate(last)) {
+        let told = view.top.and_then(|(_, last)| {
+            let missed = || self.never_counted(objects, last).then_some(Fate::Missed);
+            sent.fate(last).or_else(missed)
+        });
+        match told {
             // What was there and was replaced is what the store had made of it: neither its value, nor nothing.
             Some(Fate::Landed) if is_firm && sent.is_garbled => Err(self.lost_track()),
             Some(Fate::Missed) if is_firm && sent.mends => Err(self.lost_track()),
@@ -725,6 +758,20 @@ impl Call<'_> {
             None if is_firm || self.is_overtaken => Err(self.lost_track()),
             _ => Ok(Some(Fate::Untold)),
         }
+    }
+
+    /// Whether `last`, the last value, comes from a key that had nothing, and that nobody had cleared since before what the
+    /// call sent could count. It says all that was replaced then, and that isn't among it. As [`Sent::fate`], it only holds
+    /// once `last` is firm.
+    ///
+    /// Whoever clears a key first takes away all the claims that were there before its deletion was firm, and no name comes
+    /// back. So nobody did since if one of those that were there before is there still, or if whoever found the key without
+    /// anything saw one.
+    fn never_counted(&self, objects: &Objects, last: &Value) -> bool {
+        let replaced = last.source.replaced;
+        let mut early = self.early.iter();
+        replaced.are_all()
+            && early.any(|claim| objects.has_claim(*claim) || replaced.claims().any(|seen| seen.is_of(claim.random)))
     }
 
     /// For a call whose value never counted and never will, which is then as one that has sent none.
@@ -756,8 +803,8 @@ impl Call<'_> {
         let wait = full_jitter_backoff(FIRST_WAIT, self.waits.min(MAX_DOUBLINGS));
         self.waits += 1;
         let until = Instant::now() + wait;
-        while self.sent.is_some() && Instant::now() + LOOK_EVERY < until {
-            tokio::time::sleep(LOOK_EVERY).await;
+        while self.sent.is_some() && Instant::now() + self.look_every() < until {
+            tokio::time::sleep(self.look_every()).await;
             // Whoever lists next says what is wrong.
             let objects = self.list().await.ok()?;
             let view = objects.view();
@@ -767,6 +814,11 @@ impl Call<'_> {
         }
         tokio::time::sleep_until(until).await;
         None
+    }
+
+    /// See [`LOOK_EVERY`].
+    fn look_every(&self) -> Duration {
+        self.answers_in.min(LOOK_EVERY)
     }
 }
 
