@@ -483,6 +483,8 @@
 - **An upload or a batch delete turned down with `SignatureDoesNotMatch` is sent once more**, by the `s3` and `r2` drivers
   themselves. MEGA S4 was seen to say that of a damaged upload too. Refused again, it fails as it did, so a wrong
   credential costs one more request and no endless retries.
+- **So are the objects that the first conditional delete tries the server out with.** One damaged on its way made that
+  delete fail for good.
 - **`put_cas` fails with `ErrorKind::Unconfirmed` if the store answers that it has something else than what was sent**, and
   so does `put_stream` with `s3`, as it already did with `r2`. It was `Cas::Ok`. The key has the damaged object then, and
   `RetryBackend` doesn't send the write again. It goes by the MD5 in the ETag of the answer, without any other request:
