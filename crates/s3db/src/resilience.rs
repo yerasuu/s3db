@@ -554,25 +554,28 @@ impl RetryBackend {
     /// outcome rather than as an `Err`. Those are retried only when the driver
     /// says another attempt may work.
     ///
-    /// A final `Err` is [`in_doubt`] unless it is that of the first attempt.
+    /// A final `Err` is [`in_doubt`] if an earlier attempt may have reached the store: one that the circuit breaker
+    /// didn't let through did not.
     async fn run_delete<F, Fut>(&self, f: F) -> Result<DeleteOutcome>
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<DeleteOutcome>>,
     {
         let mut attempt = 0;
+        let mut may_have_landed = false;
         loop {
             let (result, transient) = watch_delete(self.attempt(f())).await;
             let retry = match &result {
                 Ok(outcome) => !transient.keys.is_empty() && !outcome.all_confirmed(),
                 Err(err) => !is_final(err),
             };
-            if !retry && attempt > 0 {
+            if !retry && may_have_landed {
                 return result.map_err(|err| in_doubt("a repeated delete", &err));
             }
             if !retry || attempt >= self.max_retries {
                 return result;
             }
+            may_have_landed |= !result.as_ref().is_err_and(is_unsent);
             tokio::time::sleep(self.backoff_for(attempt)).await;
             attempt += 1;
         }
@@ -587,11 +590,14 @@ impl RetryBackend {
         let mut pending = Cow::Borrowed(keys);
         let mut confirmed = 0;
         let mut attempt = 0;
+        // As in `run_delete`.
+        let mut may_have_landed = false;
         loop {
             let (result, TransientDeletes { keys: transient, .. }) =
                 watch_delete(self.attempt(self.inner.delete_many(&pending))).await;
             match result {
                 Ok(outcome) => {
+                    may_have_landed = true;
                     if transient.is_empty() || outcome.all_confirmed() || attempt >= self.max_retries {
                         return Ok(DeleteOutcome {
                             attempted: outcome.attempted + (keys.len() - pending.len()),
@@ -604,11 +610,11 @@ impl RetryBackend {
                         pending = Cow::Owned(transient);
                     }
                 }
-                Err(err) if is_final(&err) && attempt > 0 => {
+                Err(err) if is_final(&err) && may_have_landed => {
                     return Err(in_doubt(&format!("a repeated delete of {} keys", keys.len()), &err));
                 }
                 Err(err) if is_final(&err) || attempt >= self.max_retries => return Err(err),
-                Err(_) => {}
+                Err(err) => may_have_landed |= !is_unsent(&err),
             }
             tokio::time::sleep(self.backoff_for(attempt)).await;
             attempt += 1;

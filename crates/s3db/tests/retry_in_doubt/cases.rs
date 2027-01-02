@@ -259,3 +259,50 @@ async fn a_conditional_delete_refused_after_attempts_that_were_not_sent_is_a_ref
     assert!(is_permanent(&error), "{error:#}");
     assert_eq!(s.store.writes.load(Ordering::SeqCst), 2);
 }
+
+/// Over a circuit breaker that opens with the first failure.
+fn breaking_at_once(store: Arc<RevokedMidway>) -> Arc<s3db::ThrottledBackend> {
+    let config = s3db::ResilienceConfig::default();
+    let breaker = config.circuit_breaker.with_failure_threshold(1);
+    let config = config.with_circuit_breaker(breaker.with_open_duration(Duration::from_millis(100)));
+    Arc::new(s3db::ThrottledBackend::new(store, &config))
+}
+
+/// Nothing of these deletes was sent before the refusal, which is therefore all there is to say.
+#[tokio::test]
+async fn a_delete_refused_after_attempts_that_were_not_sent_is_a_refusal() {
+    for many in [false, true] {
+        let s = setup(false, None).await;
+        let throttled = breaking_at_once(s.store.clone());
+        // Gets no answer, which opens the breaker.
+        throttled.delete_cas("other", "\"1\"").await.unwrap_err();
+        let retry = RetryBackend::new(throttled, 1000, Duration::from_millis(1));
+
+        let deleted = match many {
+            true => retry.delete_many(&[KEY.to_string()]).await,
+            false => retry.delete(KEY).await,
+        };
+
+        let error = deleted.unwrap_err();
+        assert!(is_permanent(&error), "{many}: {error:#}");
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{many}: {error:#}");
+        assert_eq!(s.store.writes.load(Ordering::SeqCst), 2, "{many}");
+    }
+}
+
+/// The attempts that the breaker stopped take nothing away from the one that was sent before them.
+#[tokio::test]
+async fn a_delete_that_landed_before_the_breaker_opened_stays_in_doubt() {
+    for many in [false, true] {
+        let s = setup(true, Some(b"old")).await;
+        let retry = RetryBackend::new(breaking_at_once(s.store.clone()), 1000, Duration::from_millis(1));
+
+        let deleted = match many {
+            true => retry.delete_many(&[KEY.to_string()]).await,
+            false => retry.delete(KEY).await,
+        };
+
+        assert_in_doubt(deleted);
+        assert_eq!(s.store.writes.load(Ordering::SeqCst), 2, "{many}");
+    }
+}
