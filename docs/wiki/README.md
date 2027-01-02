@@ -24,19 +24,20 @@ Then what your application needs:
 8. [Blobs and streaming](blobs-and-streaming.md)
 9. [LSM tables](lsm-tables.md)
 10. [Databases](databases.md): `s3db::db`, the new engine, under construction
+11. [Servers without atomic conditions](ballots-mode.md): the experimental ballots mode, for MEGA S4 and the like
 
 Before going to production:
 
-11. [Encryption and key rotation](encryption-and-key-rotation.md)
-12. [Cache, spool and resilience](cache-and-spool.md)
-13. [Backup, restore and migration](backup-restore-migration.md)
-14. [Upgrading from older releases](upgrading-from-older-releases.md)
+12. [Encryption and key rotation](encryption-and-key-rotation.md)
+13. [Cache, spool and resilience](cache-and-spool.md)
+14. [Backup, restore and migration](backup-restore-migration.md)
+15. [Upgrading from older releases](upgrading-from-older-releases.md)
 
 Reference:
 
-15. [Command-line tools](command-line-tools.md)
-16. [REST browser](rest-browser.md)
-17. [Bucket layout](bucket-layout.md)
+16. [Command-line tools](command-line-tools.md)
+17. [REST browser](rest-browser.md)
+18. [Bucket layout](bucket-layout.md)
 
 ## Three rules that apply everywhere
 

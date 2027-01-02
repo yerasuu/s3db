@@ -47,6 +47,7 @@ let r2 = R2Params::new("b", "account", "k", "s".to_string().into());
 | `max_get_bytes` | 256 MiB (268435456) | the largest object read into memory whole; 32 MiB at least |
 | `max_list_bytes` | 1 GiB (1073741824) | how much memory the keys of one `list_prefix` may take; 32 MiB at least |
 | `time_servers` | none | SNTP servers, `host` or `host:port`, that tell [which clock is wrong](history-ttl-gc.md#a-wrong-clock). Set one with any endpoint but AWS and R2 |
+| `experimental_arbitration` | none | `"ballots"`: [an experimental mode](ballots-mode.md) for servers whose conditional writes aren't atomic |
 
 `r2` takes `bucket`, `account_id`, `access_key_id`, `secret_access_key`, `max_get_bytes`, `max_list_bytes` and `time_servers`.
 Versions up to 0.8.1 refuse a config that has `time_servers`.
@@ -452,10 +453,11 @@ them looks for `.conf/s3-arbitration.json`, the mark of a bucket that is written
 [another way](../s3db-slot-arbitration.md), which fails with `ErrorKind::Config`.
 
 - **If either attempt is accepted, or more than one of the four writers**, every conditional write of that backend
-  fails with `ErrorKind::Refused` and writes nothing. There is no setting to go on regardless. Use a server, or a
-  version of it, that supports both headers, and build the backend again. The error says which header it was, and
-  whether it was ignored or only failed for writes made at the same time. Reads, listings, plain deletes and
-  `put_stream` work as before, the last one without a condition.
+  fails with `ErrorKind::Refused` and writes nothing. No setting goes on with these conditions regardless. Use a server,
+  or a version of it, that supports both headers, and build the backend again, or see
+  [the experimental ballots mode](ballots-mode.md). The error says which header it was, and whether it was ignored or
+  only failed for writes made at the same time. Reads, listings, plain deletes and `put_stream` work as before, the last
+  one without a condition.
 - **If the check itself fails** (no answer to one of its writes, denied access), so does that write, and the next one
   checks again.
 - **The credentials of whoever writes need write access to that prefix**, however few others they are limited to. Without
