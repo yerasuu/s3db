@@ -861,8 +861,8 @@
     had until all of the file is there, and the bucket needs room for it twice meanwhile.
   - Everything takes more requests: 5 to write or delete a key, also in `delete_many`, and a listing has 499 keys in each.
   - Several processes that write one key at once can get `ErrorKind::Unconfirmed` even if no request fails, when a write
-    is replaced before its writer sees it there. The next write to the key tells whether it was, so that only happens if
-    there have been two or more since, or if the key was being created. `Collection::put` and `update` then find out from
+    is replaced before its writer sees it there. The next three writes to the key tell whether it was, so that only
+    happens if there have been more since, or if the key was being created. `Collection::put` and `update` then find out from
     the history. `put_cas`, `Singleton::update` and collections `without_history()` can't.
   - `Collection::put` and `update` don't take a write for one that was never there while another process may still be
     finishing it, which **made its change twice** without any request failing.
@@ -876,7 +876,7 @@
     calls fail with `ErrorKind::Corrupt` and say so, and deleting that object by hand is enough to have the key back.
   - A conditional delete that fails before it has written anything doesn't count as one that may have been carried out:
     `RetryBackend` tries it again, and answers `Cas::Conflict` if the key isn't there. It was `Cas::Ok`.
-  - A key can have up to 883 bytes, 2 for each character up to `"` in it, such as a space. A longer one is
+  - A key can have up to 879 bytes, 2 for each character up to `"` in it, such as a space. A longer one is
     `ErrorKind::Refused`.
   - **It loses writes without a sign if the server ever lists less than it has stored**, which MEGA doesn't promise
     that it never does. Don't keep there the only copy of anything. Each backend that is opened says so in the log.

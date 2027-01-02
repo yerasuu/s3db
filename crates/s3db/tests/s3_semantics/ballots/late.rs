@@ -112,10 +112,10 @@ async fn a_write_that_lost_its_turn_while_its_value_was_on_the_way_finds_it_out(
 }
 
 /// A3, which rule R is for: the key is back at the version that the write expected, and written again it would be done
-/// twice.
+/// twice. The last value tells that it was there, unless there have been too many since.
 #[tokio::test]
 async fn a_write_that_was_replaced_before_it_knew_is_not_repeated() {
-    for is_retried in [false, true] {
+    for (is_retried, is_told) in [(false, true), (false, false), (true, true), (true, false)] {
         let fake = start().await;
         let (slow, other) = (ready(&fake).await, ready(&fake).await);
         create(&*other, KEY, b"one").await;
@@ -131,10 +131,16 @@ async fn a_write_that_was_replaced_before_it_knew_is_not_repeated() {
         });
         held.arrived().await;
         write(&*other, Some(b"slow"), Some(b"other")).await;
+        for _ in 0..if is_told { 0 } else { REMEMBERED } {
+            write(&*other, Some(b"other"), Some(b"other")).await;
+        }
         write(&*other, Some(b"other"), Some(b"one")).await;
         held.release().await;
-        let error = call.await.unwrap().unwrap_err();
-        assert!(deaths::said_by(&error), "{error:#}");
+        match (call.await.unwrap(), is_told) {
+            (Ok(Cas::Ok), true) => {}
+            (Err(error), false) if deaths::said_by(&error) => {}
+            (said, _) => panic!("{is_told}: {said:?}"),
+        }
         assert_eq!(read(&*other, KEY).await.as_deref(), Some(&b"one"[..]));
     }
 }

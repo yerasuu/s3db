@@ -7,7 +7,8 @@
 use crate::Bug;
 use crate::history::{Answer, Call, Expected, History};
 use crate::store::{
-    Ballot, CUT, CallId, Claim, Entry, GARBLED, Listing, ObjectId, Objects, Part, Request, Value, View, Written,
+    Ballot, CUT, CallId, Claim, Entry, GARBLED, Listing, ObjectId, Objects, Part, Replaced, Request, Value, View,
+    Written,
 };
 use stateright::{Model, Property};
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,6 +60,8 @@ pub struct Scenario {
     pub initial: Value,
     /// The write that its name says that it replaced.
     pub initial_over: Option<CallId>,
+    /// How many of the writes before it the name of a value has room for.
+    pub remembers: usize,
     pub keys: usize,
     pub processes: Vec<Vec<Task>>,
     /// How many ballots a call may use before it gives up, for each process.
@@ -92,6 +95,7 @@ impl Default for Scenario {
         Scenario {
             initial: None,
             initial_over: None,
+            remembers: 2,
             keys: 1,
             processes: Vec::new(),
             ballots: Vec::new(),
@@ -153,12 +157,12 @@ struct Sent {
     is_garbled: bool,
 }
 
-/// What became of a write, as told by what the one above it replaced.
+/// What became of a write, as told by what the last one replaced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Fate {
-    /// The one above replaced it, so it was there.
+    /// It is among the replaced, so it was there.
     Landed,
-    /// The one above replaced the same as it was to replace, so it never was and never will be.
+    /// Another replaced the same as it was to replace, so it never was and never will be.
     Missed,
 }
 
@@ -272,7 +276,7 @@ impl Key {
             Request::Claim(ballot, Claim { firm: None }).arrive(&mut objects);
             let written = Written {
                 by: INITIAL,
-                over,
+                over: Replaced::only(over),
                 body: value,
             };
             Request::Write(ballot, written).arrive(&mut objects);
@@ -435,12 +439,18 @@ fn lost_track(sent: Sent, by: CallId, objects: &Objects, view: &View, bug: Optio
 /// What the last value says of one that was sent, for which [`lost_track`]. It only holds once that value is firm: until
 /// then it may be the one that never counts.
 fn fate(sent: Sent, by: CallId, view: &View, bug: Option<Bug>) -> Option<Fate> {
-    if view.over() == Some(by) {
-        return Some(Fate::Landed);
+    let mut replaced = view.over().iter();
+    if bug == Some(Bug::NotLookedForBeforeWhatItReplaced) && view.over().iter().any(|other| Some(other) == sent.over) {
+        return Some(Fate::Missed);
     }
+    // From the last one back, so its own is found before what it replaced.
+    let told = replaced.find_map(|other| match other == by {
+        true => Some(Fate::Landed),
+        false => (Some(other) == sent.over).then_some(Fate::Missed),
+    });
     // With no key at all there is nothing to tell one absence from another.
-    let is_known = sent.over.is_some() || bug == Some(Bug::NothingReplacedTakenForTheSame);
-    (view.top.is_some() && is_known && view.over() == sent.over).then_some(Fate::Missed)
+    let is_same_nothing = view.top.is_some() && view.over() == Replaced::only(sent.over);
+    told.or((is_same_nothing && bug == Some(Bug::NothingReplacedTakenForTheSame)).then_some(Fate::Missed))
 }
 
 impl Scenario {
@@ -792,9 +802,11 @@ impl Scenario {
                     by: view.by().filter(|_| is_there).unwrap_or(running.by),
                     // Under any other ballot it still replaced the same.
                     over: match (is_there, running.sent) {
-                        (true, Some(sent)) if self.bug == Some(Bug::WritesAgainOverWhatItLastSaw) => sent.over,
+                        (true, Some(sent)) if self.bug == Some(Bug::WritesAgainOverWhatItLastSaw) => {
+                            Replaced::only(sent.over)
+                        }
                         (true, _) => view.over(),
-                        (false, _) => view.by(),
+                        (false, _) => Replaced::by_what_goes_over(&view, self.remembers),
                     },
                     body: new,
                 };
@@ -831,7 +843,7 @@ impl Scenario {
                     others.by
                 };
                 let over = match self.bug == Some(Bug::FinishesWithoutWhatItReplaced) {
-                    true => None,
+                    true => Replaced::default(),
                     false => others.over,
                 };
                 Written { by, over, ..others }
@@ -842,7 +854,7 @@ impl Scenario {
                 } else {
                     running.by | OF_AN_ABSENCE
                 },
-                over: None,
+                over: Replaced::default(),
                 body: None,
             },
             (None, _) => return then.map(Done::Answer),

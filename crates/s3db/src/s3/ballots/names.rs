@@ -1,9 +1,9 @@
 //! The names of the objects that a key is made of, which say all there is to know of it but the value itself.
 //!
 //! ```text
-//! .s3db-ballots/<escaped key>!<counter>-<random>.p<ballot named as firm, or ->           a claim, empty
-//! .s3db-ballots/<escaped key>!<counter>-<random>.a<size>-<origin>-<origin replaced, or ->  a value, as it was given
-//! .s3db-ballots/<escaped key>!<counter>-<random>.d<origin>-<origin replaced, or ->         a deletion, empty
+//! .s3db-ballots/<escaped key>!<counter>-<random>.p<ballot named as firm, or ->    a claim, empty
+//! .s3db-ballots/<escaped key>!<counter>-<random>.a<size>-<origin>-<replaced, or ->  a value, as it was given
+//! .s3db-ballots/<escaped key>!<counter>-<random>.d<origin>-<replaced, or ->         a deletion, empty
 //! ```
 //!
 //! The counter is inverted, so that the highest ballot is listed first and one page is enough. The size is that of what
@@ -12,8 +12,11 @@
 use super::super::{MAX_KEY_BYTES, MAX_SINGLE_PUT_BYTES};
 use crate::error::{check, fail};
 use anyhow::{Context, Result};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use std::cmp::Reverse;
 use std::fmt::{self, Display, Formatter};
+use std::iter;
 
 pub(super) const ROOT: &str = ".s3db-ballots/";
 /// Where what is being uploaded is until it is copied to its key: not under [`ROOT`], where it would be taken for a key.
@@ -31,8 +34,15 @@ const BALLOT_LEN: usize = COUNTER_DIGITS + 1 + RANDOM_DIGITS;
 /// Always as many, or the key that fits would depend on the value. They reach twelve times what one request can store.
 const SIZE_DIGITS: usize = 9;
 const _: () = assert!(MAX_SINGLE_PUT_BYTES < 1 << (4 * SIZE_DIGITS));
-/// That of a value which replaced another, from the ballot on. The rest take less.
-const LONGEST_END: usize = BALLOT_LEN + ".a".len() + SIZE_DIGITS + 1 + RANDOM_DIGITS + 1 + RANDOM_DIGITS;
+/// How many of the writes before it a name tells of. Each takes room from the key.
+const REMEMBERED: usize = 3;
+const REPLACEMENT_BYTES: usize = 9;
+/// In base 64, which has no padding to leave out with a multiple of three.
+const REPLACEMENT_CHARS: usize = REPLACEMENT_BYTES / 3 * 4;
+const _: () = assert!(REPLACEMENT_BYTES.is_multiple_of(3));
+/// That of a value with that many before it, from the ballot on. The rest take less.
+const LONGEST_END: usize =
+    BALLOT_LEN + ".a".len() + SIZE_DIGITS + 1 + RANDOM_DIGITS + 1 + REMEMBERED * REPLACEMENT_CHARS;
 
 /// A key as its caller knows it, and where its objects are.
 pub(in crate::s3) struct Key {
@@ -222,22 +232,16 @@ impl Ballot {
 /// ballot finishes it.
 pub(super) type Origin = u128;
 
-/// Which write a value is, and which one it took the place of. Neither changes when another ballot finishes it.
+/// Which write a value is, and which ones were there before it. None of it changes when another ballot finishes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Source {
     pub(super) origin: Origin,
-    /// `None` if the key had nothing, not even a deletion. It is what tells the writer of the one before, if it was written
-    /// over before it saw its value there.
-    pub(super) replaced: Option<Origin>,
+    pub(super) replaced: Replaced,
 }
 
 impl Display for Source {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{:032x}-", self.origin)?;
-        match self.replaced {
-            Some(replaced) => write!(f, "{replaced:032x}"),
-            None => f.write_str("-"),
-        }
+        write!(f, "{:032x}-{}", self.origin, self.replaced)
     }
 }
 
@@ -245,12 +249,79 @@ impl Source {
     fn parse(text: &str) -> Option<Self> {
         let (origin, replaced) = text.split_once('-')?;
         let origin = hex(origin, RANDOM_DIGITS)?;
-        let replaced = match replaced {
-            "-" => None,
-            // No write goes over itself.
-            replaced => Some(hex(replaced, RANDOM_DIGITS).filter(|replaced| *replaced != origin)?),
-        };
-        Some(Source { origin, replaced })
+        let replaced = Replaced::parse(replaced)?;
+        // No write goes over itself.
+        let is_one = replaced.iter().all(|other| !other.is_of(origin));
+        is_one.then_some(Source { origin, replaced })
+    }
+}
+
+/// The write that a value took the place of, the one that this one had taken the place of, and so on, as far back as names
+/// have room for. None if the key had nothing, not even a deletion. They are what tells the writer of one of them, if it was
+/// written over before it saw its value there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Replaced([Option<Replacement>; REMEMBERED]);
+
+impl Replaced {
+    /// For what goes over `last`, if there is any.
+    pub(super) fn by_what_goes_over(last: Option<Source>) -> Self {
+        let before = last.into_iter();
+        let mut before = before.flat_map(|last| iter::once(Replacement::of(last.origin)).chain(last.replaced.iter()));
+        Replaced(std::array::from_fn(|_| before.next()))
+    }
+
+    /// From the last one back.
+    pub(super) fn iter(self) -> impl Iterator<Item = Replacement> {
+        self.0.into_iter().flatten()
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let mut replaced = Self::default();
+        if text == "-" {
+            return Some(replaced);
+        }
+        let parts = text.as_bytes().chunks(REPLACEMENT_CHARS);
+        (1..=REMEMBERED).contains(&parts.len()).then_some(())?;
+        for (place, part) in replaced.0.iter_mut().zip(parts) {
+            *place = Some(Replacement::parse(part)?);
+        }
+        Some(replaced)
+    }
+}
+
+impl Display for Replaced {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self.iter().next() {
+            None => f.write_str("-"),
+            Some(_) => self.iter().try_for_each(|replacement| replacement.fmt(f)),
+        }
+    }
+}
+
+/// The last bytes of an [`Origin`], at random as the rest. All of it would take almost twice the room, which is taken from
+/// the key. That two writes of one key have these in common isn't to be expected: one chance in ten thousand if there are a
+/// thousand million, and only a few that follow each other are ever compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Replacement([u8; REPLACEMENT_BYTES]);
+
+impl Replacement {
+    fn of(origin: Origin) -> Self {
+        let bytes = origin.to_be_bytes();
+        Replacement(std::array::from_fn(|at| bytes[bytes.len() - REPLACEMENT_BYTES + at]))
+    }
+
+    pub(super) fn is_of(self, origin: Origin) -> bool {
+        self == Self::of(origin)
+    }
+
+    fn parse(text: &[u8]) -> Option<Self> {
+        URL_SAFE_NO_PAD.decode(text).ok()?.try_into().ok().map(Replacement)
+    }
+}
+
+impl Display for Replacement {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(&URL_SAFE_NO_PAD.encode(self.0))
     }
 }
 

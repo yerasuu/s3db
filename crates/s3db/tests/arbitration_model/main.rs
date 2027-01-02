@@ -15,7 +15,7 @@ mod random;
 mod store;
 
 use history::{Answer, Call, Expected, History};
-use model::{CLOSED, EXPLAINED, Fate, KeyIndex, NEVER_NAMED, OVERTAKEN, SWEPT, Scenario, State, Task};
+use model::{CLOSED, EXPLAINED, Fate, KeyIndex, NEVER_NAMED, OVERTAKEN, SWEPT, Scenario, Situation, State, Task};
 use stateright::{Checker, HasDiscoveries, Model};
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -92,6 +92,9 @@ pub enum Bug {
     /// A write that puts its own value under another ballot goes by that one from then on, in rule R. It may have counted
     /// under the one before.
     GoesByTheBallotItLastSent,
+    /// That another write replaced the same as one was to replace is gone by, without looking first for that one among those
+    /// that were replaced since.
+    NotLookedForBeforeWhatItReplaced,
     /// Two writes that replaced nothing at all are taken to have replaced the same.
     NothingReplacedTakenForTheSame,
     /// A write that finds its own value there, and puts it under another ballot, says that it replaces what it last went
@@ -113,7 +116,7 @@ pub enum Bug {
 
 /// Everything that loses, repeats or undoes a write. Of the others, two are in [`NOT_NEEDED`], and
 /// [`Bug::LeavesContentWithoutClaim`] and [`Bug::LeavesCutContent`] leave content that nobody needs in the bucket.
-const HARMFUL: [Bug; 32] = [
+const HARMFUL: [Bug; 33] = [
     Bug::ValueCountsWithoutClaim,
     Bug::WritesAgainWithoutLooking,
     Bug::AbsentTakenForSameAbsent,
@@ -141,6 +144,7 @@ const HARMFUL: [Bug; 32] = [
     Bug::ForgetsOverALooseValue,
     Bug::OvertakenByALooseValue,
     Bug::GoesByTheBallotItLastSent,
+    Bug::NotLookedForBeforeWhatItReplaced,
     Bug::NothingReplacedTakenForTheSame,
     Bug::GarbledValueTakenForSent,
     Bug::GarbledValueTakenForNone,
@@ -160,6 +164,7 @@ const NOT_NEEDED: [Bug; 4] = [
 const A: Value = Some(1);
 const B: Value = Some(2);
 const C: Value = Some(3);
+const D: Value = Some(4);
 
 const fn replace(old: Value, new: Value) -> Task {
     Task::Write(0, Expected::Is(old), new)
@@ -672,6 +677,40 @@ fn the_next_write_tells_whether_one_was_there() {
         ],
         ..overtaking(2, B, None)
     });
+}
+
+/// Two writes come one after the other over that of the first process, or over what it was to replace.
+fn overtaking_twice(over: Value) -> Scenario {
+    let tasks = [(replace(A, B), 1), (replace(over, C), 1), (replace(C, D), 1)];
+    Scenario {
+        timeouts: 0,
+        ..scenario(A, &tasks)
+    }
+}
+
+/// As long as names go that far back.
+#[test]
+fn the_write_after_the_next_tells_it_too() {
+    for over in [A, B] {
+        let nobody_knows: Situation = is_told_nothing;
+        for (remembers, is_told) in [(1, false), (2, true)] {
+            let checker = Scenario {
+                remembers,
+                reaches: vec![("nobody knows", nobody_knows)],
+                ..overtaking_twice(over)
+            };
+            let checker = checker.checker().threads(threads()).spawn_dfs().join();
+            checker.assert_no_discovery(EXPLAINED);
+            checker.assert_no_discovery(OVERTAKEN);
+            let is_it = checker.discovery("nobody knows").is_none();
+            assert_eq!(is_it, is_told, "over {over:?}, with room for {remembers}");
+        }
+    }
+}
+
+#[test]
+fn a_write_is_looked_for_before_what_it_replaced() {
+    breaks(overtaking_twice(B), Bug::NotLookedForBeforeWhatItReplaced);
 }
 
 /// What was replaced is mostly gone by the time that somebody reads it, and somebody may have broken the name.

@@ -4,7 +4,7 @@
 //! them in every order: what looks like one listing or one check too many here loses a write there.
 
 use super::super::{Retries, S3Backend};
-use super::names::{Ballot, Key, Origin, Part, Source};
+use super::names::{Ballot, Key, Origin, Part, Replaced, Source};
 use super::objects::{Content, CutShort, Objects, Value, View};
 use super::requests::{Copied, copy_time};
 use crate::backend::{is_permanent, overtaken, undecided};
@@ -150,23 +150,26 @@ impl Sent {
         !is_over_the_same && !can_still_count
     }
 
-    /// What `last`, the last value, says of this one, which [`Self::is_lost`]. `None` if nothing: others came in between, or
-    /// went over a key without anything, of which there can have been several.
+    /// What `last`, the last value, says of this one, which [`Self::is_lost`]. `None` if nothing: so many came in between that
+    /// it doesn't go that far back, or this one went over a key without anything, of which there can have been several.
     ///
     /// It only holds once `last` is firm. Until then that of somebody who saw this one there can still come above it.
     fn fate(&self, last: &Value) -> Option<Fate> {
-        let replaced = last.source.replaced?;
-        if replaced == self.origin {
-            return Some(Fate::Landed);
-        }
-        (Some(replaced) == self.over).then_some(Fate::Missed)
+        // From the last one back: this one would be found before what it was to replace.
+        last.source.replaced.iter().find_map(|replaced| {
+            if replaced.is_of(self.origin) {
+                return Some(Fate::Landed);
+            }
+            let is_over_the_same = self.over.is_some_and(|over| replaced.is_of(over));
+            is_over_the_same.then_some(Fate::Missed)
+        })
     }
 }
 
 enum Fate {
-    /// The last value took its place.
+    /// The last value, or one before it, took its place.
     Landed,
-    /// The last value took the place of what it was to replace.
+    /// Another took the place of what it was to replace.
     Missed,
     /// Nothing tells until the last value is firm.
     Untold,
@@ -492,15 +495,16 @@ impl Call<'_> {
                 if has_to_wait {
                     Then::LookAgain
                 } else if own.is_some() || !mends && expected.is_met(view.content()) {
-                    let replaced = view.origin();
+                    let over = view.origin();
                     // What the store made of it may have been read, and written over. So what mends it is another write,
                     // which goes over it as over that of anybody else. Of one that is cut nobody has read anything.
-                    let origin = known.filter(|known| replaced != Some(*known)).unwrap_or(ballot.random);
+                    let origin = known.filter(|known| over != Some(*known)).unwrap_or(ballot.random);
+                    let replaced = Replaced::by_what_goes_over(view.top.map(|(_, last)| last.source));
                     self.send_own(ballot, Source { origin, replaced }, new).await?;
                     self.sent = Some(Sent {
                         origin,
                         ballot,
-                        over: replaced,
+                        over,
                         mends: own.is_some(),
                         is_garbled: false,
                     });
@@ -521,7 +525,7 @@ impl Call<'_> {
             // Not as the write of this call, which may still have another to send.
             let source = Source {
                 origin: ballot.random,
-                replaced: None,
+                replaced: Replaced::default(),
             };
             self.send_own(ballot, source, &New::Nothing).await?;
             return Ok(Turn::Sent(then, None));

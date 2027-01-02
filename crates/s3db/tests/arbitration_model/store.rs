@@ -17,6 +17,28 @@ pub const CUT: Value = Some(u8::MAX - 1);
 /// design) when somebody else finishes it.
 pub type CallId = u16;
 
+/// The writes that a value replaced (`r` in the design): the last one, the one that that replaced, and so on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Replaced([Option<CallId>; 3]);
+
+impl Replaced {
+    pub fn only(by: Option<CallId>) -> Self {
+        Replaced([by, None, None])
+    }
+
+    /// Of what goes over `last`, whose name has room for `most` of them.
+    pub fn by_what_goes_over(last: &View, most: usize) -> Self {
+        let before = last.top.into_iter();
+        let mut before = before.flat_map(|(_, last)| std::iter::once(last.by).chain(last.over.iter()));
+        Replaced(std::array::from_fn(|at| before.next().filter(|_| at < most)))
+    }
+
+    /// From the last one back.
+    pub fn iter(self) -> impl Iterator<Item = CallId> {
+        self.0.into_iter().flatten()
+    }
+}
+
 /// Never used twice. `tie` stands for the random half of the name: it may put a ballot before or
 /// after any other with the same counter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -28,8 +50,7 @@ pub struct Ballot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Written {
     pub by: CallId,
-    /// The write that it was to replace (`r` in the design). `None` if there was none at all.
-    pub over: Option<CallId>,
+    pub over: Replaced,
     pub body: Value,
 }
 
@@ -92,8 +113,8 @@ impl View {
         self.top.map(|(_, written)| written.by)
     }
 
-    pub fn over(&self) -> Option<CallId> {
-        self.top.and_then(|(_, written)| written.over)
+    pub fn over(&self) -> Replaced {
+        self.top.map(|(_, written)| written.over).unwrap_or_default()
     }
 }
 

@@ -47,7 +47,7 @@ async fn a_name_that_is_not_one_makes_its_key_corrupt() {
     let (inverted, random) = good.split_once('-').unwrap();
     let origin = value_of(3, b"");
     let size = "0".repeat(9);
-    let (three, two) = (format!("{:032x}", 3), format!("{:032x}", 2));
+    let (three, two) = (format!("{:032x}", 3), replacement(2));
     let ends = [
         // Nothing, or not all of it.
         String::new(),
@@ -94,14 +94,18 @@ async fn a_name_that_is_not_one_makes_its_key_corrupt() {
         format!("{good}.a{size}-{three}-{}", &two[1..]),
         format!("{good}.a{size}-{three}-{two}0"),
         format!("{good}.a{size}-{three}-{two}-{two}"),
+        format!("{good}.a{size}-{three}-{two}{}", &two[1..]),
+        format!("{good}.a{size}-{three}-{}", two.repeat(REMEMBERED + 1)),
         format!("{good}.a{size}-{three}-+{}", &two[1..]),
-        format!("{good}.a{size}-{three}-{}", "A".repeat(32)),
+        format!("{good}.a{size}-{three}-{}=", &two[1..]),
+        format!("{good}.a{size}-{three}-{:032x}", 2),
         format!("{good}.a{size}-{three}-{}ñ", &two[2..]),
         format!("{good}.a{size}-{three}-{}", ballot(2, 2)),
         format!("{good}.a{size}---{two}"),
         // No write goes over itself.
-        format!("{good}.a{size}-{three}-{three}"),
-        format!("{good}.d{three}-{three}"),
+        format!("{good}.a{size}-{three}-{}", replacement(3)),
+        format!("{good}.a{size}-{three}-{two}{}", replacement(3)),
+        format!("{good}.d{three}-{}", replacement(3)),
         // Parts that there aren't in this version.
         format!("{good}.b{}", &origin[2..]),
         format!("{good}.A{}", &origin[2..]),

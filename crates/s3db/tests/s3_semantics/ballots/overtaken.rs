@@ -146,14 +146,22 @@ async fn add_while(
     (said, count_of_one(&*connect(&fake)).await)
 }
 
-/// The value above says what it replaced: the one that is looked for, or the same that it was to replace.
+/// The value above says what was replaced: the one that is looked for, or the same that it was to replace.
 #[tokio::test(flavor = "multi_thread")]
-async fn without_history_the_next_write_tells_whether_it_was_there() {
-    for stopped in BOTH {
-        let meanwhile = async |_: &Fake, other: &dyn Backend| add_to_one(other).await.unwrap();
-        let (said, count) = add_while(1, stopped, meanwhile).await;
-        said.unwrap_or_else(|error| panic!("{stopped:?}: {error:#}"));
-        assert_eq!(count, 3, "{stopped:?}");
+async fn without_history_the_next_writes_tell_whether_it_was_there() {
+    for before in [1, 7] {
+        for since in 1..=REMEMBERED as u32 {
+            for stopped in BOTH {
+                let meanwhile = async |_: &Fake, other: &dyn Backend| {
+                    for _ in 0..since {
+                        add_to_one(other).await.unwrap();
+                    }
+                };
+                let (said, count) = add_while(before, stopped, meanwhile).await;
+                said.unwrap_or_else(|error| panic!("{since}, {stopped:?}: {error:#}"));
+                assert_eq!(count, before + since + 1, "{since}, {stopped:?}");
+            }
+        }
     }
 }
 
@@ -171,19 +179,21 @@ async fn the_next_write_is_made_firm_before_it_tells() {
     }
 }
 
-/// With two since, the last one says nothing of it. To say either would be to lose the change or to make it twice.
+/// With more since than the last one tells of, it says nothing. To say either would be to lose the change or to make it
+/// twice.
 #[tokio::test(flavor = "multi_thread")]
-async fn without_history_it_is_still_unknown_after_two_more() {
+async fn without_history_it_is_unknown_after_more_than_names_tell_of() {
     for stopped in BOTH {
         let meanwhile = async |_: &Fake, other: &dyn Backend| {
-            add_to_one(other).await.unwrap();
-            add_to_one(other).await.unwrap();
+            for _ in 0..=REMEMBERED {
+                add_to_one(other).await.unwrap();
+            }
         };
         let (said, count) = add_while(1, stopped, meanwhile).await;
         let error = said.unwrap_err();
         assert!(deaths::said_by(&error), "{stopped:?}: {error:#}");
         let was_counted = stopped == Stopped::BeforeItIsSeen;
-        assert_eq!(count, 3 + u32::from(was_counted), "{stopped:?}");
+        assert_eq!(count, 2 + REMEMBERED as u32 + u32::from(was_counted), "{stopped:?}");
     }
 }
 
@@ -393,31 +403,36 @@ async fn a_release_that_lost_its_turn_goes_by_who_has_it_now() {
     }
 }
 
-/// How many of 200 were told that it was done and that nobody knows, and what was there in the end.
+/// How many of 200 were told that it was done and that nobody knows, and what was there in the end. With a store that takes
+/// no time to answer one process gets to write many times while the others wait, which is as bad as it gets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "takes a while: to measure how often nobody knows"]
+#[ignore = "takes minutes: to measure how often nobody knows"]
 async fn how_often_nobody_knows() {
     const EACH: u32 = 25;
-    let fake = start().await;
-    let writers = (0..8).map(|_| {
-        let fake = Arc::clone(&fake);
-        tokio::spawn(async move {
-            let s3 = ready(&fake).await;
-            let (mut done, mut unknown) = (0, 0);
-            while done + unknown < EACH {
-                match add_to_one(&*s3).await {
-                    Ok(()) => done += 1,
-                    Err(error) if deaths::said_by(&error) => unknown += 1,
-                    // Nothing was written.
-                    Err(_) => {}
+    for latency in [0, 30] {
+        let fake = start().await;
+        fake.latency.store(latency, Ordering::Relaxed);
+        let writers = (0..8).map(|_| {
+            let fake = Arc::clone(&fake);
+            tokio::spawn(async move {
+                let s3 = ready(&fake).await;
+                let (mut done, mut unknown) = (0, 0);
+                while done + unknown < EACH {
+                    match add_to_one(&*s3).await {
+                        Ok(()) => done += 1,
+                        Err(error) if deaths::said_by(&error) => unknown += 1,
+                        // Nothing was written.
+                        Err(_) => {}
+                    }
                 }
-            }
-            (done, unknown)
-        })
-    });
-    let said = futures::future::join_all(writers).await.into_iter().map(Result::unwrap);
-    let (done, unknown) = said.fold((0, 0), |all, one| (all.0 + one.0, all.1 + one.1));
-    let counted = count_of_one(&*connect(&fake)).await;
-    println!("{done} done, {unknown} unknown, {counted} counted");
-    assert!((done..=done + unknown).contains(&counted));
+                (done, unknown)
+            })
+        });
+        let said = futures::future::join_all(writers).await.into_iter().map(Result::unwrap);
+        let (done, unknown) = said.fold((0, 0), |all, one| (all.0 + one.0, all.1 + one.1));
+        let listings = fake.count("GET ");
+        let counted = count_of_one(&*connect(&fake)).await;
+        println!("{latency} ms: {done} done, {unknown} unknown, {counted} counted, {listings} listings and reads");
+        assert!((done..=done + unknown).contains(&counted));
+    }
 }
