@@ -189,7 +189,7 @@ Si no hay ningún `a` válido, la clave está ausente, y eso también es firme.
    con la regla R. Antes, el `ETag` de `a(b)` en ese mismo listado tiene que ser el de lo enviado (B10).
 6. **Limpiar**: borrar todo lo de papeleta menor que `b`, y **todo `a` sin su `p` en ese mismo
    listado, o que no mida lo que dice, tenga la papeleta que tenga**. Ese no cuenta ni puede volver a contar, así que borrarlo no quita nada a
-   nadie. Si se deja, puede quedarse para siempre (B5). El driver lo hace antes de contestar, con un tope de tiempo, y si
+   nadie. Si se deja, puede quedarse para siempre (B5). El driver lo hace antes de contestar, con un tope de tiempo de 10 s y 0,1 s más por objeto, y si
    falla solo lo anota: un programa que termina enseguida dejaría siempre en el bucket lo que acaba de borrar.
 
 **Regla R** (contra A3). Quien ya ha enviado algún `a` propio solo puede volver a proponer su cambio si se cumple una de
@@ -431,7 +431,7 @@ En los dos protocolos, `L` es el listado de una clave. Lo que hace hoy el driver
 | `put_cas` | Sección 4.2 (o 3.2). `None` es «ausente». `expected_etag::ensure_one_version` sigue delante. Los de un ETag igual por tener el mismo cuerpo se comportan como en S3 |
 | `delete_cas` | Lo mismo, proponiendo la ausencia, y después quien lo ha escrito lo quita del todo (4.3, regla Q). No usa `marker.rs`, y vale para todos, no solo para `delete_marking` |
 | `delete` | Un borrado sin condición: propone la ausencia sobre lo que haya. Sin objetos, no hace nada más. Si solo hay una `p` de alguien, propone igual: así su valor ya no puede aparecer después |
-| `delete_many` | `delete` de cada clave, con hasta 16 a la vez, y los borrados físicos de cada 100 claves juntos: un `DeleteObjects` para lo de debajo de todas y, solo con ese confirmado entero, otro para los borrados firmes. **Mucho más caro que hoy**: 5 peticiones por clave en vez de una por cada 1 000. Si de 100 claves no se puede borrar ninguna, el resto no se intenta. Para lo que tiene nombre propio y nunca se reescribe (`sst/`, `blob/`, `ckpt/`, trozos) valdría borrar los objetos listados sin más, con un aviso interno como `never_deleted`. Es una mejora aparte |
+| `delete_many` | `delete` de cada clave, con hasta 32 a la vez, y los borrados físicos de cada 100 claves juntos: un `DeleteObjects` para lo de debajo de todas y, solo con ese confirmado entero, otro para los borrados firmes. Van mientras se borran las 100 siguientes, lo que no cambia nada para ninguna clave: las peticiones de cada una siguen en el mismo orden. **Mucho más caro que hoy**: 5 peticiones por clave en vez de una por cada 1 000. Si de 100 claves no se puede borrar ninguna, el resto no se intenta. Para lo que tiene nombre propio y nunca se reescribe (`sst/`, `blob/`, `ckpt/`, trozos) valdría borrar los objetos listados sin más, con un aviso interno como `never_deleted`. Es una mejora aparte |
 | `put_stream` | Se sube a `.s3db-ballots-data/<azar>` con un solo `PutObject`, y con eso hecho se pide turno y se copia con `CopyObject` a `a(b)`: durante una subida de minutos cualquiera quitaría el turno. Sin condición: sustituye a lo que haya. Cada intento de subir va a otro nombre, para que uno que llegue tarde no cambie lo que se está copiando, y antes de pedir turno un `HEAD` comprueba que está entero y que su `ETag`, si es un MD5, es el del fichero (B10). Al acabar se borra todo lo subido, salga bien o mal; una copia sin respuesta que llegue después guarda el valor entero o nada. El tope es el de siempre, 5 GiB, que también es el de `CopyObject`, así que no hay subidas por partes. Lo que tarda una copia antes de darla por perdida crece con el tamaño |
 | `get_stream`, `get_stream_to` | `L` y la descarga de hoy del objeto que diga. Con un `404` se empieza otra vez desde `L`, antes de haber escrito nada. Una vez empezada, es de un solo objeto, cuyo nombre no se repite: o acaba entera, aunque la clave ya sea otra, o falla. Tamaño y `ETag` tienen que ser los del listado, y el MD5 se comprueba |
 | `list_prefix`, `list_page` | Listado de la raíz más el prefijo escapado, agrupado por clave. Dos objetos por clave, así que el doble de páginas. La regla V necesita un solo listado, así que de la última clave de una página cortada no se lee nada: la página siguiente empieza por ella, o se lista sola si llena la página. Lo que no sea firme se resuelve como al leer. Los borrados no salen. Un nombre que no es de ninguna clave hace fallar el listado entero, con `Corrupt`. `next_after` es la clave de verdad, y el siguiente listado empieza tras todos sus objetos |
@@ -780,6 +780,12 @@ Papeletas, sin disputa. «Antes» es lo que hace el driver en un servidor con co
 | Borrar 100 claves juntas | 1 `DeleteObjects` | 300 `LIST`, 200 `PUT`, 2 `DeleteObjects` | Como borrarlas una a una |
 | Listar 1 000 claves | 1 página | 3 páginas, de 499 claves | 1 página o más |
 | En reposo, por clave | 1 objeto | 2 objetos, uno vacío | 2 objetos y 3 subidas sin terminar |
+
+**Lo que limita a MEGA son los cambios, no las peticiones.** Admite unos 50 por segundo en todo el bucket, y cada `PUT` y cada
+objeto borrado es uno ([medidas](measurements-s3.md#cuántos-cambios-acepta-por-segundo)). Crear son 2, sustituir 4, y borrar 6: la
+papeleta y el borrado, y quitar esos dos y los dos que había. Así que `delete_many` no puede pasar de unas 8 claves por
+segundo con este formato, se haga como se haga. Juntar los listados de varias claves quitaría casi todos los `LIST`, pero no
+bajaría ese tiempo, y cada clave tendría la papeleta puesta durante más rato.
 
 El `PUT` de MEGA tiene una cola de unos 3 s en alrededor de una de cada veinte, y aquí hay dos seguidos: con un solo
 escritor, el p95 medido es de 3,4 s. No se sabe cómo cobra MEGA las peticiones, los objetos vacíos ni las subidas sin

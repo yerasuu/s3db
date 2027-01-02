@@ -877,6 +877,11 @@
   - `put_stream` uploads the file under `.s3db-ballots-data/` and has the server copy it to its key, so the key has what it
     had until all of the file is there, and the bucket needs room for it twice meanwhile.
   - Everything takes more requests: 5 to write or delete a key, also in `delete_many`, and a listing has 499 keys in each.
+  - MEGA S4 was measured to take some 50 changes of a bucket per second, each object that is deleted being one, and to delete
+    a key takes 6. So `delete_many` deletes 7 or 8 keys per second there, and can't go faster, and while it runs other
+    writes to the bucket are slower.
+  - What a write or a delete leaves without use is removed before it returns, for 10 seconds at most and 0.1 more for each
+    object. With a fixed limit, many keys deleted together could leave objects for the next `sweep`.
   - Several processes that write one key at once can get `ErrorKind::Unconfirmed` even if no request fails, when a write
     is replaced before its writer sees it there. The next three writes to the key tell whether it was, and who waits for its
     turn goes on looking meanwhile, with a listing every 50 ms. So that only happens if there have been more since, or if the

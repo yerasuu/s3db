@@ -33,6 +33,9 @@ const FIRST_WAIT: Duration = Duration::from_millis(100);
 const LOOK_EVERY: Duration = Duration::from_millis(50);
 /// The longest wait is this many doublings of it.
 const MAX_DOUBLINGS: u32 = 5;
+/// What the removal of each object adds to the time that a cleaning has. MEGA S4 takes them one by one, however they are
+/// sent: 20 ms each with nobody else about, and more for every writer, as all that changes the bucket shares one limit.
+const REMOVAL_TIME: Duration = Duration::from_millis(100);
 
 pub(super) enum Goal<'a> {
     Read,
@@ -775,7 +778,8 @@ impl S3Backend {
     /// that it sent are confirmed it covers the claims they name, one of which may be of somebody about to write. Nobody
     /// knows that of the deletes of others.
     async fn clean(&self, key: &Key, left: Left) {
-        in_time(key, self.try_clean(key, left)).await;
+        let objects = left.objects.count();
+        in_time(key, objects, self.try_clean(key, left)).await;
     }
 
     /// [`Self::clean`] for who has nothing else to do.
@@ -790,7 +794,9 @@ impl S3Backend {
     /// [`Self::clean`] of several keys with the same requests.
     pub(super) async fn clean_together(&self, left: Vec<(&Key, Left)>) {
         let (cut, whole): (Vec<_>, Vec<_>) = left.into_iter().partition(|(_, left)| left.objects.is_cut);
-        in_time(&format!("{} keys", whole.len()), self.try_clean_together(&whole)).await;
+        let objects = whole.iter().map(|(_, left)| left.objects.count()).sum();
+        let what = format!("{} keys", whole.len());
+        in_time(&what, objects, self.try_clean_together(&whole)).await;
         // These take more listings, each of its own.
         for (key, left) in cut {
             self.clean(key, left).await;
@@ -833,9 +839,12 @@ impl S3Backend {
     }
 }
 
-/// Runs `cleaning`, which is to remove what is left of `what`, for as long as its caller can wait.
-async fn in_time(what: &impl Display, cleaning: impl Future<Output = Result<()>>) {
-    let error = match tokio::time::timeout(super::super::REMOVAL_TIMEOUT, cleaning).await {
+/// Runs `cleaning`, which is to remove what is left of `what`, for as long as its caller can wait: no longer than a store
+/// that works takes for so many `objects`. What stays under a deletion is there until a sweep a day later.
+async fn in_time(what: &impl Display, objects: usize, cleaning: impl Future<Output = Result<()>>) {
+    let longest = REMOVAL_TIME.saturating_mul(u32::try_from(objects).unwrap_or(u32::MAX));
+    let longest = longest.saturating_add(super::super::REMOVAL_TIMEOUT);
+    let error = match tokio::time::timeout(longest, cleaning).await {
         Ok(Ok(())) => return,
         Ok(Err(error)) => error,
         Err(late) => anyhow::Error::new(late),

@@ -473,12 +473,9 @@ async fn a_value_under_more_claims_than_a_page_has_is_read_replaced_and_deleted(
         assert!(report.is_complete(), "{report:?}");
         let left = everything().await;
         let of = |key: &str| left.iter().filter(|name| name.contains(&format!("/{key}!"))).count();
-        assert_eq!((of("read"), of("replaced")), (2, 2), "{report:?}: {left:#?}");
-        // A server as slow to delete as MEGA S4 doesn't get to all of them in the time that a delete gives it. The rest
-        // is under a deletion that only who wrote it may remove, and it may be at it.
-        let is_left = u64::from(of("deleted") > 0);
-        println!("{} left of the deleted one", of("deleted"));
-        assert_eq!(report.too_recent, is_left, "{report:?}: {left:#?}");
+        let counts = ["read", "replaced", "deleted"].map(of);
+        assert_eq!(counts, [2, 2, 0], "{report:?}: {left:#?}");
+        assert_eq!(report.too_recent, 0, "{report:?}: {left:#?}");
         assert_eq!(connect().get("deleted").await.unwrap(), (Vec::new(), None));
     })
     .await;

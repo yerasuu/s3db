@@ -230,3 +230,49 @@ async fn no_deletion_goes_before_what_is_below_it_is_confirmed() {
         assert_eq!(left(&fake).await, [""; 0]);
     }
 }
+
+/// MEGA S4 removes objects one by one, so many of them take longer than the few of a key do. What is left under a deletion
+/// stays until a sweep a day later.
+#[tokio::test]
+async fn what_many_objects_leave_is_removed_from_a_store_that_takes_a_while_for_each() {
+    const CLAIMS: u64 = 400;
+    let together = async {
+        let (fake, s3, keys) = stored(100).await;
+        fake.removal_time.store(30, Ordering::Relaxed);
+        assert_eq!(told(s3.delete_many(&keys).await.unwrap()), (100, 100));
+        assert_eq!(fake.keys(), [MARK]);
+    };
+    let of_one_key = async {
+        let (fake, s3, keys) = stored(1).await;
+        for counter in 2..2 + CLAIMS {
+            fake.store(&name(&keys[0], &ballot(counter, 1), ".p-"), b"");
+        }
+        fake.removal_time.store(30, Ordering::Relaxed);
+        assert_eq!(s3.delete(&keys[0]).await.unwrap().confirmed, 1);
+        assert_eq!(fake.keys(), [MARK]);
+    };
+    tokio::join!(together, of_one_key);
+}
+
+/// A store that is slow with one request, as MEGA S4 is for three seconds with one `PUT` in twenty, goes on with the rest
+/// meanwhile: neither the claim of one key nor the cleaning of the first hundred holds the other keys.
+#[tokio::test]
+async fn one_slow_request_does_not_hold_the_other_keys() {
+    for (slow, count, puts) in [("PUT ", 100, 2 * 99 + 1), ("POST ", 200, 2 * 200)] {
+        let (fake, s3, keys) = stored(count).await;
+        let (hold, mut held) = unruly_store::hold();
+        fake.next(&format!("{slow}*"), Mishap::Hold(hold));
+        let call = tokio::spawn(async move { s3.delete_many(&keys).await });
+        held.arrived().await;
+        let others = async {
+            while fake.count("PUT ") < puts {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let done = tokio::time::timeout(Duration::from_secs(20), others).await;
+        assert!(done.is_ok(), "{slow}: {} of {puts}", fake.count("PUT "));
+        assert_eq!(held.release().await, 200);
+        assert_eq!(told(call.await.unwrap().unwrap()), (count, count));
+        assert_eq!(fake.keys(), [MARK]);
+    }
+}
