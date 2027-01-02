@@ -2,6 +2,7 @@
 //! nothing lists is one that no backup has and whose key `forget_key` would let go of.
 
 use super::*;
+use library::LocalBackend;
 use s3db::backup::{
     BackupOptions, BlobSource, Destination, RestoreOptions, Source, backup_blobs, backup_collection, restore_blobs,
     restore_collection,
@@ -9,7 +10,7 @@ use s3db::backup::{
 use s3db::compat::{ApplyOptions, Issue, Step, StepOutcome, apply};
 use s3db::index_hash::IndexHasher;
 use s3db::lsm::{Acknowledge, Table, TableConfig, WriterAccess, WriterLease};
-use s3db::{DeleteOutcome, LocalBackend, MultiIndex, SecondaryIndex, Update};
+use s3db::{DeleteOutcome, MultiIndex, SecondaryIndex, Update};
 
 const NOTES: Collection = Collection::new("notes");
 /// `a` and `a.json/b` have separate directories here, but not the records about them.

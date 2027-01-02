@@ -2,13 +2,14 @@
 //! write goes with it, and what stays in its place is nothing to every reader.
 
 use super::*;
+use library::LocalBackend;
 use s3db::backup::{
     BackupOptions, Destination, OnExisting, RestoreOptions, Source, abandon_restore, backup_collection,
     restore_collection,
 };
 use s3db::compat::{ApplyOptions, Step, apply};
 use s3db::ttl::expiry_of;
-use s3db::{LocalBackend, SecondaryIndex, delete_prefix, list_all_keys, object_exists};
+use s3db::{SecondaryIndex, delete_prefix, list_all_keys, object_exists};
 
 const UNCONDITIONAL: [Endpoint; 2] = [Endpoint::DeletesAnyway, Endpoint::RefusesConditionalDelete];
 const MARKER: &[u8] = b"s3db deleted object\n";

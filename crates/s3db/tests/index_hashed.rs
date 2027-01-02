@@ -10,6 +10,17 @@ use s3db::{
 };
 use std::path::Path;
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 const EMAIL: &str = "ana@example.org";
 
 fn local(root: &Path) -> LocalBackend {
@@ -259,6 +270,8 @@ async fn hashed_and_plain_entries_of_one_index_do_not_see_each_other() {
     }
 }
 
+crate::not_over_ballots! {
+    "S3 has no native range",
 /// While an index is being moved to hashed names both layouts share its prefix,
 /// and a range that starts below `.` covers the hashed directory.
 #[tokio::test]
@@ -276,4 +289,5 @@ async fn a_range_over_the_plain_entries_leaves_the_hashed_ones_out() {
     let found = old.resolve_range::<u32>(&b, &c, "!", "z").await.unwrap();
     let days: Vec<&str> = found.iter().map(|(day, _)| day.as_str()).collect();
     assert_eq!(days, ["2024-01", "2024-02"]);
+}
 }

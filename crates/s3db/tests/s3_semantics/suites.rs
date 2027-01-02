@@ -17,7 +17,7 @@ macro_rules! not_over_ballots {
 #[path = "suites/local_backend.rs"]
 mod local_backend;
 
-use local_backend::LocalBackend;
+pub(crate) use local_backend::LocalBackend;
 
 #[path = "suites/db.rs"]
 mod db;
@@ -25,6 +25,10 @@ mod db;
 mod delete_cas;
 #[path = "../retry_in_doubt/cases.rs"]
 mod retry_in_doubt;
+// Several of them mount the same helper, each for itself, as they do where each is a crate of its own.
+#[allow(clippy::duplicate_mod)]
+#[path = "suites/root.rs"]
+mod root;
 #[path = "suites/storage_faults.rs"]
 mod storage_faults;
 #[path = "suites/surface.rs"]

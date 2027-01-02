@@ -5,6 +5,17 @@
 use s3db::ErrorKind;
 use s3db::{Cas, Cipher, LocalBackend, LocalEngine, LocalParams, MultiIndex, SecondaryIndex, Segment, put_json};
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 fn backend(root: &std::path::Path, engine: LocalEngine) -> LocalBackend {
     LocalBackend::new(&LocalParams::new(root.to_string_lossy().to_string(), engine))
 }
@@ -40,6 +51,8 @@ async fn an_empty_value_is_refused_instead_of_naming_the_whole_index() {
     }
 }
 
+crate::not_over_ballots! {
+    "S3 has no native range",
 /// A raw value that continues with a byte below `.` (space, `-`, `+`, ...)
 /// used to sort on the wrong side of the `.json` suffix of its own prefix.
 #[tokio::test]
@@ -76,6 +89,7 @@ async fn a_range_is_over_the_raw_values_not_over_their_keys() {
             assert_eq!(got, want, "[{start:?}, {end:?})");
         }
     }
+}
 }
 
 /// Every entry without a value would otherwise compete for the same claim.

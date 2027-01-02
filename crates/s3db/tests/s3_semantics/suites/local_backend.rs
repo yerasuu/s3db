@@ -49,12 +49,17 @@ fn bucket_of(directory: &str) -> SocketAddr {
     }
     close_removed(&mut buckets);
     let told = Path::new(directory).join(ADDRESS);
-    let bucket = match std::fs::read_to_string(&told) {
-        Ok(address) => Bucket {
-            address: address.parse().unwrap(),
-            _fake: None,
-        },
-        Err(_) => {
+    let address = std::fs::read_to_string(&told).ok().map(|told| told.parse().unwrap());
+    // A directory that was moved takes its bucket with it.
+    let moved_from = address.and_then(|address| {
+        let mut gone = buckets.iter().filter(|(from, _)| !Path::new(from).exists());
+        Some(gone.find(|(_, bucket)| bucket.address == address)?.0.clone())
+    });
+    let moved = moved_from.and_then(|from| buckets.remove(&from));
+    let bucket = match (moved, address) {
+        (Some(bucket), _) => bucket,
+        (None, Some(address)) => Bucket { address, _fake: None },
+        (None, None) => {
             let fake = serve();
             std::fs::create_dir_all(directory).unwrap();
             std::fs::write(told, fake.addr.to_string()).unwrap();
@@ -69,10 +74,19 @@ fn bucket_of(directory: &str) -> SocketAddr {
     address
 }
 
-/// Every fake holds a listener open, and a run makes more buckets than a process may have descriptors: those of the
-/// directories that are gone, as their tests are over, are closed before another one is made.
+/// Every fake holds a listener open, and a run makes more buckets than a process may have descriptors: those of tests
+/// that are over, as their temporary directory is gone, are closed before another one is made. One that is only moved
+/// about within that directory is kept.
 fn close_removed(buckets: &mut HashMap<String, Bucket>) {
-    buckets.retain(|directory, _| Path::new(directory).exists());
+    let temporary = std::env::temp_dir();
+    buckets.retain(|directory, _| {
+        let directory = Path::new(directory);
+        let within = directory.strip_prefix(&temporary).ok();
+        match within.and_then(|within| within.components().next()) {
+            Some(of_the_test) => temporary.join(of_the_test).exists(),
+            None => directory.exists(),
+        }
+    });
 }
 
 fn serve() -> Served {
@@ -116,19 +130,19 @@ const UNDER_WAY: Duration = Duration::from_millis(250);
 /// One of every so many reads has a sweep before it, which nothing that a suite does may notice.
 const READS_PER_SWEEP: usize = 16;
 
-#[derive(Debug)]
-pub(super) struct LocalBackend {
+#[derive(Debug, Clone)]
+pub(crate) struct LocalBackend {
     s3: Arc<dyn Backend>,
-    reads: AtomicUsize,
+    reads: Arc<AtomicUsize>,
 }
 
 impl LocalBackend {
     /// The engine that `params` asks for is of no account here.
-    pub(super) fn new(params: &LocalParams) -> Self {
+    pub(crate) fn new(params: &LocalParams) -> Self {
         let config = config_at(bucket_of(&params.bucket), &[], "experimental_arbitration = 'ballots'");
         LocalBackend {
             s3: build_backend(&config).unwrap(),
-            reads: AtomicUsize::new(0),
+            reads: Arc::default(),
         }
     }
 }

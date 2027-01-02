@@ -13,6 +13,17 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 fn cipher() -> Cipher {
     Cipher::from_key(&[7; 32], Default::default())
 }
@@ -347,6 +358,8 @@ async fn the_log_of_an_older_version_is_salvaged_without_counts() {
     assert_eq!(places(&salvaged.gaps), [(range(ends[0], ends[1]), None)]);
 }
 
+crate::not_over_ballots! {
+    "it counts the files of a directory, where the fake of the bucket keeps its address",
 #[tokio::test]
 async fn a_log_nothing_of_which_opens_is_an_error() {
     let (whole, _) = log_of(&WRITES).await;
@@ -369,6 +382,7 @@ async fn a_log_nothing_of_which_opens_is_an_error() {
 
     let empty = salvage(Some(&[]), None).await.unwrap();
     assert_eq!((empty.rows, empty.gaps), (BTreeMap::new(), vec![]));
+}
 }
 
 /// What `Table::open` keeps as `<wal_path>.damaged-<n>` is a log like any other.

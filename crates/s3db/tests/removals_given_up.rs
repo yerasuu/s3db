@@ -19,6 +19,17 @@ mod slow_store;
 
 use slow_store::{Slow, cut_off, give_up, is_waiting, shut_down_with, spooled, undriven};
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 static DOCS: Collection = Collection::new("docs");
 static BLOBS: Blob = Blob::new("blobs");
 static BY_EMAIL: SecondaryIndex = SecondaryIndex::new("idx", "email", Segment::Raw);
@@ -147,6 +158,8 @@ impl Thing {
     }
 }
 
+crate::not_over_ballots! {
+    "its double says that it has transactions and passes them to the store, and S3 has no native transaction",
 /// The first creation is given up, a second one succeeds, and the store gets to the first one after the removal.
 #[tokio::test]
 async fn what_was_removed_does_not_come_back_with_a_creation_that_was_given_up() {
@@ -165,7 +178,10 @@ async fn what_was_removed_does_not_come_back_with_a_creation_that_was_given_up()
         assert!(!thing.is_there(&store).await, "{thing:?}");
     }
 }
+}
 
+crate::not_over_ballots! {
+    "its double says that it has transactions and passes them to the store, and S3 has no native transaction",
 /// There is nothing to delete yet, so no delete tells the store anything.
 #[tokio::test]
 async fn nothing_is_said_to_be_gone_while_its_creation_is_on_its_way() {
@@ -182,6 +198,7 @@ async fn nothing_is_said_to_be_gone_while_its_creation_is_on_its_way() {
         removal.await.unwrap();
         assert!(!thing.is_there(&store).await, "{thing:?}");
     }
+}
 }
 
 /// The end of the runtime leaves nobody to tell how the creation ended, and it may be the one that is there.

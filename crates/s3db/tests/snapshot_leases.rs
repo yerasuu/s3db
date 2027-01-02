@@ -12,6 +12,17 @@ use s3db::{
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 const WIDGETS: Collection = Collection::new("widgets");
 const LEASES: &str = ".conf/snapshots/";
 const FIRST_SEEN: &str = ".conf/snapshots-unreadable/";
@@ -305,6 +316,8 @@ fn counter(dir: &Path, key: &str) -> PathBuf {
     dir.join(format!("{key}.s3dbrev"))
 }
 
+crate::not_over_ballots! {
+    "it damages the version counter of the files engine",
 /// The store has the lease and can't give it: it's as unreadable as a damaged one.
 #[tokio::test]
 async fn a_lease_whose_version_counter_is_damaged_does_not_fail_the_sweep() {
@@ -332,7 +345,10 @@ async fn a_lease_whose_version_counter_is_damaged_does_not_fail_the_sweep() {
         assert_eq!(keys(&backend, LEASES).await, [lease]);
     }
 }
+}
 
+crate::not_over_ballots! {
+    "it damages the version counter of the files engine",
 #[tokio::test]
 async fn a_lease_without_its_version_counter_still_protects() {
     let dir = tempfile::tempdir().unwrap();
@@ -356,11 +372,14 @@ async fn a_lease_without_its_version_counter_still_protects() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].snapshot_id, snapshot.snapshot_id());
 }
+}
 
 fn gc(unreadable_lease_max_age: Duration) -> GcConfig {
     GcConfig::default().with_unreadable_lease_max_age(unreadable_lease_max_age)
 }
 
+crate::not_over_ballots! {
+    "it damages the version counter of the files engine",
 #[tokio::test]
 async fn only_unreadable_leases_that_nobody_honours_are_forgotten() {
     let dir = tempfile::tempdir().unwrap();
@@ -386,6 +405,7 @@ async fn only_unreadable_leases_that_nobody_honours_are_forgotten() {
     assert_eq!(forget_unreadable_leases(&backend, &cipher, &config).await.unwrap(), 2);
     assert_eq!(keys(&backend, LEASES).await, kept);
     assert_eq!(forget_unreadable_leases(&backend, &cipher, &config).await.unwrap(), 0);
+}
 }
 
 /// Its key says nothing, so only the time since a sweep found it counts.

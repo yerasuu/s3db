@@ -14,6 +14,17 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 const REPOS: Collection = Collection::new_with_suffix("repos", "/.conf/config.json");
 
 fn open(root: &Path, engine: LocalEngine) -> LocalBackend {
@@ -211,6 +222,8 @@ async fn damage(backend: &dyn Backend, key: &str) {
     assert_eq!(put.unwrap(), Cas::Ok);
 }
 
+crate::not_over_ballots! {
+    "the name is too long for a file of the files engine, not for S3, so nothing is kept under its hash",
 /// The key of the marker has only the hash of the name, and what it holds is lost. The
 /// deadline tells the name as well, unless it is damaged too.
 #[tokio::test]
@@ -239,7 +252,10 @@ async fn an_entry_with_a_long_name_and_a_damaged_marker_expires() {
         assert_eq!(failed, expected);
     }
 }
+}
 
+crate::not_over_ballots! {
+    "the name is too long for a file of the files engine, not for S3, so nothing is kept under its hash",
 /// Stored there by somebody else, on a bucket without encryption.
 #[tokio::test]
 async fn a_marker_that_names_another_entry_expires_none() {
@@ -261,4 +277,5 @@ async fn a_marker_that_names_another_entry_expires_none() {
     let report = expire(&backend).await;
     assert_eq!((report.expired, report.failures.total()), (0, 1), "{report:?}");
     assert_eq!(value(&backend, &other).await, Some(1));
+}
 }

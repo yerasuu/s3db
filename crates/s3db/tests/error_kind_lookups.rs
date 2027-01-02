@@ -13,6 +13,17 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 const NOTES: Collection = Collection::new("notes");
 const FILES: Blob = Blob::new("files");
 
@@ -138,6 +149,8 @@ async fn a_deadline_before_1970_is_invalid_input() {
     );
 }
 
+crate::not_over_ballots! {
+    "S3 has no native range",
 #[tokio::test]
 async fn a_damaged_index_entry_is_corrupt() {
     const BY_TAG: MultiIndex = MultiIndex::new("notes", "tag", Segment::Raw);
@@ -168,6 +181,7 @@ async fn a_damaged_index_entry_is_corrupt() {
     damage(&backend, entry).await;
     let error = sharded.resolve::<u32>(&backend, &cipher, "a").await.unwrap_err();
     assert_kind(&error, ErrorKind::Corrupt);
+}
 }
 
 #[tokio::test]

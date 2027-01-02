@@ -24,6 +24,17 @@ use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Metadata, Subscriber};
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 const NOTES: Collection = Collection::new("notes");
 const KEY: &str = "notes/a.json";
 const META: &str = ".conf/encryption.json";
@@ -377,6 +388,8 @@ fn inspect_does_not_quote_a_credential_of_the_config_file() {
     assert!(error.contains("unknown field `rot`"), "{error}");
 }
 
+crate::not_over_ballots! {
+    "s3db-inspect opens the directory as a local bucket, and the data is not in it",
 #[test]
 fn inspect_shows_an_entry_that_is_not_json_without_quoting_it_in_the_note() {
     let dir = tempfile::tempdir().unwrap();
@@ -397,4 +410,5 @@ fn inspect_shows_an_entry_that_is_not_json_without_quoting_it_in_the_note() {
     let note = String::from_utf8(out.stderr).unwrap();
     assert!(note.contains("not JSON-representable"), "{note}");
     assert!(!note.contains("987654321"), "{note}");
+}
 }

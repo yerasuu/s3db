@@ -19,6 +19,17 @@ use std::time::Duration;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Semaphore;
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 /// For calls that would otherwise hang.
 const PATIENCE: Duration = Duration::from_secs(20);
 const MAX_STEPS: usize = 200;
@@ -104,23 +115,34 @@ fn a_write_of_the_same_version(engine: LocalEngine) {
     });
 }
 
+crate::not_over_ballots! {
+    "it steps a call of a local engine through to its end, which a request to a server does not reach in as many",
 #[test]
 fn a_write_left_halfway_in_the_files_engine_keeps_nobody_out() {
     a_write_of_the_same_version(LocalEngine::Files);
 }
+}
 
+crate::not_over_ballots! {
+    "it steps a call of a local engine through to its end, which a request to a server does not reach in as many",
 #[test]
 fn a_write_left_halfway_in_the_redb_engine_keeps_nobody_out() {
     a_write_of_the_same_version(LocalEngine::Redb);
 }
+}
 
+crate::not_over_ballots! {
+    "it steps a call of a local engine through to its end, which a request to a server does not reach in as many",
 #[test]
 fn a_delete_left_halfway_in_the_files_engine_keeps_nobody_out() {
     is_left_at_every_step(LocalEngine::Files, |db, etag| {
         Box::pin(async move { Ok(db.delete_cas("n/k", &etag).await? == Cas::Ok) })
     });
 }
+}
 
+crate::not_over_ballots! {
+    "it steps a call of a local engine through to its end, which a request to a server does not reach in as many",
 /// Of the lock of the whole bucket too, which a creation takes for its directory.
 #[test]
 fn a_creation_left_halfway_in_the_files_engine_keeps_nobody_out() {
@@ -131,14 +153,20 @@ fn a_creation_left_halfway_in_the_files_engine_keeps_nobody_out() {
         })
     });
 }
+}
 
+crate::not_over_ballots! {
+    "it steps a call of a local engine through to its end, which a request to a server does not reach in as many",
 #[test]
 fn a_read_left_halfway_in_the_files_engine_keeps_nobody_out() {
     is_left_at_every_step(LocalEngine::Files, |db, _| {
         Box::pin(async move { db.get("n/k").await.map(|_| false) })
     });
 }
+}
 
+crate::not_over_ballots! {
+    "it takes a lock file of the files engine",
 /// They are first in line, so the lock goes to one of them once it is free.
 #[test]
 fn calls_left_waiting_for_a_key_of_the_files_engine_are_passed_by() {
@@ -165,6 +193,7 @@ fn calls_left_waiting_for_a_key_of_the_files_engine_are_passed_by() {
         ends(&stopped, "one of them", call).unwrap().ensure_complete().unwrap();
     }
     assert_eq!(ends(&driven, "a read", db.get("k")).unwrap().1, None);
+}
 }
 
 /// Opening the file is the first thing that anybody does with it.

@@ -14,6 +14,17 @@ mod slow_store;
 
 use slow_store::{Slow, cut_off, give_up, is_waiting, shut_down_with, spooled, undriven};
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 static DOCS: Collection = Collection::new("docs");
 static BY_TAG: MultiIndex = MultiIndex::new("idx", "tag", Segment::Raw);
 
@@ -87,6 +98,8 @@ fn sweep(backend: &Arc<SpooledBackend>) -> impl Future<Output = Result<s3db::Rec
     async move { backend.recover_pending().await }
 }
 
+crate::not_over_ballots! {
+    "its double says that it has transactions and passes them to the store, and S3 has no native transaction",
 #[tokio::test]
 async fn a_removal_waits_for_the_delivery_of_what_was_adopted() {
     for removal in ALL {
@@ -117,6 +130,7 @@ async fn a_removal_waits_for_the_delivery_of_what_was_adopted() {
             assert_eq!(store.value(removal.key()).await, None, "{removal:?}");
         }
     }
+}
 }
 
 #[tokio::test]
@@ -172,6 +186,8 @@ fn a_removal_fails_if_nobody_goes_on_with_the_sweep_that_delivers_its_key() {
     }
 }
 
+crate::not_over_ballots! {
+    "its double says that it has transactions and passes them to the store, and S3 has no native transaction",
 #[tokio::test]
 async fn other_keys_are_removed_at_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -197,7 +213,10 @@ async fn other_keys_are_removed_at_once() {
     ended.expect("it waits");
     assert_eq!(delivery.await.unwrap().unwrap().resolved, 1);
 }
+}
 
+crate::not_over_ballots! {
+    "its double says that it has transactions and passes them to the store, and S3 has no native transaction",
 /// The store may have deleted the key already, with nothing yet to tell a sweep that what is queued is older than that.
 #[tokio::test]
 async fn nothing_adopted_is_delivered_while_its_key_is_being_deleted() {
@@ -236,4 +255,5 @@ async fn nothing_adopted_is_delivered_while_its_key_is_being_deleted() {
             assert!(store.value("docs/later.json").await.is_some(), "{removal:?}");
         }
     }
+}
 }

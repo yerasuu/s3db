@@ -17,6 +17,17 @@ use std::sync::{Arc, Barrier, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::runtime::{Builder, Handle, Runtime};
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 /// For calls that would otherwise hang.
 const PATIENCE: Duration = Duration::from_secs(60);
 const ENGINES: [LocalEngine; 2] = [LocalEngine::Files, LocalEngine::Redb];
@@ -130,6 +141,8 @@ fn batches_and_ranges_of_the_redb_engine_return() {
     });
 }
 
+crate::not_over_ballots! {
+    "migrate_files reads a directory as the files engine left it, and what was written here is in the fake",
 /// It reads the files from the thread that writes the database.
 #[test]
 fn a_directory_is_migrated() {
@@ -144,7 +157,10 @@ fn a_directory_is_migrated() {
         assert_eq!(redb.get("k").await.unwrap(), before);
     });
 }
+}
 
+crate::not_over_ballots! {
+    "migrate_files reads a directory as the files engine left it, and what was written here is in the fake",
 /// More than are rescued at once, each of which reads its files while it has the thread that writes the database.
 #[test]
 fn many_directories_are_migrated_at_once() {
@@ -167,6 +183,7 @@ fn many_directories_are_migrated_at_once() {
         redb.migrate_files(keys()).await.unwrap()
     });
     assert_eq!(migrated, [5; DIRECTORIES]);
+}
 }
 
 #[test]
@@ -270,6 +287,8 @@ fn a_table_is_written_flushed_and_opened_again() {
     });
 }
 
+crate::not_over_ballots! {
+    "over ballots a write fought over may end without knowing whether it was applied",
 /// More than are rescued at once, over one key: each has its turn, and its change is made once.
 #[test]
 fn many_callers_at_once_all_get_to_write_once() {
@@ -292,6 +311,7 @@ fn many_callers_at_once_all_get_to_write_once() {
         assert!(written.into_iter().eq(0..CALLERS as u8), "{engine:?}");
     }
 }
+}
 
 /// Holds the only thread of `runtime` until what this returns is dropped.
 fn take_the_thread(runtime: &Handle) -> mpsc::Sender<()> {
@@ -305,6 +325,8 @@ fn take_the_thread(runtime: &Handle) -> mpsc::Sender<()> {
     gate
 }
 
+crate::not_over_ballots! {
+    "only a local engine goes on with a write that nobody polls",
 /// What a call has begun is done though nobody polls it any more, and lets go of the lock it has. One that is dropped
 /// would write nothing.
 #[test]
@@ -328,6 +350,7 @@ fn a_call_that_is_not_polled_is_done_without_the_pool() {
     full.block_on(db.get("k")).unwrap();
     assert_eq!(other.block_on(db.get("k")).unwrap().1, etag);
     assert_eq!(full.block_on(call).unwrap(), Cas::Ok);
+}
 }
 
 /// Every connection that is opened takes a lookup of the host, unlike with an endpoint given by its address.

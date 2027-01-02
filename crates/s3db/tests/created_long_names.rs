@@ -11,6 +11,17 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::Duration;
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 const REPOS: Collection = Collection::new_with_suffix("repos", "/.conf/config.json");
 const HOUR: Duration = Duration::from_secs(3600);
 
@@ -183,6 +194,8 @@ async fn a_name_has_a_creation_time_next_to_the_same_one_with_json_after_it() {
     }
 }
 
+crate::not_over_ballots! {
+    "the name is too long for a file of the files engine, not for S3, so nothing is kept under its hash",
 /// The key of its creation time doesn't tell the name, only what is stored there. With
 /// that damaged too, the archived version does.
 #[tokio::test]
@@ -213,4 +226,5 @@ async fn the_name_of_a_damaged_tombstone_is_told_by_a_hashed_creation_time() {
         let error = REPOS.list_tombstones(&backend, &cipher()).await.unwrap_err();
         assert!(format!("{error:#}").contains(&name), "{with_creation}: {error:#}");
     }
+}
 }

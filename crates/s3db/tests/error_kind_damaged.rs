@@ -18,6 +18,17 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 const NOTES: Collection = Collection::new("notes");
 const FILES: Blob = Blob::new("files");
 const CONFIG: &str = ".conf/encryption.json";
@@ -170,6 +181,8 @@ async fn a_key_this_build_cannot_derive_is_a_configuration_error() {
     }
 }
 
+crate::not_over_ballots! {
+    "S3 has no native range",
 #[tokio::test]
 async fn an_index_key_of_another_shape_is_corrupt() {
     let dir = tempfile::tempdir().unwrap();
@@ -179,6 +192,7 @@ async fn an_index_key_of_another_shape_is_corrupt() {
     replace(&backend, "by/word/b.txt", b"stray".to_vec()).await;
     let resolved = index.resolve_range::<u32>(&backend, &cipher, "a", "c").await;
     assert_kind(&resolved.unwrap_err(), ErrorKind::Corrupt);
+}
 }
 
 #[tokio::test]

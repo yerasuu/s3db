@@ -12,6 +12,17 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 async fn serving(root: &std::path::Path) -> SocketAddr {
     let backend: Arc<dyn Backend> = Arc::new(LocalBackend::new(&LocalParams::new(
         root.to_string_lossy().to_string(),
@@ -49,6 +60,8 @@ async fn get(addr: SocketAddr, path: &str, host: Option<&str>) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+crate::not_over_ballots! {
+    "what is known of the clock of an S3 store is not what is known of this machine, which is that of a local bucket",
 /// Of a `local` engine there is no other clock.
 #[tokio::test]
 async fn it_tells_of_the_clocks() {
@@ -58,6 +71,7 @@ async fn it_tells_of_the_clocks() {
     let body: serde_json::Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(body["is_skewed"], false);
     assert_eq!(body["status"]["verdict"], "unknown");
+}
 }
 
 #[tokio::test]

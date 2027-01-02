@@ -14,6 +14,17 @@ mod slow_store;
 
 use slow_store::{Slow, cut_off, give_up, is_waiting, shut_down_with, spooled, undriven};
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 static BY_TAG: MultiIndex = MultiIndex::new("idx", "tag", Segment::Raw);
 
 /// What removes all there is under a prefix.
@@ -229,6 +240,8 @@ async fn a_removal_fails_if_it_cannot_drop_what_is_queued() {
     assert!(!is_there(&store, "docs/a.json").await);
 }
 
+crate::not_over_ballots! {
+    "a spool names what it keeps of an S3 store after the store, and the test looks for the names of a local one",
 /// Next to a process that always has something queued, so that nothing is ever forgotten.
 #[tokio::test]
 async fn the_record_of_the_removals_does_not_grow_without_end() {
@@ -257,4 +270,5 @@ async fn the_record_of_the_removals_does_not_grow_without_end() {
     assert_eq!(live.recover_pending().await.unwrap().resolved, 1);
     assert!(!is_there(&store, "docs/a.json").await);
     assert!(!swept.exists());
+}
 }

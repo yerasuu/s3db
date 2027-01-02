@@ -7,6 +7,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 struct Setup {
     dir: tempfile::TempDir,
     store: Arc<dyn Backend>,
@@ -320,6 +331,8 @@ impl Repeated {
     }
 }
 
+crate::not_over_ballots! {
+    "a spool names what it keeps of an S3 store after the store, and the test looks for the names of a local one",
 #[tokio::test]
 async fn a_write_that_shares_its_number_with_a_delivered_one_is_set_aside() {
     for creates in [true, false] {
@@ -341,7 +354,10 @@ async fn a_write_that_shares_its_number_with_a_delivered_one_is_set_aside() {
         assert_eq!(s.value().await.as_deref(), Some(&b"first"[..]), "creates: {creates}");
     }
 }
+}
 
+crate::not_over_ballots! {
+    "a spool names what it keeps of an S3 store after the store, and the test looks for the names of a local one",
 #[tokio::test]
 async fn a_write_that_shares_its_number_with_a_delivered_one_is_stored_if_the_key_is_free() {
     let s = Setup::new();
@@ -359,7 +375,10 @@ async fn a_write_that_shares_its_number_with_a_delivered_one_is_stored_if_the_ke
 
     assert_eq!(s.value().await.as_deref(), Some(&b"second"[..]));
 }
+}
 
+crate::not_over_ballots! {
+    "a spool names what it keeps of an S3 store after the store, and the test looks for the names of a local one",
 /// Then only one queued write has the number, and it still isn't the one that was stored.
 #[tokio::test]
 async fn a_write_that_shares_its_number_with_one_that_was_not_queued_is_set_aside() {
@@ -376,6 +395,7 @@ async fn a_write_that_shares_its_number_with_one_that_was_not_queued_is_set_asid
     assert_eq!(sweep(&queued).await, (1, 1, 0), "the resolved one is of `other`");
 
     assert_eq!(s.value().await.as_deref(), Some(&b"direct"[..]));
+}
 }
 
 #[tokio::test]
@@ -453,6 +473,8 @@ async fn a_delete_after_an_older_counter_is_put_back_supersedes_what_was_queued(
 
 const OP_ID: &str = "00112233445566778899aabbccddeeff";
 
+crate::not_over_ballots! {
+    "a spool names what it keeps of an S3 store after the store, and the test looks for the names of a local one",
 /// Its number is lower only because 0.8.x started the counter again. Whether it was queued
 /// before or after the key was deleted can't be told.
 #[tokio::test]
@@ -474,6 +496,7 @@ async fn a_write_numbered_below_an_older_change_is_set_aside_and_not_dropped() {
         assert_eq!(kept["body"], "c2Vjb25k", "{is_recorded}");
     }
 }
+}
 
 /// One queued before the counter was started again, and delivered after, has a higher number.
 #[tokio::test]
@@ -494,6 +517,8 @@ async fn a_write_is_not_dropped_for_the_delivery_of_one_queued_before_it() {
     assert_eq!(sweep(&s.process()).await, (0, 1, 0));
 }
 
+crate::not_over_ballots! {
+    "a spool names what it keeps of an S3 store after the store, and the test looks for the names of a local one",
 /// Nobody has to look at one that is sure to be older than the delete.
 #[tokio::test]
 async fn a_write_of_an_earlier_version_is_dropped_if_its_key_is_deleted_later() {
@@ -506,7 +531,10 @@ async fn a_write_of_an_earlier_version_is_dropped_if_its_key_is_deleted_later() 
     assert_eq!(sweep(&s.process()).await, (1, 0, 0));
     assert_eq!(s.value().await, None);
 }
+}
 
+crate::not_over_ballots! {
+    "a spool names what it keeps of an S3 store after the store, and the test looks for the names of a local one",
 /// What 0.8.x left there with a lower number may be newer than the update, if it isn't known to
 /// have been queued first.
 #[tokio::test]
@@ -536,4 +564,5 @@ async fn an_update_does_not_replace_a_value_that_may_be_newer() {
         assert_eq!(sweep(&process).await, swept, "{is_first}");
         assert_eq!(s.value().await.as_deref(), Some(value), "{is_first}");
     }
+}
 }

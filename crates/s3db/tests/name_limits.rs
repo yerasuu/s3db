@@ -14,6 +14,17 @@ use s3db::{
 use std::path::Path;
 use std::sync::Arc;
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 const NOTES: Collection = Collection::new("notes");
 const DOCS: Blob = Blob::new("docs");
 const LIMIT: usize = 512;
@@ -40,6 +51,8 @@ fn assert_too_long(error: anyhow::Error) {
     );
 }
 
+crate::not_over_ballots! {
+    "S3 has no native transaction",
 #[tokio::test]
 async fn nothing_is_created_under_a_name_over_the_limit() {
     let dir = tempfile::tempdir().unwrap();
@@ -78,7 +91,10 @@ async fn nothing_is_created_under_a_name_over_the_limit() {
     );
     assert_eq!(DOCS.put(backend, cipher, &longest, b"x", None).await.unwrap(), Cas::Ok);
 }
+}
 
+crate::not_over_ballots! {
+    "S3 has no native transaction",
 #[tokio::test]
 async fn an_entry_stored_under_a_longer_name_stays_usable() {
     let dir = tempfile::tempdir().unwrap();
@@ -124,6 +140,7 @@ async fn an_entry_stored_under_a_longer_name_stays_usable() {
     assert_eq!(NOTES.get::<u32>(backend, cipher, name).await.unwrap().0, None);
     NOTES.restore::<u32>(backend, cipher, name).await.unwrap();
     assert_eq!(NOTES.get::<u32>(backend, cipher, name).await.unwrap().0, Some(4));
+}
 }
 
 /// Stores a blob as if the limit didn't exist, by renaming a shorter one.

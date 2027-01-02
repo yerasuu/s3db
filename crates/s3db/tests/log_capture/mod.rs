@@ -35,6 +35,10 @@ impl Subscriber for Undecided {
 pub fn set_default(subscriber: impl Subscriber + Send + Sync + 'static) -> DefaultGuard {
     static GLOBAL: Once = Once::new();
     // Before the first capture, whose registration then revisits every cached answer.
-    GLOBAL.call_once(|| tracing::subscriber::set_global_default(Undecided).unwrap());
+    // A binary that mounts several test files has a copy of this module for each, and only the first of them gets to set
+    // it. Theirs is the same, so there is nothing to do about the refusal.
+    GLOBAL.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(Undecided);
+    });
     tracing::subscriber::set_default(subscriber)
 }

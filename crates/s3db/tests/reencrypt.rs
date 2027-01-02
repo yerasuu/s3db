@@ -18,6 +18,17 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 const USERS: Collection = Collection::new("users").with_hash_prefix(16);
 const NOTES: Collection = Collection::new("notes");
 const AVATARS: Blob = Blob::new("avatars").with_part_bytes(1000);
@@ -527,6 +538,8 @@ async fn an_object_over_the_given_size_is_reported_and_not_read() {
     assert_eq!(bucket.get("big").await.unwrap().0, sealed);
 }
 
+crate::not_over_ballots! {
+    "S3 can store the key that the files engine cannot, so nothing is set aside",
 /// What a sweep sets aside of a transaction is the only copy of a value, and
 /// may stay for long: it has to outlive the key it was sealed under.
 #[tokio::test]
@@ -575,6 +588,7 @@ async fn a_value_set_aside_moves_to_the_new_key() {
         .await
         .unwrap();
     assert_eq!(value["op"]["value"], 5);
+}
 }
 
 /// Sealed again, an entry that an expiry sweep had claimed looked like a new

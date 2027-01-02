@@ -13,6 +13,17 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 const REPOS: Collection = Collection::new_with_suffix("repos", "/.conf/config.json");
 const BACKUP: &str = ".conf/backups/one/repos";
 
@@ -145,6 +156,8 @@ async fn a_backup_with_long_names_can_be_moved_to_another_store() {
     assert_restorable(&dest, name, created).await;
 }
 
+crate::not_over_ballots! {
+    "the name is too long for a file of the files engine, not for S3, so nothing is kept under its hash",
 /// Found out before anything is written, as whatever else is wrong with a backup.
 #[tokio::test]
 async fn a_tombstone_of_a_backup_that_is_not_the_one_of_its_key_is_refused() {
@@ -170,6 +183,7 @@ async fn a_tombstone_of_a_backup_that_is_not_the_one_of_its_key_is_refused() {
         assert_eq!(list_all_keys(&dest, "").await.unwrap(), Vec::<String>::new());
     }
 }
+}
 
 /// What the first calls its records is the second itself.
 #[tokio::test]
@@ -193,6 +207,8 @@ async fn a_backup_in_files_holds_a_name_and_the_same_one_with_json_after_it() {
     }
 }
 
+crate::not_over_ballots! {
+    "the name is too long for a file of the files engine, not for S3, so nothing is kept under its hash",
 /// Neither its creation time nor its deadline says whose it is but by what it holds.
 #[tokio::test]
 async fn a_backup_with_a_time_of_a_long_name_that_is_not_the_one_of_its_key_is_refused() {
@@ -222,6 +238,7 @@ async fn a_backup_with_a_time_of_a_long_name_that_is_not_the_one_of_its_key_is_r
             assert_eq!(list_all_keys(&dest, "").await.unwrap(), Vec::<String>::new());
         }
     }
+}
 }
 
 /// Left out without a word, it would be missed when the collection is gone.
@@ -278,6 +295,8 @@ async fn unnamed_keys(backup: &dyn Backend) -> Vec<String> {
     list_all_keys(backup, &format!("{BACKUP}/.by-hash/")).await.unwrap()
 }
 
+crate::not_over_ballots! {
+    "the name is too long for a file of the files engine, not for S3, so nothing is kept under its hash",
 /// 241 bytes are the most that leave room for the usual key.
 #[tokio::test]
 async fn a_backup_in_files_holds_a_live_entry_with_a_long_name() {
@@ -301,6 +320,7 @@ async fn a_backup_in_files_holds_a_live_entry_with_a_long_name() {
             assert_live(&dest, "short", short).await;
         }
     }
+}
 }
 
 /// Whatever the value has in it, it is the entry's own and not of the record it is in.
@@ -414,6 +434,8 @@ struct Record {
     value: Vec<u8>,
 }
 
+crate::not_over_ballots! {
+    "the name is too long for a file of the files engine, not for S3, so nothing is kept under its hash",
 #[tokio::test]
 async fn a_live_long_name_of_a_backup_that_is_not_the_one_of_its_key_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -465,7 +487,10 @@ async fn a_live_long_name_of_a_backup_that_is_not_the_one_of_its_key_is_refused(
     backup.delete(&key).await.unwrap().ensure_complete().unwrap();
     assert_refused(&backup, dir.path(), ErrorKind::Corrupt, "missing").await;
 }
+}
 
+crate::not_over_ballots! {
+    "the name is too long for a file of the files engine, not for S3, so nothing is kept under its hash",
 /// One of the two would replace the other, and nothing tells which one was backed up.
 #[tokio::test]
 async fn a_backup_with_two_values_of_a_live_long_name_is_refused() {
@@ -492,4 +517,5 @@ async fn a_backup_with_two_values_of_a_live_long_name_is_refused() {
     assert_eq!(put.unwrap(), Cas::Ok);
 
     assert_refused(&moved, dir.path(), ErrorKind::Corrupt, "two").await;
+}
 }

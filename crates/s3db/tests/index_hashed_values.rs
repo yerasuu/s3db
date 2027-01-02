@@ -17,6 +17,17 @@ use s3db::{
 use std::collections::HashMap;
 use std::path::Path;
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 const EMAIL: &str = "ana@example.org";
 const USERS: Collection = Collection::new("users");
 
@@ -213,6 +224,8 @@ async fn every_way_to_write_an_entry_stores_its_value() {
     }
 }
 
+crate::not_over_ballots! {
+    "S3 has no native transaction",
 #[tokio::test]
 async fn a_row_and_its_pointer_are_written_with_the_value() {
     let dir = tempfile::tempdir().unwrap();
@@ -226,6 +239,7 @@ async fn a_row_and_its_pointer_are_written_with_the_value() {
     assert_eq!(outcome, s3db::BatchOutcome::Applied);
     let key = index.key(EMAIL).unwrap();
     assert_eq!(value_at(&b, &c, &key).await.as_deref(), Some(EMAIL.as_bytes()));
+}
 }
 
 /// An index that isn't hashed stores what every release stored.

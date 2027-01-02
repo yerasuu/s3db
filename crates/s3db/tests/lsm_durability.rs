@@ -364,15 +364,25 @@ async fn put_past_the_file_size_limit() {
     table.put(b"b".to_vec(), b"2".to_vec()).await.unwrap();
 }
 
+/// What runs the test `test` of this file alone: in `s3_semantics`, which mounts it, it has modules in front.
+fn test_name(test: &str) -> String {
+    match module_path!().split_once("::") {
+        Some((_, module)) => format!("{module}::{test}"),
+        None => test.to_string(),
+    }
+}
+
 #[tokio::test]
 async fn a_put_the_disk_has_no_room_for_is_not_acknowledged() {
     let dir = tempfile::tempdir().unwrap();
     // The limit makes the kernel cut the write short, like a full disk does.
     // SIGXFSZ has to be ignored for that to be an error and not a kill.
+    // Made before the other process is there, so that where the bucket lasts as long as whoever made it, it is this one.
+    let _bucket = bucket(dir.path());
     let child = std::process::Command::new("sh")
         .args(["-c", "trap '' XFSZ; ulimit -f 64; exec \"$0\" \"$@\""])
         .arg(std::env::current_exe().unwrap())
-        .args(["--exact", "put_past_the_file_size_limit", "--ignored"])
+        .args(["--exact", &test_name("put_past_the_file_size_limit"), "--ignored"])
         .env("S3DB_LSM_LIMITED_DIR", dir.path())
         .output()
         .unwrap();
@@ -875,7 +885,7 @@ async fn a_log_in_the_current_directory_works() {
     let Some(dir) = std::env::var_os("S3DB_LSM_CURRENT_DIR").map(PathBuf::from) else {
         let dir = tempfile::tempdir().unwrap();
         let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "a_log_in_the_current_directory_works"])
+            .args(["--exact", &test_name("a_log_in_the_current_directory_works")])
             .env("S3DB_LSM_CURRENT_DIR", dir.path())
             .current_dir(dir.path())
             .output()

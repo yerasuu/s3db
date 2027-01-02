@@ -2,6 +2,24 @@
 //! answers AWS S3, R2 and broken endpoints give. Nothing here leaves the
 //! machine.
 
+// The tests at the root of `tests/` name the local engine as `s3db::LocalBackend`, and are mounted here as they are: in
+// this binary `s3db` is this crate, which exports the library's with ballots in place of the engine. Whoever means the
+// engine itself takes it from `library`.
+extern crate s3db as library;
+extern crate self as s3db;
+
+use library::*;
+use suites::LocalBackend;
+
+/// The one of the files mounted by [`suites`], which define their own for where they are a binary of their own.
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        #[ignore = $why]
+        $test
+    };
+}
+pub(crate) use not_over_ballots;
+
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use md5::Digest;

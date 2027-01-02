@@ -1,11 +1,12 @@
 //! `object_exists`, and what rests on it, where the store leaves objects out of its listings.
 
 use super::*;
+use library::LocalBackend;
 use s3db::backup::{
     BackupOptions, BlobSource, Destination, OnExisting, RestoreOptions, Source, backup_blobs, backup_collection,
     restore_blobs, restore_collection,
 };
-use s3db::{Blob, LocalBackend, delete_object_cas, object_exists};
+use s3db::{Blob, delete_object_cas, object_exists};
 
 const NOTES: Collection = Collection::new("notes");
 

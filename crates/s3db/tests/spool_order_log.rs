@@ -6,6 +6,17 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 struct Setup {
     dir: tempfile::TempDir,
     store: Arc<dyn Backend>,
@@ -42,6 +53,8 @@ impl Setup {
     }
 }
 
+crate::not_over_ballots! {
+    "a spool names what it keeps of an S3 store after the store, and the test looks for the names of a local one",
 #[tokio::test]
 async fn the_log_of_a_key_stays_short_next_to_a_long_running_process() {
     let setup = Setup::new();
@@ -71,7 +84,10 @@ async fn the_log_of_a_key_stays_short_next_to_a_long_running_process() {
     }
     assert!(setup.log_len() < 24 * 1024, "{} bytes", setup.log_len());
 }
+}
 
+crate::not_over_ballots! {
+    "a spool names what it keeps of an S3 store after the store, and the test looks for the names of a local one",
 /// Of many updates queued on the same version, each goes over the one before it, and one that another process queued
 /// last goes over them all. What it takes to tell must stay.
 #[tokio::test]
@@ -100,6 +116,7 @@ async fn a_write_queued_in_another_process_still_goes_over_the_others_once_the_l
     let report = live.recover_pending().await.unwrap();
     assert_eq!((report.resolved, report.set_aside), (1, 0), "{report:?}");
     assert_eq!(setup.store.get("k").await.unwrap().0, b"last");
+}
 }
 
 /// A write that expects a version from the middle of those that went over each other: what it takes to get down to

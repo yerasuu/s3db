@@ -9,6 +9,17 @@ use s3db::{Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, Local
 use std::path::Path;
 use std::sync::Arc;
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 /// Two chunks of a sealed stream.
 const PLAIN_LEN: usize = 4 * 1024 * 1024 + 1;
 
@@ -89,6 +100,8 @@ async fn a_writer_receives_the_stored_bytes() {
     }
 }
 
+crate::not_over_ballots! {
+    "the kind it expects is the one the files engine gave; S3 answers another",
 /// The kind each driver gave for a destination that can't be created because its
 /// directory is missing, which callers may branch on.
 #[tokio::test]
@@ -105,6 +118,7 @@ async fn a_missing_destination_directory_keeps_its_error_kind() {
         assert_eq!(ErrorKind::of(&error), kind, "{engine:?}: {error:#}");
         assert!(error.to_string().contains("dest"), "{engine:?}: {error:#}");
     }
+}
 }
 
 /// The two halves of a download that stores nothing: what the backend writes
@@ -263,6 +277,14 @@ async fn a_download_into_an_open_descriptor_reaches_whoever_has_it() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// What runs the test `test` of this file alone: in `s3_semantics`, which mounts it, it has modules in front.
+fn test_name(test: &str) -> String {
+    match module_path!().split_once("::") {
+        Some((_, module)) => format!("{module}::{test}"),
+        None => test.to_string(),
+    }
+}
+
 /// Containers mount single files, which can't be renamed over.
 #[tokio::test]
 async fn a_download_into_a_mounted_file_writes_to_it() {
@@ -294,7 +316,7 @@ async fn a_download_into_a_mounted_file_writes_to_it() {
         return;
     }
     let this = std::env::current_exe().unwrap();
-    let name = "a_download_into_a_mounted_file_writes_to_it";
+    let name = test_name("a_download_into_a_mounted_file_writes_to_it");
     let ran = mounted(&[this.as_ref(), "--exact".as_ref(), name.as_ref()]).unwrap();
     assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stdout));
     assert_eq!(std::fs::read(&source).unwrap(), b"Redb");

@@ -2,6 +2,17 @@
 
 #![allow(deprecated)] // the `files` engine has key rules of its own
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 #[path = "storage_faults/faulty.rs"]
 #[allow(dead_code)]
 mod faulty;
@@ -165,6 +176,8 @@ async fn an_entry_with_any_layout_is_refused() {
     }
 }
 
+crate::not_over_ballots! {
+    "S3 has no native transaction",
 /// However it came to be there.
 #[tokio::test]
 async fn so_is_one_that_a_put_did_not_create() {
@@ -197,6 +210,7 @@ async fn so_is_one_that_a_put_did_not_create() {
         assert_eq!(recovered.unwrap().recovered, 1);
         assert!(refuses(&*backend, &cipher, &collection, "recovered").await);
     }
+}
 }
 
 /// `<prefix>/x.json` next to the entry `x` that a collection has elsewhere.
@@ -338,6 +352,8 @@ async fn a_restored_entry_is_told_by_the_key_it_has_there() {
     }
 }
 
+crate::not_over_ballots! {
+    "MoveTimes moves what the files engine keeps at a hashed key, and S3 keeps nothing there",
 /// One of these two goes to a key with its hash in the `files` engine, which has no room for both.
 #[tokio::test]
 async fn it_is_still_told_once_its_record_was_moved() {
@@ -365,6 +381,7 @@ async fn it_is_still_told_once_its_record_was_moved() {
     for name in ["a", "a.json/b"] {
         assert!(refuses(&*redb, &cipher, &repos, name).await, "{name}");
     }
+}
 }
 
 /// Nothing tells these as such.

@@ -18,6 +18,17 @@ use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Metadata, Subscriber};
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 /// Every event as its level and its fields in one line.
 #[derive(Clone, Default)]
 struct Capture(Arc<Mutex<Vec<(Level, String)>>>);
@@ -90,6 +101,8 @@ impl Backend for Refusing {
     }
 }
 
+crate::not_over_ballots! {
+    "it breaks an object of the files engine on disk",
 #[tokio::test]
 async fn warnings_name_the_area_of_a_key_but_never_the_key() {
     let capture = Capture::default();
@@ -136,7 +149,10 @@ async fn warnings_name_the_area_of_a_key_but_never_the_key() {
         "the full error must still be available at debug level"
     );
 }
+}
 
+crate::not_over_ballots! {
+    "what refuses the write is a local directory that holds the other engine",
 /// Nobody finds out otherwise that a queued write waits for somebody to act.
 #[tokio::test]
 async fn a_queued_write_that_retrying_will_not_fix_is_a_warning() {
@@ -165,6 +181,7 @@ async fn a_queued_write_that_retrying_will_not_fix_is_a_warning() {
         "{warnings:?}"
     );
     assert!(!warnings.iter().any(|(_, line)| line.contains("alice")), "{warnings:?}");
+}
 }
 
 /// Its keys stay and its record goes, so the log is what tells the owner that
@@ -329,6 +346,8 @@ async fn a_snapshot_lease_that_cannot_be_read_is_a_warning() {
     }
 }
 
+crate::not_over_ballots! {
+    "S3 can store the key that the files engine cannot, so nothing is set aside",
 /// The object is what has to be found, and its name says nothing of the key.
 #[tokio::test]
 async fn a_value_set_aside_is_a_warning_naming_its_object() {
@@ -372,6 +391,7 @@ async fn a_value_set_aside_is_a_warning_naming_its_object() {
     assert!(logged(".conf/txn-update-aborted/00-0.json"), "{events:?}");
     assert!(logged("people/#"), "{events:?}");
     assert!(!logged("alice"), "{events:?}");
+}
 }
 
 /// If a process dies there, the log is what says that it happened.

@@ -23,6 +23,17 @@ mod slow_store;
 
 use slow_store::{Slow, cut_off, give_up, is_waiting, shut_down_with, spooled, undriven};
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 const KEY: &str = "notes/a.json";
 
 /// The ways to write a value.
@@ -67,6 +78,8 @@ async fn rotated(store: &Slow) -> (KeyRing, String, Cipher) {
     (ring, old, old_cipher)
 }
 
+crate::not_over_ballots! {
+    "its double says that it has transactions and passes them to the store, and S3 has no native transaction",
 /// Until it ends, nobody can tell whether the store has a value that needs the key.
 #[tokio::test]
 async fn a_key_is_not_forgotten_while_a_stream_or_a_batch_is_on_its_way() {
@@ -98,6 +111,7 @@ async fn a_key_is_not_forgotten_while_a_stream_or_a_batch_is_on_its_way() {
         }
     }
 }
+}
 
 /// Its body is sealed already, and it isn't in the queue yet.
 #[tokio::test]
@@ -124,6 +138,8 @@ async fn a_key_is_not_forgotten_while_a_write_is_being_queued() {
     assert!(format!("{refused:#}").contains("still queued"), "{refused:#}");
 }
 
+crate::not_over_ballots! {
+    "its double says that it has transactions and passes them to the store, and S3 has no native transaction",
 /// A batch changes its keys as any other call does.
 #[tokio::test]
 async fn a_batch_makes_what_was_queued_for_its_keys_too_old() {
@@ -136,6 +152,7 @@ async fn a_batch_makes_what_was_queued_for_its_keys_too_old() {
     assert_eq!(done, BatchOutcome::Applied);
     assert_eq!(backend.recover_pending().await.unwrap(), RecoveryReport::default());
     assert_eq!(store.value(KEY).await, None);
+}
 }
 
 /// Or the next sweep would bring back what was deleted.

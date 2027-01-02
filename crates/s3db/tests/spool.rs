@@ -13,6 +13,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 use tokio::sync::Notify;
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 fn local(root: &Path) -> Arc<dyn Backend> {
     Arc::new(LocalBackend::new(&LocalParams::new(
         root.to_string_lossy().into_owned(),
@@ -345,6 +356,8 @@ async fn a_landed_conditional_delete_supersedes_a_queued_create() {
     assert_eq!(store.get("k").await.unwrap().1, None, "a deleted key must stay deleted");
 }
 
+crate::not_over_ballots! {
+    "S3 refuses the made up etag instead of answering that it is not the one there",
 /// A conditional delete that conflicts removed nothing, so the write it
 /// raced is still owed and the next sweep delivers it.
 #[tokio::test]
@@ -361,6 +374,7 @@ async fn a_conflicting_conditional_delete_keeps_the_queued_write() {
 
     assert_eq!(spooled.recover_pending().await.unwrap(), report_of(1, 0));
     assert_eq!(store.get("k").await.unwrap().0, b"v2");
+}
 }
 
 /// Leaves one queued write in a spool file under `root` whose owner is gone.
@@ -479,6 +493,8 @@ async fn a_spool_file_too_young_to_adopt_is_reported() {
     assert_eq!(spool_files(&root).len(), 1);
 }
 
+crate::not_over_ballots! {
+    "its double doesn't say which S3 store it is, so the queue of that store isn't its own",
 /// Opening an orphan rewrites it; that must not make it look newly created to
 /// the next sweep, which would then stop counting its writes.
 #[tokio::test]
@@ -494,6 +510,7 @@ async fn an_adopted_file_with_writes_left_is_counted_again_by_the_next_sweep() {
         let report = sweeper.recover_pending().await.unwrap();
         assert_eq!(report, report_of(0, 1), "sweep {sweep}");
     }
+}
 }
 
 /// Another instance's live file is not an orphan, and it isn't nothing either.
@@ -625,6 +642,8 @@ async fn a_write_with_the_number_of_a_delivered_one_is_still_delivered() {
     assert_eq!((report.resolved, report.still_pending, report.set_aside), (1, 0, 0));
 }
 
+crate::not_over_ballots! {
+    "its double doesn't say which S3 store it is, so it never gets the write and the test would wait for ever",
 /// A sweep that is given up may leave something of a write to be done, and the write in the queue. The
 /// next one can't touch it meanwhile, which doesn't mean that the file is empty.
 #[tokio::test(flavor = "multi_thread")]
@@ -662,6 +681,7 @@ async fn a_file_with_a_write_in_the_hand_of_a_stopped_sweep_is_kept() {
     assert_eq!(spool_files(&root).len(), 1, "the write is still in it");
     let last = sweep().await.unwrap();
     assert_eq!((last.set_aside, last.still_pending), (1, 0), "{last:?}");
+}
 }
 
 /// Or it would come back once the delivery arrives.

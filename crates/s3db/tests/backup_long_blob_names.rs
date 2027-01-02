@@ -12,6 +12,17 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 const PAGES: Blob = Blob::new("pages").with_part_bytes(4);
 const BACKUP: &str = ".conf/backups/one/.blobs/cGFnZXM";
 const BODY: &[u8] = b"several parts";
@@ -116,6 +127,8 @@ async fn unnamed_keys(backup: &Arc<dyn Backend>) -> Vec<String> {
     keys
 }
 
+crate::not_over_ballots! {
+    "the name is too long for a file of the files engine, not for S3, so nothing is kept under its hash",
 /// 241 bytes are the most that leave room for the usual key in any component, and past
 /// 255 there is none for the name itself.
 #[tokio::test]
@@ -155,6 +168,7 @@ async fn a_backup_in_files_holds_a_blob_with_a_long_name() {
             assert_holds(&dest, &blobs).await;
         }
     }
+}
 }
 
 /// The usual key of the first is a directory of the other's.
@@ -354,6 +368,8 @@ async fn damage(backend: &Arc<dyn Backend>, key: &str) {
     assert_eq!(put.unwrap(), Cas::Ok);
 }
 
+crate::not_over_ballots! {
+    "the name is too long for a file of the files engine, not for S3, so nothing is kept under its hash",
 #[tokio::test]
 async fn a_long_blob_name_of_a_backup_that_is_not_whole_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -406,7 +422,10 @@ async fn a_long_blob_name_of_a_backup_that_is_not_whole_is_refused() {
     backup.delete(&key).await.unwrap().ensure_complete().unwrap();
     assert_refused(&backup, dir.path(), ErrorKind::Corrupt, "missing").await;
 }
+}
 
+crate::not_over_ballots! {
+    "the name is too long for a file of the files engine, not for S3, so nothing is kept under its hash",
 /// One would replace the other, and nothing tells which one was backed up.
 #[tokio::test]
 async fn a_backup_with_two_blobs_of_a_long_name_is_refused() {
@@ -430,6 +449,7 @@ async fn a_backup_with_two_blobs_of_a_long_name_is_refused() {
     assert_eq!(put.unwrap(), Cas::Ok);
 
     assert_refused(&moved, dir.path(), ErrorKind::Corrupt, "two").await;
+}
 }
 
 /// Whatever is next to them and isn't a blob of the backup, with the count still right.

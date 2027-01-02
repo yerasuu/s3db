@@ -13,6 +13,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
+/// the path it is the one of that binary there, and this one where this file is the binary.
+#[allow(unused_macros)]
+macro_rules! not_over_ballots {
+    ($why:literal, $test:item) => {
+        $test
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use not_over_ballots;
+
 static DOCS: Collection = Collection::new("docs");
 static FILES: Blob = Blob::new("files");
 static BY_TAG: MultiIndex = MultiIndex::new("idx", "tag", Segment::Raw);
@@ -334,6 +345,8 @@ async fn sweep(backend: &SpooledBackend, dir: &Path) -> RecoveryReport {
     report
 }
 
+crate::not_over_ballots! {
+    "one of its removals is a native transaction, which S3 has not",
 #[tokio::test]
 async fn what_was_only_queued_does_not_come_back_after_any_removal() {
     let mut back = Vec::new();
@@ -361,6 +374,7 @@ async fn what_was_only_queued_does_not_come_back_after_any_removal() {
         }
     }
     assert!(back.is_empty(), "{back:#?}");
+}
 }
 
 /// Whoever doesn't have it can't take it away from who does.
