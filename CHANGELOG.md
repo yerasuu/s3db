@@ -861,9 +861,10 @@
     had until all of the file is there, and the bucket needs room for it twice meanwhile.
   - Everything takes more requests: 5 to write or delete a key, also in `delete_many`, and a listing has 499 keys in each.
   - Several processes that write one key at once can get `ErrorKind::Unconfirmed` even if no request fails, when a write
-    is replaced before its writer sees it there. The next three writes to the key tell whether it was, so that only
-    happens if there have been more since, or if the key was being created. `Collection::put` and `update` then find out from
-    the history. `put_cas`, `Singleton::update` and collections `without_history()` can't.
+    is replaced before its writer sees it there. The next three writes to the key tell whether it was, and who waits for its
+    turn goes on looking meanwhile, with a listing every 50 ms. So that only happens if there have been more since, or if the
+    key was being created. `Collection::put` and `update` then find out from the history. `put_cas`, `Singleton::update` and
+    collections `without_history()` can't.
   - `Collection::put` and `update` don't take a write for one that was never there while another process may still be
     finishing it, which **made its change twice** without any request failing.
   - A value that the server stored cut short while it answered that all went well is never read: the key has what it had

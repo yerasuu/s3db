@@ -26,6 +26,9 @@ const MAX_TIME: Duration = Duration::from_secs(120);
 const PATIENT_LOOKS: u32 = 3;
 /// What the wait after a lost turn grows from: about what a request takes.
 const FIRST_WAIT: Duration = Duration::from_millis(100);
+/// How often a call looks during a longer wait whether its value was replaced. To store one takes several requests, so there
+/// won't have been many since.
+const LOOK_EVERY: Duration = Duration::from_millis(50);
 /// The longest wait is this many doublings of it.
 const MAX_DOUBLINGS: u32 = 5;
 
@@ -277,8 +280,13 @@ impl S3Backend {
 impl Call<'_> {
     async fn run(&mut self) -> Result<Answer> {
         let mut looks = 0;
+        // What the last wait ended with, if it had to look.
+        let mut seen = None;
         loop {
-            let objects = self.list().await?;
+            let objects = match seen.take() {
+                Some(objects) => objects,
+                None => self.list().await?,
+            };
             if let Some(answer) = self.look(&objects)? {
                 return Ok(answer);
             }
@@ -287,11 +295,11 @@ impl Call<'_> {
             let may_end_on_its_own = waits_for_another && !objects.is_short_of_a_value();
             if may_end_on_its_own && looks < PATIENT_LOOKS {
                 looks += 1;
-                self.wait().await;
+                seen = self.wait().await;
                 continue;
             }
             let Some(ballot) = self.claim(&objects).await.map_err(|error| self.of_finishing(error))? else {
-                self.wait().await;
+                seen = self.wait().await;
                 continue;
             };
             let mut objects = self.list().await?;
@@ -300,7 +308,7 @@ impl Call<'_> {
                 Turn::Over(then) => return self.answer(then, objects.view().content()),
                 Turn::Sent(then, copied) => (then, copied),
                 Turn::Lost => {
-                    self.wait().await;
+                    seen = self.wait().await;
                     continue;
                 }
             };
@@ -343,7 +351,7 @@ impl Call<'_> {
                 return self.answer(then, content.as_ref());
             }
             if objects.highest_claim().is_some_and(|highest| highest > ballot) {
-                self.wait().await;
+                seen = self.wait().await;
             }
         }
     }
@@ -676,10 +684,23 @@ impl Call<'_> {
         )))
     }
 
-    async fn wait(&mut self) {
+    /// Until it is worth to try for a turn again. What was sent may be replaced meanwhile, and the last value only tells of it
+    /// until there have been too many more, so it goes on looking: what it gives back is a listing that tells.
+    async fn wait(&mut self) -> Option<Objects> {
         let wait = full_jitter_backoff(FIRST_WAIT, self.waits.min(MAX_DOUBLINGS));
         self.waits += 1;
-        tokio::time::sleep(wait).await;
+        let until = Instant::now() + wait;
+        while self.sent.is_some() && Instant::now() + LOOK_EVERY < until {
+            tokio::time::sleep(LOOK_EVERY).await;
+            // Whoever lists next says what is wrong.
+            let objects = self.list().await.ok()?;
+            let view = objects.view();
+            if view.is_firm && self.has_lost(&objects, &view) {
+                return Some(objects);
+            }
+        }
+        tokio::time::sleep_until(until).await;
+        None
     }
 }
 

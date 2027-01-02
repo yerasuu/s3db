@@ -215,6 +215,10 @@ Se recorre su `r` del último hacia atrás, hasta dar con el `o` propio o con el
 
 Antes de tomar una papeleta para eso se vuelve a listar unas pocas veces, como al leer: suele ser alguien a medias.
 
+`r` no llega más atrás de tres escrituras, y quien pierde el turno espera, a veces segundos. Si ya ha enviado su valor,
+mientras espera sigue listando, cada 50 ms, y deja de esperar en cuanto el último valor es firme y dice algo. Son solo listados:
+no quita el turno a nadie.
+
 Quien vuelve a escribir un valor con otra papeleta, suyo o de otro, conserva su `r` igual que su `o`.
 
 **Leer** es el paso 1. Si el último valor es firme, `GET` de ese objeto. Si no, se vuelve a listar unas pocas veces,
@@ -273,7 +277,7 @@ lo borrado, ni hay que esperar 31 minutos.
 | B3 | Escritores que se quitan el turno unos a otros sin acabar. Con 8 y sin esperas, de 10 a 14 s por escritura (p50) | Espera aleatoria creciente: con 8, baja a 1,4 y 2,4 s para quien gana, pero **entre todos sale una escritura cada 9 s**, peor que los 4,6 s sin ella. Con 2, una cada 0,8 s; con 4, cada 2,9 s. No hay cota. Vale para claves con uno o dos escritores a la vez; para más hay que ajustar las esperas o turnarse con un cerrojo, que solo sería una ayuda y no la garantía |
 | B4 | Más de 1 000 objetos por encima del último valor: no caben en la página que se lee | Orden inverso en los nombres, para que lo mayor salga primero. Si aun así no se llega a un `a` válido y la página está cortada, se pide turno y solo después se leen las páginas siguientes. Abajo |
 | B5 | Tras una limpieza que no llegó a hacerse, el contenido anterior o borrado sigue en el bucket | La siguiente escritura lo quita. Si no la hay, `sweep` (sección 9). Un `a` que llega cuando ya se ha borrado su `p` no cuenta, pero si los contadores han vuelto a empezar puede tener una papeleta mayor que las nuevas: por eso los `a` sin su `p` se borran tengan la papeleta que tengan (paso 6). Hasta que alguien limpie, ese contenido sigue ahí |
-| B6 | Más respuestas `Unconfirmed` que con un servidor normal: hasta 13 por cada 24 aceptadas con 8 escritores | La regla O aclara las que tienen encima hasta tres escrituras. Con 8 escritores y 200 cambios de un objeto sin historial, en el falso servidor, quedaban 38 dudas sin ella y de 19 a 34 mirando solo la última; mirando tres, de 8 a 12, y si el servidor tarda 30 ms por petición, de 14 a 18 a entre 4 y 6. Si ha habido más, o la clave no existía, siguen sin saberse, y las trata [`doubt.rs`](../crates/s3db/src/doubt.rs), sección 8.1 |
+| B6 | Más respuestas `Unconfirmed` que con un servidor normal: hasta 13 por cada 24 aceptadas con 8 escritores | La regla O aclara las que tienen encima hasta tres escrituras, y quien espera sigue mirando para que no haya más. Con 8 escritores y 200 cambios de un objeto sin historial, en el falso servidor, si tarda 30 ms por petición, quedaban de 14 a 18 dudas; mirando tres, de 4 a 6, y mirando también durante las esperas, ninguna o una, con un 14 % más de listados. Con 100 ms, de unas 20 a ninguna. Si contesta al instante, que es lo peor, de 19 a 34 quedan de 0 a 3. Si ha habido más, o la clave no existía, siguen sin saberse, y las trata [`doubt.rs`](../crates/s3db/src/doubt.rs), sección 8.1 |
 | B7 | Un proceso sin el modo activado, o una versión anterior, escribe en el bucket | Sección 5.2. No se puede impedir a quien tiene credenciales |
 | B8 | Leer puede necesitar escribir | Documentarlo. Con solo lectura, error tras unos intentos |
 | B9 | Dos procesos limpian detrás de un mismo borrado firme, y uno lo quita mientras queda en camino un `DELETE` del otro. **Se pierde una escritura confirmada, con el servidor perfecto.** Abajo, paso a paso | Regla Q: solo lo quita quien lo escribió (D9) |
