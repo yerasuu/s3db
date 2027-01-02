@@ -229,7 +229,7 @@ valor es firme, su `r` llega hasta la clave sin nada y el `o` propio no está, n
 Se olvida entonces como en la regla O, y suele acabar en `Conflict`.
 
 `r` no llega más atrás de tres escrituras, y quien pierde el turno espera, a veces segundos. Si ya ha enviado su valor,
-mientras espera sigue listando, cada 50 ms, y deja de esperar en cuanto el último valor es firme y dice algo. Son solo listados:
+mientras espera sigue listando, cada 50 ms o lo que tarde un listado si es menos, y deja de esperar en cuanto el último valor es firme y dice algo. Son solo listados:
 no quita el turno a nadie.
 
 Quien vuelve a escribir un valor con otra papeleta, suyo o de otro, conserva su `r` igual que su `o`.

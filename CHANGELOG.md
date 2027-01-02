@@ -884,9 +884,9 @@
     object. With a fixed limit, many keys deleted together could leave objects for the next `sweep`.
   - Several processes that write one key at once can get `ErrorKind::Unconfirmed` even if no request fails, when a write
     is replaced before its writer sees it there. The next three writes to the key tell whether it was, and who waits for its
-    turn goes on looking meanwhile, with a listing every 50 ms. So that only happens if there have been more since.
-    `Collection::put` and `update` then find out from the history. `put_cas`, `Singleton::update` and collections
-    `without_history()` can't.
+    turn goes on looking meanwhile, with a listing every 50 ms, or as often as the server answers if that is sooner. So that
+    only happens if there have been more since. `Collection::put` and `update` then find out from the history. `put_cas`,
+    `Singleton::update` and collections `without_history()` can't.
   - Of several processes that create one key at once, those that lose get `Cas::Conflict`, as from any other server. They
     still get `ErrorKind::Unconfirmed` if the key was deleted and created again before they looked, if four or more writes
     came first, or if more than three other processes were after it.

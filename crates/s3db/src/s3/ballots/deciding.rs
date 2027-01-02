@@ -29,8 +29,9 @@ const MAX_TIME: Duration = Duration::from_secs(120);
 const PATIENT_LOOKS: u32 = 3;
 /// What the wait after a lost turn grows from: about what a request takes.
 const FIRST_WAIT: Duration = Duration::from_millis(100);
-/// How often a call looks during a longer wait whether its value was replaced. To store one takes several requests, so there
-/// won't have been many since.
+/// How often a call looks at least, during a longer wait, whether its value was replaced. To store one takes several
+/// requests, so there won't have been many since. With a store that answers sooner than this, others need less for that too,
+/// and it waits no longer than the last answer took.
 const LOOK_EVERY: Duration = Duration::from_millis(50);
 /// The longest wait is this many doublings of it.
 const MAX_DOUBLINGS: u32 = 5;
@@ -255,6 +256,8 @@ struct Call<'a> {
     /// Whether what it sent [is lost](Sent::is_lost) under a value that was firm. From then on it can't come to count,
     /// whatever fails.
     is_overtaken: bool,
+    /// How long the last listing took.
+    answers_in: Duration,
 }
 
 impl S3Backend {
@@ -288,6 +291,7 @@ impl S3Backend {
             has_failed: false,
             is_damaged: false,
             is_overtaken: false,
+            answers_in: Duration::ZERO,
         };
         let decided = call.run().await;
         let decided = decided.map_err(|error| match call.sent {
@@ -386,7 +390,9 @@ impl Call<'_> {
             // Nobody above can go on from here.
             Goal::Write { .. } | Goal::Settle | Goal::Close => Retries::OfTheSdk,
         };
+        let asked = Instant::now();
         let mut objects = self.driver.list_ballots(self.key, retries).await?;
+        self.answers_in = asked.elapsed();
         objects.recall(self.garbled.clone());
         let view = objects.view();
         // Now, as somebody may have replaced it and taken it away by the next one.
@@ -785,8 +791,8 @@ impl Call<'_> {
         let wait = full_jitter_backoff(FIRST_WAIT, self.waits.min(MAX_DOUBLINGS));
         self.waits += 1;
         let until = Instant::now() + wait;
-        while self.sent.is_some() && Instant::now() + LOOK_EVERY < until {
-            tokio::time::sleep(LOOK_EVERY).await;
+        while self.sent.is_some() && Instant::now() + self.look_every() < until {
+            tokio::time::sleep(self.look_every()).await;
             // Whoever lists next says what is wrong.
             let objects = self.list().await.ok()?;
             let view = objects.view();
@@ -796,6 +802,11 @@ impl Call<'_> {
         }
         tokio::time::sleep_until(until).await;
         None
+    }
+
+    /// See [`LOOK_EVERY`].
+    fn look_every(&self) -> Duration {
+        self.answers_in.min(LOOK_EVERY)
     }
 }
 
