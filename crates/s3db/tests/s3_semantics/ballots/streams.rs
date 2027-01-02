@@ -163,6 +163,7 @@ async fn an_upload_that_fails_leaves_the_value_that_there_was() {
         (all(|| Mishap::Answer(503, "SlowDown")), 4),
         (all(|| Mishap::CutReply), 4),
         (all(|| Mishap::StoreHalf), 4),
+        (all(|| Mishap::Garble), 4),
     ] {
         for mishap in mishaps {
             fake.next(&format!("PUT {UPLOADS}*"), mishap);
@@ -230,6 +231,71 @@ async fn a_copy_that_is_cut_short_is_made_again() {
             assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
             assert!(format!("{error:#}").contains("2 bytes of 5"), "{error:#}");
             assert_eq!(read(&*s3, KEY).await, None);
+        }
+    }
+}
+
+/// As many bytes as the file has, and others, which nobody could tell once it is the value of the key.
+#[tokio::test]
+async fn an_upload_that_the_store_did_not_keep_is_never_copied() {
+    for times in 1..=3 {
+        let fake = start().await;
+        let s3 = ready(&fake).await;
+        for _ in 0..times {
+            fake.next(&format!("PUT {UPLOADS}*"), Mishap::Garble);
+        }
+        upload(&*s3, KEY, b"value").await.unwrap();
+        let sent = fake.count(&format!("PUT {UPLOADS}"));
+        assert_eq!((sent, fake.count(&format!("PUT {ROOT}"))), (times + 1, 2));
+        assert_eq!(read(&*connect(&fake), KEY).await.as_deref(), Some(&b"value"[..]));
+        assert_eq!(uploads(&fake), Vec::<String>::new());
+    }
+}
+
+/// An ETag that is no MD5 says nothing of the upload, which is no reason to take it for a damaged one.
+#[tokio::test]
+async fn an_upload_whose_etag_is_no_md5_is_stored() {
+    const IN_PARTS: &str = "\"0123456789abcdef0123456789abcdef-2\"";
+    for etag in [None, Some(IN_PARTS), Some("\"some-version\""), Some("\"\"")] {
+        let fake = start().await;
+        let s3 = ready(&fake).await;
+        fake.next(&format!("HEAD {UPLOADS}*"), Mishap::SayEtag(etag));
+        upload(&*s3, KEY, b"value").await.unwrap();
+        assert_eq!(fake.count(&format!("PUT {UPLOADS}")), 1, "{etag:?}");
+        assert_eq!(read(&*s3, KEY).await.as_deref(), Some(&b"value"[..]));
+    }
+}
+
+/// Nothing tells before it is copied then. The copy does, as it is compared with the file and not with what was uploaded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_upload_without_an_etag_is_not_said_to_be_stored() {
+    let fake = start().await;
+    let s3 = ready(&fake).await;
+    fake.next(&format!("PUT {UPLOADS}*"), Mishap::Garble);
+    fake.next(&format!("HEAD {UPLOADS}*"), Mishap::SayEtag(None));
+    let error = upload(&*s3, KEY, b"value").await.unwrap_err();
+    assert!(deaths::said_by(&error), "{error:#}");
+    assert!(format!("{error:#}").contains("other bytes"), "{error:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_is_garbled_is_made_again() {
+    for (times, is_stored) in [(1, true), (8, false)] {
+        let fake = start().await;
+        let s3 = ready(&fake).await;
+        for _ in 0..times {
+            fake.next(&format!("PUT {ROOT}*"), Mishap::Nothing);
+            fake.next(&format!("PUT {ROOT}*"), Mishap::Garble);
+        }
+        let uploaded = upload(&*s3, KEY, b"value").await;
+        assert_eq!(uploads(&fake), Vec::<String>::new());
+        if is_stored {
+            uploaded.unwrap();
+            assert_eq!(read(&*s3, KEY).await.as_deref(), Some(&b"value"[..]));
+        } else {
+            let error = uploaded.unwrap_err();
+            assert!(deaths::said_by(&error), "{error:#}");
+            assert!(format!("{error:#}").contains("other bytes"), "{error:#}");
         }
     }
 }

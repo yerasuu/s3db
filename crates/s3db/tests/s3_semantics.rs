@@ -226,6 +226,9 @@ enum Mishap {
     StoreHalf,
     /// The same, and what is stored is as long, and isn't the same: see [`garbled`].
     Garble,
+    /// It is answered with this ETag, or without any.
+    #[cfg(feature = "streaming")]
+    SayEtag(Option<&'static str>),
     /// The body of a `PUT` is [`garbled`] on its way here, which MEGA S4 finds out.
     Damage,
     /// Only the first half of the body arrives, before the connection is closed.
@@ -563,6 +566,10 @@ impl Fake {
             };
             if matches!(mishap, Some(Mishap::LoseReply)) {
                 response = error(500, "InternalError");
+            }
+            #[cfg(feature = "streaming")]
+            if let Some(Mishap::SayEtag(etag)) = &mishap {
+                response.etag = etag.map(str::to_string);
             }
             if let Some(applied) = applied {
                 // The test may have stopped waiting for it.

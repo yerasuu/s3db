@@ -3,6 +3,8 @@
 //! It is section 4.2 of `docs/s3db-slot-arbitration.md`, and its rules are those of `tests/arbitration_model`, which tries
 //! them in every order: what looks like one listing or one check too many here loses a write there.
 
+#[cfg(feature = "streaming")]
+use super::super::content_md5;
 use super::super::{Retries, S3Backend};
 use super::names::{Ballot, Key, Origin, Part, Replaced, Source};
 use super::objects::{Content, CutShort, Objects, Value, View};
@@ -411,7 +413,10 @@ impl Call<'_> {
                 stored.size == body.len() as u64 && bare(&stored.etag) == bare(etag())
             }
             #[cfg(feature = "streaming")]
-            New::Uploaded(source) => stored.is_like(source),
+            New::Uploaded(source) => {
+                // The probe saw the MD5 of small objects. A store may give one this large another kind of ETag.
+                stored.size == source.size && !content_md5::are_of_different_bytes(&stored.etag, &source.etag)
+            }
         }
     }
 

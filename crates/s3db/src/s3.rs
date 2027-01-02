@@ -1389,7 +1389,7 @@ impl Backend for S3Backend {
                 .put_object()
                 .bucket(&self.bucket)
                 .key(key)
-                .set_content_md5(md5)
+                .set_content_md5(md5.as_ref().map(content_md5::Sent::header))
                 .body(body);
             let request = match &condition {
                 Condition::Always => request,
