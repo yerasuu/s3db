@@ -492,6 +492,11 @@
   `put_cas` again. Without conditional writes `put_stream` only fails. It goes by the MD5 in the ETag of the answer,
   without any other request: on R2, and with `s3` if the objects that the driver writes to check for conditional writes
   had their MD5 there. Nothing is compared for an object encrypted with SSE-KMS or a key of yours.
+- **`put_stream` also stores an object again if the store has cut it short**, whatever its ETags are. That was noticed by its
+  length, and only failed with `ErrorKind::Unconfirmed`. It does so once, only where conditional writes work, and only if what
+  is there has the ETag that the answer to the upload gave.
+- **A write damaged on its way while the server is tried out for conditional deletes costs only that try**, and not the
+  delete: others follow. If all of them are damaged the delete fails as before, and the next one tries again.
 
 ### Damaged downloads
 

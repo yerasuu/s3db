@@ -112,7 +112,9 @@ known to be an MD5:
 | any, if the answer says SSE-KMS or a key of yours | nothing: the ETag may look like an MD5 and not be one |
 | `s3` with any other ETags | nothing |
 
-Where nothing is compared, `put_stream` still checks the length with a `HEAD`, and `put_cas` takes the answer for good.
+Where nothing is compared, `put_stream` still checks the length with a `HEAD`, and `put_cas` takes the answer for good. An
+object cut short is sent once more too, on the same condition, if the `HEAD` gives the ETag that the answer to the upload
+had. Otherwise it may be somebody else's, and `put_stream` fails with `ErrorKind::Unconfirmed`.
 Values that this crate seals don't open if they are damaged; anything else would be read as it is.
 
 The one case that would be taken wrong is an endpoint that gives the small objects of that check their MD5, and others an

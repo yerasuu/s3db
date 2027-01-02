@@ -180,6 +180,45 @@ async fn a_denied_loser_of_a_race_does_not_condemn_the_server() {
     assert_eq!(fake.keys(), [""; 0]);
 }
 
+/// Nothing was done, and there are more races.
+#[tokio::test]
+async fn a_race_write_refused_as_damaged_costs_no_more_than_the_race() {
+    for code in ["BadDigest", "XAmzContentSHA256Mismatch", "XAmzContentChecksumMismatch"] {
+        // One write of the first race, of the second, and both of the first, which then shows nothing.
+        for (earlier, damaged, races) in [(1, 1, 2), (2, 1, 2), (4, 1, 2), (1, 2, 3)] {
+            let (fake, s3) = Fake::start(Endpoint::Aws).await;
+            next_probe(&fake, "PUT", earlier, Mishap::Answer(400, code));
+            for _ in 1..damaged {
+                next_probe(&fake, "PUT", 0, Mishap::Answer(400, code));
+            }
+            let etag = fake.store("k", b"v");
+            let deleted = s3.delete_cas("k", &etag).await;
+            assert_eq!(deleted.unwrap(), Cas::Ok, "{code} {earlier}");
+            assert_eq!(probe_requests(&fake)[0], 3 * races, "{code} {earlier}");
+            assert_eq!(fake.keys(), [""; 0], "{code} {earlier}");
+        }
+    }
+}
+
+/// A delete wins each of the races, but no write has competed with it.
+#[tokio::test]
+async fn races_whose_writes_are_all_damaged_say_nothing_of_the_server() {
+    let (fake, s3) = Fake::start(Endpoint::DeletesOverlapping).await;
+    for _ in 0..4 {
+        next_probe(&fake, "PUT", 1, Mishap::Answer(400, "BadDigest"));
+        next_probe(&fake, "PUT", 0, Mishap::Answer(400, "BadDigest"));
+    }
+    let etag = fake.store("k", b"v");
+    let error = s3.delete_cas("k", &etag).await.unwrap_err();
+    assert!(!s3db::backend::is_permanent(&error), "{error:#}");
+    assert!(format!("{error:#}").contains("BadDigest"), "{error:#}");
+    assert_eq!((probe_requests(&fake)[0], fake.keys()), (12, vec!["k".to_string()]));
+
+    let error = s3.delete_cas("k", &etag).await.unwrap_err();
+    assert!(format!("{error:#}").contains("no conditional delete"), "{error:#}");
+    assert_eq!(fake.keys(), ["k"]);
+}
+
 /// As MEGA S4 says of a body damaged on its way. The first two are of the objects that the races are for; the writes of a
 /// race aren't sent again, as there are more races.
 #[tokio::test]

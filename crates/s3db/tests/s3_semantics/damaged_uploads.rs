@@ -315,3 +315,96 @@ async fn a_streamed_upload_that_the_store_did_not_keep_is_stored_again_over_it()
     let (_fake, s3) = with_md5().await;
     s3.put_stream("k", empty.path()).await.unwrap();
 }
+
+/// The ETags of the server aren't an MD5 here, so only the length tells.
+#[cfg(feature = "streaming")]
+mod cut_short {
+    use super::*;
+
+    fn file(body: &[u8]) -> tempfile::NamedTempFile {
+        let source = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(source.path(), body).unwrap();
+        source
+    }
+
+    #[track_caller]
+    fn assert_incomplete(error: &anyhow::Error) {
+        assert_eq!(ErrorKind::of(error), ErrorKind::Unconfirmed, "{error:#}");
+        assert!(!is_permanent(error), "{error:#}");
+        assert!(format!("{error:#}").contains("incomplete upload"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn it_is_stored_again_over_what_was_left_of_it() {
+        for body in [b"value".to_vec(), large()] {
+            let source = file(&body);
+            let (fake, s3) = Fake::start(Endpoint::Aws).await;
+            for is_there_before in [false, true] {
+                let sent_before = fake.count("PUT k");
+                fake.next("PUT k", Mishap::StoreHalf);
+                s3.put_stream("k", source.path()).await.unwrap();
+                assert!(body_of(&fake, "k") == body, "{is_there_before}");
+                assert_eq!(fake.count("PUT k"), sent_before + 2, "{is_there_before}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn it_is_sent_again_only_once() {
+        let source = file(b"value");
+        let (fake, s3) = Fake::start(Endpoint::Aws).await;
+        for _ in 0..2 {
+            fake.next("PUT k", Mishap::StoreHalf);
+        }
+        assert_incomplete(&retrying(s3).put_stream("k", source.path()).await.unwrap_err());
+        assert_eq!(fake.count("PUT k"), 2);
+    }
+
+    /// Before it is looked at, and between that and what is to replace it.
+    #[tokio::test]
+    async fn what_others_have_written_or_deleted_since_is_left_to_them() {
+        let source = file(b"value");
+        for (request, meanwhile, left, puts) in [
+            (
+                "HEAD k",
+                Mishap::Write(b"other one".to_vec()),
+                Some(b"other one".to_vec()),
+                1,
+            ),
+            (
+                "PUT k",
+                Mishap::Write(b"other one".to_vec()),
+                Some(b"other one".to_vec()),
+                2,
+            ),
+            ("PUT k", Mishap::Vanish, None, 2),
+        ] {
+            let (fake, s3) = Fake::start(Endpoint::Aws).await;
+            fake.next("PUT k", Mishap::StoreHalf);
+            if request == "HEAD k" {
+                // That of the version to replace.
+                fake.next(request, Mishap::Nothing);
+            }
+            fake.next(request, meanwhile);
+            assert_incomplete(&retrying(s3).put_stream("k", source.path()).await.unwrap_err());
+            let found = fake.objects.lock().unwrap().get("k").map(|(body, _)| body.clone());
+            assert_eq!((found, fake.count("PUT k")), (left, puts));
+        }
+    }
+
+    /// Nothing says whose it is, or the condition would be ignored.
+    #[tokio::test]
+    async fn it_is_not_replaced_blindly() {
+        let source = file(b"value");
+        for (endpoint, has_etag) in [(Endpoint::Aws, false), (Endpoint::IgnoresIfMatch, true)] {
+            let (fake, s3) = Fake::start(endpoint).await;
+            fake.next("PUT k", Mishap::StoreHalf);
+            if !has_etag {
+                fake.next("HEAD k", Mishap::Nothing);
+                fake.next("HEAD k", Mishap::SayEtag(None));
+            }
+            assert_incomplete(&retrying(s3).put_stream("k", source.path()).await.unwrap_err());
+            assert_eq!(fake.count("PUT k"), 1, "{has_etag}");
+        }
+    }
+}

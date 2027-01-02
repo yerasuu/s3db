@@ -11,8 +11,8 @@
 use super::conditional_put::{PAUSE, WRITERS};
 use super::probing::Probing;
 use super::{
-    DELETE_PROBE_PREFIX, S3Backend, WRONG_ETAG, is_not_found, raw_status, status_is_permanent, tag_if, twice_if,
-    was_signed_wrong,
+    DELETE_PROBE_PREFIX, S3Backend, WRONG_ETAG, is_damaged_on_its_way, is_not_found, raw_status, status_is_permanent,
+    tag_if, twice_if, was_signed_wrong,
 };
 use crate::backend::is_permanent;
 use crate::pulse::Pulse;
@@ -63,7 +63,8 @@ enum Reply {
     /// A `429`, which says nothing about the condition.
     PutOff,
     /// A `403`. S3 gives it for a `404` to credentials that can't list the key, so the loser of
-    /// a race can get one.
+    /// a race can get one. Or the answer to a write that was damaged on its way: nothing was done, and the condition may
+    /// not even have been looked at.
     Denied(anyhow::Error),
 }
 
@@ -236,8 +237,8 @@ impl S3Backend {
 
     /// Deletes and writes of `key` at once, all of them only if its etag is still `etag`.
     ///
-    /// None is sent again if it is refused for its signature, as it would come after the others: what it got then would
-    /// pass for what a server does with those that overlap. There are more races for that.
+    /// None is sent again if it is refused for its signature or as damaged, as it would come after the others: what it got
+    /// then would pass for what a server does with those that overlap. There are more races for that.
     ///
     /// # Errors
     ///
@@ -295,6 +296,7 @@ where
         Err(err) => err,
     };
     match raw_status(&err) {
+        _ if is_damaged_on_its_way(&err) => Ok(Reply::Denied(probe_error(key, err))),
         // Any `409`: its other codes are also about a request for the key being under way, and
         // no server carries out what it answers with one.
         Some(409 | 412) => Ok(Reply::TurnedDown),
