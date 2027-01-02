@@ -10,8 +10,8 @@
 use super::content_md5::Etags;
 use super::probing::Probing;
 use super::{
-    CONNECT_TIMEOUT, DELETE_PROBE_PREFIX, S3Backend, WRONG_ETAG, is_not_found, is_precondition_failed, raw_status,
-    status_is_permanent, tag_if, twice_if, was_signed_wrong,
+    CONNECT_TIMEOUT, DELETE_PROBE_PREFIX, S3Backend, WRONG_ETAG, is_damaged_on_its_way, is_not_found,
+    is_precondition_failed, is_signed_wrong, raw_status, status_is_permanent, tag_if, twice_if, was_refused_as_damaged,
 };
 use crate::backend::{is_permanent, permanent};
 use crate::pulse::Pulse;
@@ -95,6 +95,19 @@ enum Reply {
     Conflict,
     /// A `429`, which says nothing about the condition.
     PutOff(anyhow::Error),
+    /// A write of a race that was refused as damaged on its way, or for its signature: nothing was done, and the
+    /// condition may not even have been looked at.
+    Damaged(anyhow::Error),
+}
+
+/// What else is under way for the key of a write.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Company {
+    /// Nothing until it is answered, so a refused one can go again.
+    Alone,
+    /// The other writers of a race. Sent again it would come after them, and what it got then would pass for what a
+    /// server does with writes that overlap.
+    Racing,
 }
 
 /// How a race for one key went.
@@ -103,8 +116,12 @@ enum Race {
     Overlapped,
     /// One was, and another was turned down for it.
     Settled,
-    /// The rest were only put off, or nobody won. With the winner's etag, if any did.
-    Unclear(Option<Option<String>>),
+    /// The rest were only put off or damaged, or nobody won.
+    Unclear {
+        /// The winner's etag, if any did.
+        winner: Option<Option<String>>,
+        damaged: Option<anyhow::Error>,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -248,7 +265,7 @@ impl S3Backend {
     }
 
     async fn creates_overlap(&self, keys: &mut Vec<String>) -> Result<bool> {
-        let (mut has_overlapped, mut has_winner) = (false, false);
+        let (mut has_overlapped, mut has_winner, mut last_damaged) = (false, false, None);
         for round in 0..MAX_ASKS {
             // Its own, as only an absent one can be raced for.
             let key = probe_key()?;
@@ -260,8 +277,9 @@ impl S3Backend {
                 Race::Overlapped => has_overlapped = true,
                 Race::Settled if !has_overlapped => return Ok(false),
                 Race::Settled => {}
-                Race::Unclear(winner) => {
+                Race::Unclear { winner, damaged } => {
                     has_winner |= winner.is_some();
+                    last_damaged = damaged.or(last_damaged);
                     pause_before(round + 1).await;
                 }
             }
@@ -272,11 +290,11 @@ impl S3Backend {
                 "S3 accepted several simultaneous creations of one key, but not every time"
             );
         }
-        no_overlap_seen(has_winner)
+        no_overlap_seen(has_winner, last_damaged)
     }
 
     async fn replacements_overlap(&self, key: &str, etag: Option<String>) -> Result<bool> {
-        let (mut etag, mut has_winner) = (etag, false);
+        let (mut etag, mut has_winner, mut last_damaged) = (etag, false, None);
         for round in 0..MAX_ASKS {
             let Some(current) = &etag else {
                 crate::error::fail!(Unconfirmed, "S3 didn't tell the etag of {key}");
@@ -284,7 +302,8 @@ impl S3Backend {
             match self.race(key, Some(current), round).await? {
                 Race::Overlapped => return Ok(true),
                 Race::Settled => return Ok(false),
-                Race::Unclear(winner) => {
+                Race::Unclear { winner, damaged } => {
+                    last_damaged = damaged.or(last_damaged);
                     if let Some(stored) = winner {
                         has_winner = true;
                         etag = stored;
@@ -293,7 +312,7 @@ impl S3Backend {
                 }
             }
         }
-        no_overlap_seen(has_winner)
+        no_overlap_seen(has_winner, last_damaged)
     }
 
     /// Several writes to `key` at once, under a condition that only the first one meets.
@@ -306,14 +325,15 @@ impl S3Backend {
         let writes = (0..WRITERS).map(|writer| {
             // Never what is there already: an etag can be the digest of the body, and a write
             // that leaves it as it was doesn't break the condition of the others.
-            self.send(key, race_body(writer, round).into_bytes(), expected)
+            self.send(key, race_body(writer, round).into_bytes(), expected, Company::Racing)
         });
-        let (mut winners, mut turned_down, mut failure) = (Vec::new(), 0, None);
+        let (mut winners, mut turned_down, mut damaged, mut failure) = (Vec::new(), 0, None, None);
         for reply in join_all(writes).await {
             match reply {
                 Ok(Reply::Stored(etag)) => winners.push(etag),
                 Ok(Reply::TurnedDown | Reply::Conflict) => turned_down += 1,
                 Ok(Reply::PutOff(_)) => {}
+                Ok(Reply::Damaged(error)) => damaged = Some(error),
                 Err(error) => failure = failure.or(Some(error)),
             }
         }
@@ -325,31 +345,33 @@ impl S3Backend {
         }
         Ok(match winners.pop() {
             Some(_) if turned_down > 0 => Race::Settled,
-            winner => Race::Unclear(winner),
+            winner => Race::Unclear { winner, damaged },
         })
     }
 
     /// Sends one write that nothing else overlaps until it is answered.
     async fn ask(&self, key: &str, expected: Option<&str>) -> Result<Answer> {
         for _ in 1..MAX_ASKS {
-            match self.send(key, BODY.to_vec(), expected).await? {
+            match self.send(key, BODY.to_vec(), expected, Company::Alone).await? {
                 Reply::Stored(etag) => return Ok(Answer::Stored(etag)),
                 Reply::TurnedDown => return Ok(Answer::TurnedDown),
                 Reply::Conflict | Reply::PutOff(_) => tokio::time::sleep(PAUSE).await,
+                Reply::Damaged(error) => return Err(error),
             }
         }
-        match self.send(key, BODY.to_vec(), expected).await? {
+        match self.send(key, BODY.to_vec(), expected, Company::Alone).await? {
             Reply::Stored(etag) => Ok(Answer::Stored(etag)),
             // AWS answers a 409 while another request for the key is under way, and some
             // endpoints whenever the condition fails. Nobody else uses this key, so one that
             // stays is of the second kind.
             Reply::TurnedDown | Reply::Conflict => Ok(Answer::TurnedDown),
-            Reply::PutOff(error) => Err(error),
+            Reply::PutOff(error) | Reply::Damaged(error) => Err(error),
         }
     }
 
-    /// One attempt to write `key` if its etag is `expected`, or if it is absent.
-    async fn send(&self, key: &str, body: Vec<u8>, expected: Option<&str>) -> Result<Reply> {
+    /// Writes `key` if its etag is `expected`, or if it is absent. Refused as damaged it is sent once more if it is
+    /// [alone](Company::Alone).
+    async fn send(&self, key: &str, body: Vec<u8>, expected: Option<&str>, company: Company) -> Result<Reply> {
         let body = Bytes::from(body);
         let send = || {
             let put = self.client().put_object().bucket(&self.bucket).key(key);
@@ -361,7 +383,11 @@ impl S3Backend {
             let put = put.body(ByteStream::from(body.clone()));
             put.customize().config_override(config).send()
         };
-        let err = match twice_if(was_signed_wrong, send).await {
+        let answer = match company {
+            Company::Alone => twice_if(was_refused_as_damaged, send).await,
+            Company::Racing => send().await,
+        };
+        let err = match answer {
             Ok(stored) => {
                 self.conditional_put.etags.note(&stored, &body);
                 return Ok(Reply::Stored(stored.e_tag));
@@ -378,8 +404,13 @@ impl S3Backend {
         if expected.is_some() && is_not_found(&err) {
             crate::error::fail!(Unconfirmed, "{key} was gone right after it was written to S3");
         }
-        let is_final = status_is_permanent(&err);
+        // Not final for a racing one: whether it is the credential, a write that is alone tells.
+        let is_refused = company == Company::Racing && (is_damaged_on_its_way(&err) || is_signed_wrong(&err));
+        let is_final = !is_refused && status_is_permanent(&err);
         let error = anyhow::Error::new(err).context(format!("couldn't write {key} to S3"));
+        if is_refused {
+            return Ok(Reply::Damaged(error));
+        }
         if status == Some(429) {
             return Ok(Reply::PutOff(error));
         }
@@ -417,8 +448,11 @@ async fn pause_before(round: u32) {
 
 /// What races that were never settled say. R2 may answer every loser with a `429`, as it
 /// takes one write per second to a key: none of them is stored, so that is no overlap.
-/// Without a winner nothing has been tried out.
-fn no_overlap_seen(has_winner: bool) -> Result<bool> {
+/// Without a winner nothing has been tried out, and neither has it if writes were damaged: those never competed.
+fn no_overlap_seen(has_winner: bool, damaged: Option<anyhow::Error>) -> Result<bool> {
+    if let Some(error) = damaged {
+        return Err(error);
+    }
     if !has_winner {
         crate::error::fail!(
             Unconfirmed,

@@ -1909,6 +1909,11 @@ fn was_signed_wrong<T, E: ProvideErrorMetadata>(answer: &Result<T, SdkError<E, H
     answer.as_ref().is_err_and(is_signed_wrong)
 }
 
+/// [`was_signed_wrong`], or refused as damaged by a store that says so: either way nothing was done.
+fn was_refused_as_damaged<T, E: ProvideErrorMetadata>(answer: &Result<T, SdkError<E, HttpResponse>>) -> bool {
+    was_signed_wrong(answer) || answer.as_ref().is_err_and(is_damaged_on_its_way)
+}
+
 /// The answer to a request with a body, sent once more if it is refused for its signature: that is also what some stores
 /// say of a body damaged on its way, and nothing was done. Only once, and the second answer stays what it is, a permanent
 /// error: for a wrong credential it is the same however often it is asked, and nobody above may go on.
