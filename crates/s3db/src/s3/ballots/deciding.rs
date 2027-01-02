@@ -164,6 +164,13 @@ impl Sent {
         !is_over_the_same && !can_still_count
     }
 
+    /// Whether the last value may have gone over this one, though it isn't [lost](Self::is_lost). Its last ballot is higher, but
+    /// it was sent under another before, and who took one in between may have found it there.
+    fn may_be_below(&self, view: &View<'_>) -> bool {
+        let is_of_another = |last| last != self.origin && Some(last) != self.over;
+        self.is_elsewhere && view.origin().is_some_and(is_of_another)
+    }
+
     /// What `last`, the last value, says of this one, which [`Self::is_lost`]. `None` if nothing: so many came in between that
     /// it doesn't go that far back, or this one went over a key without anything, of which there can have been several, and
     /// [`Call::never_counted`] tells more.
@@ -595,7 +602,8 @@ impl Call<'_> {
                 }
             }
         };
-        let settles = is_gathered || matches!(self.goal, Goal::Settle | Goal::Close);
+        // One that it has to wait for goes above all that it sent, also if it is firm.
+        let settles = is_gathered || matches!(then, Then::LookAgain) || matches!(self.goal, Goal::Settle | Goal::Close);
         if view.is_firm && !settles {
             return Ok(Turn::Over(then));
         }
@@ -721,16 +729,20 @@ impl Call<'_> {
         self.sent.as_ref().is_some_and(|sent| sent.is_lost(objects, view))
     }
 
-    /// What became of the value of the call, if it is lost. `None` if it isn't. `is_firm` is whether the last value is for
-    /// sure.
+    /// What became of the value of the call, if it is lost or may be. `None` if it isn't. `is_firm` is whether the last value
+    /// is for sure.
     ///
     /// # Errors
     ///
     /// If nothing tells, and nothing will.
     fn fate(&mut self, objects: &Objects, view: &View<'_>, is_firm: bool) -> Result<Option<Fate>> {
-        let Some(sent) = self.sent.as_ref().filter(|sent| sent.is_lost(objects, view)) else {
+        let Some(sent) = &self.sent else {
             return Ok(None);
         };
+        if !sent.is_lost(objects, view) {
+            // Once the last value is above all that was sent, it tells as any other.
+            return Ok(sent.may_be_below(view).then_some(Fate::Untold));
+        }
         if sent.is_cut {
             return Ok(Some(Fate::Missed));
         }

@@ -145,6 +145,65 @@ async fn a_write_that_was_replaced_before_it_knew_is_not_repeated() {
     }
 }
 
+/// Its first value arrives late, and another writer goes over it with what there was before. Meanwhile a reader had finished
+/// that one under a ballot between both, so the write finds it there again and sends its value once more, above the other one.
+/// To store it over that too would be to do it twice, under a name that nobody takes, as it would be of a write over itself.
+#[tokio::test]
+async fn a_write_that_was_sent_twice_looks_at_what_went_over_the_first() {
+    let fake = start().await;
+    let s3 = ready(&fake).await;
+    let [created, finished, other] = [(1, 1), (10, 2), (11, 3)].map(|(counter, random)| ballot(counter, random));
+    fake.store(&name(KEY, &created, ".p-"), b"");
+    fake.store(&name(KEY, &created, &value_of(1, b"one")), b"one");
+
+    let (value, mut late) = unruly_store::hold();
+    let (again, mut sent_again) = unruly_store::hold();
+    let puts = [
+        Mishap::Nothing,
+        Mishap::CutAndHold(value),
+        Mishap::Nothing,
+        Mishap::Hold(again),
+    ];
+    for mishap in puts {
+        fake.next(&format!("PUT {ROOT}*"), mishap);
+    }
+    // The listing after its value.
+    for _ in 0..2 {
+        fake.next("GET ", Mishap::Nothing);
+    }
+    let (look, mut first_look) = unruly_store::hold();
+    fake.next("GET ", Mishap::Hold(look));
+    let call = tokio::spawn(async move { s3.put_cas(KEY, b"slow".to_vec(), Some(&md5_of(b"one"))).await });
+    late.arrived().await;
+    first_look.arrived().await;
+    fake.store(&name(KEY, &finished, &format!(".p{created}")), b"");
+    fake.store(&name(KEY, &finished, &value_of(1, b"one")), b"one");
+    fake.store(&name(KEY, &other, ".p-"), b"");
+    assert_eq!(late.release().await, 200);
+    first_look.release().await;
+
+    sent_again.arrived().await;
+    let slow = ballots(&fake)
+        .iter()
+        .find_map(|name| {
+            let (_, end) = name.split_once(&format!(".a{:09x}-", b"slow".len()))?;
+            u128::from_str_radix(&end[..32], 16).ok()
+        })
+        .unwrap();
+    let end = over(&over(&value_of(3, b"one"), slow), 1);
+    fake.store(&name(KEY, &other, &end), b"one");
+    // That one never gets there.
+    drop(sent_again);
+
+    assert_eq!(call.await.unwrap().unwrap(), Cas::Ok);
+    let left = read(&*connect(&fake), KEY).await;
+    assert_eq!(
+        left.as_deref(),
+        Some(&b"one"[..]),
+        "it was written again over what replaced it"
+    );
+}
+
 /// B9: two that deleted the same key and both clean. The claim of a third is hidden by the deletion of the second, which
 /// the first may not take away.
 #[tokio::test]

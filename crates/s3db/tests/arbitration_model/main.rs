@@ -92,6 +92,9 @@ pub enum Bug {
     /// A write that puts its own value under another ballot goes by that one from then on, in rule R. It may have counted
     /// under the one before.
     GoesByTheBallotItLastSent,
+    /// In rule R, that its last claim is still there and there is no value above is enough for a write that was sent under
+    /// another ballot before, without minding that somebody in between may have gone over that one.
+    GoesByItsLastBallotAlone,
     /// That another write replaced the same as one was to replace is gone by, without looking first for that one among those
     /// that were replaced since.
     NotLookedForBeforeWhatItReplaced,
@@ -123,7 +126,7 @@ pub enum Bug {
 
 /// Everything that loses, repeats or undoes a write. Of the others, two are in [`NOT_NEEDED`], and
 /// [`Bug::LeavesContentWithoutClaim`] and [`Bug::LeavesCutContent`] leave content that nobody needs in the bucket.
-const HARMFUL: [Bug; 38] = [
+const HARMFUL: [Bug; 39] = [
     Bug::ValueCountsWithoutClaim,
     Bug::WritesAgainWithoutLooking,
     Bug::AbsentTakenForSameAbsent,
@@ -151,6 +154,7 @@ const HARMFUL: [Bug; 38] = [
     Bug::ForgetsOverALooseValue,
     Bug::OvertakenByALooseValue,
     Bug::GoesByTheBallotItLastSent,
+    Bug::GoesByItsLastBallotAlone,
     Bug::NotLookedForBeforeWhatItReplaced,
     Bug::NothingReplacedTakenForTheSame,
     Bug::AnyClaimTakenForEarly,
@@ -971,6 +975,7 @@ fn random_runs_find_most_of_it() {
         Bug::SendsTheClaimAgain,
         Bug::ClaimNotLookedForAgain,
         Bug::SweepsTheDeletionOfAnother,
+        Bug::GoesByItsLastBallotAlone,
     ];
     for bug in HARMFUL.into_iter().filter(|bug| !rare.contains(bug)) {
         let (found, _) = random::search(0..100_000, Some(bug), threads());
@@ -1004,6 +1009,16 @@ fn a_write_without_its_claim_is_not_repeated() {
 #[test]
 fn a_write_with_another_above_is_not_repeated() {
     breaks(there_and_back(), Bug::OwnClaimIsEnough);
+}
+
+/// The first value arrives late, and another writer goes over it. But meanwhile a reader finishes what there was before,
+/// under a ballot between both, so the first writer finds that again and sends its value once more. Then the value of the
+/// other one arrives, which is below that. It takes too many steps to try every order, and this is one that does it.
+#[test]
+fn a_write_that_was_sent_twice_looks_at_both() {
+    const SEED: u64 = 539_424;
+    assert!(!random::run(SEED, Some(Bug::GoesByItsLastBallotAlone)).is_right);
+    assert!(random::run(SEED, None).is_right);
 }
 
 #[test]

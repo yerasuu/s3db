@@ -199,6 +199,11 @@ estas; si no, `Unconfirmed`:
 - El último valor viene de la misma escritura `o` que cuando lo intentó: nadie ha partido del suyo.
 - Su `p(b)` sigue ahí y no hay ningún valor por encima. Si al ver su propio valor lo vuelve a
   proponer con otra papeleta, `b` sigue siendo la de antes: con ella pudo contar.
+  No basta si ya lo había enviado antes con otra papeleta menor y el último valor es de otra escritura que la que iba a
+  sustituir: quien tomó una entre las dos pudo encontrarlo con la primera y sustituirlo. Entonces se vuelve a escribir ese
+  último valor con la papeleta nueva, con su `o` y su `r`, y ya por encima de todo lo enviado contesta la regla O. Volver a
+  enviar el propio sería hacerlo dos veces, y con su `o` también en `r`, que es un nombre que nadie admite: la clave quedaría
+  sin poder leerse.
 
 **Regla O** (contra B6). Cuando la regla R no deja seguir, el último valor puede decir qué fue del propio, y entonces no hay
 `Unconfirmed`. Solo si es **firme**; si no lo es, antes se deja firme con los pasos 2 a 5:
@@ -729,7 +734,7 @@ recorren los casos más pequeños en medio minuto; los demás están en las que 
   listar una clave partida entre dos páginas; no contar un valor cortado; no dar por enviado uno que se ve con otros bytes, ni
   por no escrito uno así que otro ha sustituido; no dar por no escrito lo que se ve cortado si antes se envió con
   otra papeleta; cerrar también las `p` por encima del valor antes de olvidar una clave de
-  datos; en la regla O, esperar a que el valor sea firme, también con el turno ya tomado y para contestar que no se sabe, y
+  datos; en la regla R, mirar también con qué papeletas se envió antes; en la regla O, esperar a que el valor sea firme, también con el turno ya tomado y para contestar que no se sabe, y
   no tomar por la misma dos ausencias, ni dar por no escrito el propio sin buscarlo antes en `r`; en la R, no
   cambiar de papeleta por volver a proponer el valor propio que ya se ve; y S1.
 - También si se pierde el `r` de un valor al volver a escribirlo. Con la regla O sola no daba respuestas falsas, solo menos;

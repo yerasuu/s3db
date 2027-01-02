@@ -899,6 +899,9 @@
     the store answered them all. By default, five in a row stopped every other read, write or listing for 10 seconds.
   - `Collection::put` and `update` don't take a write for one that was never there while another process may still be
     finishing it, which **made its change twice** without any request failing.
+  - A write whose value arrives late and is replaced, while the same write is being sent again, is no longer stored once
+    more on top. That **left the key unreadable**, with `ErrorKind::Corrupt`, or **made the change twice** if there had been
+    three other writes since. It took a request without an answer, two other processes and a reader at the same moment.
   - A value that the server stored cut short while it answered that all went well is never read: the key has what it had
     before, also if the process that was writing it dies then. Who wrote it sends it again, and if the server keeps cutting
     it short the write fails with `ErrorKind::Refused`, as nothing was written.

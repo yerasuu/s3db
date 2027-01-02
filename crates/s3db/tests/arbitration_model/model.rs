@@ -442,6 +442,13 @@ fn lost_track(sent: Sent, by: CallId, objects: &Objects, view: &View, bug: Optio
     !(is_over_the_same || has_claim && is_highest)
 }
 
+/// Whether the last value may have gone over one that was sent, though that one isn't [`lost_track`] of. Its last ballot is
+/// higher, but it was sent under another before, and who took one in between may have found it there.
+fn may_be_below(sent: Sent, by: CallId, view: &View, bug: Option<Bug>) -> bool {
+    let is_of_another = view.by().is_some_and(|last| last != by && Some(last) != sent.over);
+    sent.is_elsewhere && is_of_another && bug != Some(Bug::GoesByItsLastBallotAlone)
+}
+
 /// What the last value says of one that was sent, for which [`lost_track`]. It only holds once that value is firm: until
 /// then it may be the one that never counts.
 fn fate(sent: Sent, by: CallId, view: &View, bug: Option<Bug>) -> Option<Fate> {
@@ -804,7 +811,7 @@ impl Scenario {
         running.notice_garbled(&view, self.bug);
         running.notice_cut(objects, self.bug);
         // Whoever has nothing to write has come this far to leave something on top.
-        let settles = gathered || running.call.is_none();
+        let mut settles = gathered || running.call.is_none();
         let mut waits_for_another = false;
         if let Some(sent) = running.sent
             && lost_track(sent, running.by, objects, &view, self.bug)
@@ -820,6 +827,13 @@ impl Scenario {
                 Some(Fate::Missed) if is_sure || self.bug == Some(Bug::ForgetsOverALooseValue) => running.forget(),
                 _ => waits_for_another = true,
             }
+        } else if running
+            .sent
+            .is_some_and(|sent| may_be_below(sent, running.by, &view, self.bug))
+        {
+            // Once that value is above all that it sent, it tells as any other.
+            waits_for_another = true;
+            settles = true;
         }
         let has_sent = running.sent.is_some_and(|sent| !sent.is_cut);
         let (written, then) = match running.call {
