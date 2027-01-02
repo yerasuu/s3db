@@ -35,6 +35,8 @@ mod clock_verdict;
 mod conditional_delete;
 #[path = "s3_semantics/conditional_put.rs"]
 mod conditional_put;
+#[path = "s3_semantics/damaged_uploads.rs"]
+mod damaged_uploads;
 #[path = "s3_semantics/destroyed_databases.rs"]
 mod destroyed_databases;
 #[path = "s3_semantics/directory_keys.rs"]
@@ -1124,11 +1126,12 @@ async fn a_failed_probe_deletes_nothing_and_is_repeated() {
     assert!(fake.keys().is_empty());
 }
 
-/// `RequestTimeout` is a 400 about a slow connection and `BadDigest` about a body that
+/// `RequestTimeout` is a 400 about a slow connection and the rest about a body that
 /// arrived damaged, and the conditional calls get no retry from the SDK.
 #[tokio::test]
 async fn a_conditional_write_that_arrived_late_or_damaged_is_retried() {
-    for code in ["RequestTimeout", "BadDigest"] {
+    let damaged = ["BadDigest", "XAmzContentSHA256Mismatch", "XAmzContentChecksumMismatch"];
+    for code in ["RequestTimeout"].into_iter().chain(damaged) {
         let (fake, s3) = Fake::start(Endpoint::FailsOnce(400, code)).await;
         assert_eq!(retrying(s3).put_cas("k", b"v".to_vec(), None).await.unwrap(), Cas::Ok);
         assert_eq!(fake.count("PUT k"), 2, "{code}");

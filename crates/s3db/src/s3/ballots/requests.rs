@@ -1,8 +1,9 @@
 //! The requests that the ballots take. None has a condition, and no object is written twice.
 
 use super::super::{
-    BAD_DIGEST, DELETE_BATCH_SIZE, RESPONSE_TIMEOUT, Retries, S3Backend, attempts_of, body, content_md5, is_not_found,
-    listed_entries, listing, no_such_object, past_the_end, raw_status, rejects_key, status_is_permanent, tag_if,
+    DELETE_BATCH_SIZE, RESPONSE_TIMEOUT, Retries, S3Backend, attempts_of, body, content_md5, is_damaged_on_its_way,
+    is_not_found, listed_entries, listing, no_such_object, past_the_end, raw_status, rejects_key, status_is_permanent,
+    tag_if,
 };
 use super::deciding::bare;
 use super::names::Key;
@@ -11,7 +12,6 @@ use crate::error::{check, fail};
 use anyhow::{Context, Result};
 use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::{Builder, RequestChecksumCalculation};
-use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{Delete, ObjectIdentifier};
 use bytes::Bytes;
@@ -91,7 +91,7 @@ impl S3Backend {
         let Err(err) = put.config_override(config).send().await else {
             return Ok(Delivery::Arrived);
         };
-        if err.code() == Some(BAD_DIGEST) {
+        if is_damaged_on_its_way(&err) {
             tracing::warn!(
                 target: "s3db::s3",
                 %key,

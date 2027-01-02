@@ -91,6 +91,10 @@ file twice for it, once to compute it and once to send it. With `experimental_ar
 With both, `put_stream` also compares that MD5 with the ETag of what was stored, where that is an MD5. Batch deletes carry the same checksum as uploads, and nothing
 is deleted if they arrive damaged.
 
+Some servers call it `XAmzContentSHA256Mismatch` or `XAmzContentChecksumMismatch`, which is sent again as well. Others
+answer `SignatureDoesNotMatch`, as to a wrong credential. An upload or a batch delete turned down for that is sent once
+more by the driver, and fails if it is turned down again. `RetryBackend` doesn't repeat it then.
+
 Downloads are checked too. With `s3` the SDK compares them with the checksum that the store has of the object, if any.
 With `r2` it is the MD5 in the ETag, where that is one: not for an object uploaded in parts, stored with a
 `Content-Encoding` or encrypted with a key of your own, which are read without this check. A damaged download fails with
