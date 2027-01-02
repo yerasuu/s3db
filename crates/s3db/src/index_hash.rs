@@ -64,7 +64,7 @@ use zeroize::Zeroizing;
 mod entry;
 pub mod rehash;
 
-pub(crate) use entry::MARK;
+pub(crate) use entry::{COPY, MARK, split_copy};
 pub use entry::{HashedEntry, VALUE_BLOCK};
 
 /// Where a bucket's index hash secret is kept.

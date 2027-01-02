@@ -6,9 +6,10 @@
 use anyhow::{Result, bail};
 use futures::future::BoxFuture;
 use s3db::ErrorKind;
+use s3db::index_hash::HashedEntry;
 use s3db::{
-    Backend, CacheConfig, CachedBackend, Cas, Cipher, CipherAlgorithm, DeleteOutcome, LocalBackend, LocalEngine,
-    LocalParams, NoopMetrics, Segment, ShardedIndex, put_json,
+    Backend, CacheConfig, CachedBackend, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, LocalBackend,
+    LocalEngine, LocalParams, NoopMetrics, Segment, ShardedIndex, get_json, put_json,
 };
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -709,6 +710,76 @@ async fn a_claim_withdrawn_while_it_is_being_moved_is_held_only_if_acknowledged(
         assert_eq!(held == Some(owner("first")), told, "{context}: {held:?}");
         assert!(told || rival, "{context}: nobody else wants it");
     }
+}
+
+/// A rival that knows the new layout claims a name in it, for the same value. Then the claimant writes to the old one, and
+/// the rebalance drops that before it is withdrawn. Returns the store where that happens, and the
+/// claimant.
+async fn dropped_for_an_equal_claim(inner: &Arc<dyn Backend>, name: &str) -> (Hooked, ShardedIndex) {
+    let stale = index();
+    stale
+        .resolve::<String>(inner.as_ref(), &cipher(), "nobody")
+        .await
+        .unwrap();
+    index().begin_rebalance(inner.as_ref(), &cipher()).await.unwrap();
+    assert!(claim(inner.as_ref(), name, "same").await);
+    let backend = Hooked::new(inner.clone());
+    let other = inner.clone();
+    backend.once(At::BeforeDelete, &stray("0", name), async move {
+        index().complete_rebalance(other.as_ref(), &cipher()).await
+    });
+    (backend, stale)
+}
+
+/// By the value alone it can't be told from a claim of this call that the rebalance moved, so that both had it.
+#[tokio::test]
+async fn of_two_claims_with_the_same_value_only_one_is_acknowledged() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = local(dir.path());
+    let name = moving_names(1).await.remove(0);
+    let (backend, stale) = dropped_for_an_equal_claim(&inner, &name).await;
+
+    let told = stale.claim_once(&backend, &cipher(), &name, &owner("same")).await;
+
+    backend.assert_hook_ran();
+    assert_eq!(ErrorKind::of(&told.unwrap_err()), ErrorKind::Unconfirmed);
+    assert_eq!(resolve(inner.as_ref(), &name).await, Some(owner("same")));
+}
+
+/// It only asks for the value to be there, whoever wrote it.
+#[tokio::test]
+async fn a_reindex_takes_an_equal_claim_for_its_own() {
+    const NAMES: Collection = Collection::new("names");
+    let dir = tempfile::tempdir().unwrap();
+    let inner = local(dir.path());
+    let name = moving_names(1).await.remove(0);
+    let stored = NAMES.put(inner.as_ref(), &cipher(), "entry", &name, None).await;
+    assert_eq!(stored.unwrap(), Cas::Ok);
+    let (backend, stale) = dropped_for_an_equal_claim(&inner, &name).await;
+
+    let pointers = |_: &str, name: &String| [(name.clone(), owner("same"))];
+    let report = stale.reindex(&backend, &cipher(), &NAMES, pointers).await.unwrap();
+
+    backend.assert_hook_ran();
+    assert!(report.conflicts.is_empty() && report.is_complete(), "{report:?}");
+}
+
+/// Whoever has the key of an entry reads it with these, also after a rebalance.
+#[tokio::test]
+async fn a_moved_entry_reads_like_any_other_by_its_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = local(dir.path());
+    let name = moving_names(1).await.remove(0);
+    assert!(claim(backend.as_ref(), &name, "first").await);
+    rebalance(backend.as_ref()).await.unwrap();
+    let key = stray("1", &name);
+
+    let (read, _) = get_json::<String>(backend.as_ref(), &key, &cipher()).await.unwrap();
+    assert_eq!(read, owner("first"));
+    let plain = cipher().open(&key, &backend.get(&key).await.unwrap().0).unwrap();
+    let entry = HashedEntry::parse(&plain).unwrap();
+    assert!(entry.indexed.is_none());
+    assert!(HashedEntry::parse(&[0xc1, 1, b'0']).is_err(), "cut short");
 }
 
 /// Layouts no rebalance writes. Taken at their word, some mean listing

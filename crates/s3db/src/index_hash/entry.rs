@@ -24,8 +24,13 @@ use anyhow::Result;
 
 /// First byte of what an index keeps that is not just what the caller stored.
 pub(crate) const MARK: u8 = 0xc1;
+/// Follows [`MARK`] in an entry that a rebalance of a [`crate::ShardedIndex`] moved. Then come the
+/// [`ORIGIN_LEN`] bytes of what it was made from, which only that index looks at, and the entry as it
+/// was. Part of the stored layout.
+pub(crate) const COPY: u8 = 1;
+pub(crate) const ORIGIN_LEN: usize = 32;
 /// Follows [`MARK`] in an entry with its value. `crate::sharded_index` has its
-/// own for what a rebalance leaves.
+/// own for a reservation.
 const WITH_VALUE: u8 = 2;
 const HEADER_LEN: usize = 6;
 /// Values of up to this many bytes all take the same space.
@@ -61,8 +66,10 @@ impl<'a> HashedEntry<'a> {
     /// # Errors
     ///
     /// [`crate::ErrorKind::Corrupt`] when it says that it has its value and doesn't,
-    /// and for what a rebalance leaves in a [`crate::ShardedIndex`] on its way.
+    /// and for what a rebalance of a [`crate::ShardedIndex`] puts where it is about to
+    /// move an entry.
     pub fn parse(plain: &'a [u8]) -> Result<Self> {
+        let plain = split_copy(plain)?.map_or(plain, |(_origin, entry)| entry);
         let Some(marked) = plain.strip_prefix(&[MARK]) else {
             return Ok(HashedEntry {
                 indexed: None,
@@ -105,4 +112,15 @@ impl<'a> HashedEntry<'a> {
         plain.extend(stored);
         Ok(plain)
     }
+}
+
+/// The origin and the entry of a [`COPY`], `None` if `plain` isn't one.
+pub(crate) fn split_copy(plain: &[u8]) -> Result<Option<(&[u8], &[u8])>> {
+    let Some(copy) = plain.strip_prefix(&[MARK, COPY]) else {
+        return Ok(None);
+    };
+    let Some(parts) = copy.split_at_checked(ORIGIN_LEN) else {
+        crate::error::fail!(Corrupt, "a moved index entry is cut short");
+    };
+    Ok(Some(parts))
 }

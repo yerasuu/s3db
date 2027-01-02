@@ -37,9 +37,10 @@
 //!   claimant died first, it is a stray: a layout never comes back, so nothing
 //!   finds it, and the end of a rebalance and [`ShardedIndex::maybe_rebalance`]
 //!   delete those they see.
-//! - **A copy names the write it was made from** until its old key is deleted,
-//!   which is how a claimant that withdrew that write learns that it is held
-//!   all the same.
+//! - **A copy names the write it was made from**, which is how a claimant that
+//!   withdrew that write learns that it is held all the same. It keeps the name
+//!   for good, through later rebalances too: nothing tells when the claimant will
+//!   look, and by its value alone it can't be told from a rival's.
 //!
 //! Reads check new, old, then new again while a rebalance is in flight, so
 //! an entry moving between two of those reads is still found. What the new key
@@ -73,7 +74,7 @@ use crate::hashed_copy::clear::{Clear, Layout};
 use crate::hashed_copy::rehash::{Rehash, To, hasher_of};
 use crate::hashed_copy::{RehashReport, UnhashedClearReport};
 use crate::index::Segment;
-use crate::index_hash::{HashedEntry, MARK};
+use crate::index_hash::{COPY, HashedEntry, MARK, split_copy};
 use crate::metrics::{MetricsRecorder, escape_label_value};
 use crate::nesting::{PAGE_KEYS, ensure_index_listed, index_may_nest, is_witness, may_create, visit_whole};
 use crate::payload::{decode, encode, get_cached_record, get_record_or_default, list_all_keys, put_json};
@@ -519,6 +520,10 @@ impl ShardedIndex {
     /// The outcome is unknown: `raw` may or may not be claimed. Resolve it
     /// before deciding anything.
     ///
+    /// One of them is [`crate::ErrorKind::Unconfirmed`] if a rebalance moved or dropped what this wrote,
+    /// and `raw` is now claimed for an equal value without a sign of who did it. So a value
+    /// should name its owner: resolving it then tells.
+    ///
     /// Not so for [`crate::ErrorKind::Refused`], which claimed nothing: it would be an entry
     /// that the store may leave out of its listings, see [`crate::SecondaryIndex::put_raw`].
     /// Also in an index without an epoch record whose claims a store that
@@ -533,11 +538,21 @@ impl ShardedIndex {
         raw: &str,
         value: &T,
     ) -> Result<bool> {
-        self.claim_encoded(backend, cipher, raw, &encode(raw, value)?).await
+        match self.claim_encoded(backend, cipher, raw, &encode(raw, value)?).await? {
+            Claimed::Now | Claimed::Before => Ok(true),
+            Claimed::ByAnother => Ok(false),
+            Claimed::Unknown => crate::error::fail!(
+                Unconfirmed,
+                "{}/{}: the value is claimed for what this call asked, and a rebalance left no way to tell whether by it \
+                 or by another one",
+                self.root,
+                self.kind
+            ),
+        }
     }
 
     /// [`Self::claim_once`] with the caller's value already serialized.
-    async fn claim_encoded(&self, backend: &dyn Backend, cipher: &Cipher, raw: &str, value: &[u8]) -> Result<bool> {
+    async fn claim_encoded(&self, backend: &dyn Backend, cipher: &Cipher, raw: &str, value: &[u8]) -> Result<Claimed> {
         let plain = self.segment.entry(raw.as_bytes(), value.to_vec())?;
         let mut epoch = self
             .current_epoch(backend, cipher, Read::Uncached, Asker::Claim(raw))
@@ -554,19 +569,20 @@ impl ShardedIndex {
                 && let Some((sealed, _)) = read_uncached(backend, &old_key).await?
                 && let Some(held) = open_lenient(cipher, &old_key, sealed)
             {
-                if !own.include(&held) {
+                let seen = own.tell(&held);
+                if seen != Claimed::Before {
                     if own.hashes.is_empty() {
-                        return Ok(false);
+                        return Ok(seen);
                     }
                     // An earlier write of this call may have been moved before the
                     // claim found here reached the old key: refusing it without
                     // looking would leave the segment held by nobody.
-                    let held = holds_own_write(backend, cipher, &key, &own).await?;
+                    let moved = find_own_write(backend, cipher, &key, &own).await?;
                     let now = self
                         .fetch_epoch(backend, cipher, Read::Uncached, Asker::Claim(raw))
                         .await?;
                     if now.prefix_bits == epoch.prefix_bits {
-                        return Ok(held);
+                        return Ok(moved.unwrap_or(seen));
                     }
                     epoch = now;
                     continue;
@@ -613,7 +629,7 @@ impl ShardedIndex {
                 }
             };
             if self.key_for(raw, now.prefix_bits)? == key {
-                return Ok(claimed != Claimed::ByAnother);
+                return Ok(claimed);
             }
             // The write went to a layout a rebalance has since started
             // emptying, where it excludes nobody.
@@ -818,7 +834,11 @@ impl ShardedIndex {
         is_same: impl Fn(&str, &[u8]) -> Result<bool>,
     ) -> Result<Held> {
         for _ in 0..MAX_UPDATE_ATTEMPTS {
-            if self.claim_encoded(backend, cipher, raw, value).await? {
+            // Any other answer goes by what is there, whoever wrote it.
+            if matches!(
+                self.claim_encoded(backend, cipher, raw, value).await?,
+                Claimed::Now | Claimed::Before
+            ) {
                 return Ok(Held::Now);
             }
             // `None`: released since the claim was refused.
@@ -1416,10 +1436,6 @@ const IN_TRANSIT: u8 = MARK;
 /// Follows [`IN_TRANSIT`] in a reservation. Then come random bytes, which keep two
 /// reservations apart whatever the sealing does. Part of the stored layout.
 const RESERVATION: u8 = 0;
-/// Follows [`IN_TRANSIT`] in a copy whose old key may still be there. Then come
-/// the [`sealed_hash`] of the write it was made from and the claim as it was.
-const COPY: u8 = 1;
-const HASH_LEN: usize = 32;
 
 /// What a key of the index holds.
 enum Stored {
@@ -1433,7 +1449,8 @@ pub(crate) struct Claim {
     pub(crate) indexed: Option<Vec<u8>>,
     /// The caller's value, serialized.
     pub(crate) value: Vec<u8>,
-    /// The [`sealed_hash`] of the write a [`COPY`] was made from.
+    /// The [`sealed_hash`] of the write a [`COPY`] was made from. Claims that releases up to 0.8.x
+    /// moved don't have it.
     origin: Option<String>,
 }
 
@@ -1471,17 +1488,15 @@ fn open_entry(cipher: &Cipher, key: &str, sealed: &[u8]) -> Result<Stored> {
     let plain = cipher
         .open(key, sealed)
         .map_err(|e| crate::error::ErrorKind::Corrupt.context(e, format!("couldn't open {key}")))?;
-    match plain.as_slice() {
-        [IN_TRANSIT, RESERVATION, ..] => Ok(Stored::Reserved),
-        [IN_TRANSIT, COPY, copy @ ..] => {
-            let (origin, plain) = copy
-                .split_at_checked(HASH_LEN)
-                .ok_or_else(|| crate::error::ErrorKind::Corrupt.tag(anyhow!("{key} is invalid")))?;
-            let origin = String::from_utf8_lossy(origin).into_owned();
-            Ok(Stored::Claim(Claim::parse(key, plain, Some(origin))?))
-        }
-        plain => Ok(Stored::Claim(Claim::parse(key, plain, None)?)),
+    if plain.starts_with(&[IN_TRANSIT, RESERVATION]) {
+        return Ok(Stored::Reserved);
     }
+    Ok(Stored::Claim(
+        match split_copy(&plain).with_context(|| format!("{key} is invalid"))? {
+            Some((origin, entry)) => Claim::parse(key, entry, Some(String::from_utf8_lossy(origin).into_owned()))?,
+            None => Claim::parse(key, &plain, None)?,
+        },
+    ))
 }
 
 /// The claim at `key`, `None` for a reservation.
@@ -1540,27 +1555,34 @@ struct OwnWrites<'a> {
     /// Whether they may be below the key of another entry, see [`crate::nesting`].
     may_nest: bool,
     hashes: Vec<String>,
-    /// A rebalance took one of them before it could be withdrawn. It either
-    /// moved it, and the entry in the current layout is this claim's, or
-    /// dropped it for losing to another. Once the move is over only the value
-    /// can tell which, so two claimants storing the same one could both be told
-    /// they hold it: a value should name its owner.
+    /// One of them was gone before it could be withdrawn. A rebalance either
+    /// moved it or dropped it for losing to another.
     taken: bool,
 }
 
 impl OwnWrites<'_> {
-    fn include(&self, claim: &Claim) -> bool {
-        claim.origin.as_ref().is_some_and(|origin| self.hashes.contains(origin))
-            || self.taken && claim.value == self.value
+    /// Whose `claim` is, which this call found in its way.
+    fn tell(&self, claim: &Claim) -> Claimed {
+        if claim.origin.as_ref().is_some_and(|origin| self.hashes.contains(origin)) {
+            Claimed::Before
+        } else if self.taken && claim.value == self.value {
+            // A release up to 0.8.x that runs the rebalance takes the origin off the copy, and a
+            // `reencrypt` before the move gives it another one.
+            Claimed::Unknown
+        } else {
+            Claimed::ByAnother
+        }
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Claimed {
     Now,
     /// By an earlier write of the same call, moved here by a rebalance.
     Before,
     ByAnother,
+    /// For the same value, by an earlier write of the same call or by another one.
+    Unknown,
 }
 
 /// Writes `sealed` to `key` unless a claim is already there.
@@ -1592,11 +1614,10 @@ async fn claim_key(
             None => None,
             Some((stored, etag)) => match open_lenient(cipher, key, stored) {
                 None => Some(etag),
-                Some(claim) if own.include(&claim) => return Ok(Claimed::Before),
-                // With the same value it may be this claim, which somebody sealed again.
-                Some(claim) => match unknown.filter(|_| claim.value == own.value) {
-                    Some(error) => return Err(error),
-                    None => return Ok(Claimed::ByAnother),
+                Some(claim) => match (own.tell(&claim), unknown) {
+                    // With the same value it may be this claim, which somebody sealed again.
+                    (Claimed::ByAnother, Some(error)) if claim.value == own.value => return Err(error),
+                    (told, _) => return Ok(told),
                 },
             },
         };
@@ -1604,19 +1625,24 @@ async fn claim_key(
     crate::error::fail!(Conflict, "{key}: kept changing while it was being claimed")
 }
 
-/// Whether a rebalance moved one of this claim's writes to `key`. `false` is
-/// final: a reservation found there may be for such a write, seen before it was
+/// Whose claim is at `key`, where a rebalance may have moved one of this claim's writes. `None`, if
+/// there is none, is final: a reservation found there may be for such a write, seen before it was
 /// withdrawn, and is deleted so that it doesn't become a copy of it afterwards.
-async fn holds_own_write(backend: &dyn Backend, cipher: &Cipher, key: &str, own: &OwnWrites<'_>) -> Result<bool> {
+async fn find_own_write(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    key: &str,
+    own: &OwnWrites<'_>,
+) -> Result<Option<Claimed>> {
     for _ in 0..MAX_UPDATE_ATTEMPTS {
         let Some((stored, etag)) = read_uncached(backend, key).await? else {
-            return Ok(false);
+            return Ok(None);
         };
         if let Some(claim) = open_lenient(cipher, key, stored) {
-            return Ok(own.include(&claim));
+            return Ok(Some(own.tell(&claim)));
         }
         if or_look_again(delete_marking(backend, key, &etag).await)? == Cas::Ok {
-            return Ok(false);
+            return Ok(None);
         }
     }
     crate::error::fail!(Conflict, "{key}: kept changing while it was being claimed")
@@ -1694,12 +1720,9 @@ async fn move_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_k
         let _ = or_look_again(delete_marking(backend, old_key, &old_etag).await)?;
         return Ok(true);
     };
-    // A copy that is still one here is of a withdrawn write, and its claimant
-    // may not have looked for it yet: it stays recognizable for good.
-    let is_original = claim.origin.is_none();
-    let origin = claim.origin.clone().unwrap_or_else(|| sealed_hash(&sealed));
-    let mut claim = Claim {
-        origin: Some(origin.clone()),
+    // Of a copy it is that of the first write, the one that its claimant knows.
+    let claim = Claim {
+        origin: Some(claim.origin.unwrap_or_else(|| sealed_hash(&sealed))),
         ..claim
     };
 
@@ -1709,7 +1732,7 @@ async fn move_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_k
     let Some((existing, new_etag)) = read_uncached(backend, new_key).await? else {
         return Ok(true); // released since, the next pass looks again
     };
-    let unfinished_copy = match open_entry(cipher, new_key, &existing)? {
+    match open_entry(cipher, new_key, &existing)? {
         Stored::Reserved => {
             // After reading the reservation, never before: released from here
             // on, the entry takes the reservation with it.
@@ -1722,30 +1745,18 @@ async fn move_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_k
             }
             let copy = seal_claim(cipher, new_key, &claim)?;
             // Also if it was there and somebody replaced it since: the next pass goes by what there is then.
-            if or_look_again(backend.put_cas(new_key, copy.clone(), Some(&new_etag)).await)? == Cas::Conflict {
+            if or_look_again(backend.put_cas(new_key, copy, Some(&new_etag)).await)? == Cas::Conflict {
                 return Ok(true);
             }
-            Some(copy)
         }
-        // A copy another run made of this very entry, and hasn't finished.
-        Stored::Claim(held) if held.origin.as_ref() == Some(&origin) => Some(existing),
-        // Somebody holds the segment under the current layout, and the old key
-        // is a claim that was never acknowledged: drop it.
-        Stored::Claim(_) => None,
-    };
-    // On a conflict the old key was released, withdrawn or dropped by another
-    // run, or that can't be told from this delete. The copy stays as it is: the release deletes it, and the claimant
-    // that withdrew its write has to recognize it.
-    if or_look_again(delete_marking(backend, old_key, &old_etag).await)? == Cas::Ok
-        && is_original
-        && let Some(copy) = unfinished_copy
-        && let Some((stored, etag)) = read_uncached(backend, new_key).await?
-        && stored == copy
-    {
-        claim.origin = None;
-        let plain = seal_claim(cipher, new_key, &claim)?;
-        // A `Conflict` is a release or a newer claim, which stand.
-        let _ = or_look_again(backend.put_cas(new_key, plain, Some(&etag)).await)?;
+        // A copy another run made of this very entry. Or somebody holds the segment
+        // under the current layout, and the old key is a claim that was never
+        // acknowledged. It goes in both cases.
+        Stored::Claim(_) => {}
     }
+    // On a conflict the old key was released, withdrawn or dropped by another
+    // run, or that can't be told from this delete. The copy stays as it is: a release deletes it, and the claimant
+    // that withdrew its write has to recognize it.
+    let _ = or_look_again(delete_marking(backend, old_key, &old_etag).await)?;
     Ok(true)
 }

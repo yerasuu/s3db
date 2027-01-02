@@ -1017,6 +1017,15 @@
   stored, and the value could be refused although it was free. Now it is claimed like any free one.
   - It reads the claim past the caches, as `confirm_claim` does.
   - It fails with `ErrorKind::Conflict` if the value was claimed and released again and again during the call.
+- **Two `ShardedIndex::claim_once` of one value, for equal pointers, can no longer both return `true`.** It took a rebalance
+  that ended just then: whoever had written to the old layout recognized its claim by the pointer, and so also the one
+  of somebody else. Now it goes by which write the entry was made from.
+  - **It can fail with `ErrorKind::Unconfirmed` in that case**: the value is claimed for an equal pointer and nothing says by
+    whom. It also can if a process with 0.8.x or older runs the rebalance, or `reencrypt` runs during it. Keep who owns it
+    in the pointer, and `resolve` tells. `reindex` counts such a claim as made, as before.
+  - Every entry that a rebalance moves keeps the mark that says so, which takes 34 bytes more, and moving it takes two
+    requests less. Until now only a few kept it. The `ShardedIndex` of 0.7.0 and later reads them, but `get_json`,
+    `HashedEntry::parse` and `s3db-inspect get` of older releases don't: now they do.
 
 ### Indexes on MinIO
 
