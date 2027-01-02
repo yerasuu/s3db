@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::AbortHandle;
 
@@ -510,7 +510,9 @@ impl Fake {
         !is_check(&request.key) && seen.iter().filter(|request| !is_check(request)).count() == 1
     }
 
-    async fn serve(self: Arc<Self>, mut socket: TcpStream) {
+    async fn serve(self: Arc<Self>, socket: TcpStream) {
+        // A head is read a byte at a time, which unbuffered is a call to the kernel for each.
+        let mut socket = BufReader::new(socket);
         while let Some(mut request) = read_request(&mut socket, &self.before_body).await {
             self.seen
                 .lock()
@@ -662,7 +664,10 @@ impl Fake {
     }
 
     async fn answer_in_time(&self, request: &Request) -> Response {
-        if matches!(request.method.as_str(), "PUT" | "POST" | "DELETE") {
+        // Only these two list from it, and a copy of the whole store for each write of every test is dear.
+        if matches!(self.endpoint, Endpoint::ListsLate | Endpoint::ListsDeleted)
+            && matches!(request.method.as_str(), "PUT" | "POST" | "DELETE")
+        {
             *self.before.lock().unwrap() = self.snapshot();
         }
         let found = self.objects.lock().unwrap().get(&request.key).cloned();
@@ -725,13 +730,15 @@ impl Fake {
             return self.delete_batch(&request.body);
         }
         if request.query.contains_key("list-type") {
-            let mut shown = self.snapshot();
-            match self.endpoint {
-                Endpoint::ListsLate => shown = self.before.lock().unwrap().clone(),
-                Endpoint::ListsDeleted => shown.extend(self.before.lock().unwrap().clone()),
-                _ => {}
-            }
-            return self.list(&request.query, &shown);
+            return match self.endpoint {
+                Endpoint::ListsLate => self.list(&request.query, &self.before.lock().unwrap()),
+                Endpoint::ListsDeleted => {
+                    let mut shown = self.snapshot();
+                    shown.extend(self.before.lock().unwrap().clone());
+                    self.list(&request.query, &shown)
+                }
+                _ => self.list(&request.query, &self.objects.lock().unwrap()),
+            };
         }
         let current = stored.as_ref().map(|(_, version)| etag(*version));
         let if_match = match (self.endpoint, request.method.as_str()) {
@@ -956,10 +963,16 @@ fn unframed(mut framed: &[u8]) -> Vec<u8> {
     }
 }
 
-async fn read_request(socket: &mut TcpStream, before_body: &Mutex<Option<unruly_store::Hold>>) -> Option<Request> {
+async fn read_request(
+    socket: &mut BufReader<TcpStream>,
+    before_body: &Mutex<Option<unruly_store::Hold>>,
+) -> Option<Request> {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         head.push(socket.read_u8().await.ok()?);
+        // A turn for each byte, as off the socket: requests sent at once arrive the shorter first, which tests of races
+        // count on.
+        tokio::task::consume_budget().await;
     }
     let head = String::from_utf8(head).unwrap();
     let mut lines = head.lines();
