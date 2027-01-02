@@ -2,7 +2,7 @@
 
 use super::content_md5::Sent;
 use super::unanswered::Kind;
-use super::{S3Backend, is_damaged_on_its_way, twice_if, upload, was_signed_wrong};
+use super::{S3Backend, twice_if, upload, was_refused_as_damaged};
 use anyhow::{Context, Result, bail, ensure};
 #[cfg(feature = "streaming")]
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
@@ -69,12 +69,10 @@ impl S3Backend {
             put.interceptor(watch.clone()).interceptor(flight.attempts()).send()
         };
         // Nobody above can go on from here, so what is damaged on its way has to be sent again here as well.
-        let is_refused_as_damaged =
-            |answer: &_| was_signed_wrong(answer) || answer.as_ref().is_err_and(is_damaged_on_its_way);
         tokio::select! {
             // An answer that arrives with the limit still counts.
             biased;
-            answer = twice_if(is_refused_as_damaged, send) => answer.context("sending it again failed"),
+            answer = twice_if(was_refused_as_damaged, send) => answer.context("sending it again failed"),
             limit = watch.unanswered() => bail!("it was sent again, and not answered in {limit:?}"),
         }
     }

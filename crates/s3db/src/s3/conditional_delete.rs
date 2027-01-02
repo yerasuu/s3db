@@ -12,7 +12,7 @@ use super::conditional_put::{PAUSE, WRITERS};
 use super::probing::Probing;
 use super::{
     DELETE_PROBE_PREFIX, S3Backend, WRONG_ETAG, is_damaged_on_its_way, is_not_found, raw_status, status_is_permanent,
-    tag_if, twice_if, was_signed_wrong,
+    tag_if, twice_if, was_refused_as_damaged,
 };
 use crate::backend::is_permanent;
 use crate::pulse::Pulse;
@@ -207,7 +207,7 @@ impl S3Backend {
             let put = self.client().put_object().bucket(&self.bucket).key(&key);
             put.body(ByteStream::from_static(BODY)).send()
         };
-        let created = twice_if(was_signed_wrong, send).await;
+        let created = twice_if(was_refused_as_damaged, send).await;
         let created = created.or_else(|err| {
             let permanent = status_is_permanent(&err);
             tag_if(

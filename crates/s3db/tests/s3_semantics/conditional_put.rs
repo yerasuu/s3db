@@ -277,6 +277,80 @@ async fn credentials_that_can_not_delete_leave_two_objects() {
     assert!(keys[..2].iter().all(|key| key.starts_with(PUT_PROBE)), "{keys:?}");
 }
 
+/// As MEGA S4 and others say of a body damaged on its way.
+const REFUSED_AS_DAMAGED: [fn() -> Mishap; 4] = [
+    || Mishap::Answer(400, "BadDigest"),
+    || Mishap::Answer(400, "XAmzContentSHA256Mismatch"),
+    || Mishap::Answer(400, "XAmzContentChecksumMismatch"),
+    || Mishap::Damage,
+];
+
+#[tokio::test]
+async fn a_probe_write_that_is_alone_and_refused_as_damaged_is_sent_once_more() {
+    for mishap in REFUSED_AS_DAMAGED {
+        for earlier in 0..ALONE {
+            let (fake, s3) = Fake::start(Endpoint::Aws).await;
+            next_probe(&fake, earlier, mishap());
+            assert_eq!(
+                s3.put_cas("k", b"v".to_vec(), None).await.unwrap(),
+                Cas::Ok,
+                "{earlier}"
+            );
+            assert_eq!(probe_puts(&fake), PROBE + 1, "{earlier}");
+            assert_eq!(fake.keys(), ["k"]);
+        }
+    }
+}
+
+/// Sent again it would come after the others. One refused write leaves the race able to tell; with only the winner left
+/// there is another race.
+#[tokio::test]
+async fn a_race_write_refused_as_damaged_is_not_sent_again() {
+    for mishap in REFUSED_AS_DAMAGED {
+        for earlier in [ALONE, ALONE + WRITERS] {
+            for (damaged, more) in [(1, 0), (WRITERS - 1, WRITERS)] {
+                let (fake, s3) = Fake::start(Endpoint::Aws).await;
+                next_probe(&fake, earlier, mishap());
+                for _ in 1..damaged {
+                    next_probe(&fake, 0, mishap());
+                }
+                let put = s3.put_cas("k", b"v".to_vec(), None).await;
+                assert_eq!(put.unwrap(), Cas::Ok, "{earlier} {damaged}");
+                assert_eq!(probe_puts(&fake), PROBE + more, "{earlier} {damaged}");
+                assert_eq!(fake.keys(), ["k"]);
+            }
+        }
+    }
+}
+
+/// Only one write of each race was looked at, so nothing has competed with it.
+#[tokio::test]
+async fn races_whose_writes_are_refused_as_damaged_say_nothing_of_the_server() {
+    for endpoint in [Endpoint::Aws, Endpoint::TakesOverlapping("if-none-match")] {
+        for mishap in REFUSED_AS_DAMAGED {
+            let (fake, s3) = Fake::start(endpoint).await;
+            for race in 0..3 {
+                next_probe(&fake, if race == 0 { ALONE } else { 1 }, mishap());
+                for _ in 2..WRITERS {
+                    next_probe(&fake, 0, mishap());
+                }
+            }
+            let error = s3.put_cas("k", b"v".to_vec(), None).await.unwrap_err();
+            assert!(!s3db::backend::is_permanent(&error), "{error:#}");
+            assert!(format!("{error:#}").contains("nothing was written"), "{error:#}");
+            assert_eq!(probe_puts(&fake), ALONE + 3 * WRITERS);
+            assert!(fake.keys().is_empty(), "{:?}", fake.keys());
+
+            // Not remembered.
+            let put = s3.put_cas("k", b"v".to_vec(), None).await;
+            match endpoint {
+                Endpoint::Aws => assert_eq!(put.unwrap(), Cas::Ok),
+                _ => assert_refused_for_overlaps(put, "If-None-Match"),
+            }
+        }
+    }
+}
+
 /// R2 takes one write per second to the same key, and AWS answers a `409` while another
 /// request for it is under way. Neither says anything about the condition.
 #[tokio::test]

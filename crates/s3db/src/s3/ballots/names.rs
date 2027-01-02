@@ -161,7 +161,7 @@ pub(super) fn upload_name() -> Result<String> {
     Ok(format!("{UPLOADS}{:032x}", random()?))
 }
 
-/// Whether `name` is one of [`upload_name`]'s.
+/// Whether `name` is one of `upload_name`'s.
 pub(super) fn is_upload(name: &str) -> bool {
     name.strip_prefix(UPLOADS)
         .is_some_and(|random| hex(random, RANDOM_DIGITS).is_some())

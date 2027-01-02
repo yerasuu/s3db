@@ -234,6 +234,35 @@ async fn a_probe_write_refused_for_its_signature_does_not_fail_the_check() {
     }
 }
 
+/// Nobody else writes those objects, so the write goes again, once.
+#[tokio::test]
+async fn a_probe_object_refused_as_damaged_is_created_again() {
+    for code in ["BadDigest", "XAmzContentSHA256Mismatch", "XAmzContentChecksumMismatch"] {
+        // The object of each race.
+        for earlier in [0, 3] {
+            let (fake, s3) = Fake::start(Endpoint::Aws).await;
+            next_probe(&fake, "PUT", earlier, Mishap::Answer(400, code));
+            let etag = fake.store("k", b"v");
+            let deleted = s3.delete_cas("k", &etag).await;
+            assert_eq!(deleted.unwrap(), Cas::Ok, "{code} {earlier}");
+            assert_eq!(probe_requests(&fake)[0], PUTS + 1, "{code} {earlier}");
+            assert_eq!(fake.keys(), [""; 0], "{code} {earlier}");
+        }
+
+        let (fake, s3) = Fake::start(Endpoint::Aws).await;
+        next_probe(&fake, "PUT", 0, Mishap::Answer(400, code));
+        next_probe(&fake, "PUT", 0, Mishap::Answer(400, code));
+        let etag = fake.store("k", b"v");
+        let error = s3.delete_cas("k", &etag).await.unwrap_err();
+        assert!(!s3db::backend::is_permanent(&error), "{error:#}");
+        assert_eq!(
+            (probe_requests(&fake)[0], fake.keys()),
+            (2, vec!["k".to_string()]),
+            "{code}"
+        );
+    }
+}
+
 /// A wrong credential gets the same answer however often it is asked.
 #[tokio::test]
 async fn a_probe_with_a_wrong_credential_ends_after_two_requests() {

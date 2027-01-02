@@ -42,7 +42,7 @@ use tokio::sync::oneshot;
 const PATIENCE: Duration = Duration::from_millis(20);
 /// How many jobs are rescued at once. More would seldom be faster, as they share the disk. A
 /// job must not wait for another one to begin, nor for somebody else to do something, or this many
-/// of them could wait for good: [`run`] sees to the first, [`nap`] is for the second.
+/// of them could wait for good: [`run`] sees to the first, `nap` is for the second.
 const RESCUERS: usize = 16;
 
 static WATCH: Mutex<Watch> = Mutex::new(Watch {

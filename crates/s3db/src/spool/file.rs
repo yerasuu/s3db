@@ -217,7 +217,7 @@ fn open_orphan(kept: &KeptFile) -> Result<Database, DatabaseError> {
     }
 }
 
-/// Whether the file shows by itself that nothing was ever queued in it: `redb` writes [`MAGIC_LEN`] bytes that
+/// Whether the file shows by itself that nothing was ever queued in it: `redb` writes `MAGIC_LEN` bytes that
 /// say what it is as the last thing of creating it, and no byte after the header is anything but zero, so
 /// there is no write there either. Without the first alone it may be a damaged one.
 fn was_never_finished(kept: &KeptFile) -> Result<bool, BackendError> {

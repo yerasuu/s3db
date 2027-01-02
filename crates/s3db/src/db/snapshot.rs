@@ -92,7 +92,7 @@ impl Snapshot {
     ///
     /// # Errors
     ///
-    /// **None of them says that there is no row.** [`ErrorKind`](crate::ErrorKind):
+    /// **None of them says that there is no row.** [`ErrorKind`]:
     ///
     /// - `NotFound`: `table` didn't exist as of this snapshot.
     /// - `Corrupt`: an object with rows is damaged, was replaced or is missing.

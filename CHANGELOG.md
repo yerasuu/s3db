@@ -497,6 +497,11 @@
   is there has the ETag that the answer to the upload gave.
 - **A write damaged on its way while the server is tried out for conditional deletes costs only that try**, and not the
   delete: others follow. If all of them are damaged the delete fails as before, and the next one tries again.
+- **A `BadDigest` while the server is tried out for conditional writes, or while an object for the conditional delete
+  check is created, no longer fails the write or delete**: a write that nothing else overlaps is sent once more. Writes
+  that race each other aren't, also if refused for their signature: a second attempt came after the others, and what it
+  got could pass a server that mishandles simultaneous writes. If refused writes leave no race able to tell, the check
+  fails with a passing error and is made again.
 
 ### Damaged downloads
 
