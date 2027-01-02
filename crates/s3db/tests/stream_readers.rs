@@ -100,24 +100,30 @@ async fn a_writer_receives_the_stored_bytes() {
     }
 }
 
-crate::not_over_ballots! {
-    "the kind it expects is the one the files engine gave; S3 answers another",
-/// The kind each driver gave for a destination that can't be created because its
-/// directory is missing, which callers may branch on.
-#[tokio::test]
-async fn a_missing_destination_directory_keeps_its_error_kind() {
+/// What a download to a destination whose directory is missing ends in, which callers may branch on.
+async fn kind_without_a_destination_directory(engine: LocalEngine) -> ErrorKind {
     let dir = tempfile::tempdir().unwrap();
-    for (engine, kind) in [
-        (LocalEngine::Files, ErrorKind::NotFound),
-        (LocalEngine::Redb, ErrorKind::Other),
-    ] {
-        let backend = local(&dir.path().join(format!("{engine:?}")), engine);
-        assert_eq!(backend.put_cas("k", b"body".to_vec(), None).await.unwrap(), Cas::Ok);
-        let dest = dir.path().join("missing").join("dest");
-        let error = backend.get_stream("k", &dest).await.unwrap_err();
-        assert_eq!(ErrorKind::of(&error), kind, "{engine:?}: {error:#}");
-        assert!(error.to_string().contains("dest"), "{engine:?}: {error:#}");
-    }
+    let backend = local(&dir.path().join("bucket"), engine);
+    assert_eq!(backend.put_cas("k", b"body".to_vec(), None).await.unwrap(), Cas::Ok);
+    let dest = dir.path().join("missing").join("dest");
+    let error = backend.get_stream("k", &dest).await.unwrap_err();
+    assert!(error.to_string().contains("dest"), "{engine:?}: {error:#}");
+    ErrorKind::of(&error)
+}
+
+/// `NotFound` is for a key that is missing. The S3 driver agrees, with ballots and without.
+#[tokio::test]
+async fn a_missing_destination_directory_is_not_a_missing_key() {
+    let kind = kind_without_a_destination_directory(LocalEngine::Redb).await;
+    assert_eq!(kind, ErrorKind::Other);
+}
+
+crate::not_over_ballots! {
+    "only the files engine answers NotFound, which it keeps because it always has; the others, S3 included, say Other",
+#[tokio::test]
+async fn a_missing_destination_directory_keeps_its_error_kind_in_the_files_engine() {
+    let kind = kind_without_a_destination_directory(LocalEngine::Files).await;
+    assert_eq!(kind, ErrorKind::NotFound);
 }
 }
 
