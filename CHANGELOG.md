@@ -1002,6 +1002,15 @@
   version with two, as after moving a bucket between stores, only one was counted. Nor was one of a newer version that
   a sweep ran into after failing to remove the old one: that report could pass for complete.
 
+### Index claims
+
+- **`SecondaryIndex::claim_self_healing` no longer takes a claim that was just released for one of the default value.** If it
+  was released after refusing the new one, a caller that claimed `T::default()` **was told that it had the value, and nobody
+  did**: another one could then claim it. For any other caller `is_genuine` was asked about a default holder that nobody had
+  stored, and the value could be refused although it was free. Now it is claimed like any free one.
+  - It reads the claim past the caches, as `confirm_claim` does.
+  - It fails with `ErrorKind::Conflict` if the value was claimed and released again and again during the call.
+
 ### Indexes on MinIO
 
 - **`ShardedIndex::complete_rebalance` no longer ends a rebalance with claims left behind.** With an object at exactly

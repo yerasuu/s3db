@@ -211,3 +211,48 @@ async fn a_claim_whose_use_is_unknown_stays() {
     assert!(release(store, &cipher, "ana").await.is_err());
     assert!(release(store, &cipher, "ana").await.unwrap());
 }
+
+/// Whoever had it releases it once the claim was refused, before it is read or before it is replaced. Nobody has it then,
+/// and no holder is made up for that: the default one is a claimant here, and would pass for a genuine one.
+#[tokio::test]
+async fn a_claim_released_before_it_is_taken_over_is_made_again() {
+    for (at, puts_before) in [(Op::Get, 0), (Op::Put, 1)] {
+        for claimant in ["", "bob"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (backend, cipher) = Faulty::new(dir.path());
+            let store = backend.as_ref();
+            assert!(claim(store, &cipher, "ana").await.unwrap());
+            for _ in 0..puts_before {
+                backend.next(Op::Put, KEY, Fault::After(Box::pin(async {})));
+            }
+            let other = backend.sibling();
+            let free = async move { BY_EMAIL.release(other.as_ref(), "a").await.unwrap() };
+            backend.next(at, KEY, Fault::After(Box::pin(free)));
+            let only_ana_is_stale = |held: String| async move { Ok(held != "ana") };
+
+            let claimed = BY_EMAIL
+                .claim_self_healing(store, &cipher, "a", &claimant.to_string(), only_ana_is_stale)
+                .await;
+
+            assert!(claimed.unwrap(), "{claimant:?}: it is free");
+            assert_eq!(holder(store, &cipher).await.as_deref(), Some(claimant));
+            assert!(!backend.has_faults());
+        }
+    }
+}
+
+/// One that is there is somebody's, also if its value is the default.
+#[tokio::test]
+async fn a_default_value_that_is_claimed_is_a_holder_like_any_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let store = backend.as_ref();
+    assert!(claim(store, &cipher, "").await.unwrap());
+    assert!(claim(store, &cipher, "").await.unwrap(), "it has it already");
+    let is_genuine = |held: String| async move { Ok(held.is_empty()) };
+    let claimed = BY_EMAIL
+        .claim_self_healing(store, &cipher, "a", &"bob".to_string(), is_genuine)
+        .await;
+    assert!(!claimed.unwrap());
+    assert_eq!(holder(store, &cipher).await.as_deref(), Some(""));
+}

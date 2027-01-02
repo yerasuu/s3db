@@ -408,10 +408,17 @@ impl SecondaryIndex {
     /// `is_genuine` (typically: look up whatever the existing pointer
     /// refers to, and check it still actually holds this claim) decides
     /// whether to refuse (still genuinely held) or reclaim a stale pointer
-    /// with one more CAS attempt using the etag just read.
+    /// with one more CAS attempt using the etag just read. It is only asked about
+    /// a pointer that is there: if `raw` was released meanwhile, it is claimed
+    /// like any free one.
     ///
     /// Until what `value` refers to holds the claim, somebody else may reclaim it in
     /// turn: settle it with [`Self::confirm_claim`] once it does.
+    ///
+    /// # Errors
+    ///
+    /// What `is_genuine` returns, and when the store fails or the pointer can't be read as a `T`.
+    /// [`ErrorKind::Conflict`] if `raw` was claimed and released again and again meanwhile.
     pub async fn claim_self_healing<T, F, Fut>(
         &self,
         backend: &dyn Backend,
@@ -426,22 +433,36 @@ impl SecondaryIndex {
         Fut: std::future::Future<Output = Result<bool>>,
     {
         let key = self.key(raw)?;
-        match or_look_again(self.put_raw(backend, cipher, raw, value, None).await)? {
-            Cas::Ok => Ok(true),
-            Cas::Conflict => {
-                let (existing, etag) = get_json::<T>(backend, &key, cipher).await?;
-                if &existing == value {
-                    return Ok(true);
-                }
-                if is_genuine(existing).await? {
-                    return Ok(false);
-                }
-                match self.put_raw(backend, cipher, raw, value, etag.as_deref()).await? {
-                    Cas::Ok => Ok(true),
-                    Cas::Conflict => Ok(false),
-                }
+        let mut is_genuine = Some(is_genuine);
+        let mut stale = None;
+        for attempt in 0..MAX_UPDATE_ATTEMPTS {
+            let claimed = self.put_raw(backend, cipher, raw, value, stale.as_deref()).await;
+            if or_look_again(claimed)? == Cas::Ok {
+                return Ok(true);
             }
+            let (existing, etag) = get_json_uncached::<T>(backend, &key, cipher).await?;
+            // Released since it was refused: `existing` is then the default of `T`, which nobody claimed.
+            if etag.is_none() {
+                stale = None;
+                cas_backoff(attempt).await;
+                continue;
+            }
+            if &existing == value {
+                return Ok(true);
+            }
+            // Already asked about another one: whoever wrote this came first.
+            let Some(is_genuine) = is_genuine.take() else {
+                return Ok(false);
+            };
+            if is_genuine(existing).await? {
+                return Ok(false);
+            }
+            stale = etag;
         }
+        crate::error::fail!(
+            Conflict,
+            "{key} was claimed and released {MAX_UPDATE_ATTEMPTS} times during one call"
+        )
     }
 
     /// Frees `raw`, whoever holds it: see [`Self::release_if_held_by`] to check
