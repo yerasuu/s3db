@@ -1,8 +1,8 @@
 //! The requests that the ballots take. None has a condition, and no object is written twice.
 
 use super::super::{
-    DELETE_BATCH_SIZE, RESPONSE_TIMEOUT, Retries, S3Backend, attempts_of, body, is_not_found, listed_entries, listing,
-    no_such_object, past_the_end, raw_status, rejects_key, status_is_permanent, tag_if,
+    BAD_DIGEST, DELETE_BATCH_SIZE, RESPONSE_TIMEOUT, Retries, S3Backend, attempts_of, body, content_md5, is_not_found,
+    listed_entries, listing, no_such_object, past_the_end, raw_status, rejects_key, status_is_permanent, tag_if,
 };
 use super::deciding::bare;
 use super::names::Key;
@@ -10,6 +10,8 @@ use super::objects::{Content, Objects};
 use crate::error::{check, fail};
 use anyhow::{Context, Result};
 use aws_sdk_s3::config::retry::RetryConfig;
+use aws_sdk_s3::config::{Builder, RequestChecksumCalculation};
+use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{Delete, ObjectIdentifier};
 use bytes::Bytes;
@@ -21,6 +23,15 @@ use std::time::Duration;
 const PAGE: i32 = 1000;
 /// The slowest copy that isn't taken for a hung one.
 const MIN_COPY_BYTES_PER_SEC: u64 = 8 << 20;
+
+/// What became of a `PUT` that the store may have carried out.
+#[derive(Clone, Copy, PartialEq)]
+#[must_use]
+pub(super) enum Delivery {
+    Arrived,
+    /// It arrived as something else than was sent, so the store has nothing of it, and never will.
+    Damaged,
+}
 
 pub(super) enum Copied {
     Done,
@@ -71,13 +82,24 @@ impl S3Backend {
     /// # Errors
     ///
     /// Only after a permanent one it is sure that it wasn't stored.
-    pub(super) async fn put_once(&self, key: &Key, name: String, body: Bytes) -> Result<()> {
+    pub(super) async fn put_once(&self, key: &Key, name: String, body: Bytes) -> Result<Delivery> {
         let len = body.len() as u64;
+        let md5 = content_md5::of_bytes(&body).await?;
         let put = self.client().put_object().bucket(&self.bucket).key(&name);
-        let put = put.body(ByteStream::from(body)).customize();
-        let Err(err) = put.config_override(Self::conditional_call(len)).send().await else {
-            return Ok(());
+        let put = put.content_md5(md5).body(ByteStream::from(body)).customize();
+        let config = without_crc32(Self::conditional_call(len));
+        let Err(err) = put.config_override(config).send().await else {
+            return Ok(Delivery::Arrived);
         };
+        if err.code() == Some(BAD_DIGEST) {
+            tracing::warn!(
+                target: "s3db::s3",
+                %key,
+                size = len,
+                "what was sent to the store arrived damaged, and it stored nothing: it is sent again"
+            );
+            return Ok(Delivery::Damaged);
+        }
         let permanent = status_is_permanent(&err);
         let rejected = permanent && rejects_key(&name, &err);
         let err = anyhow::Error::new(err).context(format!("couldn't write {key} to S3"));
@@ -221,10 +243,20 @@ pub(super) fn url_encoded(text: &str) -> String {
     encoded
 }
 
+/// For a `PutObject` with a [`content_md5`], which a store may refuse if it comes with another checksum. MEGA S4 takes no
+/// notice of the CRC32 that the SDK would put in a header.
+pub(super) fn without_crc32(config: Builder) -> Builder {
+    config.request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+}
+
 /// An object at a key that has one thing only, whoever writes it.
 pub(super) async fn store(driver: &S3Backend, key: &str, body: &[u8]) -> Result<()> {
+    let body = Bytes::copy_from_slice(body);
+    let md5 = content_md5::of_bytes(&body).await?;
     let put = driver.client().put_object().bucket(&driver.bucket).key(key);
-    let stored = put.body(ByteStream::from(body.to_vec())).send().await;
+    let put = put.content_md5(md5).body(ByteStream::from(body)).customize();
+    let config = without_crc32(aws_sdk_s3::Config::builder());
+    let stored = put.config_override(config).send().await;
     stored.map(|_| ()).or_else(|err| {
         let permanent = status_is_permanent(&err);
         let err = Err(err).with_context(|| format!("couldn't write {key} to S3"));

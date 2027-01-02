@@ -122,7 +122,7 @@
 //!
 //! Uploads carry a checksum, so that one damaged on its way is turned down instead of stored,
 //! and is sent again. It is the CRC32 of the SDK, or on R2 a `Content-MD5`, which is what its
-//! documentation has. As that goes before the body, [`Backend::put_stream`] reads the file twice
+//! documentation has, as with `experimental_arbitration`. As that goes before the body, [`Backend::put_stream`] reads the file twice
 //! there. Batch deletes carry the same as uploads.
 //!
 //! What arrives damaged isn't returned either. The SDK compares downloads with the checksum that S3
@@ -297,7 +297,7 @@ pub struct S3Backend {
     hides_nested_keys: OnceLock<bool>,
     max_get_bytes: u64,
     max_list_bytes: u64,
-    /// Whether uploads and batch deletes carry a [`content_md5`], as the checksums of the SDK aren't for this store,
+    /// Whether uploads and batch deletes carry a [`content_md5`] also without `ballots`, as the checksums of the SDK aren't for this store,
     /// and downloads are checked against the ETag, as those have none.
     uses_md5: bool,
     unanswered: Unanswered,

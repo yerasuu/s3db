@@ -3,6 +3,7 @@
 //! machine.
 
 use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
 use md5::Digest;
 use s3db::key_rotation::{KeyRing, forget_key, get_or_create_keyring, reencrypt, rotate, scan_key_usage};
 use s3db::ttl::{expire_due, set_expiry};
@@ -225,6 +226,8 @@ enum Mishap {
     StoreHalf,
     /// The same, and what is stored is as long, and isn't the same: see [`garbled`].
     Garble,
+    /// The body of a `PUT` is [`garbled`] on its way here, which MEGA S4 finds out.
+    Damage,
     /// Only the first half of the body arrives, before the connection is closed.
     #[cfg(feature = "streaming")]
     CutBody,
@@ -278,6 +281,8 @@ struct Fake {
     time_servers: Mutex<Vec<String>>,
     /// `METHOD key` of every request, in order.
     seen: Mutex<Vec<String>>,
+    /// The key and the headers of every `PUT`.
+    puts: Mutex<Vec<(String, BTreeMap<String, String>)>>,
 }
 
 /// A fake and its listener, which is closed when this is dropped. Some tests make hundreds of fakes on one runtime, and
@@ -309,6 +314,11 @@ fn garbled(body: &[u8]) -> Vec<u8> {
         *last |= 1 << 7;
     }
     garbled
+}
+
+fn has_wrong_md5(request: &Request) -> bool {
+    let sent = request.headers.get("content-md5");
+    sent.is_some_and(|md5| *md5 != BASE64_STANDARD.encode(md5::Md5::digest(&request.body)))
 }
 
 /// As the lenient servers take an `If-Match`: a list, and `*` with quotes or without.
@@ -343,6 +353,7 @@ impl Fake {
             clock: Mutex::default(),
             time_servers: Mutex::default(),
             seen: Mutex::default(),
+            puts: Mutex::default(),
         });
         let accepting = Arc::clone(&fake);
         let listening = tokio::spawn(async move {
@@ -461,12 +472,19 @@ impl Fake {
     }
 
     async fn serve(self: Arc<Self>, mut socket: TcpStream) {
-        while let Some(request) = read_request(&mut socket, &self.before_body).await {
+        while let Some(mut request) = read_request(&mut socket, &self.before_body).await {
             self.seen
                 .lock()
                 .unwrap()
                 .push(format!("{} {}", request.method, request.key));
             let mishap = self.take_mishap(&format!("{} {}", request.method, request.key));
+            if request.method == "PUT" {
+                let put = (request.key.clone(), request.headers.clone());
+                self.puts.lock().unwrap().push(put);
+            }
+            if matches!(mishap, Some(Mishap::Damage)) {
+                request.body = garbled(&request.body);
+            }
             if let Some(Mishap::Write(body)) = &mishap {
                 self.store(&request.key, body);
             }
@@ -518,6 +536,9 @@ impl Fake {
             }
             let mut response = match &mishap {
                 Some(Mishap::Fail) => error(500, "InternalError"),
+                _ if has_wrong_md5(&request) => error(400, "BadDigest"),
+                // By the SHA-256 of the signature or the CRC32 after the body.
+                Some(Mishap::Damage) => error(403, "SignatureDoesNotMatch"),
                 Some(Mishap::Answer(status, code)) => error(*status, code),
                 _ if self.clock.lock().unwrap().refuses(&request) => error(403, "RequestTimeTooSkewed"),
                 Some(Mishap::ListAsOf(then)) if request.query.contains_key("list-type") => {

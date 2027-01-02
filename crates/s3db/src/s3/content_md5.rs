@@ -1,9 +1,12 @@
 //! The `Content-MD5` of an upload or a batch delete: the store compares it with what arrived, and does nothing if they
 //! differ. And the MD5 that a download has to have.
 //!
-//! Only for R2, whose documentation has that header for `PutObject` and none of the checksums that the SDK can add by
+//! For R2, whose documentation has that header for `PutObject` and none of the checksums that the SDK can add by
 //! itself. For `DeleteObjects` it names neither, but S3 asked for this header before there was any other, so it is what
 //! a server compatible with S3 knows. R2 has been seen to refuse a request with both, so one that has this has no other.
+//!
+//! And for the uploads of ballots, on whatever server. MEGA S4 was seen to check it, and to take no notice of a CRC32 in
+//! a header. It also refuses what doesn't match the signature, but as it would a wrong credential.
 //!
 //! A download is compared with the ETag, which is the MD5 of an object stored with one `PutObject`.
 //!

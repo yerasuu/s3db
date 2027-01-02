@@ -6,7 +6,7 @@
 use super::super::{Retries, S3Backend};
 use super::names::{Ballot, Key, Origin, Part, Source};
 use super::objects::{Content, CutShort, Objects, Value, View};
-use super::requests::{Copied, copy_time};
+use super::requests::{Copied, Delivery, copy_time};
 use crate::backend::{is_permanent, overtaken, undecided};
 use crate::doubt::md5_etag;
 use crate::error::{ErrorKind, fail, is_corrupt};
@@ -186,6 +186,7 @@ enum Turn {
     Over(Then),
     /// With what was copied, and the write that it is of, if it is a value of somebody else.
     Sent(Then, Option<(Origin, Content)>),
+    /// To somebody else, or what was sent arrived damaged. Nothing is stored under the ballot, nor will be.
     Lost,
 }
 
@@ -227,6 +228,8 @@ struct Call<'a> {
     garbled: Option<(Origin, Content)>,
     /// What the store has of what was sent under the last ballot, if it isn't all of it.
     cut_short: Option<CutShort>,
+    /// Whether what was sent last arrived damaged.
+    is_damaged: bool,
     /// Whether what it sent [is lost](Sent::is_lost) under a value that was firm. From then on it can't come to count,
     /// whatever fails.
     is_overtaken: bool,
@@ -259,6 +262,7 @@ impl S3Backend {
             left: None,
             garbled: None,
             cut_short: None,
+            is_damaged: false,
             is_overtaken: false,
         };
         let decided = call.run().await;
@@ -431,6 +435,12 @@ impl Call<'_> {
                     "the store says that it stored {key}, and has other bytes than those that were sent"
                 );
             }
+            if self.is_damaged {
+                fail!(
+                    Unconfirmed,
+                    "{key}: what is sent to the store is damaged on its way, and the store refuses it"
+                );
+            }
             fail!(
                 Unconfirmed,
                 "{key}: others kept taking the turn, or the store didn't answer"
@@ -444,7 +454,8 @@ impl Call<'_> {
         let ballot = Ballot::above(objects.ceiling(), key)?;
         let claim = Part::Claim(view.ballot().filter(|_| view.is_firm));
         match self.driver.put_once(key, key.name(ballot, &claim), Bytes::new()).await {
-            Ok(()) => Ok(Some(ballot)),
+            Ok(Delivery::Arrived) => Ok(Some(ballot)),
+            Ok(Delivery::Damaged) => Ok(None),
             Err(error) if is_permanent(&error) => Err(error),
             Err(error) => {
                 tracing::debug!(target: "s3db::s3", %key, error = %error, "a claim got no answer");
@@ -486,8 +497,10 @@ impl Call<'_> {
                 });
                 // Under any other ballot it still replaced the same.
                 if let Some(source) = own.filter(|_| self.is_own(view.content())) {
-                    self.send_own(ballot, source, new).await?;
-                    return Ok(Turn::Sent(Then::Written, None));
+                    return Ok(match self.send_own(ballot, source, new).await? {
+                        Delivery::Arrived => Turn::Sent(Then::Written, None),
+                        Delivery::Damaged => Turn::Lost,
+                    });
                 }
                 if has_to_wait {
                     Then::LookAgain
@@ -496,7 +509,11 @@ impl Call<'_> {
                     // What the store made of it may have been read, and written over. So what mends it is another write,
                     // which goes over it as over that of anybody else. Of one that is cut nobody has read anything.
                     let origin = known.filter(|known| replaced != Some(*known)).unwrap_or(ballot.random);
-                    self.send_own(ballot, Source { origin, replaced }, new).await?;
+                    let source = Source { origin, replaced };
+                    // What the call had sent before, if anything, is still what it has there.
+                    if self.send_own(ballot, source, new).await? == Delivery::Damaged {
+                        return Ok(Turn::Lost);
+                    }
                     self.sent = Some(Sent {
                         origin,
                         ballot,
@@ -523,8 +540,10 @@ impl Call<'_> {
                 origin: ballot.random,
                 replaced: None,
             };
-            self.send_own(ballot, source, &New::Nothing).await?;
-            return Ok(Turn::Sent(then, None));
+            return Ok(match self.send_own(ballot, source, &New::Nothing).await? {
+                Delivery::Arrived => Turn::Sent(then, None),
+                Delivery::Damaged => Turn::Lost,
+            });
         };
         // Under the name of who wrote it, who may be looking for it, as whoever wrote what it replaced.
         let sent = match view.content() {
@@ -541,11 +560,13 @@ impl Call<'_> {
                         self.garbled = None;
                         return Ok(Turn::Lost);
                     }
-                    copied => copied.map(|_| ()),
+                    copied => copied.map(|_| Delivery::Arrived),
                 }
             }
         };
-        self.unless_turned_down(sent)?;
+        if self.unless_turned_down(sent)? == Delivery::Damaged {
+            return Ok(Turn::Lost);
+        }
         let copied = view.content().map(|content| (last.source.origin, content.clone()));
         Ok(Turn::Sent(then, copied))
     }
@@ -573,7 +594,7 @@ impl Call<'_> {
     /// # Errors
     ///
     /// Only if it can't have been stored. Without an answer it may have been, and the next listing tells.
-    async fn send_own(&self, ballot: Ballot, source: Source, new: &New) -> Result<()> {
+    async fn send_own(&mut self, ballot: Ballot, source: Source, new: &New) -> Result<Delivery> {
         let (part, body) = match new {
             New::Nothing => (Part::Deletion(source), Bytes::new()),
             New::Body(body) => {
@@ -592,18 +613,21 @@ impl Call<'_> {
                         self.key
                     );
                 }
-                return self.unless_turned_down(copied.map(|_| ()));
+                return self.unless_turned_down(copied.map(|_| Delivery::Arrived));
             }
         };
         let name = self.key.name(ballot, &part);
-        self.unless_turned_down(self.driver.put_once(self.key, name, body).await)
+        let sent = self.driver.put_once(self.key, name, body).await;
+        self.unless_turned_down(sent)
     }
 
-    fn unless_turned_down(&self, sent: Result<()>) -> Result<()> {
+    /// [`Delivery::Arrived`] also if there was no answer, as it may have.
+    fn unless_turned_down(&mut self, sent: Result<Delivery>) -> Result<Delivery> {
+        self.is_damaged = matches!(sent, Ok(Delivery::Damaged));
         match sent {
             Err(error) if !is_permanent(&error) => {
                 tracing::debug!(target: "s3db::s3", key = %self.key, error = %error, "a value got no answer");
-                Ok(())
+                Ok(Delivery::Arrived)
             }
             known => known,
         }
