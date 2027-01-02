@@ -876,7 +876,9 @@
     objects, are in the `BallotSweep` that it returns.
   - `put_stream` uploads the file under `.s3db-ballots-data/` and has the server copy it to its key, so the key has what it
     had until all of the file is there, and the bucket needs room for it twice meanwhile.
-  - Everything takes more requests: 5 to write or delete a key, also in `delete_many`, and a listing has 499 keys in each.
+  - Everything takes more requests: 5 to create a key, 6 to replace it and 7 to delete it, the cleaning included
+    (`delete_many` shares it among its keys), and a listing has 499 keys in each. [The guide](docs/wiki/ballots-mode.md)
+    tells more.
   - MEGA S4 was measured to take some 50 changes of a bucket per second, each object that is deleted being one, and to delete
     a key takes 6. So `delete_many` deletes 7 or 8 keys per second there, and can't go faster, and while it runs other
     writes to the bucket are slower.

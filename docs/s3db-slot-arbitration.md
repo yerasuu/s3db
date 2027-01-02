@@ -1,6 +1,6 @@
 # Escribir en un servidor sin condiciones atómicas: diseño
 
-> **Estado: a medias.** Están hechos los pasos 1 a 8 de la [sección 14](#14-pasos), con papeletas: leer, escribir, borrar
+> **Estado: a medias.** Están hechos los pasos 1 a 9 de la [sección 14](#14-pasos), con papeletas: leer, escribir, borrar
 > y listar claves, también sin tenerlas enteras en memoria. Lo demás se rechaza sin tocar nada. Para servidores como MEGA S4, que aceptan todas las escrituras condicionales que
 > llegan a la vez ([medidas](measurements-s3.md)) y en los que hoy el driver `s3` se niega a escribir. Lo que falta por
 > decidir está en la [sección 13](#13-decisiones-del-dueño).
@@ -56,7 +56,7 @@ procesos y máquinas:
 | | Suposición | Subidas | Papeletas | Qué se sabe |
 |---|---|---|---|---|
 | S1 | Un `PUT` contestado se ve en el `GET` y en el `LIST` que se piden después, desde cualquier máquina. Lo mismo un `DELETE` | Sí | Sí | Medido, 0 fallos en 2 760 parejas entre dos máquinas. No documentado |
-| S2 | Una página de un listado es un instante: lo que hay en ella estaba a la vez | No | Sí | Sin medir. Solo se comprueba en parte con S1 |
+| S2 | Una página de un listado es un instante: lo que hay en ella estaba a la vez | No | Sí | Medido, 0 fallos en 198 640 páginas desde dos máquinas. No documentado |
 | S3 | Un objeto se ve entero o no se ve | Sí | Sí | Es el contrato de S3. Con papeletas se comprueba en el listado (B10) |
 | S4 | De varias subidas de la misma parte gana una | Sí | No | Medido. Que no se repite está documentado |
 | S5 | Una subida que contesta `NoSuchUpload` no vuelve | Sí | No | Medido, sin documentar |
@@ -826,8 +826,9 @@ Cada uno se puede integrar solo, y nada se puede activar hasta el 6.
 
 ## 15. Lo que no se ha comprobado
 
-- S1 y S2 desde redes o regiones distintas, durante horas o con el servidor degradado. **Es de lo que depende todo.**
-- Si una página de un listado es de verdad un instante mientras otros escriben y borran en ese prefijo.
+- S1 y S2 desde redes o regiones distintas o con el servidor degradado (horas seguidas desde dos máquinas,
+  probablemente con la misma conexión, sí: [medidas](measurements-s3.md#horas-seguidas-desde-dos-máquinas)). **Es de lo
+  que depende todo.**
 - `CopyObject` desde otra región o con el servidor degradado. En condiciones normales es todo o nada hasta 5 GiB
   ([medidas](measurements-s3.md#copiar-objetos-grandes)).
 - Qué esperas dan un ritmo aceptable con más de dos escritores por clave.
