@@ -541,6 +541,9 @@ ser nunca el último valor, que es lo que necesita quien lo busca después en el
   lápidas, los borrados de una colección, `MultiIndex::add`, las liberaciones de índices y el arrendamiento de una
   tabla.
 - Quien entrega la respuesta a su llamante, como `put_cas`, sigue dando `Unconfirmed`, salvo lo que aclaran las reglas O y N.
+- `claim_once` mira quién tiene el valor: si es para otra cosa, `false`, que es cierto aunque la reclamación propia haya estado
+  ahí, porque ya no va a volver. Si no lo tiene nadie, o es para lo mismo, `SecondaryIndex` da `Unconfirmed`; `ShardedIndex` en el
+  primer caso lo vuelve a intentar.
 - Lo que no tiene historial (`put_for_sure`: `Singleton` y `WriteCoalescer`) mira qué tiene la clave. Si es el propio
   cuerpo, `Ok`; si es otro, o no hay nada, `Unconfirmed`, porque ahí nada dice si llegó a estar. Nunca `Conflict`. Solo
   aclara dudas sin superar, como un listado que falla cuando el valor ya está: uno superado no vuelve a ser el último.

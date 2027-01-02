@@ -890,6 +890,9 @@
   - Of several processes that create one key at once, those that lose get `Cas::Conflict`, as from any other server. They
     still get `ErrorKind::Unconfirmed` if the key was deleted and created again before they looked, if four or more writes
     came first, or if more than three other processes were after it.
+  - `SecondaryIndex::claim_once` and `ShardedIndex::claim_once` then look at who has the value: `false` if it is claimed for
+    something else. Claims and rebalances of a `ShardedIndex` at the same time no longer fail because another rebalance
+    deleted or wrote the same entry first.
   - `Singleton::put` and `update` and `WriteCoalescer::write_confirmed` look at what the key has before they answer
     `ErrorKind::Unconfirmed`, and succeed if it is what they wrote. It takes one more read, only when in doubt.
   - Calls that others keep from going on, as with many writers of one key, don't count as failures for the circuit breaker:

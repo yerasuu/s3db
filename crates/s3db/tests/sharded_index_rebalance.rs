@@ -13,17 +13,6 @@ use s3db::{
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-/// `crate::not_over_ballots!(why, test)`: a test that `s3_semantics`, which mounts this file over ballots, ignores. By
-/// the path it is the one of that binary there, and this one where this file is the binary.
-#[allow(unused_macros)]
-macro_rules! not_over_ballots {
-    ($why:literal, $test:item) => {
-        $test
-    };
-}
-#[allow(unused_imports)]
-pub(crate) use not_over_ballots;
-
 /// The rebalance state of an index as it is stored.
 #[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 struct ShardEpoch {
@@ -374,8 +363,6 @@ async fn an_interrupted_move_is_finished_by_the_next_run() {
     assert!(backend.list_prefix("ns/name/0/").await.unwrap().is_empty());
 }
 
-crate::not_over_ballots! {
-    "over ballots a claim fought over may end without knowing whether it was applied",
 /// Everything at once: rivals with their own epoch caches fight over the same
 /// names while the index is rebalanced by two runners.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -427,7 +414,6 @@ async fn every_name_has_exactly_one_owner_under_concurrent_rebalances() {
     for (name, who) in owners {
         assert_eq!(resolve(backend.as_ref(), &name).await, Some(who), "{name}");
     }
-}
 }
 
 /// Another release of the same claim finishes first, and the freed name is

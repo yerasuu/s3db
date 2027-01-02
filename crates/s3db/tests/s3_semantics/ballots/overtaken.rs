@@ -252,6 +252,52 @@ async fn of_two_that_created_a_key_nothing_tells_after_a_deletion_or_without_roo
     assert_eq!(count, 1);
 }
 
+/// What `claim` says if its value may have been there, and was gone before `holder` got to claim the same.
+async fn claimed_while<F>(key: &str, holder: &str, claim: impl FnOnce(Arc<dyn Backend>) -> F) -> anyhow::Result<bool>
+where
+    F: Future<Output = anyhow::Result<bool>> + Send + 'static,
+{
+    let fake = start().await;
+    let (slow, other) = (ready(&fake).await, ready(&fake).await);
+    let mut held = stop(&fake, key, Stopped::BeforeItIsSeen);
+    let call = tokio::spawn(claim(slow));
+    held.arrived().await;
+    other.delete(key).await.unwrap().ensure_complete().unwrap();
+    let sealed = put_json(&*other, key, &holder.to_string(), None, &cipher()).await;
+    assert_eq!(sealed.unwrap(), Cas::Ok);
+    held.release().await;
+    call.await.unwrap()
+}
+
+/// Nobody can say whether the claim was there, and it isn't any more. That somebody else has the value is the answer, unless
+/// it could be this very claim.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_that_lost_its_turn_goes_by_who_has_the_value() {
+    const BY_EMAIL: SecondaryIndex = SecondaryIndex::new("index", "email", Segment::Raw);
+    let single = BY_EMAIL.key("name").unwrap();
+    let sharded = || ShardedIndex::new("index", "email", Segment::Raw);
+    let in_shard = {
+        let fake = start().await;
+        let s3 = ready(&fake).await;
+        assert!(sharded().claim_once(&*s3, &cipher(), "name", &"x").await.unwrap());
+        s3.list_prefix("index/").await.unwrap().remove(0).0
+    };
+    for holder in ["another", "me"] {
+        let once = claimed_while(&single, holder, |s3| async move {
+            BY_EMAIL.claim_once(&*s3, &cipher(), "name", &"me").await
+        });
+        let once_sharded = claimed_while(&in_shard, holder, |s3| async move {
+            sharded().claim_once(&*s3, &cipher(), "name", &"me").await
+        });
+        for said in [once.await, once_sharded.await] {
+            match holder {
+                "another" => assert!(!said.unwrap()),
+                _ => assert!(deaths::said_by(&said.unwrap_err())),
+            }
+        }
+    }
+}
+
 /// Two that count the same are two changes, and only one of them is there at first. What is stored tells them apart, also without
 /// encryption.
 #[tokio::test(flavor = "multi_thread")]
