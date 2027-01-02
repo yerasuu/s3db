@@ -238,8 +238,9 @@ Fecha: 2027-01-01. Mismo servidor y mismo bucket, con [`real_s3_ballots.rs`](../
 
 - Una clave con 1 050 reclamaciones abandonadas por encima de su valor, más de lo que cabe en una página: leerla, 14 a 16 s;
   sustituirla, 23 a 28 s; borrarla, 17 a 28 s. Casi todo es quitar las reclamaciones, y solo pasa la primera vez.
-- El borrado no siempre termina de limpiar en el tiempo que se da: en tres pasadas quedaron 56 objetos, vacíos salvo el valor viejo,
+- El borrado no siempre terminaba de limpiar en los 10 s que se daban entonces: en tres pasadas quedaron 56 objetos, vacíos salvo el valor viejo,
   bajo un borrado que solo puede quitar quien lo escribió. La clave se lee como ausente. `sweep` los deja un día.
+  Desde #878 el tiempo crece con los objetos: en dos pasadas no quedó ninguno, y borrarla tardó 20 s.
 - `forget_key` en un bucket casi vacío: 2,1 s.
 - 200 y 299 pasadas de `sweep` mientras otros tres escribían y leían claves distintas no cambiaron ni hicieron fallar nada.
 
@@ -281,6 +282,49 @@ Conclusiones:
   escritura fallaba.
 - **No dice nada de lo que el servidor dañe después de comprobarlo**, ni de lo que copie mal. Un valor guardado con menos
   bytes de los enviados y contestado con `200` no se explica por el camino.
+
+### Cuántos cambios acepta por segundo
+
+Fecha: 2027-01-02. Mismo servidor y mismo bucket, con un guion de Python que firma a mano y no reintenta. No está en el
+repositorio. Objetos vacíos con nombres distintos, de 400 a 800 por fila.
+
+| Petición | A la vez | Por segundo | p50 / p95 (ms) |
+|---|---|---|---|
+| `PUT` | 1 | 4,4 | 114 / 358 |
+| `PUT` | 16 (tres pasadas) | 11 a 28 | 285 a 386 / 3 158 a 3 546 |
+| `PUT` | 24 (dos pasadas) | 34 y 36 | 445 a 451 / 1 394 a 3 217 |
+| `PUT` | 32 (dos pasadas) | 50 y 51 | 568 a 587 / 827 a 890 |
+| `PUT` | 48 (ocho pasadas, una con cuerpos de 100 B y otra con 16 prefijos) | 37 a 53 | 816 a 999 / 1 212 a 3 900 |
+| `PUT` | 64 y 128 | 53 y 53 | 1 130 y 2 140 / 1 283 y 2 767 |
+| Listado de una clave | 1 | 27 | 35 / 35 |
+| Listado de una clave | 16, 32, 64 y 128 | 390, 692, 1 058 y 1 082 | 36 a 71 / 39 a 194 |
+| Listado de 1 000 objetos | 1 | 11 | 83 / 259 |
+| `DeleteObjects` de 100, 400 y 1 000 objetos | 1 | de 53 a 63 **objetos** | 1 584, 7 460 y 19 027 cada una |
+| `DeleteObjects` de 10 a 50 objetos | 4 a 48 | de 49 a 66 **objetos** | |
+| `DeleteObject` | 16 y 48 | 24 y 41 | 346 y 957 / 3 289 y 3 113 |
+| 600 `PUT` y, a la vez, `DeleteObjects` de otros 600 | 32 y 2 | 24 `PUT`, 49 cambios entre todos | 620 / 6 959 |
+| `DeleteObjects` de 100 que ya no están | 1 | 1 880 objetos | 39 / 121 |
+
+Conclusiones:
+
+- **El bucket admite unos 50 cambios por segundo**, y los `PUT` y los borrados comparten ese límite. Cada objeto borrado cuenta
+  como uno, vaya en la petición que vaya. No cambia con más conexiones, otros prefijos ni lotes mayores o menores. No se ha
+  probado desde otra máquina a la vez, ni si el límite es del bucket o de la cuenta.
+- Hacen falta unos 32 `PUT` a la vez para llegar a él: con 16, los que tardan 3 s dejan el servidor a medio usar.
+- Los listados van aparte y casi no cuestan.
+
+Borrar 520 claves con un solo `delete_many` y papeletas son 1 040 `PUT` y 2 080 objetos borrados: a 50 por segundo, 62 s como
+poco. Con `keys_are_listed_in_order_by_pages_and_deleted_together` de
+[`real_s3_ballots.rs`](../crates/s3db/tests/real_s3_ballots.rs), alternando versiones:
+
+| Versión | Segundos, cada pasada | Media |
+|---|---|---|
+| 16 claves a la vez, y se limpia cada 100 antes de seguir | 79,9 · 95,8 · 79,6 · 84,4 | 84,9 |
+| 32 claves a la vez | 72,5 · 76,5 · 85,4 | 78,1 |
+| Además, se limpia mientras se borran las 100 siguientes | 66,3 · 73,8 · 63,9 | 68,0 |
+| Además, una clave lenta no ocupa el sitio de las que acaban (la que queda) | 72,2 · 69,8 · 69,3 | 70,4 |
+
+Lo último no se nota aquí, porque ya manda el límite del servidor.
 
 ## Horas seguidas desde dos máquinas
 
