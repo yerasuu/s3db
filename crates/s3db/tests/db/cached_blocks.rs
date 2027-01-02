@@ -9,11 +9,13 @@ use super::large::{data, large};
 use super::open::{open, open_with};
 use super::outcomes::assert_not_stored;
 use super::sst::{key as sst_key, named};
-use super::store::Store;
+use super::store::{Fault, Op, Store};
 use futures::future::join_all;
 use s3db::db::{Batch, Database, Options};
 use s3db::{Backend, ErrorKind};
 use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::oneshot;
 
 const MIB: usize = 1024 * 1024;
 
@@ -209,10 +211,19 @@ async fn the_footers_are_within_the_limit_too() {
 async fn a_footer_without_room_is_shared_by_those_who_wait() {
     let (_dir, store, database) = many_ssts(1, 0).await;
     let snapshot = database.snapshot();
-    let before = store.requests();
-    let reads = (0..8).map(|_| read(&snapshot, "t", "k00"));
-    assert_eq!(join_all(reads).await, vec![some("v"); 8]);
-    assert_eq!(store.requests() - before, 1 + 8, "a footer, and a block each");
+    let at = sst_key(&named(store.as_ref()).await.pop().unwrap().name);
+    // The store may answer before the next one asks, which would then have nobody to share with.
+    let (answer, held) = oneshot::channel::<()>();
+    let held = Fault::ReplyAfter(Box::pin(async move { held.await.unwrap() }));
+    store.next(Op::Range, &at, held);
+    let (before, start) = (store.requests(), Instant::now());
+    let reads = join_all((0..8).map(|_| read(&snapshot, "t", "k00")));
+    let (found, ()) = tokio::join!(biased; reads, async { answer.send(()).unwrap() });
+    assert_eq!(found, vec![some("v"); 8]);
+    // Somebody reads it again each time that it takes 250 ms, also if it is the machine that stops for as long.
+    let most = 1 + usize::try_from(start.elapsed().as_millis() / 250).unwrap();
+    let footers = store.requests() - before - 8;
+    assert!((1..=most).contains(&footers), "{footers} footers besides a block each");
     assert_eq!(
         cost(&store, &database, "k00").await,
         (some("v"), 2),
