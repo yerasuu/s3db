@@ -15,11 +15,11 @@ mod random;
 mod store;
 
 use history::{Answer, Call, Expected, History};
-use model::{CLOSED, EXPLAINED, Fate, KeyIndex, OVERTAKEN, SWEPT, Scenario, State, Task};
+use model::{CLOSED, EXPLAINED, Fate, KeyIndex, NEVER_NAMED, OVERTAKEN, SWEPT, Scenario, State, Task};
 use stateright::{Checker, HasDiscoveries, Model};
 use std::collections::BTreeSet;
 use std::time::Instant;
-use store::{CUT, Value};
+use store::{GARBLED, Value};
 
 /// One rule of the protocol left out, or one thing that the store doesn't give.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,17 +99,21 @@ pub enum Bug {
     WritesAgainOverWhatItLastSaw,
     /// Whoever finishes a value of another leaves out what it replaced.
     FinishesWithoutWhatItReplaced,
-    /// A value that the store didn't keep whole is taken for the one that was sent.
-    CutValueTakenForWhole,
-    /// Somebody replaced what the store had kept of a value, and it is taken for a write that never was there.
-    CutValueTakenForNone,
+    /// What the store has with other bytes is taken by who sent it for what it sent.
+    GarbledValueTakenForSent,
+    /// Somebody replaced what the store had made of a value, and it is taken for a write that never was there.
+    GarbledValueTakenForNone,
+    /// A value of which the store only kept part counts as any other.
+    CutValueCounts,
+    /// Cleaning leaves what is cut above the last value.
+    LeavesCutContent,
     /// The store shows what there was before the last request that it answered.
     ListingsLagBehind,
 }
 
 /// Everything that loses, repeats or undoes a write. Of the others, two are in [`NOT_NEEDED`], and
-/// [`Bug::LeavesContentWithoutClaim`] leaves deleted content in the bucket.
-const HARMFUL: [Bug; 31] = [
+/// [`Bug::LeavesContentWithoutClaim`] and [`Bug::LeavesCutContent`] leave content that nobody needs in the bucket.
+const HARMFUL: [Bug; 32] = [
     Bug::ValueCountsWithoutClaim,
     Bug::WritesAgainWithoutLooking,
     Bug::AbsentTakenForSameAbsent,
@@ -138,8 +142,9 @@ const HARMFUL: [Bug; 31] = [
     Bug::OvertakenByALooseValue,
     Bug::GoesByTheBallotItLastSent,
     Bug::NothingReplacedTakenForTheSame,
-    Bug::CutValueTakenForWhole,
-    Bug::CutValueTakenForNone,
+    Bug::GarbledValueTakenForSent,
+    Bug::GarbledValueTakenForNone,
+    Bug::CutValueCounts,
     Bug::ListingsLagBehind,
 ];
 
@@ -382,24 +387,41 @@ fn cutting(tasks: &[(Task, u8)]) -> Scenario {
     }
 }
 
+/// The same, and it keeps as many bytes, which aren't those that were sent.
+fn garbling(tasks: &[(Task, u8)]) -> Scenario {
+    Scenario {
+        cuts: 0,
+        garbles: 1,
+        ..cutting(tasks)
+    }
+}
+
 /// Somebody reads what there is of it and writes over that, before or after its writer finds out.
-fn replacing_what_was_cut() -> Scenario {
-    cutting(&[(replace(A, B), 3), (replace(CUT, C), 1)])
+fn replacing_what_was_garbled() -> Scenario {
+    garbling(&[(replace(A, B), 3), (replace(GARBLED, C), 1)])
+}
+
+/// The claims of dead processes leave no room for the value in the first page, and what is cut is above them.
+fn cutting_what_is_buried(tasks: &[(Task, u8)]) -> Scenario {
+    Scenario {
+        cuts: 1,
+        ..buried(tasks)
+    }
 }
 
 const FIRST: KeyIndex = 0;
 
-/// It is there whole though the store had cut it, and nothing else of it is left.
+/// It is there as it was sent though the store had damaged it, and nothing else of it is left.
 fn is_mended(_: &Scenario, state: &State) -> bool {
     let objects = &state.keys[FIRST].objects;
     let is_first_whole = state.processes[0].last_answer == Some(Answer::Written) && objects.view(None).body() == B;
-    state.has_cut() && is_first_whole && objects.0.len() == 1
+    state.has_damaged() && is_first_whole && objects.0.len() == 1
 }
 
 /// Its writer isn't told that it was written, nor that it wasn't.
-fn is_replaced_cut(_: &Scenario, state: &State) -> bool {
+fn is_replaced_garbled(_: &Scenario, state: &State) -> bool {
     let objects = &state.keys[FIRST].objects;
-    state.has_cut() && state.processes[0].last_answer == Some(Answer::Overtaken) && objects.view(None).body() == C
+    state.has_damaged() && state.processes[0].last_answer == Some(Answer::Overtaken) && objects.view(None).body() == C
 }
 
 fn is_told_that_it_landed(_: &Scenario, state: &State) -> bool {
@@ -692,51 +714,120 @@ fn a_key_is_created_blindly() {
     });
 }
 
+/// Nobody ever sees that there is anything of it, and it is the same write that is sent again.
 #[test]
 fn a_value_that_is_cut_is_written_again() {
     holds(Scenario {
         reaches: vec![("it is whole in the end", is_mended)],
         ..cutting(&[(replace(A, B), 3), (Task::Read(0), 1)])
     });
-    holds(cutting(&[(replace(A, B), 2), (replace(A, None), 1)]));
-    holds(cutting(&[(Task::Write(0, Expected::Any, B), 2), (replace(A, C), 1)]));
+    for cuts in 1..=2 {
+        holds(Scenario {
+            cuts,
+            ..cutting(&[(replace(A, B), 2), (replace(A, None), 1)])
+        });
+        holds(Scenario {
+            cuts,
+            ..cutting(&[(Task::Write(0, Expected::Any, B), 2), (replace(A, C), 1)])
+        });
+    }
+}
+
+/// Who wrote it dies then, and so may whoever was copying it. It is as if it had never arrived.
+#[test]
+fn a_value_that_is_cut_is_of_nobody_if_its_writer_dies() {
+    for initial in [None, A] {
+        holds(Scenario {
+            initial,
+            crashes: 1,
+            ..cutting(&[(replace(initial, B), 1), (Task::Read(0), 2), (replace(initial, C), 1)])
+        });
+    }
+}
+
+#[test]
+fn a_value_that_is_cut_hides_none_further_down() {
+    holds(cutting_what_is_buried(&[(Task::Read(0), 2), (Task::Read(0), 2)]));
+    holds(cutting_what_is_buried(&[(Task::Read(0), 1), (replace(A, B), 2)]));
+    holds(cutting_what_is_buried(&[(replace(A, B), 2), (replace(A, None), 1)]));
     holds(Scenario {
-        reaches: vec![("it was replaced before", is_replaced_cut)],
-        ..replacing_what_was_cut()
+        crashes: 1,
+        ..cutting_what_is_buried(&[(Task::Sweep(0), 1), (Task::Read(0), 2)])
     });
     holds(Scenario {
-        cuts: 2,
-        ..replacing_what_was_cut()
+        initial: None,
+        ..cutting_what_is_buried(&[(Task::Read(0), 1), (replace(None, B), 2)])
     });
 }
 
 #[test]
-fn a_value_that_is_cut_is_not_the_one_that_was_sent() {
+fn a_value_that_is_cut_does_not_count() {
+    breaks(cutting(&[(replace(A, B), 1), (Task::Read(0), 1)]), Bug::CutValueCounts);
+    breaks(cutting_what_is_buried(&[(Task::Read(0), 2)]), Bug::CutValueCounts);
+    let scenario = Scenario {
+        bug: Some(Bug::CutValueCounts),
+        ..cutting(&[(replace(A, B), 2)])
+    };
+    assert!(is_broken(scenario, NEVER_NAMED));
+}
+
+#[test]
+fn what_is_cut_goes_with_the_rest() {
+    let scenario = Scenario {
+        bug: Some(Bug::LeavesCutContent),
+        ..cutting(&[(replace(A, B), 1)])
+    };
+    assert!(is_broken(scenario, SWEPT));
+}
+
+#[test]
+fn a_value_that_is_garbled_is_written_again() {
+    holds(Scenario {
+        reaches: vec![("it is as it was sent in the end", is_mended)],
+        ..garbling(&[(replace(A, B), 3), (Task::Read(0), 1)])
+    });
+    holds(garbling(&[(replace(A, B), 2), (replace(A, None), 1)]));
+    holds(garbling(&[(Task::Write(0, Expected::Any, B), 2), (replace(A, C), 1)]));
+    holds(Scenario {
+        reaches: vec![("it was replaced before", is_replaced_garbled)],
+        ..replacing_what_was_garbled()
+    });
+    holds(Scenario {
+        garbles: 2,
+        ..replacing_what_was_garbled()
+    });
+}
+
+#[test]
+fn a_value_that_is_garbled_is_not_the_one_that_was_sent() {
     let tasks = [(replace(A, B), 1), (Task::Read(0), 1)];
-    breaks(cutting(&tasks), Bug::CutValueTakenForWhole);
+    breaks(garbling(&tasks), Bug::GarbledValueTakenForSent);
 }
 
 #[test]
-fn what_replaced_a_cut_value_did_not_come_over_nothing() {
-    breaks(replacing_what_was_cut(), Bug::CutValueTakenForNone);
+fn what_replaced_a_garbled_value_did_not_come_over_nothing() {
+    breaks(replacing_what_was_garbled(), Bug::GarbledValueTakenForNone);
 }
 
 #[test]
 #[ignore = "takes minutes: for a stress run"]
-fn values_that_are_cut_are_written_again_for_longer() {
-    for cuts in 1..=2 {
+fn values_that_are_damaged_are_written_again_for_longer() {
+    for (cuts, garbles) in [(1, 0), (2, 0), (0, 1), (0, 2), (1, 1)] {
         holds(Scenario {
             timeouts: 1,
             cuts,
+            garbles,
             ..cutting(&[(replace(A, B), 3), (Task::Read(0), 2)])
         });
         holds(Scenario {
             timeouts: 1,
             cuts,
-            ..replacing_what_was_cut()
+            garbles,
+            ..replacing_what_was_garbled()
         });
         holds(Scenario {
             cuts,
+            garbles,
             ..cutting(&[(replace(A, B), 2), (replace(A, C), 1), (Task::Read(0), 1)])
         });
     }

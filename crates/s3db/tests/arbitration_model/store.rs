@@ -6,9 +6,12 @@ use std::collections::BTreeMap;
 /// The body of a value, or `None` for a key that isn't there.
 pub type Value = Option<u8>;
 
-/// What is left of any value that the store didn't keep whole. They all look alike, which is as bad as it gets for whoever
-/// goes by the content.
-pub const CUT: Value = Some(u8::MAX);
+/// What the store made of any value that it kept as long as it was, with other bytes. Only who sent it can tell. They all
+/// look alike, which is as bad as it gets for whoever goes by the content.
+pub const GARBLED: Value = Some(u8::MAX);
+
+/// What is left of any value that the store didn't keep whole. Anybody can tell, as its name says how long it has to be.
+pub const CUT: Value = Some(u8::MAX - 1);
 
 /// Names one call of one process. A value keeps the name of the write it comes from (`o` in the
 /// design) when somebody else finishes it.
@@ -56,6 +59,12 @@ pub struct Entry {
     pub value: Option<Written>,
 }
 
+impl Entry {
+    pub fn is_cut(&self) -> bool {
+        self.value.is_some_and(|written| written.body == CUT)
+    }
+}
+
 /// The objects of a key, or those of them that a listing showed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Objects(pub BTreeMap<Ballot, Entry>);
@@ -90,7 +99,10 @@ impl View {
 
 impl Objects {
     pub fn view(&self, bug: Option<Bug>) -> View {
-        let counts = |entry: &Entry| entry.claim.is_some() || bug == Some(Bug::ValueCountsWithoutClaim);
+        let counts = |entry: &Entry| {
+            let is_whole = !entry.is_cut() || bug == Some(Bug::CutValueCounts);
+            is_whole && (entry.claim.is_some() || bug == Some(Bug::ValueCountsWithoutClaim))
+        };
         let top = self
             .0
             .iter()
@@ -101,16 +113,16 @@ impl Objects {
             let mut above = self.claims().filter(|(ballot, _)| *ballot > top).peekable();
             above.peek().is_none() || above.any(|(_, claim)| claim.firm == Some(top))
         });
-        // Another copy of the same write may be whole, and then that is the value, which has to be stored again.
-        let is_cut = top.filter(|(_, written)| written.body == CUT);
-        let whole = is_cut.and_then(|(ballot, cut)| {
+        // What it was copied from may be as it was sent, and then that is the value, which has to be stored again.
+        let garbled = top.filter(|(_, written)| written.body == GARBLED);
+        let original = garbled.and_then(|(ballot, garbled)| {
             let mut copies = self.0.values().filter_map(|entry| entry.value);
-            let whole = copies.find(|copy| copy.by == cut.by && copy.body != CUT)?;
-            Some((ballot, whole))
+            let original = copies.find(|copy| copy.by == garbled.by && ![CUT, GARBLED].contains(&copy.body))?;
+            Some((ballot, original))
         });
         View {
-            top: whole.or(top),
-            is_firm: is_firm && whole.is_none() || bug == Some(Bug::AnyValueTakenForFirm),
+            top: original.or(top),
+            is_firm: is_firm && original.is_none() || bug == Some(Bug::AnyValueTakenForFirm),
         }
     }
 

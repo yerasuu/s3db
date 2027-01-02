@@ -31,7 +31,7 @@ pub enum Answer {
     Value(Value),
     Written,
     /// That it was written, going only by what the value above it says that it replaced. Nobody can tell whether the store
-    /// had kept all of it.
+    /// had kept it as it was sent.
     WrittenOver,
     Conflict,
     /// An error that promises that nothing was written.
@@ -50,12 +50,12 @@ enum Progress {
     Written,
     /// Nobody waits for it any more, and it may still write.
     Open,
-    /// The key has what the store kept of its value, and it may still put all of it there.
-    Cut,
+    /// The key has what the store made of its value, and it may still put there what it was.
+    Garbled,
     /// The same, and nobody waits for it any more.
-    OpenAndCut,
-    /// Somebody else wrote over what the store had kept of it.
-    CutAndReplaced,
+    OpenAndGarbled,
+    /// Somebody else wrote over what the store had made of it.
+    GarbledAndReplaced,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -67,8 +67,8 @@ struct Explanation {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct History {
     calls: BTreeMap<CallId, Call>,
-    /// Those of which the store may not keep a value whole, and what is there then.
-    cut: BTreeMap<CallId, Value>,
+    /// Those whose value the store may not keep as it was sent, and what is there then.
+    garbled: BTreeMap<CallId, Value>,
     explanations: BTreeSet<Explanation>,
 }
 
@@ -80,7 +80,7 @@ impl History {
         };
         History {
             calls: BTreeMap::new(),
-            cut: BTreeMap::new(),
+            garbled: BTreeMap::new(),
             explanations: BTreeSet::from([first]),
         }
     }
@@ -98,9 +98,9 @@ impl History {
         });
     }
 
-    /// The store may say that it has the value of this call, and only keep `left` of it.
-    pub fn cut(&mut self, id: CallId, left: Value) {
-        self.cut.insert(id, left);
+    /// The store may say that it has the value of this call, and have `other` in its place, which nobody else can tell.
+    pub fn garble(&mut self, id: CallId, other: Value) {
+        self.garbled.insert(id, other);
     }
 
     /// Somebody could read `value` right now.
@@ -118,7 +118,7 @@ impl History {
             (Answer::Written, _) => self.settle(|it| it.calls.get(&id) == Some(&Progress::Written)),
             (Answer::WrittenOver, _) => self.settle(|it| {
                 let progress = it.calls.get(&id);
-                matches!(progress, Some(Progress::Written | Progress::CutAndReplaced))
+                matches!(progress, Some(Progress::Written | Progress::GarbledAndReplaced))
             }),
             (Answer::Conflict, Call::Write { expected, .. }) => {
                 self.settle(|it| has_seen(it, &|value| !expected.is_met(value)));
@@ -127,8 +127,8 @@ impl History {
             (Answer::Unconfirmed, Call::Write { .. }) => {
                 self.update(|mut it| {
                     let left = match it.calls.remove(&id) {
-                        None | Some(Progress::Written | Progress::CutAndReplaced) => None,
-                        Some(Progress::Cut | Progress::OpenAndCut) => Some(Progress::OpenAndCut),
+                        None | Some(Progress::Written | Progress::GarbledAndReplaced) => None,
+                        Some(Progress::Garbled | Progress::OpenAndGarbled) => Some(Progress::OpenAndGarbled),
                         Some(Progress::Waiting(_) | Progress::Open) => Some(Progress::Open),
                     };
                     it.calls.extend(left.map(|progress| (id, progress)));
@@ -172,12 +172,12 @@ impl History {
                     continue;
                 };
                 let writes = match progress {
-                    Progress::Written | Progress::CutAndReplaced => continue,
+                    Progress::Written | Progress::GarbledAndReplaced => continue,
                     Progress::Waiting(_) | Progress::Open if !expected.is_met(explanation.value) => continue,
                     Progress::Waiting(_) | Progress::Open => {
-                        [*new].into_iter().chain(self.cut.get(id).copied()).collect()
+                        [*new].into_iter().chain(self.garbled.get(id).copied()).collect()
                     }
-                    Progress::Cut | Progress::OpenAndCut => vec![*new],
+                    Progress::Garbled | Progress::OpenAndGarbled => vec![*new],
                 };
                 for value in writes {
                     let next = explanation.after(*id, value, value != *new);
@@ -191,23 +191,23 @@ impl History {
 }
 
 impl Explanation {
-    fn after(&self, id: CallId, new: Value, is_cut: bool) -> Self {
+    fn after(&self, id: CallId, new: Value, is_garbled: bool) -> Self {
         let mut next = self.clone();
         next.value = new;
-        let is_open = matches!(next.calls.remove(&id), Some(Progress::Open | Progress::OpenAndCut));
+        let is_open = matches!(next.calls.remove(&id), Some(Progress::Open | Progress::OpenAndGarbled));
         for progress in next.calls.values_mut() {
             match progress {
                 Progress::Waiting(seen) => {
                     seen.insert(new);
                 }
-                Progress::Cut => *progress = Progress::CutAndReplaced,
-                Progress::OpenAndCut => *progress = Progress::CutAndReplaced,
-                Progress::Written | Progress::Open | Progress::CutAndReplaced => {}
+                Progress::Garbled => *progress = Progress::GarbledAndReplaced,
+                Progress::OpenAndGarbled => *progress = Progress::GarbledAndReplaced,
+                Progress::Written | Progress::Open | Progress::GarbledAndReplaced => {}
             }
         }
-        let progress = match (is_cut, is_open) {
-            (true, true) => Progress::OpenAndCut,
-            (true, false) => Progress::Cut,
+        let progress = match (is_garbled, is_open) {
+            (true, true) => Progress::OpenAndGarbled,
+            (true, false) => Progress::Garbled,
             (false, true) => return next,
             (false, false) => Progress::Written,
         };
