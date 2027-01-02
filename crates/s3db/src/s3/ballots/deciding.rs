@@ -4,10 +4,10 @@
 //! them in every order: what looks like one listing or one check too many here loses a write there.
 
 use super::super::{Retries, S3Backend};
-use super::names::{Ballot, Key, Origin, Part, Source};
+use super::names::{Ballot, Key, Origin, Part, Replaced, Source};
 use super::objects::{Content, CutShort, Objects, Value, View};
 use super::requests::{Copied, Delivery, copy_time};
-use crate::backend::{contended, is_permanent, overtaken, undecided};
+use crate::backend::{contended, is_permanent, overtaken, permanent, undecided};
 use crate::doubt::md5_etag;
 use crate::error::{ErrorKind, fail, is_corrupt};
 use crate::resilience::full_jitter_backoff;
@@ -26,6 +26,9 @@ const MAX_TIME: Duration = Duration::from_secs(120);
 const PATIENT_LOOKS: u32 = 3;
 /// What the wait after a lost turn grows from: about what a request takes.
 const FIRST_WAIT: Duration = Duration::from_millis(100);
+/// How often a call looks during a longer wait whether its value was replaced. To store one takes several requests, so there
+/// won't have been many since.
+const LOOK_EVERY: Duration = Duration::from_millis(50);
 /// The longest wait is this many doublings of it.
 const MAX_DOUBLINGS: u32 = 5;
 
@@ -126,6 +129,10 @@ struct Sent {
     mends: bool,
     /// Whether the store was seen to have this one with other bytes too.
     is_garbled: bool,
+    /// Whether it was sent under an earlier ballot too, and wasn't seen to be cut there: it may have counted under that one.
+    is_elsewhere: bool,
+    /// Whether all that the store ever had of it was seen to be cut. Then it never counted, and nobody has copied it.
+    is_cut: bool,
 }
 
 impl Sent {
@@ -150,23 +157,26 @@ impl Sent {
         !is_over_the_same && !can_still_count
     }
 
-    /// What `last`, the last value, says of this one, which [`Self::is_lost`]. `None` if nothing: others came in between, or
-    /// went over a key without anything, of which there can have been several.
+    /// What `last`, the last value, says of this one, which [`Self::is_lost`]. `None` if nothing: so many came in between that
+    /// it doesn't go that far back, or this one went over a key without anything, of which there can have been several.
     ///
     /// It only holds once `last` is firm. Until then that of somebody who saw this one there can still come above it.
     fn fate(&self, last: &Value) -> Option<Fate> {
-        let replaced = last.source.replaced?;
-        if replaced == self.origin {
-            return Some(Fate::Landed);
-        }
-        (Some(replaced) == self.over).then_some(Fate::Missed)
+        // From the last one back: this one would be found before what it was to replace.
+        last.source.replaced.iter().find_map(|replaced| {
+            if replaced.is_of(self.origin) {
+                return Some(Fate::Landed);
+            }
+            let is_over_the_same = self.over.is_some_and(|over| replaced.is_of(over));
+            is_over_the_same.then_some(Fate::Missed)
+        })
     }
 }
 
 enum Fate {
-    /// The last value took its place.
+    /// The last value, or one before it, took its place.
     Landed,
-    /// The last value took the place of what it was to replace.
+    /// Another took the place of what it was to replace, or the store never had all of it.
     Missed,
     /// Nothing tells until the last value is firm.
     Untold,
@@ -270,6 +280,8 @@ impl S3Backend {
         };
         let decided = call.run().await;
         let decided = decided.map_err(|error| match call.sent {
+            // As if nothing had been sent.
+            Some(Sent { is_cut: true, .. }) => error,
             Some(_) if call.is_overtaken => overtaken(&format!("the change of {key}"), &error),
             Some(_) => undecided(&format!("the change of {key}"), &error),
             None => error,
@@ -281,8 +293,13 @@ impl S3Backend {
 impl Call<'_> {
     async fn run(&mut self) -> Result<Answer> {
         let mut looks = 0;
+        // What the last wait ended with, if it had to look.
+        let mut seen = None;
         loop {
-            let objects = self.list().await?;
+            let objects = match seen.take() {
+                Some(objects) => objects,
+                None => self.list().await?,
+            };
             if let Some(answer) = self.look(&objects)? {
                 return Ok(answer);
             }
@@ -291,11 +308,11 @@ impl Call<'_> {
             let may_end_on_its_own = waits_for_another && !objects.is_short_of_a_value();
             if may_end_on_its_own && looks < PATIENT_LOOKS {
                 looks += 1;
-                self.wait().await;
+                seen = self.wait().await;
                 continue;
             }
             let Some(ballot) = self.claim(&objects).await.map_err(|error| self.of_finishing(error))? else {
-                self.wait().await;
+                seen = self.wait().await;
                 continue;
             };
             let mut objects = self.list().await?;
@@ -304,7 +321,7 @@ impl Call<'_> {
                 Turn::Over(then) => return self.answer(then, objects.view().content()),
                 Turn::Sent(then, copied) => (then, copied),
                 Turn::Lost => {
-                    self.wait().await;
+                    seen = self.wait().await;
                     continue;
                 }
             };
@@ -347,7 +364,7 @@ impl Call<'_> {
                 return self.answer(then, content.as_ref());
             }
             if objects.highest_claim().is_some_and(|highest| highest > ballot) {
-                self.wait().await;
+                seen = self.wait().await;
             }
         }
     }
@@ -368,7 +385,14 @@ impl Call<'_> {
             .is_some_and(|sent| view.origin() == Some(sent.origin))
         {
             let is_garbled = !self.is_own(view.content());
-            self.sent.iter_mut().for_each(|sent| sent.is_garbled = is_garbled);
+            self.sent.iter_mut().for_each(|sent| {
+                sent.is_garbled = is_garbled;
+                sent.is_cut = false;
+            });
+        }
+        if let Some(sent) = &mut self.sent {
+            // What it mends did count.
+            sent.is_cut |= !sent.mends && !sent.is_elsewhere && objects.cut_short(sent.ballot).is_some();
         }
         Ok(objects)
     }
@@ -411,7 +435,7 @@ impl Call<'_> {
             Some(Fate::Untold) => return Ok(None),
             None => {}
         }
-        if let Some(sent) = &self.sent {
+        if let Some(sent) = self.sent.as_ref().filter(|sent| !sent.is_cut) {
             let is_there = view.origin().is_some_and(|origin| sent.is_of_the_same_call(origin));
             let is_written = view.is_firm && is_there && self.is_own(view.content());
             return Ok(is_written.then_some(Answer::Written));
@@ -427,6 +451,12 @@ impl Call<'_> {
         let key = self.key;
         if self.ballots_left == 0 || self.began.elapsed() > self.max_time() {
             if let Some(CutShort { size, stored, .. }) = self.cut_short {
+                if self.sent.as_ref().is_some_and(|sent| sent.is_cut) {
+                    // It was given every chance already, and none of it can land any more.
+                    return Err(permanent(anyhow::anyhow!(
+                        "the store says that it stored {key}, and only ever had {stored} bytes of {size}: nothing was written"
+                    )));
+                }
                 fail!(
                     Unconfirmed,
                     "the store says that it stored {key}, and has {stored} bytes of {size}"
@@ -513,24 +543,27 @@ impl Call<'_> {
                 if has_to_wait {
                     Then::LookAgain
                 } else if own.is_some() || !mends && expected.is_met(view.content()) {
-                    let replaced = view.origin();
+                    let over = view.origin();
                     // What the store made of it may have been read, and written over. So what mends it is another write,
                     // which goes over it as over that of anybody else. Of one that is cut nobody has read anything.
-                    let origin = known.filter(|known| replaced != Some(*known)).unwrap_or(ballot.random);
-                    let source = Source { origin, replaced };
+                    let origin = known.filter(|known| over != Some(*known)).unwrap_or(ballot.random);
+                    let replaced = Replaced::by_what_goes_over(view.top.map(|(_, last)| last.source));
                     // What the call had sent before, if anything, is still what it has there.
-                    if self.send_own(ballot, source, new).await? == Delivery::Damaged {
+                    if self.send_own(ballot, Source { origin, replaced }, new).await? == Delivery::Damaged {
                         return Ok(Turn::Lost);
                     }
+                    let before = self.sent.as_ref().filter(|sent| sent.origin == origin);
                     self.sent = Some(Sent {
+                        is_elsewhere: before.is_some_and(|before| !before.is_cut),
+                        is_cut: false,
                         origin,
                         ballot,
-                        over: replaced,
+                        over,
                         mends: own.is_some(),
                         is_garbled: false,
                     });
                     return Ok(Turn::Sent(Then::Written, None));
-                } else if known.is_some() {
+                } else if self.sent.as_ref().is_some_and(|sent| !sent.is_cut) {
                     Then::Undecided
                 } else {
                     Then::Conflict
@@ -546,7 +579,7 @@ impl Call<'_> {
             // Not as the write of this call, which may still have another to send.
             let source = Source {
                 origin: ballot.random,
-                replaced: None,
+                replaced: Replaced::default(),
             };
             return Ok(match self.send_own(ballot, source, &New::Nothing).await? {
                 Delivery::Arrived => Turn::Sent(then, None),
@@ -673,6 +706,9 @@ impl Call<'_> {
         let Some(sent) = self.sent.as_ref().filter(|sent| sent.is_lost(objects, view)) else {
             return Ok(None);
         };
+        if sent.is_cut {
+            return Ok(Some(Fate::Missed));
+        }
         match view.top.and_then(|(_, last)| sent.fate(last)) {
             // What was there and was replaced is what the store had made of it: neither its value, nor nothing.
             Some(Fate::Landed) if is_firm && sent.is_garbled => Err(self.lost_track()),
@@ -706,10 +742,23 @@ impl Call<'_> {
         )))
     }
 
-    async fn wait(&mut self) {
+    /// Until it is worth to try for a turn again. What was sent may be replaced meanwhile, and the last value only tells of it
+    /// until there have been too many more, so it goes on looking: what it gives back is a listing that tells.
+    async fn wait(&mut self) -> Option<Objects> {
         let wait = full_jitter_backoff(FIRST_WAIT, self.waits.min(MAX_DOUBLINGS));
         self.waits += 1;
-        tokio::time::sleep(wait).await;
+        let until = Instant::now() + wait;
+        while self.sent.is_some() && Instant::now() + LOOK_EVERY < until {
+            tokio::time::sleep(LOOK_EVERY).await;
+            // Whoever lists next says what is wrong.
+            let objects = self.list().await.ok()?;
+            let view = objects.view();
+            if view.is_firm && self.has_lost(&objects, &view) {
+                return Some(objects);
+            }
+        }
+        tokio::time::sleep_until(until).await;
+        None
     }
 }
 

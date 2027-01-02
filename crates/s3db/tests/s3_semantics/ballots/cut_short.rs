@@ -68,22 +68,64 @@ async fn a_value_that_the_store_did_not_keep_is_sent_again() {
     }
 }
 
-/// It isn't said to be stored, and the key has what it had.
+/// Nobody can have read anything of it, so its caller is told that nothing was written, and it isn't sent once more. The key
+/// has what it had.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_store_that_cuts_every_value_short_is_found_out() {
     for before in [None, Some(&b"one"[..])] {
-        let fake = start().await;
-        let s3 = ready(&fake).await;
-        if let Some(before) = before {
-            create(&*s3, "k", before).await;
+        for is_retried in [false, true] {
+            let fake = start().await;
+            let mut s3 = ready(&fake).await;
+            if let Some(before) = before {
+                create(&*s3, "k", before).await;
+            }
+            if is_retried {
+                s3 = Arc::new(retrying(s3));
+            }
+            cut_values(&fake, 8);
+            let put = s3.put_cas("k", b"second".to_vec(), before.map(md5_of).as_deref()).await;
+            let error = put.unwrap_err();
+            assert!(!deaths::said_by(&error), "{error:#}");
+            assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
+            assert!(s3db::backend::is_permanent(&error), "{error:#}");
+            assert!(format!("{error:#}").contains("3 bytes of 6"), "{error:#}");
+            assert_eq!(read(&*connect(&fake), "k").await.as_deref(), before);
         }
-        cut_values(&fake, 8);
-        let put = s3.put_cas("k", b"second".to_vec(), before.map(md5_of).as_deref()).await;
-        let error = put.unwrap_err();
-        assert!(deaths::said_by(&error), "{error:#}");
-        assert!(format!("{error:#}").contains("3 bytes of 6"), "{error:#}");
-        assert_eq!(read(&*connect(&fake), "k").await.as_deref(), before);
     }
+}
+
+/// The first one may be on its way, or have been there and gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_sent_before_those_that_were_cut_may_have_been_written() {
+    let fake = start().await;
+    let s3 = ready(&fake).await;
+    create(&*s3, "k", b"one").await;
+    fake.next(&format!("PUT {ROOT}*"), Mishap::Nothing);
+    fake.next(&format!("PUT {ROOT}*"), Mishap::CutRequest);
+    cut_values(&fake, 7);
+    let put = s3.put_cas("k", b"second".to_vec(), Some(&md5_of(b"one"))).await;
+    let error = put.unwrap_err();
+    assert!(deaths::said_by(&error), "{error:#}");
+}
+
+/// That of a creation is a conflict too: nothing tells two creations apart, but this one never was there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_creation_cut_short_that_somebody_gets_ahead_of_is_a_conflict() {
+    let fake = start().await;
+    let (slow, other) = (ready(&fake).await, ready(&fake).await);
+    cut_values(&fake, 1);
+    let mut claim = fake.hold(&format!("PUT {ROOT}*"));
+    let putting = tokio::spawn(async move { slow.put_cas("k", b"value".to_vec(), None).await });
+    let sent_again = tokio::time::timeout(Duration::from_secs(20), claim.arrived()).await;
+    sent_again.expect("it isn't sent again");
+    for (old, new) in [(None, "1"), (Some("1"), "2"), (Some("2"), "3")] {
+        let etag = old.map(|old: &str| md5_of(old.as_bytes()));
+        let put = other.put_cas("k", new.into(), etag.as_deref()).await.unwrap();
+        assert_eq!(put, Cas::Ok);
+    }
+    claim.release().await;
+    assert_eq!(putting.await.unwrap().unwrap(), Cas::Conflict);
+    assert_eq!(read(&*other, "k").await.as_deref(), Some(&b"3"[..]));
 }
 
 /// What it was to replace is still in the bucket, though the key has what the store made of the new one.

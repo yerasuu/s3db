@@ -59,6 +59,7 @@ pub fn run(seed: u64, bug: Option<Bug>) -> Run {
         bug,
         cuts,
         garbles,
+        remembers: 1 + Dice(seed.swap_bytes()).roll(3),
         ..scenario(&mut dice)
     };
     // See `Scenario::garbles`.

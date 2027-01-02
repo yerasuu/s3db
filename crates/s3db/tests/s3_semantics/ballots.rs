@@ -108,9 +108,20 @@ fn deletion_of(origin: u128) -> String {
     format!(".d{origin:032x}--")
 }
 
-/// The same of what replaced another write.
+/// How many of the writes before it a name tells of.
+const REMEMBERED: usize = 3;
+
+/// The same of what replaced another write or, if it did already, of what had that one before it.
 fn over(end: &str, replaced: u128) -> String {
-    format!("{}{replaced:032x}", end.strip_suffix('-').unwrap())
+    let start = end
+        .strip_suffix("--")
+        .map_or(end.to_string(), |start| format!("{start}-"));
+    start + &replacement(replaced)
+}
+
+/// What names have for a write that was replaced: its last nine bytes.
+fn replacement(origin: u128) -> String {
+    base64::Engine::encode(&base64::prelude::BASE64_URL_SAFE_NO_PAD, &origin.to_be_bytes()[7..])
 }
 
 /// Of an object of `key`, which has nothing that is escaped.
@@ -223,13 +234,8 @@ async fn two_objects_are_left_of_a_key_and_their_names_are_as_designed() {
     let s3 = connect(&fake);
     create(&*s3, "a/b c", b"one").await;
     let first = ballots(&fake).remove(0);
-    let first = first
-        .split_once(".a000000003-")
-        .unwrap()
-        .1
-        .strip_suffix("--")
-        .unwrap()
-        .to_string();
+    let (_, first) = first.split_once(".a000000003-").unwrap();
+    let first = u128::from_str_radix(first.strip_suffix("--").unwrap(), 16).unwrap();
     let etag = md5_of(b"one");
     assert_eq!(
         s3.put_cas("a/b c", b"two".to_vec(), Some(&etag)).await.unwrap(),
@@ -245,7 +251,7 @@ async fn two_objects_are_left_of_a_key_and_their_names_are_as_designed() {
     let (random, source) = value.strip_prefix(&start).unwrap().split_once(".a000000003-").unwrap();
     let (origin, replaced) = source.split_once('-').unwrap();
     assert_eq!(random, origin, "nobody else finished it");
-    assert_eq!(replaced, first);
+    assert_eq!(replaced, replacement(first));
     let named = claim.strip_prefix(&format!("{start}{random}.p")).unwrap();
     assert!(named.starts_with("fffffffffffffffe-"), "{named}");
     let objects = fake.snapshot();
@@ -337,10 +343,16 @@ async fn a_key_whose_names_would_be_too_long_is_refused_before_anything_is_sent(
     let fake = start().await;
     let s3 = ready(&fake).await;
     // Each `!` takes two bytes.
-    let longest = format!("{}!", "k".repeat(1024 - ROOT.len() - 1 - 126 - 2));
-    create(&*s3, &longest, b"v").await;
-    let replaced = s3.put_cas(&longest, b"w".to_vec(), Some(&md5_of(b"v"))).await.unwrap();
-    assert_eq!(replaced, Cas::Ok);
+    let longest = format!("{}!", "k".repeat(1024 - ROOT.len() - 1 - 130 - 2));
+    create(&*s3, &longest, b"0").await;
+    // Each name is longer than the one before, until it tells of as many as it can.
+    for before in 0..=REMEMBERED {
+        let (old, new) = (format!("{before}"), format!("{}", before + 1));
+        let replaced = s3
+            .put_cas(&longest, new.into_bytes(), Some(&md5_of(old.as_bytes())))
+            .await;
+        assert_eq!(replaced.unwrap(), Cas::Ok);
+    }
     assert!(ballots(&fake).iter().any(|name| name.len() == 1024));
     requests(&fake);
 

@@ -862,16 +862,17 @@
     had until all of the file is there, and the bucket needs room for it twice meanwhile.
   - Everything takes more requests: 5 to write or delete a key, also in `delete_many`, and a listing has 499 keys in each.
   - Several processes that write one key at once can get `ErrorKind::Unconfirmed` even if no request fails, when a write
-    is replaced before its writer sees it there. The next write to the key tells whether it was, so that only happens if
-    there have been two or more since, or if the key was being created. `Collection::put` and `update` then find out from
-    the history. `put_cas`, `Singleton::update` and collections `without_history()` can't.
+    is replaced before its writer sees it there. The next three writes to the key tell whether it was, and who waits for its
+    turn goes on looking meanwhile, with a listing every 50 ms. So that only happens if there have been more since, or if the
+    key was being created. `Collection::put` and `update` then find out from the history. `put_cas`, `Singleton::update` and
+    collections `without_history()` can't.
   - Calls that others keep from going on, as with many writers of one key, don't count as failures for the circuit breaker:
     the store answered them all. By default, five in a row stopped every other read, write or listing for 10 seconds.
   - `Collection::put` and `update` don't take a write for one that was never there while another process may still be
     finishing it, which **made its change twice** without any request failing.
   - A value that the server stored cut short while it answered that all went well is never read: the key has what it had
     before, also if the process that was writing it dies then. Who wrote it sends it again, and if the server keeps cutting
-    it short the write fails with `ErrorKind::Unconfirmed`.
+    it short the write fails with `ErrorKind::Refused`, as nothing was written.
   - If the server keeps as many bytes as were sent and not the same ones, only who wrote it can tell, and sends it again.
     Until then others read what there is: a sealed value doesn't open. If somebody else wrote over it before, the write fails
     with `ErrorKind::Unconfirmed`. What it was to replace stays in the bucket until a good one is there.
@@ -882,7 +883,7 @@
     calls fail with `ErrorKind::Corrupt` and say so, and deleting that object by hand is enough to have the key back.
   - A conditional delete that fails before it has written anything doesn't count as one that may have been carried out:
     `RetryBackend` tries it again, and answers `Cas::Conflict` if the key isn't there. It was `Cas::Ok`.
-  - A key can have up to 883 bytes, 2 for each character up to `"` in it, such as a space. A longer one is
+  - A key can have up to 879 bytes, 2 for each character up to `"` in it, such as a space. A longer one is
     `ErrorKind::Refused`.
   - **It loses writes without a sign if the server ever lists less than it has stored**, which MEGA doesn't promise
     that it never does. Don't keep there the only copy of anything. Each backend that is opened says so in the log.
