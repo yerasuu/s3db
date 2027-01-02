@@ -17,25 +17,50 @@ pub const CUT: Value = Some(u8::MAX - 1);
 /// design) when somebody else finishes it.
 pub type CallId = u16;
 
-/// The writes that a value replaced (`r` in the design): the last one, the one that that replaced, and so on.
+/// The writes that a value replaced (`r` in the design): the last one, the one that that replaced, and so on. If that goes
+/// as far back as a key without anything, what room is left is for claims that the first one of them saw there.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Replaced([Option<CallId>; 3]);
+pub struct Replaced {
+    writes: [Option<CallId>; 3],
+    seen: [Option<Ballot>; 3],
+}
 
 impl Replaced {
     pub fn only(by: Option<CallId>) -> Self {
-        Replaced([by, None, None])
+        Replaced {
+            writes: [by, None, None],
+            seen: [None; 3],
+        }
     }
 
-    /// Of what goes over `last`, whose name has room for `most` of them.
-    pub fn by_what_goes_over(last: &View, most: usize) -> Self {
-        let before = last.top.into_iter();
-        let mut before = before.flat_map(|(_, last)| std::iter::once(last.by).chain(last.over.iter()));
-        Replaced(std::array::from_fn(|at| before.next().filter(|_| at < most)))
+    /// Of what goes over `last`, whose name has room for `most` of them. The `claims`, from the lowest, are those of others.
+    pub fn by_what_goes_over(last: &View, claims: &[Ballot], most: usize) -> Self {
+        let Some((_, last)) = last.top else {
+            // Whoever lost to this one saw the first ones too, or sent its own shortly before.
+            let (first, rest) = claims.split_at(claims.len().min(1));
+            let mut seen = first.iter().chain(rest.iter().rev()).copied().take(most);
+            return Replaced {
+                writes: [None; 3],
+                seen: std::array::from_fn(|_| seen.next()),
+            };
+        };
+        let mut writes = std::iter::once(last.by).chain(last.over.iter()).take(most);
+        let writes = std::array::from_fn(|_| writes.next());
+        let room = most - writes.iter().flatten().count();
+        let mut seen = last.over.seen().take(room);
+        Replaced {
+            writes,
+            seen: std::array::from_fn(|_| seen.next()),
+        }
     }
 
     /// From the last one back.
     pub fn iter(self) -> impl Iterator<Item = CallId> {
-        self.0.into_iter().flatten()
+        self.writes.into_iter().flatten()
+    }
+
+    pub fn seen(self) -> impl Iterator<Item = Ballot> {
+        self.seen.into_iter().flatten()
     }
 }
 

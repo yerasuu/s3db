@@ -198,21 +198,61 @@ async fn without_history_it_is_unknown_after_more_than_names_tell_of() {
     }
 }
 
-/// It may have been there, and been deleted before the other one created the key too.
+/// Neither has anything to replace. The one that gets there says which claims it saw, and that of the other is one.
 #[tokio::test(flavor = "multi_thread")]
-async fn of_two_that_created_a_key_nothing_tells() {
-    let meanwhile = async |_: &Fake, other: &dyn Backend| add_to_one(other).await.unwrap();
-    let (said, count) = add_while(0, Stopped::BeforeItLands, meanwhile).await;
+async fn of_two_that_created_a_key_the_first_one_tells() {
+    for since in 1..=REMEMBERED as u32 {
+        for stopped in BOTH {
+            let meanwhile = async |_: &Fake, other: &dyn Backend| {
+                for _ in 0..since {
+                    add_to_one(other).await.unwrap();
+                }
+            };
+            let (said, count) = add_while(0, stopped, meanwhile).await;
+            said.unwrap_or_else(|error| panic!("{since}, {stopped:?}: {error:#}"));
+            assert_eq!(count, since + 1, "{since}, {stopped:?}");
+        }
+    }
+}
+
+/// It may have been there, and been deleted before the other one created the key again. Or there is no room for its claim,
+/// because of what was written since or of the claims of others.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_that_created_a_key_nothing_tells_after_a_deletion_or_without_room() {
+    for stopped in BOTH {
+        let deleted = async |_: &Fake, other: &dyn Backend| {
+            add_to_one(other).await.unwrap();
+            other.delete(ONE).await.unwrap().ensure_complete().unwrap();
+            add_to_one(other).await.unwrap();
+        };
+        let (said, count) = add_while(0, stopped, deleted).await;
+        let error = said.unwrap_err();
+        assert!(deaths::said_by(&error), "{stopped:?}: {error:#}");
+        assert_eq!(count, 1, "{stopped:?}");
+    }
+    let many = async |_: &Fake, other: &dyn Backend| {
+        for _ in 0..=REMEMBERED {
+            add_to_one(other).await.unwrap();
+        }
+    };
+    let (said, count) = add_while(0, Stopped::BeforeItLands, many).await;
+    let error = said.unwrap_err();
+    assert!(deaths::said_by(&error), "{error:#}");
+    assert_eq!(count, 1 + REMEMBERED as u32);
+    // The lowest one and the last two are those that the first write says.
+    let crowded = async |fake: &Fake, other: &dyn Backend| {
+        for (counter, random) in [(1, u128::MAX), (2, 1), (3, 1)] {
+            fake.store(&name(ONE, &ballot(counter, random), ".p-"), b"");
+        }
+        add_to_one(other).await.unwrap();
+    };
+    let (said, count) = add_while(0, Stopped::BeforeItLands, crowded).await;
     let error = said.unwrap_err();
     assert!(deaths::said_by(&error), "{error:#}");
     assert_eq!(count, 1);
-    // Over its own value it does.
-    let (said, count) = add_while(0, Stopped::BeforeItIsSeen, meanwhile).await;
-    said.unwrap();
-    assert_eq!(count, 2);
 }
 
-/// Two that count the same are two changes, and only one of them is there. What is stored tells them apart, also without
+/// Two that count the same are two changes, and only one of them is there at first. What is stored tells them apart, also without
 /// encryption.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_equal_value_of_somebody_else_is_not_taken_for_its_own() {
@@ -227,10 +267,9 @@ async fn an_equal_value_of_somebody_else_is_not_taken_for_its_own() {
         held.arrived().await;
         Singleton::new(ONE).update(&*other, &cipher, add_one).await.unwrap();
         held.release().await;
-        let error = call.await.unwrap().unwrap_err();
-        assert!(deaths::said_by(&error), "{:?}: {error:#}", cipher.mode());
+        call.await.unwrap().unwrap();
         let (found, _) = Singleton::new(ONE).get::<Widget>(&*other, &cipher).await.unwrap();
-        assert_eq!(found.count, 1, "{:?}", cipher.mode());
+        assert_eq!(found.count, 2, "{:?}", cipher.mode());
     }
 }
 
@@ -244,6 +283,9 @@ async fn a_coalesced_write_is_done_if_somebody_else_stored_the_same_bytes() {
         let coalescer = WriteCoalescer::new(slow, Duration::from_millis(1));
         let call = tokio::spawn(async move { coalescer.write_confirmed("raw".to_string(), b"same".to_vec()).await });
         held.arrived().await;
+        create(&*other, "raw", theirs).await;
+        // After this it can't tell whether it was there.
+        other.delete("raw").await.unwrap().ensure_complete().unwrap();
         create(&*other, "raw", theirs).await;
         held.release().await;
         match call.await.unwrap() {
@@ -478,5 +520,39 @@ async fn how_often_nobody_knows() {
         let counted = count_of_one(&*connect(&fake)).await;
         println!("{latency} ms: {done} done, {unknown} unknown, {counted} counted, {listings} listings and reads");
         assert!((done..=done + unknown).contains(&counted));
+    }
+}
+
+/// The same of those that create a key at once, of which one gets to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "takes minutes: to measure how often nobody knows"]
+async fn how_often_nobody_knows_who_created_a_key() {
+    const KEYS: usize = 50;
+    for (writers, latency) in [(2, 0), (4, 0), (8, 0), (40, 0), (4, 30), (8, 30)] {
+        let fake = start().await;
+        fake.latency.store(latency, Ordering::Relaxed);
+        let s3 = futures::future::join_all((0..writers).map(|_| ready(&fake))).await;
+        let (mut conflicts, mut unknown, mut undone) = (0, 0, 0);
+        for key in 0..KEYS {
+            let key = format!("k{key}");
+            let creations = s3.iter().enumerate().map(|(who, s3)| {
+                let (s3, key) = (Arc::clone(s3), key.clone());
+                tokio::spawn(async move { s3.put_cas(&key, who.to_string().into_bytes(), None).await })
+            });
+            let mut done = Vec::new();
+            for (who, said) in futures::future::join_all(creations).await.into_iter().enumerate() {
+                match said.unwrap() {
+                    Ok(Cas::Ok) => done.push(who.to_string().into_bytes()),
+                    Ok(Cas::Conflict) => conflicts += 1,
+                    Err(error) if deaths::said_by(&error) => unknown += 1,
+                    // Nothing was written.
+                    Err(_) => undone += 1,
+                }
+            }
+            let there = read(&*s3[0], &key).await;
+            assert!(done.len() <= 1, "{} created it", done.len());
+            assert!(done.is_empty() || there.as_ref() == done.first());
+        }
+        println!("{writers} at once, {latency} ms: {conflicts} conflicts, {unknown} unknown, {undone} not done");
     }
 }
