@@ -243,6 +243,45 @@ Fecha: 2027-01-01. Mismo servidor y mismo bucket, con [`real_s3_ballots.rs`](../
 - `forget_key` en un bucket casi vacío: 2,1 s.
 - 200 y 299 pasadas de `sweep` mientras otros tres escribían y leían claves distintas no cambiaron ni hicieron fallar nada.
 
+### Lo que se daña por el camino
+
+Fecha: 2027-01-02. Mismo servidor y mismo bucket, con un guion de Python que firma a mano, para mandar mal cada
+comprobación por separado. No está en el repositorio. Tras cada `PUT` se pidió y se listó la clave.
+
+| Comprobación, mal | Respuesta | Qué se guarda |
+|---|---|---|
+| `Content-MD5` (0 B, 100 B, 1 MiB y 6 MiB; 14 veces) | `400 BadDigest` | Nada |
+| `Content-MD5` que no es un MD5 (5 veces) | `400 InvalidDigest` | Nada |
+| `Content-MD5`, sobre un objeto que ya estaba (1 vez) | `400 BadDigest` | Sigue el que había |
+| SHA-256 del cuerpo, en la firma (14 veces) | `403 SignatureDoesNotMatch` | Nada |
+| CRC32 en la cabecera `x-amz-checksum-crc32` (14 veces) | **`200`: no lo mira** | El cuerpo, tal como llega |
+| CRC32 detrás del cuerpo, `aws-chunked` (9 veces, de 100 B a 6 MiB) | `403 SignatureDoesNotMatch` | Nada |
+| El mismo, con un cuerpo vacío (5 veces) | `200` | El objeto vacío |
+
+Con la comprobación bien se aceptaron todas, también `Content-MD5` junto con CRC32. En un cuerpo `aws-chunked`, el
+`Content-MD5` es el del objeto, no el de lo que se transmite.
+
+Con todo calculado para un valor y enviando otro del mismo tamaño, de 100 B y de 1 MiB, 4 veces cada uno:
+
+| Lo que lleva la petición | Respuesta |
+|---|---|
+| SHA-256 firmado y CRC32 en la cabecera: lo que mandaba el modo papeletas con un valor en memoria | `403 SignatureDoesNotMatch` |
+| CRC32 detrás del cuerpo: lo que mandaba con un fichero | `403 SignatureDoesNotMatch` |
+| Cualquiera de los dos, con `Content-MD5` | `400 BadDigest` |
+| Con el CRC32 detrás, 7 bytes menos de los anunciados en `x-amz-decoded-content-length`, sin y con `Content-MD5` | `403` y `400` |
+
+Nunca se guardó nada. Un cuerpo que se queda a la mitad de su `Content-Length` tampoco deja nada, con `Content-MD5` o sin
+él: 36 veces cerrando la conexión o solo el envío, y 7 dejándola abierta, que a los 30 s recibe solo el principio de una
+respuesta.
+
+Conclusiones:
+
+- **Lo dañado por el camino ya se rechazaba antes de mandar `Content-MD5`**, por la firma. Lo que cambia es la respuesta:
+  `BadDigest` solo puede ser eso, y se reenvía. `SignatureDoesNotMatch` es también la de una credencial mala, y la
+  escritura fallaba.
+- **No dice nada de lo que el servidor dañe después de comprobarlo**, ni de lo que copie mal. Un valor guardado con menos
+  bytes de los enviados y contestado con `200` no se explica por el camino.
+
 ## Horas seguidas desde dos máquinas
 
 31 de diciembre de 2026 y 1 de enero de 2027, este equipo y una segunda máquina (probablemente la misma conexión), unas
