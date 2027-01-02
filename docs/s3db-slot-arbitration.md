@@ -459,6 +459,11 @@ que
 `is_permanent` no reconoce: hace falta una marca nueva, distinta de «no se hizo nada», que es lo que hoy significa
 permanente. Si no se ha enviado ningún `a`, el error es de los que se repiten.
 
+Una llamada que gasta todas sus papeletas porque otros le quitan el turno, sin que falle ninguna petición, también da
+`Unconfirmed` y se puede repetir, pero no cuenta para el cortacircuitos: el servidor contesta. Lo lleva marcado el error
+(`is_contended`, en `backend.rs`), como el de una lectura a la que siempre le cambian el valor. Si no se contestó alguna de
+sus escrituras, o se le acabó el tiempo antes que las papeletas, cuenta como cualquier otro fallo.
+
 ## 8. Relación con lo que ya hay
 
 ### 8.1 Dudas (`doubt.rs`)

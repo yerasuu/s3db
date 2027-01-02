@@ -7,7 +7,7 @@ use super::super::{Retries, S3Backend};
 use super::names::{Ballot, Key, Origin, Part, Source};
 use super::objects::{Content, CutShort, Objects, Value, View};
 use super::requests::{Copied, copy_time};
-use crate::backend::{is_permanent, overtaken, undecided};
+use crate::backend::{contended, is_permanent, overtaken, undecided};
 use crate::doubt::md5_etag;
 use crate::error::{ErrorKind, fail, is_corrupt};
 use crate::resilience::full_jitter_backoff;
@@ -227,6 +227,8 @@ struct Call<'a> {
     garbled: Option<(Origin, Content)>,
     /// What the store has of what was sent under the last ballot, if it isn't all of it.
     cut_short: Option<CutShort>,
+    /// Whether the store failed at any of its writes, which then may not have lost their turn to others.
+    has_failed: bool,
     /// Whether what it sent [is lost](Sent::is_lost) under a value that was firm. From then on it can't come to count,
     /// whatever fails.
     is_overtaken: bool,
@@ -259,6 +261,7 @@ impl S3Backend {
             left: None,
             garbled: None,
             cut_short: None,
+            has_failed: false,
             is_overtaken: false,
         };
         let decided = call.run().await;
@@ -431,6 +434,10 @@ impl Call<'_> {
                     "the store says that it stored {key}, and has other bytes than those that were sent"
                 );
             }
+            // Out of time with turns left, it was the store that took it.
+            if self.ballots_left == 0 && !self.has_failed {
+                return Err(contended(format!("{key}: others kept taking the turn")));
+            }
             fail!(
                 Unconfirmed,
                 "{key}: others kept taking the turn, or the store didn't answer"
@@ -448,6 +455,7 @@ impl Call<'_> {
             Err(error) if is_permanent(&error) => Err(error),
             Err(error) => {
                 tracing::debug!(target: "s3db::s3", %key, error = %error, "a claim got no answer");
+                self.has_failed = true;
                 Ok(None)
             }
         }
@@ -573,7 +581,7 @@ impl Call<'_> {
     /// # Errors
     ///
     /// Only if it can't have been stored. Without an answer it may have been, and the next listing tells.
-    async fn send_own(&self, ballot: Ballot, source: Source, new: &New) -> Result<()> {
+    async fn send_own(&mut self, ballot: Ballot, source: Source, new: &New) -> Result<()> {
         let (part, body) = match new {
             New::Nothing => (Part::Deletion(source), Bytes::new()),
             New::Body(body) => {
@@ -599,10 +607,11 @@ impl Call<'_> {
         self.unless_turned_down(self.driver.put_once(self.key, name, body).await)
     }
 
-    fn unless_turned_down(&self, sent: Result<()>) -> Result<()> {
+    fn unless_turned_down(&mut self, sent: Result<()>) -> Result<()> {
         match sent {
             Err(error) if !is_permanent(&error) => {
                 tracing::debug!(target: "s3db::s3", key = %self.key, error = %error, "a value got no answer");
+                self.has_failed = true;
                 Ok(())
             }
             known => known,
@@ -658,7 +667,7 @@ impl Call<'_> {
     /// For a call whose value may have counted before that of somebody else, which is firm, and can't any more.
     fn lost_track(&mut self) -> anyhow::Error {
         self.is_overtaken = true;
-        anyhow::anyhow!("{} was written since by somebody else", self.key)
+        contended(format!("{} was written since by somebody else", self.key))
     }
 
     /// What a read says if it can't make firm what it found. It has no value to give then.

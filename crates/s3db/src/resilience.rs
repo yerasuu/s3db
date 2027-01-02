@@ -56,7 +56,8 @@
 //! the result of a write after retry/throttle have already run, not before.
 
 use crate::backend::{
-    Backend, Cas, DeleteOutcome, UnexplainedConflict, is_refused, is_unsent, retrying, unsent, watch_delete,
+    Backend, Cas, DeleteOutcome, TransientDeletes, UnexplainedConflict, is_contended, is_refused, is_unsent, retrying,
+    unsent, watch_delete,
 };
 use crate::cache::{CacheConfig, CachedBackend};
 use crate::conditional_deletes::NO_ETAG;
@@ -563,7 +564,7 @@ impl RetryBackend {
         loop {
             let (result, transient) = watch_delete(self.attempt(f())).await;
             let retry = match &result {
-                Ok(outcome) => !transient.is_empty() && !outcome.all_confirmed(),
+                Ok(outcome) => !transient.keys.is_empty() && !outcome.all_confirmed(),
                 Err(err) => !is_final(err),
             };
             if !retry && attempt > 0 {
@@ -587,7 +588,8 @@ impl RetryBackend {
         let mut confirmed = 0;
         let mut attempt = 0;
         loop {
-            let (result, transient) = watch_delete(self.attempt(self.inner.delete_many(&pending))).await;
+            let (result, TransientDeletes { keys: transient, .. }) =
+                watch_delete(self.attempt(self.inner.delete_many(&pending))).await;
             match result {
                 Ok(outcome) => {
                     if transient.is_empty() || outcome.all_confirmed() || attempt >= self.max_retries {
@@ -901,7 +903,9 @@ impl Backend for RetryBackend {
 pub struct CircuitBreakerConfig {
     /// Consecutive real failures before the breaker opens: never a
     /// `Cas::Conflict`, nor a request the driver knows can't succeed however
-    /// often it is retried (bad request, denied access, ...).
+    /// often it is retried (bad request, denied access, ...). Nor, with
+    /// [`experimental_arbitration`](crate::S3Params::experimental_arbitration),
+    /// a call that other writers of the key kept from going on.
     pub failure_threshold: u32,
     /// How long the breaker stays open (failing fast, not even calling the
     /// inner backend) before letting one trial call through. `open_duration_ms`
@@ -1023,7 +1027,8 @@ impl CircuitBreaker {
         }
     }
 
-    /// The request itself was unacceptable (malformed, unauthorised, ...). One
+    /// The request itself was unacceptable (malformed, unauthorised, ...), or
+    /// others were in its way while the store did answer. One
     /// caller repeating such a request must not cut the lane off for the rest,
     /// so it isn't a failure; nor is it a success, so the failures before it
     /// keep counting. A trial still has to end one way or the other, and it
@@ -1058,7 +1063,7 @@ impl Admission<'_> {
         self.unsettled_trial = None;
         match result {
             Ok(_) => self.breaker.record_success(),
-            Err(err) if is_final(err) => self.breaker.record_rejection(),
+            Err(err) if is_final(err) || is_contended(err) => self.breaker.record_rejection(),
             Err(_) => self.breaker.record_failure(),
         }
     }
@@ -1074,13 +1079,13 @@ impl Drop for Admission<'_> {
 
 impl Admission<'_> {
     /// [`Self::settle`] for a delete. Keys left unconfirmed are never a
-    /// success: a failure if another attempt may work, and otherwise, like a
-    /// request the driver knows can't succeed, neither.
-    fn settle_delete(mut self, result: &Result<DeleteOutcome>, transient: bool) {
+    /// success: a failure if the store failed and another attempt may work, and
+    /// otherwise, like a request the driver knows can't succeed, neither.
+    fn settle_delete(mut self, result: &Result<DeleteOutcome>, transient: &TransientDeletes) {
         match result {
             Ok(outcome) if !outcome.all_confirmed() => {
                 self.unsettled_trial = None;
-                match transient {
+                match transient.has_failed {
                     true => self.breaker.record_failure(),
                     false => self.breaker.record_rejection(),
                 }
@@ -1186,8 +1191,7 @@ impl ThrottledBackend {
             let admission = lane.admit(&pulse)?;
             let _permit = lane.permits.acquire(&pulse).await;
             let (result, transient) = watch_delete(call).await;
-            let transient = !transient.is_empty();
-            admission.settle_delete(&result, transient);
+            admission.settle_delete(&result, &transient);
             result
         };
         pulse.follow(guarded).await

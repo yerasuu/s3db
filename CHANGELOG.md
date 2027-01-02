@@ -864,6 +864,8 @@
     is replaced before its writer sees it there. The next write to the key tells whether it was, so that only happens if
     there have been two or more since, or if the key was being created. `Collection::put` and `update` then find out from
     the history. `put_cas`, `Singleton::update` and collections `without_history()` can't.
+  - Calls that others keep from going on, as with many writers of one key, don't count as failures for the circuit breaker:
+    the store answered them all. By default, five in a row stopped every other read, write or listing for 10 seconds.
   - `Collection::put` and `update` don't take a write for one that was never there while another process may still be
     finishing it, which **made its change twice** without any request failing.
   - A value that the server stored cut short while it answered that all went well is never read: the key has what it had

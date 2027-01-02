@@ -7,6 +7,8 @@ use super::*;
 mod buried;
 #[path = "ballots/concurrent.rs"]
 mod concurrent;
+#[path = "ballots/contended.rs"]
+mod contended;
 #[path = "ballots/cut_short.rs"]
 mod cut_short;
 #[path = "ballots/damage.rs"]
