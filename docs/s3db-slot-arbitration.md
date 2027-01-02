@@ -156,15 +156,15 @@ escribir usa una nueva. Debajo de cada clave solo hay dos clases de objeto:
 | Objeto | Qué es |
 |---|---|
 | `p(b, c)` | «Voy a escribir con la papeleta `b`». Vacío. `c` es la papeleta del valor que consta como firme, o nada |
-| `a(b, o, r)` | El valor, escrito con la papeleta `b`: el cuerpo tal cual, sin envoltorio. `o` identifica la escritura de la que viene, que cambia de papeleta si otro la termina. `r` es el `o` del valor al que sustituye, borrados incluidos, o nada si no había ninguno. Solo sirve a la regla O; en el resto del documento no se escribe |
+| `a(b, t, o, r)` | El valor, escrito con la papeleta `b`: el cuerpo tal cual, sin envoltorio. `t` es lo que mide lo enviado, mida lo que mida lo que haya guardado el servidor (B10). `o` identifica la escritura de la que viene, que cambia de papeleta si otro la termina. `r` es el `o` del valor al que sustituye, borrados incluidos, o nada si no había ninguno. Solo sirve a la regla O; ni `t` ni `r` se escriben en el resto del documento |
 
 Un borrado es un `a` marcado como ausencia, vacío.
 
 Todo está en los nombres, así que **un listado de la clave lo cuenta todo**, con el tamaño y el `ETag` del valor. Este
 es el MD5 del cuerpo, el mismo que da hoy `If-Match`.
 
-**Regla V.** Un `a(b)` solo cuenta si en el mismo listado está su `p(b)`. Es lo que hace inofensivo un valor que llega
-tarde.
+**Regla V.** Un `a(b)` solo cuenta si en el mismo listado está su `p(b)` y mide lo que dice su nombre. Lo primero es lo que
+hace inofensivo un valor que llega tarde, y lo segundo, uno que el servidor ha cortado (B10).
 
 Con un listado, el *último valor* es el `a` válido de mayor papeleta. Es **firme** si:
 
@@ -186,9 +186,9 @@ Si no hay ningún `a` válido, la clave está ausente, y eso también es firme.
      `Conflict`.
 4. **Escribir `a(b, o)`.** Sin respuesta, se sigue igual: el listado dirá si está.
 5. **Listar.** Si `a(b)` y `p(b)` están y no hay papeleta mayor, está hecho: `Ok`. Si no, no se sabe todavía: paso 1,
-   con la regla R. Antes, el tamaño y el `ETag` de `a(b)` en ese mismo listado tienen que ser los de lo enviado (B10).
+   con la regla R. Antes, el `ETag` de `a(b)` en ese mismo listado tiene que ser el de lo enviado (B10).
 6. **Limpiar**: borrar todo lo de papeleta menor que `b`, y **todo `a` sin su `p` en ese mismo
-   listado, tenga la papeleta que tenga**. Ese no cuenta ni puede volver a contar, así que borrarlo no quita nada a
+   listado, o que no mida lo que dice, tenga la papeleta que tenga**. Ese no cuenta ni puede volver a contar, así que borrarlo no quita nada a
    nadie. Si se deja, puede quedarse para siempre (B5). El driver lo hace antes de contestar, con un tope de tiempo, y si
    falla solo lo anota: un programa que termina enseguida dejaría siempre en el bucket lo que acaba de borrar.
 
@@ -273,25 +273,46 @@ lo borrado, ni hay que esperar 31 minutos.
 | B7 | Un proceso sin el modo activado, o una versión anterior, escribe en el bucket | Sección 5.2. No se puede impedir a quien tiene credenciales |
 | B8 | Leer puede necesitar escribir | Documentarlo. Con solo lectura, error tras unos intentos |
 | B9 | Dos procesos limpian detrás de un mismo borrado firme, y uno lo quita mientras queda en camino un `DELETE` del otro. **Se pierde una escritura confirmada, con el servidor perfecto.** Abajo, paso a paso | Regla Q: solo lo quita quien lo escribió (D9) |
-| B10 | El servidor corta un valor al guardarlo o al copiarlo, y contesta que está bien | El listado del paso 5 lo dice, sin peticiones de más. Abajo |
+| B10 | El servidor corta un valor al guardarlo o al copiarlo, o cambia sus bytes, y contesta que está bien | Lo cortado lo ve cualquiera, porque el nombre dice lo que tiene que medir, y no cuenta. Lo cambiado, solo quien lo envió, en el listado del paso 5. Abajo |
 
-**B10.** El servidor dice que ha guardado un `a` y solo tiene parte. Se ha visto en subidas normales, así que S3 no se da
-por hecha.
+**B10.** El servidor dice que ha guardado un `a` y no lo tiene como se le envió. Se ha visto en subidas normales, así que
+S3 no se da por hecha. Hay dos casos.
 
-- **El propio:** no se limpia, y se vuelve a enviar entero con otra papeleta. Lo cortado puede ser ya firme, y alguien
-  puede haberlo leído y estar escribiendo encima, así que lo entero es **otra escritura**: lleva un `o` nuevo y su `r` es
-  el de lo cortado. Las reglas son las de siempre, como si lo cortado fuera de otro.
-  - Si alguien ha sustituido lo cortado antes, `Unconfirmed`, marcado como superado (sección 8.1): el valor no está ni
+*No mide lo que dice su nombre.* Lo ve cualquiera en el listado, sin peticiones de más, y por la regla V no cuenta: es
+como si ese `PUT` no hubiera llegado, que es un caso de los de siempre.
+
+- Nadie lo lee, tampoco si quien lo escribía muere justo ahí: la clave sigue con lo que tenía, entero, porque nada se
+  limpia hasta que hay uno entero encima. Si no tenía nada, sigue ausente.
+- Su autor lo vuelve a enviar con otra papeleta y el mismo `o`. Si alguien se ha adelantado, lo sabe como con cualquier otro
+  valor que no llegó a estar: por la regla O, `Conflict`, o no se sabe si los dos creaban la clave. Si tras las papeletas de
+  una llamada el servidor sigue cortándolo, `Unconfirmed`, y la clave tiene lo de antes.
+- Si era la copia del valor de otro, vale el original, y se copia otra vez. Da igual cuántas páginas de `p` haya en medio: una
+  página en la que solo hay una copia cortada es una página sin ningún valor (B4).
+- Se borra con lo demás, también por encima del último valor: su `p` puede ser de alguien vivo, pero ese `a` ya no servirá.
+- Uno más largo que lo enviado se trata igual.
+- **Un valor que ya era firme y pierde bytes después** parece uno que nunca contó. Si una `p` lo nombra en su `c` es que alguien
+  lo vio entero, y es `Corrupt`. Si ninguna lo nombra no se distingue, y la clave vuelve a lo anterior o queda ausente, con
+  un aviso en el registro. No se ha visto en ningún servidor, y quien puede provocarlo puede también borrar el objeto.
+
+*Mide lo mismo y los bytes son otros.* El nombre no lo dice. El `ETag` del listado es el MD5 de lo guardado, pero solo quien
+envió el valor sabe cuál tenía que ser:
+
+- **El propio:** no se limpia, y se vuelve a enviar con otra papeleta. Lo que hay puede ser ya firme, y alguien puede haberlo
+  leído y estar escribiendo encima, así que lo bueno es **otra escritura**: lleva un `o` nuevo y su `r` es el de lo que hay.
+  Las reglas son las de siempre, como si fuera de otro.
+  - Si alguien ha sustituido antes lo que había, `Unconfirmed`, marcado como superado (sección 8.1): el valor no está ni
     estará, pero tampoco es cierto que no se escribiera nada. No se escribe encima.
-  - Si tras las papeletas de una llamada el servidor sigue cortándolo, `Unconfirmed`. Lo que había debajo sigue en el
-    bucket hasta la escritura siguiente, pero la clave tiene el valor cortado.
-  - Entre que se guarda cortado y se sustituye, quien lea lo ve: los sellados no se abren. También si el proceso muere
-    justo ahí, hasta la escritura siguiente. Y si otro lo sustituye y limpia antes de que su autor liste, este contesta `Ok`
-    por la regla O. Ninguna de las tres se puede saber sin el tamaño en el nombre, que cambiaría el formato.
-- **El de otro, al terminarlo:** no se limpia y se vuelve a copiar del original, mientras exista. Dos `a` con el mismo `o`
-  son la misma escritura, así que si no miden lo mismo **vale el más largo**, y el último valor no es firme hasta que lo
-  sea uno entero. Así lo arregla también cualquiera que llegue después, `sweep` incluido, si quien copiaba muere. Solo no
-  lo ve si el original no cabe en la página (B4); entonces lo sabe nada más quien hizo la copia.
+  - Si tras las papeletas de una llamada sigue igual, `Unconfirmed`. Lo que había debajo sigue en el bucket hasta la
+    escritura siguiente, pero la clave tiene el valor cambiado.
+  - Hasta que se sustituye, quien lea lo ve: los sellados no se abren. También si el proceso muere justo ahí, hasta la
+    escritura siguiente. Y si otro lo sustituye y limpia antes de que su autor liste, este contesta `Ok` por la regla O.
+- **El de otro, al terminarlo:** no se limpia y se vuelve a copiar del original, que es el de menor papeleta de los que tienen
+  ese `o`, mientras exista. El último valor no es firme hasta que su `ETag` sea el del original. Así lo arregla también
+  cualquiera que llegue después, `sweep` incluido, si quien copiaba muere. Solo no lo ve si el original no cabe en la página
+  (B4); entonces lo sabe nada más quien hizo la copia.
+
+Para que lo viera cualquiera haría falta el MD5 en el nombre, entero o una parte: serían al menos 17 bytes más, con 16
+cifras, que se quitan de la clave.
 
 **B9, paso a paso, sin la regla Q.** La clave no existe.
 
@@ -334,7 +355,7 @@ Con papeletas:
 
 ```text
 .s3db-ballots/<clave escapada>!<contador invertido, 16 hex>-<azar, 32 hex>.p<papeleta firme, o ->
-.s3db-ballots/<clave escapada>!<contador invertido, 16 hex>-<azar, 32 hex>.a<origen, 32 hex>-<origen sustituido, 32 hex, o ->
+.s3db-ballots/<clave escapada>!<contador invertido, 16 hex>-<azar, 32 hex>.a<tamaño, 9 hex>-<origen, 32 hex>-<origen sustituido, 32 hex, o ->
 .s3db-ballots/<clave escapada>!<contador invertido, 16 hex>-<azar, 32 hex>.d<origen, 32 hex>-<origen sustituido, 32 hex, o ->
 ```
 
@@ -343,7 +364,9 @@ Con papeletas:
 - **Escapado que conserva el orden.** Los listados tienen que salir por orden de la clave de verdad y `list_page` sigue
   desde una clave. `!` es el separador, así que ningún carácter hasta `"` puede ir tal cual: cada uno se escribe como
   `"` y otro carácter, en el mismo orden. El resto no cambia. Un prefijo escapado es prefijo de las claves escapadas.
-- **Clave más corta.** El nombre añade hasta 131 bytes, y S4 admite 1 024: quedan 893 para la clave ya escapada.
+- **Tamaño**, siempre con las mismas cifras: si no, la clave que cabe dependería del valor. Con nueve se llega a 64 GiB, y un
+  `PUT` o una copia no pasan de 5. Un valor mayor es `Refused` antes de enviar nada.
+- **Clave más corta.** El nombre añade hasta 141 bytes, y S4 admite 1 024: quedan 883 para la clave ya escapada.
   Pasarse es `Refused`, como en `ensure_fits`.
 - **Una raíz propia.** Quien lea el bucket sin el modo no toma las papeletas por entradas.
 - Ningún nombre queda debajo de otro (sección 2.1 del registro de commits), así que `hides_nested_keys` no cambia.
@@ -562,7 +585,9 @@ de formas raras. Todo se comprueba una vez, al leer un listado:
 | Una `p` inventada con el último contador, 2⁴⁸ justo | La clave se queda sin papeletas mayores: `Corrupt` al escribir o borrar, y también al leer, listar y en `forget_key` si su último valor no es firme. `sweep` la da por fallida. **No tiene arreglo automático**, abajo |
 | Dos `a` con la misma papeleta | `Corrupt`: las papeletas no se repiten |
 | Un `a` cuyo `r` es su propio `o` | `Corrupt`: nadie se sustituye a sí mismo |
-| Dos `a` con el mismo `o` y distinto tamaño | El más largo es el valor, y se vuelve a copiar encima (B10) |
+| Un `a` que no mide lo que dice su nombre | No cuenta, y se borra (B10). `Corrupt` si es mayor que el último valor y una `p` lo nombra como firme: alguien lo vio entero |
+| Dos `a` con el mismo `o` y distinto tamaño en el nombre | `Corrupt`: una copia conserva el nombre |
+| Dos `a` con el mismo `o` y distinto `ETag` | Vale el de menor papeleta, del que salen los demás, y se vuelve a copiar encima (B10) |
 | Un `r` que no es de ninguna escritura conocida | Normal: se ha limpiado. No aclara nada |
 | Una `p` con cuerpo, o un borrado con cuerpo | `Corrupt` |
 | `c` que nombra una papeleta que no está | Normal: se ha limpiado. Si es mayor que la suya, `Corrupt` |
@@ -624,13 +649,14 @@ recorren los casos más pequeños en medio minuto; los demás están en las que 
   los `a` sin su `p`; esperar a los borrados menores, los de todas las páginas; no tomar por ausente una página cortada y
   sin valor; leer las demás páginas solo después de la propia `p`; dar un `o` nuevo a la ausencia que deja quien no
   encuentra nada; no dar por no hecha una copia cuya fuente ha desaparecido si otra anterior no tuvo respuesta; volver a
-  listar una clave partida entre dos páginas; no dar por enviado un valor que se ve cortado, ni por no escrito uno cortado
-  que otro ha sustituido; cerrar también las `p` por encima del valor antes de olvidar una clave de
+  listar una clave partida entre dos páginas; no contar un valor cortado; no dar por enviado uno que se ve con otros bytes, ni
+  por no escrito uno así que otro ha sustituido; cerrar también las `p` por encima del valor antes de olvidar una clave de
   datos; en la regla O, esperar a que el valor sea firme, también con el turno ya tomado y para contestar que no se sabe, y
   no tomar por la misma dos ausencias; en la R, no cambiar de papeleta por volver a proponer el valor propio que ya se ve; y
   S1.
 - En la regla O, perder el `r` de un valor al volver a escribirlo no da respuestas falsas, solo menos.
-- El servidor puede cortar cualquier valor al llegar (B10), con claves que caben en una página.
+- El servidor puede cortar cualquier valor al llegar (B10), también con claves que no caben en una página. Nadie nombra nunca
+  como firme uno cortado. Y puede cambiar sus bytes, esto solo con claves que caben en una página.
 - También con páginas en las que no cabe la clave, un proceso solo puede usarla siempre y `sweep` la limpia.
 - En la regla R, una clave ausente no es «la misma escritura» que otra ausencia anterior.
 - La comprobación del paso 3 de que no hay papeleta mayor solo ahorra peticiones: el paso 5 ve lo mismo.

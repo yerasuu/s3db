@@ -326,10 +326,14 @@ pub(super) fn cut(is_carried_out: bool) -> Mishap {
 }
 
 /// How what `change` writes is named by [`leave_halfway`].
-fn halfway(kind: char, change: Change) -> String {
+fn halfway(change: Change) -> String {
+    let end = match change.after() {
+        Some(new) => value_of(2, new),
+        None => deletion_of(2),
+    };
     match change.before() {
-        Some(_) => of_over(kind, 2, 1),
-        None => of(kind, 2),
+        Some(_) => over(&end, 1),
+        None => end,
     }
 }
 
@@ -341,16 +345,14 @@ fn leave_halfway(fake: &Fake, change: Change) {
     let firm = match change.before() {
         Some(old) => {
             fake.store(&name(KEY, &first, ".p-"), b"");
-            fake.store(&name(KEY, &first, &of('a', 1)), old);
+            fake.store(&name(KEY, &first, &value_of(1, old)), old);
             format!(".p{first}")
         }
         None => ".p-".to_string(),
     };
     fake.store(&name(KEY, &ballot(2, 2), &firm), b"");
-    match change.after() {
-        Some(new) => fake.store(&name(KEY, &ballot(2, 2), &halfway('a', change)), new),
-        None => fake.store(&name(KEY, &ballot(2, 2), &halfway('d', change)), b""),
-    };
+    let written = change.after().unwrap_or_default();
+    fake.store(&name(KEY, &ballot(2, 2), &halfway(change)), written);
     fake.store(&name(KEY, &ballot(3, 3), &firm), b"");
 }
 
@@ -373,7 +375,7 @@ async fn a_read_finishes_what_was_left_halfway() {
         match change.after() {
             Some(_) => {
                 assert_eq!(left.len(), 2, "{left:?}");
-                assert!(left[0].ends_with(&halfway('a', change)), "{left:?}");
+                assert!(left[0].ends_with(&halfway(change)), "{left:?}");
             }
             None => assert_eq!(left, Vec::<String>::new()),
         }

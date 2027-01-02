@@ -5,7 +5,7 @@
 
 use super::super::{Retries, S3Backend};
 use super::names::{Ballot, Key, Origin, Part, Source};
-use super::objects::{Content, Objects, Value, View};
+use super::objects::{Content, CutShort, Objects, Value, View};
 use super::requests::{Copied, copy_time};
 use crate::backend::{is_permanent, overtaken, undecided};
 use crate::doubt::md5_etag;
@@ -122,10 +122,10 @@ struct Sent {
     ballot: Ballot,
     /// The write that it was to replace.
     over: Option<Origin>,
-    /// Whether that one is an earlier value of the same call, which the store didn't keep whole.
+    /// Whether that one is an earlier value of the same call, which the store has with other bytes.
     mends: bool,
-    /// Whether the store was seen not to have kept this one whole either.
-    is_cut: bool,
+    /// Whether the store was seen to have this one with other bytes too.
+    is_garbled: bool,
 }
 
 impl Sent {
@@ -223,8 +223,10 @@ struct Call<'a> {
     waits: u32,
     began: Instant,
     left: Option<Left>,
-    /// What it copied last, if the store didn't keep all of it, and the write that it is of.
-    cut_short: Option<(Origin, Content)>,
+    /// What it copied last, if the store has other bytes in the copy, and the write that it is of.
+    garbled: Option<(Origin, Content)>,
+    /// What the store has of what was sent under the last ballot, if it isn't all of it.
+    cut_short: Option<CutShort>,
     /// Whether what it sent [is lost](Sent::is_lost) under a value that was firm. From then on it can't come to count,
     /// whatever fails.
     is_overtaken: bool,
@@ -255,6 +257,7 @@ impl S3Backend {
             waits: 0,
             began: Instant::now(),
             left: None,
+            garbled: None,
             cut_short: None,
             is_overtaken: false,
         };
@@ -299,6 +302,7 @@ impl Call<'_> {
                 }
             };
             let objects = self.list().await?;
+            self.cut_short = objects.cut_short(ballot);
             if let Some(value) = objects.settled(ballot) {
                 let content = value.content.clone();
                 // What is below goes once this one is firm, so it has to be as good.
@@ -308,25 +312,23 @@ impl Call<'_> {
                     tracing::warn!(
                         target: "s3db::s3",
                         key = %self.key,
-                        stored = stored.size,
-                        copied = source.size,
-                        "the store says that it copied a value, and doesn't have all of it: it is copied again"
+                        size = stored.size,
+                        "the store says that it copied a value, and has other bytes: it is copied again"
                     );
-                    self.cut_short = Some((origin, source));
+                    self.garbled = Some((origin, source));
                     continue;
                 }
-                // The same, and the whole one landed since.
+                // The same, and the one that it comes from landed since.
                 if !objects.view().is_firm {
                     continue;
                 }
                 if matches!(then, Then::Written) && !self.is_own(content.as_ref()) {
-                    // Until a whole one is above it, it is the value that everybody reads.
+                    // Until a good one is above it, it is the value that everybody reads.
                     tracing::warn!(
                         target: "s3db::s3",
                         key = %self.key,
-                        stored = content.as_ref().map(|stored| stored.size),
-                        sent = self.goal.size(),
-                        "the store says that it stored a value, and doesn't have all of it: it is sent again"
+                        size = self.goal.size(),
+                        "the store says that it stored a value, and has other bytes: it is sent again"
                     );
                     continue;
                 }
@@ -350,7 +352,7 @@ impl Call<'_> {
             Goal::Write { .. } | Goal::Settle | Goal::Close => Retries::OfTheSdk,
         };
         let mut objects = self.driver.list_ballots(self.key, retries).await?;
-        objects.recall(self.cut_short.clone());
+        objects.recall(self.garbled.clone());
         let view = objects.view();
         // Now, as somebody may have replaced it and taken it away by the next one.
         if self
@@ -358,14 +360,14 @@ impl Call<'_> {
             .as_ref()
             .is_some_and(|sent| view.origin() == Some(sent.origin))
         {
-            let is_cut = !self.is_own(view.content());
-            self.sent.iter_mut().for_each(|sent| sent.is_cut = is_cut);
+            let is_garbled = !self.is_own(view.content());
+            self.sent.iter_mut().for_each(|sent| sent.is_garbled = is_garbled);
         }
         Ok(objects)
     }
 
-    /// Whether `stored`, which is there for the value of the call, is what it sent. A store has been seen to say that all was
-    /// stored when it wasn't.
+    /// Whether `stored`, which is there for the value of the call, is what it sent. Only its caller can tell, as all that
+    /// its name says is how long it is.
     fn is_own(&self, stored: Option<&Content>) -> bool {
         let (Goal::Write { new, .. }, Some(stored)) = (self.goal, stored) else {
             return true;
@@ -417,12 +419,16 @@ impl Call<'_> {
     async fn claim(&mut self, objects: &Objects) -> Result<Option<Ballot>> {
         let key = self.key;
         if self.ballots_left == 0 || self.began.elapsed() > self.max_time() {
-            if let (Some(Sent { is_cut: true, .. }), Some(stored)) = (&self.sent, objects.view().content()) {
+            if let Some(CutShort { size, stored, .. }) = self.cut_short {
                 fail!(
                     Unconfirmed,
-                    "the store says that it stored {key}, and has {} bytes of {}, or others than those",
-                    stored.size,
-                    self.goal.size()
+                    "the store says that it stored {key}, and has {stored} bytes of {size}"
+                );
+            }
+            if self.sent.as_ref().is_some_and(|sent| sent.is_garbled) {
+                fail!(
+                    Unconfirmed,
+                    "the store says that it stored {key}, and has other bytes than those that were sent"
                 );
             }
             fail!(
@@ -487,8 +493,8 @@ impl Call<'_> {
                     Then::LookAgain
                 } else if own.is_some() || !mends && expected.is_met(view.content()) {
                     let replaced = view.origin();
-                    // What the store kept of it may have been read, and written over. So what mends it is another write,
-                    // which goes over it as over that of anybody else.
+                    // What the store made of it may have been read, and written over. So what mends it is another write,
+                    // which goes over it as over that of anybody else. Of one that is cut nobody has read anything.
                     let origin = known.filter(|known| replaced != Some(*known)).unwrap_or(ballot.random);
                     self.send_own(ballot, Source { origin, replaced }, new).await?;
                     self.sent = Some(Sent {
@@ -496,7 +502,7 @@ impl Call<'_> {
                         ballot,
                         over: replaced,
                         mends: own.is_some(),
-                        is_cut: false,
+                        is_garbled: false,
                     });
                     return Ok(Turn::Sent(Then::Written, None));
                 } else if known.is_some() {
@@ -527,11 +533,12 @@ impl Call<'_> {
                 self.driver.put_once(self.key, name, Bytes::new()).await
             }
             Some(content) => {
-                let name = self.key.name(ballot, &Part::Value(last.source));
+                let (size, source) = (content.size, last.source);
+                let name = self.key.name(ballot, &Part::Value { size, source });
                 match self.driver.copy_once(self.key, content, name).await {
                     // Something else is firm by now.
                     Ok(Copied::SourceGone) => {
-                        self.cut_short = None;
+                        self.garbled = None;
                         return Ok(Turn::Lost);
                     }
                     copied => copied.map(|_| ()),
@@ -569,10 +576,14 @@ impl Call<'_> {
     async fn send_own(&self, ballot: Ballot, source: Source, new: &New) -> Result<()> {
         let (part, body) = match new {
             New::Nothing => (Part::Deletion(source), Bytes::new()),
-            New::Body(body) => (Part::Value(source), body.clone()),
+            New::Body(body) => {
+                let size = body.len() as u64;
+                (Part::Value { size, source }, body.clone())
+            }
             #[cfg(feature = "streaming")]
             New::Uploaded(uploaded) => {
-                let name = self.key.name(ballot, &Part::Value(source));
+                let size = uploaded.size;
+                let name = self.key.name(ballot, &Part::Value { size, source });
                 let copied = self.driver.copy_once(self.key, uploaded, name).await;
                 if let Ok(Copied::SourceGone) = copied {
                     fail!(
@@ -629,8 +640,8 @@ impl Call<'_> {
             return Ok(None);
         };
         match view.top.and_then(|(_, last)| sent.fate(last)) {
-            // What was there and was replaced is what the store had kept of it: neither its value, nor nothing.
-            Some(Fate::Landed) if is_firm && sent.is_cut => Err(self.lost_track()),
+            // What was there and was replaced is what the store had made of it: neither its value, nor nothing.
+            Some(Fate::Landed) if is_firm && sent.is_garbled => Err(self.lost_track()),
             Some(Fate::Missed) if is_firm && sent.mends => Err(self.lost_track()),
             Some(fate) if is_firm => Ok(Some(fate)),
             None if is_firm || self.is_overtaken => Err(self.lost_track()),

@@ -204,17 +204,19 @@ async fn of_two_that_created_a_key_nothing_tells() {
 /// Of a write that nobody knows of, or of none though there was one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_value_that_names_another_write_tells_nothing() {
-    for source in [of('a', 9), of_over('a', 9, 8), of_over('a', 9, u128::MAX)] {
+    for replaced in [None, Some(8), Some(u128::MAX)] {
         for stopped in BOTH {
             let meanwhile = async |fake: &Fake, _: &dyn Backend| {
                 let value = ballots(fake).into_iter().find(|name| name.contains(".a")).unwrap();
                 let body = fake.snapshot()[&value].0.clone();
                 fake.store(&name(ONE, &ballot(50, 9), ".p-"), b"");
-                fake.store(&name(ONE, &ballot(50, 9), &source), &body);
+                let end = value_of(9, &body);
+                let end = replaced.map_or(end.clone(), |replaced| over(&end, replaced));
+                fake.store(&name(ONE, &ballot(50, 9), &end), &body);
             };
             let (said, _) = add_while(1, stopped, meanwhile).await;
             let error = said.unwrap_err();
-            assert!(deaths::said_by(&error), "{source}, {stopped:?}: {error:#}");
+            assert!(deaths::said_by(&error), "{replaced:?}, {stopped:?}: {error:#}");
         }
     }
 }

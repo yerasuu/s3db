@@ -1,14 +1,15 @@
 //! The names of the objects that a key is made of, which say all there is to know of it but the value itself.
 //!
 //! ```text
-//! .s3db-ballots/<escaped key>!<counter>-<random>.p<ballot named as firm, or ->    a claim, empty
-//! .s3db-ballots/<escaped key>!<counter>-<random>.a<origin>-<origin replaced, or ->  a value, as it was given
-//! .s3db-ballots/<escaped key>!<counter>-<random>.d<origin>-<origin replaced, or ->  a deletion, empty
+//! .s3db-ballots/<escaped key>!<counter>-<random>.p<ballot named as firm, or ->           a claim, empty
+//! .s3db-ballots/<escaped key>!<counter>-<random>.a<size>-<origin>-<origin replaced, or ->  a value, as it was given
+//! .s3db-ballots/<escaped key>!<counter>-<random>.d<origin>-<origin replaced, or ->         a deletion, empty
 //! ```
 //!
-//! The counter is inverted, so that the highest ballot is listed first and one page is enough.
+//! The counter is inverted, so that the highest ballot is listed first and one page is enough. The size is that of what
+//! was sent: stores have been seen to keep only part of it and say that all went well, and a listing tells it by that.
 
-use super::super::MAX_KEY_BYTES;
+use super::super::{MAX_KEY_BYTES, MAX_SINGLE_PUT_BYTES};
 use crate::error::{check, fail};
 use anyhow::{Context, Result};
 use std::cmp::Reverse;
@@ -27,8 +28,11 @@ const MAX_COUNTER: u64 = 1 << 48;
 const COUNTER_DIGITS: usize = 16;
 const RANDOM_DIGITS: usize = 32;
 const BALLOT_LEN: usize = COUNTER_DIGITS + 1 + RANDOM_DIGITS;
-/// That of a value which replaced another, from the ballot on. A claim takes less.
-const LONGEST_END: usize = BALLOT_LEN + ".a".len() + RANDOM_DIGITS + 1 + RANDOM_DIGITS;
+/// Always as many, or the key that fits would depend on the value. They reach twelve times what one request can store.
+const SIZE_DIGITS: usize = 9;
+const _: () = assert!(MAX_SINGLE_PUT_BYTES < 1 << (4 * SIZE_DIGITS));
+/// That of a value which replaced another, from the ballot on. The rest take less.
+const LONGEST_END: usize = BALLOT_LEN + ".a".len() + SIZE_DIGITS + 1 + RANDOM_DIGITS + 1 + RANDOM_DIGITS;
 
 /// A key as its caller knows it, and where its objects are.
 pub(in crate::s3) struct Key {
@@ -255,7 +259,11 @@ impl Source {
 pub(super) enum Part {
     /// With the ballot of the value that was firm.
     Claim(Option<Ballot>),
-    Value(Source),
+    Value {
+        /// Of what was sent, whatever the store has of it.
+        size: u64,
+        source: Source,
+    },
     Deletion(Source),
 }
 
@@ -264,7 +272,7 @@ impl Display for Part {
         match self {
             Part::Claim(None) => f.write_str(".p-"),
             Part::Claim(Some(firm)) => write!(f, ".p{firm}"),
-            Part::Value(source) => write!(f, ".a{source}"),
+            Part::Value { size, source } => write!(f, ".a{size:0SIZE_DIGITS$x}-{source}"),
             Part::Deletion(source) => write!(f, ".d{source}"),
         }
     }
@@ -291,7 +299,13 @@ fn parse_end(end: &str) -> Option<(Ballot, Part)> {
         ("p", "-") => Part::Claim(None),
         // It was firm before this ballot was taken.
         ("p", firm) => Part::Claim(Some(Ballot::parse(firm).filter(|firm| *firm < ballot)?)),
-        ("a", source) => Part::Value(Source::parse(source)?),
+        ("a", value) => {
+            let (size, source) = value.split_once('-')?;
+            Part::Value {
+                size: u64::try_from(hex(size, SIZE_DIGITS)?).ok()?,
+                source: Source::parse(source)?,
+            }
+        }
         ("d", source) => Part::Deletion(Source::parse(source)?),
         _ => return None,
     };

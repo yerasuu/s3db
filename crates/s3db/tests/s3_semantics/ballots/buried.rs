@@ -82,7 +82,7 @@ async fn buried(before: Option<&[u8]>) -> (Served, Arc<dyn Backend>) {
     let first = ballot(1, 1);
     if let Some(body) = before {
         fake.store(&name(KEY, &first, ".p-"), b"");
-        fake.store(&name(KEY, &first, &of('a', 1)), body);
+        fake.store(&name(KEY, &first, &value_of(1, body)), body);
     }
     for counter in 2..2 + ABANDONED {
         fake.store(&name(KEY, &ballot(counter, 1), ".p-"), b"");
@@ -197,7 +197,7 @@ async fn a_page_with_nothing_is_not_taken_for_an_absent_key() {
     let fake = start_as(Endpoint::EmptyFirstPage).await;
     fake.store(MARK, MARKED);
     fake.store(&name(KEY, &ballot(1, 1), ".p-"), b"");
-    fake.store(&name(KEY, &ballot(1, 1), &of('a', 1)), OLD);
+    fake.store(&name(KEY, &ballot(1, 1), &value_of(1, OLD)), OLD);
     let before = fake.snapshot();
     let error = connect(&fake).get(KEY).await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");

@@ -392,8 +392,8 @@ async fn a_sweep_removes_what_nobody_needs_and_nothing_of_who_is_writing() {
         store(claimed.clone(), b"").await;
         // As if who replaced it had died before it removed what there was.
         store([name("replaced", 60, 2, ".p-")], b"").await;
-        store([name("replaced", 60, 2, &format!(".a{:032x}--", 2))], b"new").await;
-        let stray = name("gone", 7, 3, &format!(".a{:032x}--", 3));
+        store([name("replaced", 60, 2, &format!(".a{:09x}-{:032x}--", 3, 2))], b"new").await;
+        let stray = name("gone", 7, 3, &format!(".a{:09x}-{:032x}--", 4, 3));
         store([stray.clone()], b"late").await;
 
         let report = sweep(&s3).await.unwrap();
@@ -532,7 +532,7 @@ async fn a_data_key_is_forgotten_and_a_claim_from_before_stores_nothing_after() 
         forget_key(&s3, &ring, &old).await.unwrap();
         println!("forget_key: {} ms", began.elapsed().as_millis());
         store(
-            [name("late", 5, 1, &format!(".a{:032x}--", 1))],
+            [name("late", 5, 1, &format!(".a{:09x}-{:032x}--", 23, 1))],
             b"sealed with the old one",
         )
         .await;

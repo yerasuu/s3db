@@ -38,7 +38,7 @@ mod streams;
 mod sweep;
 
 use super::probing::Probing;
-use super::{S3Backend, ensure_listable, expected_etag};
+use super::{MAX_SINGLE_PUT_BYTES, S3Backend, ensure_listable, expected_etag};
 use crate::backend::{Cas, DeleteOutcome, is_permanent, is_undecided, unsent};
 use crate::error::{fail, is_corrupt};
 use anyhow::Result;
@@ -192,6 +192,13 @@ impl S3Backend {
                 Expected::Absent
             }
         };
+        // Names have no room for a size that no request can store.
+        if body.len() as u64 > MAX_SINGLE_PUT_BYTES {
+            return Err(crate::backend::refused(anyhow::anyhow!(
+                "{key}: its value is {} bytes, and one upload to S3 takes at most 5 GiB",
+                body.len()
+            )));
+        }
         let body = Bytes::from(body);
         let goal = Goal::Write {
             expected,

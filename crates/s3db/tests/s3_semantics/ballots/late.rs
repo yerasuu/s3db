@@ -147,11 +147,11 @@ async fn only_who_wrote_a_deletion_takes_it_away() {
     fake.store(MARK, MARKED);
     let (first, second) = (ballot(1, 1), ballot(3, 3));
     fake.store(&name(KEY, &first, ".p-"), b"");
-    fake.store(&name(KEY, &first, &of('a', 1)), b"v");
+    fake.store(&name(KEY, &first, &value_of(1, b"v")), b"v");
     // Somebody halfway, whose value may still come.
     fake.store(&name(KEY, &ballot(2, 2), &format!(".p{first}")), b"");
     fake.store(&name(KEY, &second, &format!(".p{first}")), b"");
-    fake.store(&name(KEY, &second, &of('d', 3)), b"");
+    fake.store(&name(KEY, &second, &deletion_of(3)), b"");
     let s3 = ready(&fake).await;
     let before = fake.snapshot();
     assert_eq!(read(&*s3, KEY).await, None);
@@ -161,7 +161,7 @@ async fn only_who_wrote_a_deletion_takes_it_away() {
     assert_eq!(s3.delete(KEY).await.unwrap().confirmed, 1);
     assert_eq!(fake.count(&format!("PUT {ROOT}")), 2);
     assert_eq!(ballots(&fake), Vec::<String>::new());
-    fake.store(&name(KEY, &ballot(2, 2), &of('a', 2)), b"late");
+    fake.store(&name(KEY, &ballot(2, 2), &value_of(2, b"late")), b"late");
     assert_eq!(read(&*s3, KEY).await, None);
 }
 

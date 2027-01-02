@@ -267,7 +267,6 @@ const MIN_UPLOAD_BYTES_PER_SEC: u64 = 16 * 1024;
 /// site.
 const DELETE_BATCH_SIZE: usize = 1000;
 /// The most one `PutObject` carries, on S3 and on R2 alike.
-#[cfg(feature = "streaming")]
 const MAX_SINGLE_PUT_BYTES: u64 = 5 << 30;
 /// How often an upload is tried again because others wrote its key meanwhile, before it goes without a condition.
 #[cfg(feature = "streaming")]

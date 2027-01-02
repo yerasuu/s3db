@@ -8,7 +8,7 @@ async fn with(extra: &str, body: &[u8]) -> (Served, Arc<dyn Backend>) {
     let fake = start().await;
     fake.store(MARK, MARKED);
     fake.store(&name("k", &ballot(2, 2), ".p-"), b"");
-    fake.store(&name("k", &ballot(2, 2), &of('a', 2)), b"v");
+    fake.store(&name("k", &ballot(2, 2), &value_of(2, b"v")), b"v");
     let s3 = ready(&fake).await;
     fake.store(extra, body);
     fake.seen.lock().unwrap().clear();
@@ -45,7 +45,8 @@ async fn is_corrupt(extra: &str, body: &[u8]) {
 async fn a_name_that_is_not_one_makes_its_key_corrupt() {
     let good = ballot(3, 3);
     let (inverted, random) = good.split_once('-').unwrap();
-    let origin = of('a', 3);
+    let origin = value_of(3, b"");
+    let size = "0".repeat(9);
     let (three, two) = (format!("{:032x}", 3), format!("{:032x}", 2));
     let ends = [
         // Nothing, or not all of it.
@@ -55,6 +56,16 @@ async fn a_name_that_is_not_one_makes_its_key_corrupt() {
         format!("{good}.p"),
         format!("{good}.a"),
         format!("{good}.a{}", &origin[3..]),
+        // No size, or not as it is written.
+        format!("{good}.a{three}--"),
+        format!("{good}.a-{three}--"),
+        format!("{good}.a{}-{three}--", &size[1..]),
+        format!("{good}.a{size}0-{three}--"),
+        format!("{good}.a{size}{three}--"),
+        format!("{good}.a+{}-{three}--", &size[1..]),
+        format!("{good}.a{}A-{three}--", &size[1..]),
+        format!("{good}.a {}-{three}--", &size[1..]),
+        format!("{good}.d{size}-{three}--"),
         format!("{inverted}{random}{origin}"),
         format!("{inverted}-{}{origin}", &random[1..]),
         format!("{}-{random}{origin}", &inverted[1..]),
@@ -68,28 +79,28 @@ async fn a_name_that_is_not_one_makes_its_key_corrupt() {
         format!("0{good}{origin}"),
         format!(" {good}{origin}"),
         // Other ways of writing the same number, and things that aren't one.
-        format!("{good}{}", origin.replace(".a0", ".a+")),
+        format!("{good}{}", origin.replace("-0", "-+")),
         format!("{}{origin}", good.replace("-0", "-+")),
         format!("{}{origin}", good.to_uppercase()),
-        format!("{good}.a{}--", "G".repeat(32)),
-        format!("{good}.a{}A--", &three[1..]),
-        format!("{good}.a{}ñ--", &three[2..]),
+        format!("{good}.a{size}-{}--", "G".repeat(32)),
+        format!("{good}.a{size}-{}A--", &three[1..]),
+        format!("{good}.a{size}-{}ñ--", &three[2..]),
         // What it replaced: not said, not all of it, more than it, or written in another way.
-        format!("{good}.a{three}"),
+        format!("{good}.a{size}-{three}"),
         format!("{good}.d{three}"),
-        format!("{good}.a{three}-"),
-        format!("{good}.a{three}---"),
-        format!("{good}.a{three}{two}"),
-        format!("{good}.a{three}-{}", &two[1..]),
-        format!("{good}.a{three}-{two}0"),
-        format!("{good}.a{three}-{two}-{two}"),
-        format!("{good}.a{three}-+{}", &two[1..]),
-        format!("{good}.a{three}-{}", "A".repeat(32)),
-        format!("{good}.a{three}-{}ñ", &two[2..]),
-        format!("{good}.a{three}-{}", ballot(2, 2)),
-        format!("{good}.a--{two}"),
+        format!("{good}.a{size}-{three}-"),
+        format!("{good}.a{size}-{three}---"),
+        format!("{good}.a{size}-{three}{two}"),
+        format!("{good}.a{size}-{three}-{}", &two[1..]),
+        format!("{good}.a{size}-{three}-{two}0"),
+        format!("{good}.a{size}-{three}-{two}-{two}"),
+        format!("{good}.a{size}-{three}-+{}", &two[1..]),
+        format!("{good}.a{size}-{three}-{}", "A".repeat(32)),
+        format!("{good}.a{size}-{three}-{}ñ", &two[2..]),
+        format!("{good}.a{size}-{three}-{}", ballot(2, 2)),
+        format!("{good}.a{size}---{two}"),
         // No write goes over itself.
-        format!("{good}.a{three}-{three}"),
+        format!("{good}.a{size}-{three}-{three}"),
         format!("{good}.d{three}-{three}"),
         // Parts that there aren't in this version.
         format!("{good}.b{}", &origin[2..]),
@@ -116,12 +127,17 @@ async fn a_name_that_is_not_one_makes_its_key_corrupt() {
 #[tokio::test]
 async fn objects_that_do_not_go_together_make_their_key_corrupt() {
     let of_two = |part: &str| name("k", &ballot(2, 2), part);
-    let (a_claim, a_deletion) = (name("k", &ballot(3, 3), ".p-"), name("k", &ballot(3, 3), &of('d', 3)));
+    let (a_claim, a_deletion) = (
+        name("k", &ballot(3, 3), ".p-"),
+        name("k", &ballot(3, 3), &deletion_of(3)),
+    );
     let extras = [
         // One ballot used twice.
-        (of_two(&of('a', 3)), &b"w"[..]),
-        (of_two(&of_over('a', 2, 1)), b"v"),
-        (of_two(&of('d', 2)), b""),
+        (of_two(&value_of(3, b"w")), &b"w"[..]),
+        (of_two(&over(&value_of(2, b"v"), 1)), b"v"),
+        (of_two(&value_of(3, b"all of it")), b"all"),
+        (of_two(&value_of(2, b"all of it")), b"all"),
+        (of_two(&deletion_of(2)), b""),
         (of_two(&format!(".p{}", ballot(1, 1))), b""),
         // What has to be empty.
         (a_claim, b"x"),
@@ -148,7 +164,7 @@ async fn a_key_out_of_ballots_says_so() {
     let fake = start().await;
     fake.store(MARK, MARKED);
     fake.store(&name("k", &ballot(1 << 48, 2), ".p-"), b"");
-    fake.store(&name("k", &ballot(1 << 48, 2), &of('a', 2)), b"v");
+    fake.store(&name("k", &ballot(1 << 48, 2), &value_of(2, b"v")), b"v");
     let s3 = ready(&fake).await;
     assert_eq!(read(&*s3, "k").await.as_deref(), Some(&b"v"[..]));
     let error = s3.put_cas("k", b"w".to_vec(), Some(&md5_of(b"v"))).await.unwrap_err();
@@ -196,11 +212,11 @@ async fn a_claim_can_name_a_ballot_that_is_gone() {
 #[tokio::test]
 async fn a_value_without_its_claim_does_not_count_and_goes_with_the_next_write() {
     for (counter, kind) in [(1, 'a'), (3, 'a'), (1 << 40, 'a'), (3, 'd'), (1 << 40, 'd')] {
-        let (fake, s3) = with(
-            &name("k", &ballot(counter, 7), &of(kind, 7)),
-            if kind == 'a' { b"x" } else { b"" },
-        )
-        .await;
+        let (end, body) = match kind {
+            'a' => (value_of(7, b"x"), &b"x"[..]),
+            _ => (deletion_of(7), &b""[..]),
+        };
+        let (fake, s3) = with(&name("k", &ballot(counter, 7), &end), body).await;
         assert_eq!(read(&*s3, "k").await.as_deref(), Some(&b"v"[..]), "{counter} {kind}");
         assert_eq!(requests(&fake), sent(1, 1, 0, 0));
         let put = s3.put_cas("k", b"w".to_vec(), Some(&md5_of(b"v"))).await.unwrap();
@@ -215,7 +231,7 @@ async fn a_value_without_its_claim_does_not_count_and_goes_with_the_next_write()
 async fn a_value_without_its_claim_is_deleted_with_an_absent_key() {
     let fake = start().await;
     fake.store(MARK, MARKED);
-    fake.store(&name("k", &ballot(5, 5), &of('a', 5)), b"personal");
+    fake.store(&name("k", &ballot(5, 5), &value_of(5, b"personal")), b"personal");
     let s3 = ready(&fake).await;
     assert_eq!(read(&*s3, "k").await, None);
     assert_eq!(s3.delete("k").await.unwrap().confirmed, 1);
@@ -231,7 +247,7 @@ async fn a_deletion_goes_last_however_many_there_are_below_it() {
         fake.store(MARK, MARKED);
         for counter in 1..=40 {
             fake.store(&name("k", &ballot(counter, 1), ".p-"), b"");
-            fake.store(&name("k", &ballot(counter, 1), &of('a', counter.into())), b"v");
+            fake.store(&name("k", &ballot(counter, 1), &value_of(counter.into(), b"v")), b"v");
         }
         let s3 = ready(&fake).await;
         (fake, s3)
