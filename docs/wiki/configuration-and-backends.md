@@ -98,9 +98,12 @@ more by the driver, and fails if it is turned down again. `RetryBackend` doesn't
 `experimental_arbitration` too.
 
 A store can also take an upload, keep other bytes and say that all went well. `put_cas` and `put_stream` compare what was
-sent with the ETag of the answer, which takes no other request, and fail with `ErrorKind::Unconfirmed` if it is the MD5 of
-something else. The key has the damaged object then: write it again over the version that is there. That is only done where
-the ETag is known to be an MD5:
+sent with the ETag of the answer, which takes no other request. If it is the MD5 of something else they send it once more,
+on condition that the key still has the damaged object, so that they replace nothing of anybody else. Until then others can
+read it. They fail with `ErrorKind::Unconfirmed` if the second one is damaged too or gets no answer, if somebody else has
+written or deleted the key meanwhile, and `put_stream` also where conditional writes can't be used. The key may have the
+damaged object then: read it, and write it again over the version that is there. All this is only done where the ETag is
+known to be an MD5:
 
 | Store | What is compared |
 |---|---|

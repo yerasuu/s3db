@@ -130,8 +130,9 @@
 //!
 //! That a server keeps other bytes than it was sent, and says that all went well, is found out by the ETag of its answer,
 //! where that is the MD5 of the object: on R2, and on any other endpoint if it was so for what this driver stored to try
-//! out conditional writes. Then [`Backend::put_cas`] and [`Backend::put_stream`] fail with [`ErrorKind::Unconfirmed`],
-//! and the key has the damaged object. It can't be told for an object encrypted with a KMS or a key of the
+//! out conditional writes. Then [`Backend::put_cas`] and [`Backend::put_stream`] send it once more, on condition that the
+//! key still has the damaged object. If that doesn't help they fail with [`ErrorKind::Unconfirmed`], and the key may have
+//! the damaged object. It can't be told for an object encrypted with a KMS or a key of the
 //! caller's, nor where the ETag is something else: then only the length of a [`Backend::put_stream`] is checked.
 //!
 //! What arrives damaged isn't returned either. The SDK compares downloads with the checksum that S3
@@ -191,11 +192,11 @@ mod content_md5;
 mod expected_etag;
 mod listing;
 mod marker;
+mod mending;
 mod probing;
 mod resolver;
 mod store_time;
 mod unanswered;
-#[cfg(feature = "streaming")]
 mod upload;
 
 pub(crate) use conditional_delete::is_probe_body as is_delete_probe_body;
@@ -713,11 +714,12 @@ impl S3Backend {
     }
 
     /// By the answer and not by reading it back: that takes another request, and somebody else may have written the key.
+    /// If the store has other bytes than `body`, it [is sent again](Self::mend).
     ///
     /// # Errors
     ///
-    /// If the store has other bytes than `body`. Nobody may send the write again: its own damaged object would be taken
-    /// for that of somebody else, and the caller told that nothing was written.
+    /// If that didn't help. Nobody may send the write again then: its own damaged object would be taken for that of
+    /// somebody else, and the caller told that nothing was written.
     async fn ensure_kept(
         &self,
         key: &str,
@@ -728,15 +730,23 @@ impl S3Backend {
         let Some(kept) = self.kept_md5(stored) else {
             return Ok(());
         };
-        let is_kept = match md5 {
-            Some(sent) => kept.is_sent(sent),
-            None => kept.is_sent(&content_md5::of_bytes(body).await?),
+        let computed;
+        let sent = match md5 {
+            Some(sent) => sent,
+            None => {
+                computed = content_md5::of_bytes(body).await?;
+                &computed
+            }
         };
-        if is_kept {
+        if kept.is_sent(sent) {
             return Ok(());
         }
-        let error = anyhow::anyhow!("the S3 provider acknowledged it, and has other bytes than those that were sent");
-        Err(crate::backend::undecided(&format!("the write to {key}"), &error))
+        let again = || ByteStream::from(body.clone());
+        let mended = self.mend(key, stored, sent, body.len() as u64, again).await;
+        mended.map_err(|error| {
+            let error = error.context("the S3 provider acknowledged it, and had other bytes than those that were sent");
+            crate::backend::undecided(&format!("the write to {key}"), &error)
+        })
     }
 
     /// `DeleteObject` with `If-Match`, for an endpoint that honours it.
@@ -1525,10 +1535,20 @@ impl Backend for S3Backend {
         if let (Some(kept), Some(sent)) = (self.kept_md5(&stored), sent)
             && !kept.is_sent(&sent)
         {
-            crate::error::fail!(
-                Unconfirmed,
-                "damaged upload of {key}: the S3 provider acknowledged it, and has other bytes than those of the file"
-            );
+            let again = || blocking::upload_body(Arc::clone(&file), expected_len, Arc::clone(&changed), None);
+            let mended = match honours_conditions {
+                true => self.mend(key, &stored, &sent, expected_len, again).await,
+                false => Err(anyhow::anyhow!(
+                    "it isn't sent again, as conditional writes can't be relied on here"
+                )),
+            };
+            if let Err(error) = mended {
+                crate::error::fail!(
+                    Unconfirmed,
+                    "damaged upload of {key}: the S3 provider acknowledged it, and had other bytes than those of the \
+                     file: {error:#}"
+                );
+            }
         }
         // `put_object` returning Ok only means the endpoint accepted and
         // acknowledged the request — it doesn't guarantee the object it now
