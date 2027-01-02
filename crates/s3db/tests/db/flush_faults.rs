@@ -280,7 +280,7 @@ async fn a_process_that_dies_flushing_loses_nothing() {
             store.die_at(request, dying);
             let confirmed = Mutex::new(Vec::new());
             let life = async {
-                let database = open(store.clone()).await.ok()?;
+                let database = open(store.clone()).await?;
                 let mut last = None;
                 for round in 0..3_u32 {
                     let mut batch = one("t", &round.to_string(), "v");
@@ -289,15 +289,15 @@ async fn a_process_that_dies_flushing_loses_nothing() {
                         Some(version) => batch.require_version("t", "last", version),
                         None => batch.require_absent("t", "last"),
                     };
-                    let version = database.commit(batch, SHORT).await.ok()?;
+                    let version = database.commit(batch, SHORT).await?;
                     confirmed.lock().unwrap().push(version);
                     last = Some(version);
-                    database.flush(SHORT).await.ok()?;
-                    database.snapshot().get("t", "last").await.ok()?;
+                    database.flush(SHORT).await?;
+                    database.snapshot().get("t", "last").await?;
                 }
-                Some(())
+                anyhow::Ok(())
             };
-            let ended = life.await;
+            let ended = life.await.map_err(|error| format!("{error:#}"));
             let confirmed = confirmed.into_inner().unwrap();
 
             let what = format!("{dying:?} {request}");
@@ -325,7 +325,7 @@ async fn a_process_that_dies_flushing_loses_nothing() {
             let reopened = open(backend).await.unwrap().snapshot();
             assert_eq!(read(&reopened, "t", "last").await, None, "{what}");
             if store.requests() < request {
-                assert_eq!((ended, confirmed.len()), (Some(()), 3));
+                assert_eq!((ended, confirmed.len()), (Ok(()), 3), "{what}");
                 break;
             }
         }

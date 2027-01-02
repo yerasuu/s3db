@@ -554,15 +554,19 @@ async fn a_process_that_dies_with_several_commits_on_their_way_loses_nothing_con
             store.die_at(request, dying);
 
             let mut answers = Vec::new();
-            if let Ok(database) = open(store.clone()).await {
-                for round in 0..ROUNDS {
-                    let batches = ["a", "b", "c"].map(|name| insert(&format!("{round}{name}"), name));
-                    let twice = insert(&format!("{round}a"), "twice");
-                    let batches = batches.into_iter().chain([twice]);
-                    let ended = join_all(batches.map(|batch| database.commit(batch, SHORT))).await;
-                    answers.push(ended);
+            let opened = match open(store.clone()).await {
+                Ok(database) => {
+                    for round in 0..ROUNDS {
+                        let batches = ["a", "b", "c"].map(|name| insert(&format!("{round}{name}"), name));
+                        let twice = insert(&format!("{round}a"), "twice");
+                        let batches = batches.into_iter().chain([twice]);
+                        let ended = join_all(batches.map(|batch| database.commit(batch, SHORT))).await;
+                        answers.push(ended);
+                    }
+                    Ok(())
                 }
-            }
+                Err(error) => Err(error),
+            };
             let snapshot = open(Arc::clone(&backend)).await.unwrap().snapshot();
             for (round, ended) in answers.into_iter().enumerate() {
                 for (name, answer) in ["a", "b", "c", "a"].into_iter().zip(ended) {
@@ -583,7 +587,8 @@ async fn a_process_that_dies_with_several_commits_on_their_way_loses_nothing_con
                 assert!([1, 3].contains(&txns), "{dying:?} {request}: {txns}");
             }
             if store.requests() < request {
-                assert_eq!(values(backend.as_ref()).await.len(), 3 * ROUNDS + 1);
+                let stored = values(backend.as_ref()).await.len();
+                assert_eq!(stored, 3 * ROUNDS + 1, "{dying:?} {request}: {opened:?}");
                 break;
             }
         }

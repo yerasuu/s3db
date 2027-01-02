@@ -135,21 +135,21 @@ async fn a_process_that_dies_storing_checkpoints_loses_nothing() {
             let life = async {
                 for round in 0..3_u32 {
                     // From the last checkpoint each time.
-                    let database = open(store.clone()).await.ok()?;
+                    let database = open(store.clone()).await?;
                     for part in ["flushed", "late"] {
                         let key = format!("{round} {part}");
-                        let version = database.commit(one("t", &key, "v"), SHORT).await.ok()?;
+                        let version = database.commit(one("t", &key, "v"), SHORT).await?;
                         confirmed.lock().unwrap().push((key, version));
                         if part == "flushed" {
-                            database.flush(SHORT).await.ok()?;
+                            database.flush(SHORT).await?;
                         }
                     }
-                    let at = database.checkpoint().await.ok()?;
+                    let at = database.checkpoint().await?;
                     assert_eq!(at, database.snapshot().lsn());
                 }
-                Some(())
+                anyhow::Ok(())
             };
-            let ended = life.await;
+            let ended = life.await.map_err(|error| format!("{error:#}"));
             let confirmed = confirmed.into_inner().unwrap();
             let what = format!("{dying:?} {request}");
             for is_trimmed in [false, true] {
@@ -173,7 +173,7 @@ async fn a_process_that_dies_storing_checkpoints_loses_nothing() {
                 assert_eq!(read(&reopened, "t", "next").await.unwrap(), "v", "{what}");
             }
             if store.requests() < request {
-                assert_eq!((ended, confirmed.len()), (Some(()), 6));
+                assert_eq!((ended, confirmed.len()), (Ok(()), 6), "{what}");
                 break;
             }
         }

@@ -288,19 +288,19 @@ async fn a_process_that_dies_committing_loses_nothing_that_was_confirmed() {
             store.die_at(request, dying);
             let confirmed = std::sync::Mutex::new(Vec::new());
             let life = async {
-                let database = open(store.clone()).await.ok()?;
-                database.create_table("t", WAIT).await.ok()?;
+                let database = open(store.clone()).await?;
+                database.create_table("t", WAIT).await?;
                 for number in 0..COMMITS {
                     let mut batch = one("t", &format!("{number}-a"), "v");
                     batch
                         .put("t", format!("{number}-b"), "v")
                         .put("t", "last", number.to_string());
-                    let version = database.commit(batch, WAIT).await.ok()?;
+                    let version = database.commit(batch, WAIT).await?;
                     confirmed.lock().unwrap().push(version);
                 }
-                Some(())
+                anyhow::Ok(())
             };
-            let ended = life.await;
+            let ended = life.await.map_err(|error| format!("{error:#}"));
             let confirmed = confirmed.into_inner().unwrap();
 
             let database = open(Arc::clone(&backend)).await.unwrap();
@@ -329,7 +329,7 @@ async fn a_process_that_dies_committing_loses_nothing_that_was_confirmed() {
             records(backend.as_ref()).await;
 
             if store.requests() < request {
-                assert_eq!((ended, confirmed.len()), (Some(()), COMMITS));
+                assert_eq!((ended, confirmed.len()), (Ok(()), COMMITS), "{dying:?} {request}");
                 finished = true;
                 break;
             }

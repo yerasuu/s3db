@@ -230,7 +230,7 @@ async fn a_process_that_dies_trimming_loses_nothing() {
             let confirmed = Mutex::new(Vec::new());
             let life = async {
                 for round in 0..3_u32 {
-                    let database = open(store.clone()).await.ok()?;
+                    let database = open(store.clone()).await?;
                     for part in ["flushed", "late"] {
                         let row = format!("{round} {part}");
                         // One of each is in an object of its own, before and after what is flushed.
@@ -238,20 +238,20 @@ async fn a_process_that_dies_trimming_loses_nothing() {
                             true => large(&row, "v"),
                             false => one("t", &row, "v"),
                         };
-                        let version = database.commit(batch, SHORT).await.ok()?;
+                        let version = database.commit(batch, SHORT).await?;
                         confirmed.lock().unwrap().push((row, version));
                         if part == "flushed" {
-                            database.flush(SHORT).await.ok()?;
+                            database.flush(SHORT).await?;
                         }
                     }
-                    database.checkpoint().await.ok()?;
-                    let trimmed = database.trim().await.ok()?;
+                    database.checkpoint().await?;
+                    let trimmed = database.trim().await?;
                     // The first time there is no checkpoint but one.
                     assert_eq!(trimmed > 0, round > 0);
                 }
-                Some(())
+                anyhow::Ok(())
             };
-            let ended = life.await;
+            let ended = life.await.map_err(|error| format!("{error:#}"));
             let confirmed = confirmed.into_inner().unwrap();
             let what = format!("{dying:?} {request}");
             let database = open(Arc::clone(&backend)).await.unwrap();
@@ -270,7 +270,7 @@ async fn a_process_that_dies_trimming_loses_nothing() {
                 put_row(&database, "next", "w").await;
             }
             if store.requests() < request {
-                assert_eq!((ended, confirmed.len()), (Some(()), 6));
+                assert_eq!((ended, confirmed.len()), (Ok(()), 6), "{what}");
                 break;
             }
         }
