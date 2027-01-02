@@ -3,6 +3,7 @@
 
 use super::*;
 use s3db::cipher::{Cipher, SALT_LEN};
+use s3db::coalescer::WriteCoalescer;
 use s3db::collection::{Collection, PurgeState, Singleton, Update};
 use s3db::index::{SecondaryIndex, Segment};
 use s3db::multi_index::MultiIndex;
@@ -211,13 +212,56 @@ async fn of_two_that_created_a_key_nothing_tells() {
     assert_eq!(count, 2);
 }
 
+/// Two that count the same are two changes, and only one of them is there. What is stored tells them apart, also without
+/// encryption.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_equal_value_of_somebody_else_is_not_taken_for_its_own() {
+    for cipher in [cipher(), Cipher::disabled()] {
+        let fake = start().await;
+        let (slow, other) = (ready(&fake).await, ready(&fake).await);
+        let mut held = stop(&fake, ONE, Stopped::BeforeItLands);
+        let call = {
+            let cipher = cipher.clone();
+            tokio::spawn(async move { Singleton::new(ONE).update(&*slow, &cipher, add_one).await })
+        };
+        held.arrived().await;
+        Singleton::new(ONE).update(&*other, &cipher, add_one).await.unwrap();
+        held.release().await;
+        let error = call.await.unwrap().unwrap_err();
+        assert!(deaths::said_by(&error), "{:?}: {error:#}", cipher.mode());
+        let (found, _) = Singleton::new(ONE).get::<Widget>(&*other, &cipher).await.unwrap();
+        assert_eq!(found.count, 1, "{:?}", cipher.mode());
+    }
+}
+
+/// It is asked that the store has these bytes, and it has them, whoever they are from.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coalesced_write_is_done_if_somebody_else_stored_the_same_bytes() {
+    for (theirs, is_done) in [(&b"same"[..], true), (b"theirs", false)] {
+        let fake = start().await;
+        let (slow, other) = (ready(&fake).await, ready(&fake).await);
+        let mut held = stop(&fake, "raw", Stopped::BeforeItLands);
+        let coalescer = WriteCoalescer::new(slow, Duration::from_millis(1));
+        let call = tokio::spawn(async move { coalescer.write_confirmed("raw".to_string(), b"same".to_vec()).await });
+        held.arrived().await;
+        create(&*other, "raw", theirs).await;
+        held.release().await;
+        match call.await.unwrap() {
+            Ok(written) => assert_eq!((written, is_done), (Cas::Ok, true)),
+            Err(error) => assert!(!is_done && deaths::said_by(&error), "{error:#}"),
+        }
+        assert_eq!(read(&*other, "raw").await.as_deref(), Some(theirs));
+    }
+}
+
 /// Of a write that nobody knows of, or of none though there was one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_value_that_names_another_write_tells_nothing() {
     for replaced in [None, Some(8), Some(u128::MAX)] {
         for stopped in BOTH {
             let meanwhile = async |fake: &Fake, _: &dyn Backend| {
-                let value = ballots(fake).into_iter().find(|name| name.contains(".a")).unwrap();
+                // The one that it was to replace, as the last one comes first. Its own would say that it is there.
+                let value = ballots(fake).into_iter().rfind(|name| name.contains(".a")).unwrap();
                 let body = fake.snapshot()[&value].0.clone();
                 fake.store(&name(ONE, &ballot(50, 9), ".p-"), b"");
                 let end = value_of(9, &body);

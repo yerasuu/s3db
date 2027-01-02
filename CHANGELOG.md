@@ -882,6 +882,8 @@
     turn goes on looking meanwhile, with a listing every 50 ms. So that only happens if there have been more since, or if the
     key was being created. `Collection::put` and `update` then find out from the history. `put_cas`, `Singleton::update` and
     collections `without_history()` can't.
+  - `Singleton::put` and `update` and `WriteCoalescer::write_confirmed` look at what the key has before they answer
+    `ErrorKind::Unconfirmed`, and succeed if it is what they wrote. It takes one more read, only when in doubt.
   - Calls that others keep from going on, as with many writers of one key, don't count as failures for the circuit breaker:
     the store answered them all. By default, five in a row stopped every other read, write or listing for 10 seconds.
   - `Collection::put` and `update` don't take a write for one that was never there while another process may still be

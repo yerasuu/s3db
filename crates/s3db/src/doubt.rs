@@ -66,8 +66,13 @@ pub(crate) fn md5_etag(body: &[u8]) -> String {
     format!("\"{digest}\"")
 }
 
-/// [`Backend::put_cas`] of a key without history. [`Cas::Ok`] also if it was written and a transaction replaced it since.
-/// A conflict means that nothing was written: where that can't be told, it is [`crate::ErrorKind::Unconfirmed`].
+/// [`Backend::put_cas`] of a key without history. [`Cas::Ok`] also if a write in doubt is found to be there, or if a
+/// transaction replaced it since. A conflict means that nothing was written: where that can't be told, it is
+/// [`crate::ErrorKind::Unconfirmed`].
+///
+/// `body` has to be a sealed one, which nobody else can have stored. With any other, [`Cas::Ok`] may be for equal bytes of
+/// somebody else, which only serves a caller that asks for the key to have them: for one that derives a change from what it
+/// read, its own would be lost.
 pub(crate) async fn put_for_sure(
     backend: &dyn Backend,
     key: &str,
@@ -75,17 +80,34 @@ pub(crate) async fn put_for_sure(
     expected_etag: Option<&str>,
 ) -> Result<Cas> {
     match noticing_doubt(backend.put_cas(key, body, expected_etag)).await {
-        (Ok(Cas::Conflict), Some(sealed)) => match was_kept(backend, key, &sealed).await {
+        (Ok(Cas::Conflict), Some(sealed)) => match was_stored(backend, key, &sealed).await {
             Ok(true) => Ok(Cas::Ok),
             Ok(false) => Err(unknown(key, &anyhow!("the key keeps no history"))),
             Err(error) => Err(unknown(key, &error)),
         },
-        (Err(error), Some(sealed)) if is_undecided(&error) => match was_kept(backend, key, &sealed).await {
+        (Err(error), Some(sealed)) if is_undecided(&error) => match was_stored(backend, key, &sealed).await {
             Ok(true) => Ok(Cas::Ok),
             Ok(false) | Err(_) => Err(error),
         },
         (written, _) => written,
     }
+}
+
+/// Whether `sealed` is at `key`, or a transaction kept a copy of it. `false` doesn't say that it never was there.
+///
+/// The live value is read first: a transaction keeps its copy before it writes, so one that replaces it in between has
+/// left the copy by then.
+async fn was_stored(backend: &dyn Backend, key: &str, sealed: &[u8]) -> Result<bool> {
+    let live = backend.get_uncached(key).await;
+    if is_live(&live, sealed) || was_kept(backend, key, sealed).await? {
+        return Ok(true);
+    }
+    live.map(|_| false)
+}
+
+/// Whether `live`, what a key was read to have, is `sealed`. An absent key reads as an empty body.
+fn is_live(live: &Result<(Vec<u8>, Option<String>)>, sealed: &[u8]) -> bool {
+    matches!(live, Ok((live, Some(_))) if live == sealed)
 }
 
 /// [`put_for_sure`] of the entry `name` of `collection`, which is at `key`: [`Cas::Ok`] also if it was written and
@@ -128,7 +150,7 @@ async fn settle(
     sealed: &[u8],
 ) -> Result<Cas> {
     let live = backend.get_uncached(key).await;
-    if matches!(&live, Ok((live, Some(_))) if live == sealed) {
+    if is_live(&live, sealed) {
         return Ok(Cas::Ok);
     }
     let etag = md5_etag(sealed);

@@ -258,6 +258,8 @@ impl Storing {
                 Some(batch.value)
             });
             let outcome = match (current, value) {
+                // Bytes that weren't sealed may be equal to somebody else's. No caller said which version it expected, so
+                // the key having them is all that was asked for.
                 (Ok((_, etag)), Some(value)) => put_for_sure(inner.as_ref(), &self.key, value, etag.as_deref()).await,
                 (Err(error), _) => Err(error),
                 (Ok(_), None) => return,

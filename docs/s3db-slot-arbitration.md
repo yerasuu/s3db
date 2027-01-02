@@ -519,8 +519,23 @@ ser nunca el último valor, que es lo que necesita quien lo busca después en el
 - Quien tras un `Conflict` vuelve a leer y decide por lo que hay usa `or_look_again`: el historial y sus horas, las
   lápidas, los borrados de una colección, `MultiIndex::add`, las liberaciones de índices y el arrendamiento de una
   tabla.
-- Quien entrega la respuesta a su llamante, como `put_cas`, y lo que no tiene historial, como `Singleton::update`, sigue
-  dando `Unconfirmed`, salvo lo que aclara la regla O: por lo demás, ahí nada dice si llegó a estar.
+- Quien entrega la respuesta a su llamante, como `put_cas`, sigue dando `Unconfirmed`, salvo lo que aclara la regla O.
+- Lo que no tiene historial (`put_for_sure`: `Singleton` y `WriteCoalescer`) mira qué tiene la clave. Si es el propio
+  cuerpo, `Ok`; si es otro, o no hay nada, `Unconfirmed`, porque ahí nada dice si llegó a estar. Nunca `Conflict`. Solo
+  aclara dudas sin superar, como un listado que falla cuando el valor ya está: uno superado no vuelve a ser el último.
+
+Que unos bytes iguales sean de otro no se puede distinguir, y aun así ese `Ok` es correcto:
+
+- Lo que escriben `Singleton` y las colecciones sale de `Cipher::seal`, que pone delante 24 bytes al azar, también con el
+  cifrado desactivado. Dos que escriben el mismo valor guardan cuerpos distintos, así que el propio cuerpo solo está ahí si
+  la escritura contó, lo terminara quien lo terminara. Sin eso sería falso: dos que suman uno a la vez guardarían lo mismo, y
+  al que no contó se le diría que sí.
+- `WriteCoalescer` guarda los bytes que le dan, que sí pueden repetirse. Pero no recibe la versión que espera su llamante:
+  lee él la que hay, y lo que promete es que el almacén tiene el valor. Lo tiene, y el resultado es el mismo que si hubiera
+  leído justo después del otro y escrito encima lo mismo.
+
+El modelo no cambia: con cuerpos distintos, leer el propio solo se explica si la escritura contó, y que toda lectura tenga
+explicación ya lo comprueba.
 
 ### 8.2 `unanswered.rs` y `landing.rs`
 

@@ -2,7 +2,8 @@
 
 use super::*;
 use s3db::cipher::{Cipher, SALT_LEN};
-use s3db::collection::{Collection, Update};
+use s3db::coalescer::WriteCoalescer;
+use s3db::collection::{Collection, Singleton, Update};
 
 const WIDGETS: Collection = Collection::new("widgets");
 const NAME: &str = "counter";
@@ -137,4 +138,41 @@ async fn a_put_whose_value_is_there_is_done_though_the_driver_cannot_tell() {
     let put = WIDGETS.put(&*s3, &cipher(), NAME, &vec!["slow"], None).await;
     assert_eq!(put.unwrap(), Cas::Ok);
     assert_eq!(added(&fake).await, ["slow"]);
+}
+
+/// A process that is about to write `key` and won't be able to tell, as above. Its value will be there.
+async fn in_doubt_over_its_own_value(key: &str) -> (Served, Arc<dyn Backend>) {
+    let fake = start().await;
+    let s3 = ready(&fake).await;
+    let puts = format!("PUT {ROOT}{key}!*");
+    fake.next(&puts, Mishap::Nothing);
+    let failed = ("GET ".to_string(), Mishap::Answer(403, "AccessDenied"));
+    fake.next(&puts, Mishap::Then(vec![failed]));
+    (fake, s3)
+}
+
+/// There is no history to look in, and the key says it all the same.
+#[tokio::test]
+async fn without_history_too_a_write_whose_value_is_there_is_done() {
+    let one = Singleton::new("one.json");
+    let (fake, s3) = in_doubt_over_its_own_value(one.key).await;
+    assert_eq!(one.put(&*s3, &cipher(), &1u32, None).await.unwrap(), Cas::Ok);
+    assert_eq!(one.get::<u32>(&*connect(&fake), &cipher()).await.unwrap().0, 1);
+
+    let (fake, s3) = in_doubt_over_its_own_value(one.key).await;
+    let add = |count: &mut u32| {
+        *count += 1;
+        Ok(Update::Write)
+    };
+    assert_eq!(one.update(&*s3, &cipher(), add).await.unwrap(), 1);
+    assert_eq!(one.get::<u32>(&*connect(&fake), &cipher()).await.unwrap().0, 1);
+}
+
+#[tokio::test]
+async fn a_coalesced_write_whose_value_is_there_is_done() {
+    let (fake, s3) = in_doubt_over_its_own_value("raw").await;
+    let coalescer = WriteCoalescer::new(s3, Duration::from_millis(1));
+    let written = coalescer.write_confirmed("raw".to_string(), b"ours".to_vec()).await;
+    assert_eq!(written.unwrap(), Cas::Ok);
+    assert_eq!(read(&*connect(&fake), "raw").await.as_deref(), Some(&b"ours"[..]));
 }
