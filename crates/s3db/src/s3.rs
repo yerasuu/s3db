@@ -133,7 +133,8 @@
 //! out conditional writes. Then [`Backend::put_cas`] and [`Backend::put_stream`] send it once more, on condition that the
 //! key still has the damaged object. If that doesn't help they fail with [`ErrorKind::Unconfirmed`], and the key may have
 //! the damaged object. It can't be told for an object encrypted with a KMS or a key of the
-//! caller's, nor where the ETag is something else: then only the length of a [`Backend::put_stream`] is checked.
+//! caller's, nor where the ETag is something else: then only the length of a [`Backend::put_stream`] is checked. One cut
+//! short is sent once more in the same way, if a `HEAD` gives it the ETag of the answer to the upload.
 //!
 //! What arrives damaged isn't returned either. The SDK compares downloads with the checksum that S3
 //! has of the object. R2 gives none, so there it is the MD5 in the ETag, unless that has another
@@ -743,7 +744,7 @@ impl S3Backend {
         }
         let again = || ByteStream::from(body.clone());
         let mended = self.mend(key, stored, sent, body.len() as u64, again).await;
-        mended.map_err(|error| {
+        mended.map(drop).map_err(|error| {
             let error = error.context("the S3 provider acknowledged it, and had other bytes than those that were sent");
             crate::backend::undecided(&format!("the write to {key}"), &error)
         })
@@ -1428,7 +1429,7 @@ impl Backend for S3Backend {
         let honours_conditions = self.ensure_conditional_put().await.is_ok();
         let mut conflicts = 0;
         let mut is_signed_again = false;
-        let (stored, sent) = loop {
+        let (mut stored, sent) = loop {
             // Each time: an attempt without an answer may be what is there now.
             let (condition, kind) = match honours_conditions && conflicts < MAX_UPLOAD_CONFLICTS {
                 true => match self.upload_condition(key).await {
@@ -1532,50 +1533,31 @@ impl Backend for S3Backend {
             }
         };
         // By the answer, as by the time of the `HEAD` below somebody else may have written the key.
-        if let (Some(kept), Some(sent)) = (self.kept_md5(&stored), sent)
-            && !kept.is_sent(&sent)
+        let again = || blocking::upload_body(Arc::clone(&file), expected_len, Arc::clone(&changed), None);
+        let mut is_mended = false;
+        if let (Some(kept), Some(sent)) = (self.kept_md5(&stored), &sent)
+            && !kept.is_sent(sent)
         {
-            let again = || blocking::upload_body(Arc::clone(&file), expected_len, Arc::clone(&changed), None);
             let mended = match honours_conditions {
-                true => self.mend(key, &stored, &sent, expected_len, again).await,
+                true => self.mend(key, &stored, sent, expected_len, &again).await,
                 false => Err(anyhow::anyhow!(
                     "it isn't sent again, as conditional writes can't be relied on here"
                 )),
             };
-            if let Err(error) = mended {
-                crate::error::fail!(
+            stored = match mended {
+                Ok(stored) => stored,
+                Err(error) => crate::error::fail!(
                     Unconfirmed,
                     "damaged upload of {key}: the S3 provider acknowledged it, and had other bytes than those of the \
                      file: {error:#}"
-                );
-            }
+                ),
+            };
+            is_mended = true;
         }
-        // `put_object` returning Ok only means the endpoint accepted and
-        // acknowledged the request — it doesn't guarantee the object it now
-        // serves back is actually the same length that was sent (seen in
-        // practice against this project's S3-compatible endpoint: a PUT
-        // that returns success followed by a GET whose declared
-        // Content-Length, and actual bytes, are both short). A HEAD here
-        // catches that before the caller treats the push as done, instead
-        // of a future read silently decrypting a truncated object.
-        let head = self
-            .client()
-            .head_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .send()
+        // Once in all, whatever is wrong with it.
+        let may_replace = honours_conditions && !is_mended;
+        self.ensure_whole(key, &stored, may_replace, sent.as_ref(), expected_len, again)
             .await
-            .with_context(|| format!("verifying {key} just uploaded to S3"))?;
-        let actual_len = head.content_length().unwrap_or(-1);
-        if actual_len != expected_len as i64 {
-            crate::error::fail!(
-                Unconfirmed,
-                "incomplete upload of {key}: the S3 provider acknowledged the upload but the \
-                 object ended up at {actual_len} bytes, {expected_len} were uploaded \
-                 (check the S3 endpoint/proxy, this isn't a local network issue)"
-            );
-        }
-        Ok(())
     }
 
     #[cfg(feature = "streaming")]
