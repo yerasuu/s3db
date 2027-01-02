@@ -700,22 +700,25 @@ async fn a_process_that_dies_with_large_commits_loses_nothing() {
             store.next(Op::Put, &key(3), rival(&backend, "theirs"));
             store.die_at(request, dying);
             let mut answers = Vec::new();
-            let mut ended = false;
-            if let Ok(database) = open(store.clone()).await {
-                for round in 0..ROUNDS {
-                    let name = round.to_string();
-                    let mut batch = padded(insert(&name, "large"));
-                    batch.put("t", "last", name.clone()).put("t", "zz", name.clone());
-                    let small = one("t", &format!("small{name}"), "v");
-                    let (first, second) = tokio::join!(database.commit(batch, SHORT), database.commit(small, SHORT));
-                    answers.push((name.clone(), first));
-                    answers.push((format!("small{name}"), second));
-                    if round == 1 {
-                        let _ = database.flush(SHORT).await;
+            let ended = match open(store.clone()).await {
+                Ok(database) => {
+                    for round in 0..ROUNDS {
+                        let name = round.to_string();
+                        let mut batch = padded(insert(&name, "large"));
+                        batch.put("t", "last", name.clone()).put("t", "zz", name.clone());
+                        let small = one("t", &format!("small{name}"), "v");
+                        let (first, second) =
+                            tokio::join!(database.commit(batch, SHORT), database.commit(small, SHORT));
+                        answers.push((name.clone(), first));
+                        answers.push((format!("small{name}"), second));
+                        if round == 1 {
+                            let _ = database.flush(SHORT).await;
+                        }
                     }
+                    database.latest().await.map(drop)
                 }
-                ended = database.latest().await.is_ok();
-            }
+                Err(error) => Err(error),
+            };
 
             let what = format!("{dying:?} {request}");
             let database = open(Arc::clone(&backend)).await.unwrap();
@@ -749,7 +752,8 @@ async fn a_process_that_dies_with_large_commits_loses_nothing() {
                 assert!(database.flush(WAIT).await.unwrap(), "{what}");
             }
             if store.requests() < request {
-                assert!(ended && answers.iter().all(|(_, answer)| answer.is_ok()));
+                let failed: Vec<_> = answers.iter().filter(|(_, answer)| answer.is_err()).collect();
+                assert!(ended.is_ok() && failed.is_empty(), "{what}: {ended:?} {failed:?}");
                 break;
             }
         }
