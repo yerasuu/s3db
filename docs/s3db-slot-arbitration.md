@@ -311,6 +311,11 @@ envió el valor sabe cuál tenía que ser:
   cualquiera que llegue después, `sweep` incluido, si quien copiaba muere. Solo no lo ve si el original no cabe en la página
   (B4); entonces lo sabe nada más quien hizo la copia.
 
+*Lo que se daña antes de llegar* no es ninguno de los dos. Cada `PUT` lleva un `Content-MD5`, y MEGA contesta `BadDigest` y no
+guarda nada ([medido](measurements-s3.md#lo-que-se-daña-por-el-camino)). Su autor sabe entonces que esa papeleta no tiene
+valor ni lo tendrá: toma otra, sin la duda de un `PUT` sin respuesta. No cubre lo que el servidor cambie después de
+comprobarlo, ni una copia.
+
 Para que lo viera cualquiera haría falta el MD5 en el nombre, entero o una parte: serían al menos 17 bytes más, con 16
 cifras, que se quitan de la clave.
 

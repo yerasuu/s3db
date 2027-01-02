@@ -6,19 +6,19 @@
 //! whatever came of it. One that is left, by a process that died or a request that landed late, is of no use to anybody.
 
 use super::super::{
-    BAD_DIGEST, MAX_RETRY_ATTEMPTS, REMOVAL_TIMEOUT, S3Backend, ensure_listable, is_not_found, open_for_one_put,
+    MAX_RETRY_ATTEMPTS, REMOVAL_TIMEOUT, S3Backend, content_md5, ensure_listable, is_not_found, open_for_one_put,
     status_is_permanent, tag_if, upload,
 };
 use super::deciding::{Expected, Goal, New, bare};
 use super::names::{Key, upload_name};
 use super::objects::Content;
+use super::requests::without_crc32;
 use super::{Ballots, MAX_LOOKS, always_replaced};
 use crate::backend::{Cas, is_permanent, upload_changed};
 use crate::blocking;
 use crate::error::{check, fail};
 use crate::resilience::full_jitter_backoff;
 use anyhow::{Context, Result};
-use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::operation::get_object::GetObjectOutput;
 use std::fs::File;
 use std::path::Path;
@@ -98,12 +98,17 @@ impl S3Backend {
 
     async fn upload_once(&self, key: &Key, source: &Source<'_>, name: String) -> Result<Content> {
         let Source { path, file, len } = source;
+        // Each time, as the file may not be the same as it was. The store would refuse it then.
+        let md5 = content_md5::of_file(Arc::clone(file), *len)
+            .await
+            .with_context(|| format!("computing the MD5 of {}", path.display()))?;
         // Set by the body, which then fails before its last part: the store never has the whole of it.
         let changed = Arc::new(AtomicBool::new(false));
         let body = blocking::upload_body(Arc::clone(file), *len, Arc::clone(&changed));
         let watch = upload::Watch::new(*len);
-        let put = self.client().put_object().bucket(&self.bucket).key(&name).body(body);
-        let put = put.customize().config_override(Self::conditional_call(*len));
+        let put = self.client().put_object().bucket(&self.bucket).key(&name);
+        let put = put.content_md5(md5).body(body).customize();
+        let put = put.config_override(without_crc32(Self::conditional_call(*len)));
         let put = put.interceptor(watch.clone());
         let sent = tokio::select! {
             // An answer that arrives with the limit still counts.
@@ -117,9 +122,10 @@ impl S3Backend {
             if changed.load(Ordering::Relaxed) {
                 return Err(upload_changed(&key.to_string(), path));
             }
-            // Damaged on its way, and nothing was stored.
-            let permanent = status_is_permanent(&error) && error.code() != Some(BAD_DIGEST);
-            return tag_if(permanent, Err(error).with_context(|| format!("uploading {key} to S3")));
+            return tag_if(
+                status_is_permanent(&error),
+                Err(error).with_context(|| format!("uploading {key} to S3")),
+            );
         }
         // A server has been seen to say that it stored what it had cut short. Once it is copied everybody would see it.
         let head = self.client().head_object().bucket(&self.bucket).key(&name).send().await;
