@@ -108,6 +108,7 @@ failed request**, when several processes write one key at once:
 | `Collection::put` and `update` with history | look in the history of the entry; `Unconfirmed` if that can't tell |
 | `Singleton::put` and `update`, `WriteCoalescer::write_confirmed` | read the key: `Ok` if it has what they wrote, else `Unconfirmed` |
 | `Backend::put_cas`, collections `without_history()` | may return `Unconfirmed` |
+| `Collection::delete`, `clear_expiry`, the releases of an index | read the key: done if nothing is there, else `Unconfirmed` and what is there stays |
 
 The next three writes to a key still tell whether an earlier one was stored, so such a doubt is left only if there have
 been more since, or if the key was being created. As anywhere,

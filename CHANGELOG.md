@@ -444,10 +444,21 @@
   also if the delete was its own. **To upgrade**, if you only need that version gone, read the key again on that error: if
   it isn't there, there is nothing left to do.
   - `Collection::delete`, `Blob::delete`, `clear_expiry`, the releases of an index, transactions and the rest still go
-    through when that happens: they look at the key, or only need the version gone.
+    through when the key is gone: they look at it, or only need the version gone.
   - `Collection::forget_tombstone` is then `false`, and `gc::sweep` doesn't count that tombstone. `expire_due` has an entry
     whose deadline record it can't tell who removed among its failures, and `clear_unhashed` counts it as unconfirmed.
     `abandon_restore` fails with `Unconfirmed`.
+  - **It is `Unconfirmed` too, and no longer `Cas::Conflict`, if the next attempt finds another version there** (CWE-362).
+    The first one may have deleted the version that it named, and somebody have created the key since. `Cas::Conflict` says
+    that nothing was deleted, so **`Collection::delete` went on and deleted the new entry as well**. **To upgrade**, don't
+    read the new etag and delete again on that error, unless what is there now may go too.
+  - `Collection::delete`, `delete_without_archive`, `clear_expiry`, `release`, `release_if_held_by` and `release_if_unused`
+    of `SecondaryIndex`, `ShardedIndex::release` and `MultiIndex::remove` then fail with `Unconfirmed` if they find
+    something that may have been stored after their delete, and keep it. Before, they deleted it. `Blob::delete` keeps the
+    new blob and returns `Ok`. `expire_due` keeps the new entry, without a deadline, and doesn't count it as expired.
+    With `experimental_arbitration = "ballots"` this can happen without any failed request, when several processes write
+    one key at once.
+  - The delete of an entry stays owed. `gc::sweep` and `retry_pending_purge` settle it and keep the new entry.
   - A `RetryBackend` over a `SpooledBackend` leaves what is queued for the key then, as somebody may have queued it after
     that other delete. The spool sets aside by itself a creation queued before a delete that landed.
 

@@ -48,6 +48,10 @@ driver from `build_backend`, re-read before retrying. If an attempt gets no answ
 another value there, `put_cas` returns `Cas::Conflict`, though the write may have landed and been replaced since.
 A `delete_cas` that is repeated and finds the key gone is `Unconfirmed` too: it may have deleted it, or somebody else. That
 version is gone in any case, so read the key and go on if it isn't there; just don't count the delete as yours.
+The same if it finds another version there: somebody may have replaced the one you named, or created the key after your
+delete. **Don't read the new etag and delete again** unless that one may go too. `Collection::delete`, `clear_expiry` and
+the releases of an index stop there with `Unconfirmed` and keep what they find; a delete of an entry stays owed, and
+`gc::sweep` settles it without touching the new entry.
 `Collection` and `Singleton` [find out or say so](entities-and-collections.md); over `put_cas` itself, `put_json` and
 `SecondaryIndex::put_raw`, look before deriving a change again.
 The same goes for `delete_many`, with the bare driver too. An `Ok` from it isn't enough: when a request fails after

@@ -3,7 +3,7 @@
 //! repo configs, server settings, ...) turned out to need, previously
 //! hand-written once per entity.
 
-use crate::backend::{Backend, Cas, before_removing, delete_marking, is_permanent};
+use crate::backend::{Backend, Cas, before_removing, delete_marking, is_permanent, is_version_gone};
 use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::creation_times::EntryKeys;
@@ -516,6 +516,9 @@ pub(crate) enum SoftPurge {
     /// The tombstone is written and the delete failed. Whether it landed is
     /// unknown, unless the error is a permanent one: then it didn't.
     Unconfirmed(anyhow::Error),
+    /// The generation is gone, and it is unknown whether by this delete. Its tombstone is still owed. Whatever is at the
+    /// key from now on may have been created after it, so it isn't to be deleted in its place.
+    InDoubt(anyhow::Error),
     /// Another writer changed the entry or its tombstone; nothing was deleted.
     Raced,
 }
@@ -1666,6 +1669,10 @@ impl Collection {
     /// second call, [`Self::retry_pending_purge`] or [`crate::gc::sweep`]
     /// settles it.
     ///
+    /// The same if there is another value by the time that this finds out, with [`ErrorKind::Unconfirmed`]: the delete
+    /// may have been carried out, and the entry created again since. That value is kept. A second call would
+    /// delete it, [`crate::gc::sweep`] doesn't.
+    ///
     /// [`ErrorKind::Unconfirmed`] too if the entry isn't there, and what is queued for it couldn't be dropped because the
     /// disk of the spool fails or its counter is damaged: it could still be created.
     ///
@@ -1706,6 +1713,7 @@ impl Collection {
         archive: Archive,
     ) -> Result<PurgeState> {
         let key = self.key(name)?;
+        let mut in_doubt = None;
         for attempt in 0..MAX_UPDATE_ATTEMPTS {
             // A real, hard error here (not `Ok((_, None))`, which is `get`'s own
             // documented "doesn't exist" sentinel) must not be treated the same
@@ -1726,6 +1734,12 @@ impl Collection {
                 tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
                 continue;
             };
+            if let Some(error) = in_doubt {
+                return Err(anyhow::Error::context(
+                    error,
+                    format!("deleting {name}, which there is another value of: it was kept"),
+                ));
+            }
             let attempt_outcome = match archive {
                 Archive::Required => self.purge_soft(backend, cipher, name, &sealed, &etag).await?,
                 Archive::Skip => self.purge_recorded(backend, cipher, name, &etag, None).await?,
@@ -1733,6 +1747,8 @@ impl Collection {
             match attempt_outcome {
                 SoftPurge::Confirmed(state) => return Ok(state),
                 SoftPurge::Unconfirmed(e) => return Err(e.context(format!("deleting {name}"))),
+                // Done if it is still gone, whoever deleted it.
+                SoftPurge::InDoubt(e) => in_doubt = Some(e),
                 SoftPurge::Raced => {
                     tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
                 }
@@ -1807,7 +1823,7 @@ impl Collection {
             return Ok(SoftPurge::Raced);
         }
 
-        let deleted = or_look_again(delete_marking(backend, &key, etag).await);
+        let deleted = delete_marking(backend, &key, etag).await;
         // The entry was there after its tombstone was stored, so this delete is
         // later than all of those listed. Whether or not it landed, `restore` is
         // to undo this one, and with no other left there is one object per name.
@@ -1817,6 +1833,7 @@ impl Collection {
         match deleted {
             Ok(Cas::Ok) => {}
             Ok(Cas::Conflict) => return Ok(SoftPurge::Raced),
+            Err(e) if is_version_gone(&e) => return Ok(SoftPurge::InDoubt(e)),
             Err(e) => return Ok(SoftPurge::Unconfirmed(e)),
         }
         // The entry is gone, so failing to settle its tombstone is not an error.

@@ -127,7 +127,8 @@ async fn a_lost_reply_is_an_error_also_after_a_retry_that_finds_the_key_gone() {
         let read = fake.store("k", b"v");
         fake.next("PUT k", Mishap::LoseReply);
         fake.next("PUT k", Mishap::Write(b"newer".to_vec()));
-        assert_eq!(delete_object_cas(&s3, "k", &read).await.unwrap(), Cas::Conflict);
+        let error = delete_object_cas(&s3, "k", &read).await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");
         assert_eq!(s3.get("k").await.unwrap().0, b"newer");
     }
 }

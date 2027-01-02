@@ -289,10 +289,19 @@ pub(crate) fn is_contended(err: &anyhow::Error) -> bool {
 #[derive(Debug)]
 struct Undecided {
     message: String,
-    /// See [`is_overtaken`].
-    is_overtaken: bool,
+    since: Since,
     /// See [`is_contended`].
     is_contended: bool,
+}
+
+/// What is known of the key of an [`Undecided`] change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Since {
+    Unknown,
+    /// See [`is_overtaken`].
+    Overtaken,
+    /// See [`is_replaced`].
+    Replaced,
 }
 
 impl std::fmt::Display for Undecided {
@@ -306,18 +315,23 @@ impl std::error::Error for Undecided {}
 /// An error of class [`ErrorKind::Unconfirmed`] that [`is_undecided`] tells from the rest. Of `err` only the text stays,
 /// as it may be marked with what holds for the last request alone.
 pub(crate) fn undecided(what: &str, err: &anyhow::Error) -> anyhow::Error {
-    undecided_as(what, err, false)
+    undecided_as(what, err, Since::Unknown)
 }
 
 /// [`undecided`] of a change that [`is_overtaken`].
 pub(crate) fn overtaken(what: &str, err: &anyhow::Error) -> anyhow::Error {
-    undecided_as(what, err, true)
+    undecided_as(what, err, Since::Overtaken)
 }
 
-fn undecided_as(what: &str, err: &anyhow::Error, is_overtaken: bool) -> anyhow::Error {
+/// [`undecided`] of a delete that [`is_replaced`].
+pub(crate) fn replaced(what: &str, err: &anyhow::Error) -> anyhow::Error {
+    undecided_as(what, err, Since::Replaced)
+}
+
+fn undecided_as(what: &str, err: &anyhow::Error, since: Since) -> anyhow::Error {
     ErrorKind::Unconfirmed.tag(anyhow::Error::new(Undecided {
         message: format!("couldn't tell whether {what} landed: {err:#}"),
-        is_overtaken,
+        since,
         is_contended: is_contended(err),
     }))
 }
@@ -334,7 +348,22 @@ pub(crate) fn is_undecided(err: &anyhow::Error) -> bool {
 /// It isn't enough that there is another value above: until that one is firm, a third process that saw this one may be
 /// about to store it again, over both.
 pub(crate) fn is_overtaken(err: &anyhow::Error) -> bool {
-    crate::error::find::<Undecided>(err).is_some_and(|undecided| undecided.is_overtaken)
+    crate::error::find::<Undecided>(err).is_some_and(|undecided| undecided.since == Since::Overtaken)
+}
+
+/// `true` if `err` was made by [`replaced`]: the key has another version than the one that the delete named, which is gone.
+/// Either somebody replaced it and this deleted nothing, or this deleted it and somebody created the key since.
+///
+/// Apart from [`is_overtaken`], as what is at the key may be of somebody who found nothing there: whoever goes on to
+/// delete that would delete twice.
+pub(crate) fn is_replaced(err: &anyhow::Error) -> bool {
+    crate::error::find::<Undecided>(err).is_some_and(|undecided| undecided.since == Since::Replaced)
+}
+
+/// `true` if `err` is of a change that may have been carried out, and of which nothing can land any more: it
+/// [`is_overtaken`] or [`is_replaced`]. After a delete, the version that it named is gone.
+pub(crate) fn is_version_gone(err: &anyhow::Error) -> bool {
+    is_overtaken(err) || is_replaced(err)
 }
 
 /// `true` for an HTTP status a driver already checked that retrying will
@@ -991,7 +1020,8 @@ pub trait Backend: std::any::Any + Send + Sync + std::fmt::Debug {
     /// # Errors
     ///
     /// A transport or storage failure leaves the outcome unknown: the key may
-    /// or may not be gone. Re-read before deciding anything.
+    /// or may not be gone. Re-read before deciding anything. If something else is there by then, don't go on to delete
+    /// that: this delete may have been carried out, and somebody have created the key after it.
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas>;
     /// Where this backend keeps that its [`Self::delete_cas`] works, if it does.
     ///

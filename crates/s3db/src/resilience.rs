@@ -57,7 +57,7 @@
 
 use crate::backend::{
     Backend, Cas, DeleteOutcome, TransientDeletes, UnexplainedConflict, is_contended, is_refused, is_unsent, overtaken,
-    retrying, unsent, watch_delete,
+    replaced, retrying, unsent, watch_delete,
 };
 use crate::cache::{CacheConfig, CachedBackend};
 use crate::conditional_deletes::NO_ETAG;
@@ -732,7 +732,11 @@ impl RetryBackend {
     /// process may have deleted it, or replaced that version and deleted its own. `Ok` would tell both
     /// that it was them, and a count, a claim or a cursor can only go to one. So the answer is
     /// [`overtaken`], by which whoever only needs that version gone knows that it is, see
-    /// [`crate::doubt::or_look_again`]. A key that still exists stays `Conflict`, so the caller re-reads.
+    /// [`crate::doubt::or_look_again`].
+    ///
+    /// Another version at the key doesn't prove that nothing was deleted either: somebody may have created it after the
+    /// first attempt landed. A `Conflict` would say so, and the caller go on to delete that one too. It is [`replaced`].
+    /// With the same version there it is only in doubt: equal bytes may have been stored again.
     ///
     /// When the confirming read fails too, that is the answer: the key may or
     /// may not be gone. Its error is flattened into the message so that a
@@ -754,26 +758,11 @@ impl RetryBackend {
         loop {
             match self.inner.delete_cas(key, expected_etag).await {
                 Ok(Cas::Conflict) if may_have_landed => {
-                    return match self.is_absent(key).await {
-                        Ok(true) => Err(overtaken(
-                            &format!("the delete of {key}"),
-                            &anyhow::anyhow!("it is gone, and somebody else may have deleted it"),
-                        )),
-                        Ok(false) => Ok(Cas::Conflict),
-                        Err(err) => Err(in_doubt(&format!("the delete of {key}"), &err)),
-                    };
+                    return Err(self.settle_delete(key, expected_etag, None).await);
                 }
                 Ok(value) => return Ok(value),
                 Err(err) if may_have_landed && is_final(&err) && !is_refused(&err) => {
-                    let what = format!("the delete of {key}");
-                    return match self.is_absent(key).await {
-                        Ok(true) => Err(overtaken(&what, &err)),
-                        Ok(false) => Err(in_doubt(&what, &err)),
-                        Err(unread) => Err(in_doubt(
-                            &what,
-                            &err.context(format!("reading it back failed ({unread:#})")),
-                        )),
-                    };
+                    return Err(self.settle_delete(key, expected_etag, Some(err)).await);
                 }
                 Err(err) if is_final(&err) => return Err(err),
                 // It is of the last attempt alone, like a refusal.
@@ -790,12 +779,33 @@ impl RetryBackend {
         }
     }
 
-    /// Whether `key` is gone, retried like [`Self::confirm_own_write`]. What a spool under this layer has queued for it
+    /// The error of a delete of `expected_etag` that may have landed at an earlier attempt, by what is at `key` now.
+    /// `err` is what ended it, or `None` for a conflict.
+    ///
+    /// The read is retried like [`Self::confirm_own_write`]. What a spool under this layer has queued for the key
     /// stays: it may have been queued after somebody else deleted the key. If this delete did, the spool knows, as it
     /// notes one before it is sent, and sets aside by itself a creation that was queued before.
-    async fn is_absent(&self, key: &str) -> Result<bool> {
-        let (_, etag) = self.run(|| self.inner.get(key)).await?;
-        Ok(etag.is_none())
+    async fn settle_delete(&self, key: &str, expected_etag: &str, err: Option<anyhow::Error>) -> anyhow::Error {
+        let what = format!("the delete of {key}");
+        let (_, etag) = match self.run(|| self.inner.get(key)).await {
+            Ok(read) => read,
+            Err(unread) => {
+                let err = match err {
+                    Some(err) => err.context(format!("reading it back failed ({unread:#})")),
+                    None => unread,
+                };
+                return in_doubt(&what, &err);
+            }
+        };
+        let or_why = |why: &str| err.unwrap_or_else(|| anyhow::anyhow!("{why}"));
+        match etag {
+            None => overtaken(&what, &or_why("it is gone, and somebody else may have deleted it")),
+            Some(etag) if etag != expected_etag => replaced(
+                &what,
+                &or_why("there is another version, which may have been created after it"),
+            ),
+            Some(_) => in_doubt(&what, &or_why("the store refused it, and that version is there")),
+        }
     }
 
     /// Re-reads `key` up to `max_retries` times (same backoff as

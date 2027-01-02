@@ -12,7 +12,7 @@
 //! ([`crate::range::RangeBackend`]) underneath, which today only
 //! [`crate::local::RedbBackend`] gives.
 
-use crate::backend::{Backend, Cas, delete_marking, is_overtaken, permanent};
+use crate::backend::{Backend, Cas, delete_marking, is_overtaken, is_version_gone, permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, cas_backoff};
 use crate::doubt::or_look_again;
@@ -476,7 +476,8 @@ impl SecondaryIndex {
     /// # Errors
     ///
     /// `raw` may still be claimed, and still resolve. Releasing it again is
-    /// safe unless somebody else could have claimed it since.
+    /// safe unless somebody else could have claimed it since. [`ErrorKind::Unconfirmed`] too if it was released and there
+    /// is a claim again by the time that this finds out: that one stays.
     pub async fn release(&self, backend: &dyn Backend, raw: &str) -> Result<()> {
         delete_whatever_is_there(backend, &self.key(raw)?, Unconditional::Mark).await
     }
@@ -565,6 +566,7 @@ impl SecondaryIndex {
         Fut: std::future::Future<Output = Result<bool>>,
     {
         let key = self.key(raw)?;
+        let mut in_doubt = None;
         for _ in 0..MAX_UPDATE_ATTEMPTS {
             let read = get_json_uncached::<T>(backend, &key, cipher);
             let (read, queued) = before_removing_key(Look::AtValues, read).await;
@@ -586,10 +588,19 @@ impl SecondaryIndex {
             if held != *holder || is_used().await? {
                 return Ok(false);
             }
-            // A conflict: released, confirmed, or rewritten
-            // by `reencrypt` with the same pointer.
-            if or_look_again(delete_marking(backend, &key, &etag).await)? == Cas::Ok {
-                return Ok(true);
+            // `holder` may have claimed it again after this released it.
+            if let Some(error) = in_doubt {
+                return Err(anyhow::Error::context(
+                    error,
+                    format!("releasing {key}, which there is another claim of: it was kept"),
+                ));
+            }
+            match delete_marking(backend, &key, &etag).await {
+                Ok(Cas::Ok) => return Ok(true),
+                // Released, confirmed, or rewritten by `reencrypt` with the same pointer.
+                Ok(Cas::Conflict) => {}
+                Err(error) if is_version_gone(&error) => in_doubt = Some(error),
+                Err(error) => return Err(error),
             }
         }
         crate::error::fail!(Conflict, "{key}: kept changing while it was being released")

@@ -2,7 +2,7 @@
 //! entry at a time and only what the hashed index is seen to have too.
 
 use super::{HashedCopy, PAGE_KEYS, Shape, indexed_value, other_segment};
-use crate::backend::{Backend, Cas, creations_ended, delete_marking};
+use crate::backend::{Backend, Cas, creations_ended, delete_marking, is_replaced};
 use crate::capped::Capped;
 use crate::cipher::Cipher;
 use crate::collection::MAX_UPDATE_ATTEMPTS;
@@ -83,6 +83,8 @@ impl UnhashedClearReport {
                 Deletion::Confirmed
             }
             Ok(Cas::Conflict) => Deletion::Changed,
+            // What is there now is only deleted if it is looked at anew.
+            Err(error) if is_replaced(&error) => Deletion::Changed,
             Err(error) => {
                 tracing::warn!(target: "s3db::hashed_copy", key = %crate::redact::key(key), cause = %crate::redact::cause(error.as_ref()), "couldn't delete an old index entry");
                 self.unconfirmed += 1;

@@ -4,8 +4,8 @@ use super::faulty::{Fault, Faulty, Op};
 use s3db::ttl::{clear_expiry, expire_due, expiry_of, set_expiry};
 use s3db::txn::{self, TxnOp};
 use s3db::{
-    Backend, Cas, Cipher, Collection, ExpiryConfig, PurgeState, RetryBackend, SecondaryIndex, Segment, ShardedIndex,
-    UpdateOp, UpdateState, get_json, list_all_keys, put_json, run_update,
+    Backend, Blob, Cas, Cipher, Collection, ErrorKind, ExpiryConfig, PurgeState, RetryBackend, SecondaryIndex, Segment,
+    ShardedIndex, UpdateOp, UpdateState, get_json, list_all_keys, put_json, run_update,
 };
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,6 +20,31 @@ fn retrying(backend: &Arc<Faulty>) -> RetryBackend {
 
 async fn create(backend: &dyn Backend, cipher: &Cipher) {
     assert_eq!(NOTES.put(backend, cipher, "a", &1, None).await.unwrap(), Cas::Ok);
+}
+
+/// The next conditional delete of `key` lands without an answer, and `other` runs before it is sent again.
+fn lands_before(backend: &Faulty, key: &str, other: impl Future<Output = ()> + Send + 'static) {
+    backend.next(Op::DeleteCas, key, Fault::LandThenFail);
+    backend.next(Op::DeleteCas, key, Fault::After(Box::pin(other)));
+}
+
+/// Another process that creates the entry, which has to be gone.
+fn create_again(backend: &Arc<Faulty>, cipher: &Arc<Cipher>) -> impl Future<Output = ()> + Send + 'static {
+    let (other, cipher) = (backend.sibling(), cipher.clone());
+    async move {
+        let created = NOTES.put(other.as_ref(), &cipher, "a", &2, None).await;
+        assert_eq!(created.unwrap(), Cas::Ok);
+    }
+}
+
+async fn value_of(backend: &Arc<Faulty>, cipher: &Cipher) -> Option<i32> {
+    NOTES.get(backend.as_ref(), cipher, "a").await.unwrap().0
+}
+
+#[track_caller]
+fn assert_in_doubt<T: std::fmt::Debug>(result: anyhow::Result<T>) {
+    let error = result.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");
 }
 
 fn at(seconds: u64) -> SystemTime {
@@ -197,11 +222,10 @@ async fn a_rebalance_goes_on_past_deletes_that_landed() {
     }
 }
 
-/// What the review of the changes since #845 found (#900): a conflict says that nothing was done, and here the version
+/// What the review of the changes since #845 found (#882): a conflict says that nothing was done, and here the version
 /// that the delete named is gone by it. That the key has something doesn't tell: another process created it since, with a
 /// write that only goes through where there is nothing.
 #[tokio::test]
-#[ignore = "#900: a retried delete that landed is answered as a conflict if the key was created again meanwhile"]
 async fn a_delete_that_landed_is_not_a_conflict_because_the_key_was_created_again() {
     const KEY: &str = "raw/k.json";
     let dir = tempfile::tempdir().unwrap();
@@ -218,33 +242,216 @@ async fn a_delete_that_landed_is_not_a_conflict_because_the_key_was_created_agai
     let deleted = retrying(&backend).delete_cas(KEY, &etag).await;
 
     assert!(!backend.has_faults());
-    assert!(
-        !matches!(deleted, Ok(Cas::Conflict)),
-        "it deleted the version that it named, and says that nothing was done"
-    );
+    assert_in_doubt(deleted);
 }
 
 /// The same from above: the entry was deleted by this call, and created again by somebody who found nothing there. The
-/// call takes the conflict for a lost race and deletes what it finds, which is the new entry.
+/// call took the conflict for a lost race and deleted what it found, which is the new entry.
 #[tokio::test]
-#[ignore = "#900: one delete of an entry also takes the entry that was created after it had landed"]
 async fn a_delete_that_landed_leaves_the_entry_that_was_created_after_it() {
+    for keeps_copy in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = Faulty::new(dir.path());
+        create(backend.as_ref(), &cipher).await;
+        lands_before(&backend, ENTRY, create_again(&backend, &cipher));
+        let retrying = retrying(&backend);
+
+        let deleted = match keeps_copy {
+            true => NOTES.delete(&retrying, &cipher, "a").await,
+            false => NOTES.delete_without_archive(&retrying, &cipher, "a").await,
+        };
+
+        assert!(!backend.has_faults(), "{deleted:?}");
+        assert_in_doubt(deleted);
+        assert_eq!(value_of(&backend, &cipher).await, Some(2), "{keeps_copy}");
+    }
+}
+
+/// The delete is owed then, and who settles it has the new entry for what it is.
+#[tokio::test]
+async fn a_sweep_settles_a_delete_in_doubt_without_the_entry_created_after_it() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = Faulty::new(dir.path());
     create(backend.as_ref(), &cipher).await;
-    let (other, other_cipher) = (backend.sibling(), cipher.clone());
-    let create_again = async move {
-        let created = NOTES.put(other.as_ref(), &other_cipher, "a", &2, None).await;
-        assert_eq!(created.unwrap(), Cas::Ok);
-    };
+    lands_before(&backend, ENTRY, create_again(&backend, &cipher));
+    assert_in_doubt(NOTES.delete(&retrying(&backend), &cipher, "a").await);
+
+    let settled = NOTES.retry_pending_purge(backend.as_ref(), &cipher, "a").await.unwrap();
+
+    assert!(settled);
+    assert_eq!(value_of(&backend, &cipher).await, Some(2));
+}
+
+/// It was still gone when `RetryBackend` looked, and not any more when the call did.
+#[tokio::test]
+async fn an_entry_created_once_the_delete_found_it_gone_stays() {
+    // Three before the delete, and that of `RetryBackend` after it.
+    const READS_BEFORE: usize = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    create(backend.as_ref(), &cipher).await;
     backend.next(Op::DeleteCas, ENTRY, Fault::LandThenFail);
-    backend.next(Op::DeleteCas, ENTRY, Fault::After(Box::pin(create_again)));
+    for _ in 0..READS_BEFORE {
+        backend.next(Op::Get, ENTRY, Fault::After(Box::pin(async {})));
+    }
+    // It fails if the entry is there yet.
+    backend.next(Op::Get, ENTRY, Fault::After(Box::pin(create_again(&backend, &cipher))));
 
     let deleted = NOTES.delete(&retrying(&backend), &cipher, "a").await;
 
     assert!(!backend.has_faults(), "{deleted:?}");
-    let (found, _) = NOTES.get::<i32>(backend.as_ref(), &cipher, "a").await.unwrap();
-    assert_eq!(found, Some(2), "{deleted:?}");
+    assert_in_doubt(deleted);
+    assert_eq!(value_of(&backend, &cipher).await, Some(2));
+}
+
+#[tokio::test]
+async fn an_entry_created_after_it_expired_stays() {
+    for soft in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = Faulty::new(dir.path());
+        create(backend.as_ref(), &cipher).await;
+        set_expiry(backend.as_ref(), &cipher, &NOTES, "a", at(1)).await.unwrap();
+        lands_before(&backend, ENTRY, create_again(&backend, &cipher));
+        let mut config = ExpiryConfig::default();
+        config.soft = soft;
+
+        let report = expire_due(&retrying(&backend), &cipher, &NOTES, at(2), &config)
+            .await
+            .unwrap();
+
+        assert!(!backend.has_faults());
+        assert_eq!(report.expired, 0, "{soft}: {report:?}");
+        assert_eq!(value_of(&backend, &cipher).await, Some(2), "{soft}: {report:?}");
+        let deadline = expiry_of(backend.as_ref(), &cipher, &NOTES, "a").await.unwrap();
+        assert_eq!(deadline, None, "{soft}: {report:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_deadline_set_after_another_was_cancelled_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    create(backend.as_ref(), &cipher).await;
+    set_expiry(backend.as_ref(), &cipher, &NOTES, "a", at(1)).await.unwrap();
+    let (other, other_cipher) = (backend.sibling(), cipher.clone());
+    lands_before(&backend, "notes/.expiry-at/*", async move {
+        set_expiry(other.as_ref(), &other_cipher, &NOTES, "a", at(5))
+            .await
+            .unwrap();
+    });
+
+    let cleared = clear_expiry(&retrying(&backend), &cipher, &NOTES, "a").await;
+
+    assert!(!backend.has_faults(), "{cleared:?}");
+    assert_in_doubt(cleared);
+    let deadline = expiry_of(backend.as_ref(), &cipher, &NOTES, "a").await.unwrap();
+    assert_eq!(deadline, Some(at(5)));
+}
+
+#[tokio::test]
+async fn a_blob_stored_after_another_was_deleted_stays() {
+    const FILES: Blob = Blob::new("files");
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let created = FILES.put(backend.as_ref(), &cipher, "a", b"one", None).await;
+    assert_eq!(created.unwrap(), Cas::Ok);
+    let (other, other_cipher) = (backend.sibling(), cipher.clone());
+    lands_before(&backend, "files/a*", async move {
+        let created = FILES.put(other.as_ref(), &other_cipher, "a", b"two", None).await;
+        assert_eq!(created.unwrap(), Cas::Ok);
+    });
+
+    let report = FILES.delete(&retrying(&backend), &cipher, "a").await.unwrap();
+
+    assert!(!backend.has_faults());
+    assert!(report.is_complete(), "{report:?}");
+    let backend: Arc<dyn Backend> = backend;
+    let (left, _) = FILES.get(&backend, &cipher, "a").await.unwrap();
+    assert_eq!(left.as_deref(), Some(b"two".as_slice()));
+}
+
+/// By the same holder: whoever claimed it again was told that it has it.
+#[tokio::test]
+async fn a_claim_made_after_the_release_of_another_stays() {
+    for checks_holder in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = Faulty::new(dir.path());
+        let index = SecondaryIndex::new("idx", "email", Segment::Raw);
+        assert!(index.claim_once(backend.as_ref(), &cipher, "a", &1).await.unwrap());
+        let (other, other_cipher) = (backend.sibling(), cipher.clone());
+        lands_before(&backend, "idx/*", async move {
+            let index = SecondaryIndex::new("idx", "email", Segment::Raw);
+            assert!(index.claim_once(other.as_ref(), &other_cipher, "a", &1).await.unwrap());
+        });
+        let retrying = retrying(&backend);
+
+        let released = match checks_holder {
+            true => index.release_if_held_by(&retrying, &cipher, "a", &1).await.map(drop),
+            false => index.release(&retrying, "a").await,
+        };
+
+        assert!(!backend.has_faults(), "{released:?}");
+        assert_in_doubt(released);
+        let (held, _) = index.resolve::<u32>(backend.as_ref(), &cipher, "a").await.unwrap();
+        assert_eq!(held, Some(1), "{checks_holder}");
+    }
+}
+
+#[tokio::test]
+async fn a_claim_of_a_sharded_index_made_after_the_release_of_another_stays() {
+    for value in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = Faulty::new(dir.path());
+        let index = ShardedIndex::new("idx", "name", Segment::Raw);
+        assert!(index.claim_once(backend.as_ref(), &cipher, "a", &1).await.unwrap());
+        let (other, other_cipher) = (backend.sibling(), cipher.clone());
+        lands_before(&backend, "idx/name/*", async move {
+            let index = ShardedIndex::new("idx", "name", Segment::Raw);
+            assert!(
+                index
+                    .claim_once(other.as_ref(), &other_cipher, "a", &value)
+                    .await
+                    .unwrap()
+            );
+        });
+
+        let released = index.release(&retrying(&backend), &cipher, "a").await;
+
+        assert!(!backend.has_faults(), "{released:?}");
+        match value {
+            1 => assert_in_doubt(released),
+            // It can't be the one that was being released.
+            _ => released.unwrap(),
+        }
+        let (held, _) = index.resolve::<u32>(backend.as_ref(), &cipher, "a").await.unwrap();
+        assert_eq!(held, Some(value));
+    }
+}
+
+/// It only needs its own write gone, which it is.
+#[tokio::test]
+async fn a_transaction_takes_back_its_writes_under_what_somebody_stored_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    assert_eq!(
+        put_json(backend.as_ref(), "data/b.json", &1, None, &cipher)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
+    let ops = ["data/a.json", "data/b.json"].map(|key| TxnOp::create(key.into(), &2).unwrap());
+    let (other, other_cipher) = (backend.sibling(), cipher.clone());
+    lands_before(&backend, "data/a.json", async move {
+        let stored = put_json(other.as_ref(), "data/a.json", &3, None, &other_cipher).await;
+        assert_eq!(stored.unwrap(), Cas::Ok);
+    });
+
+    let ran = txn::run(&retrying(&backend), &cipher, ops.into()).await.unwrap();
+
+    assert!(!backend.has_faults());
+    assert_eq!(ran, Cas::Conflict);
+    let (left, _) = get_json::<u32>(backend.as_ref(), "data/a.json", &cipher).await.unwrap();
+    assert_eq!(left, 3);
 }
 
 /// A3 of `docs/s3db-slot-arbitration.md`, which the ballots have rule R for, under `RetryBackend` on any driver: the first

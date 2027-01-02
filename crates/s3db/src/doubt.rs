@@ -12,7 +12,7 @@
 //! doesn't tell the collection nor the name, and what it replaces as the version it expects leaves no trace. But what it
 //! replaces without having expected it goes to a copy that is found by the key and the body, history or not.
 
-use crate::backend::{Backend, Cas, is_overtaken, is_undecided};
+use crate::backend::{Backend, Cas, is_overtaken, is_undecided, is_version_gone};
 use crate::cipher::Cipher;
 use crate::collection::Collection;
 use crate::resilience::in_doubt;
@@ -68,15 +68,17 @@ pub(crate) fn notice_doubt(body: Vec<u8>) {
     let _ = IN_DOUBT.try_with(|noticed| noticed.replace(Some(body)));
 }
 
-/// `changed`, the answer to a conditional write or delete, with [`Cas::Conflict`] for one that [`is_overtaken`]. Over
-/// ballots that takes no more than several callers at once, without any request failing. [`crate::RetryBackend`] answers
-/// it to a delete without an answer that finds the key gone.
+/// `changed`, the answer to a conditional write or delete, with [`Cas::Conflict`] for one after which [`is_version_gone`].
+/// Over ballots that takes no more than several callers at once, without any request failing. [`crate::RetryBackend`]
+/// answers it to a delete without an answer that finds the key gone, or with another version.
 ///
 /// Only for who looks at the key again on a conflict and goes by what is there, whether its own change came and went or
-/// not, as [`crate::RetryBackend`] asks of it too. Never for who passes the conflict on as that nothing was done.
+/// not, as [`crate::RetryBackend`] asks of it too. Never for who passes the conflict on as that nothing was done, nor for
+/// who goes on to delete whatever is there by then: its delete may have been carried out, and what it finds have been
+/// created after that, by somebody who was told so. That one stops with the error if it finds anything.
 pub(crate) fn or_look_again(changed: Result<Cas>) -> Result<Cas> {
     match changed {
-        Err(error) if is_overtaken(&error) => Ok(Cas::Conflict),
+        Err(error) if is_version_gone(&error) => Ok(Cas::Conflict),
         changed => changed,
     }
 }

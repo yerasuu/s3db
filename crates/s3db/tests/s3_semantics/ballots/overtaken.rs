@@ -505,6 +505,7 @@ async fn two_that_add_the_same_member_both_do() {
     }
 }
 
+/// The same holder may have claimed it after this release was carried out, so that claim stays too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_release_that_lost_its_turn_goes_by_who_has_it_now() {
     for stopped in BOTH {
@@ -524,13 +525,14 @@ async fn a_release_that_lost_its_turn_goes_by_who_has_it_now() {
             let next = next.to_string();
             assert!(by_email.claim_once(&*other, &cipher(), "a@b", &next).await.unwrap());
             held.release().await;
-            let released = call
-                .await
-                .unwrap()
-                .unwrap_or_else(|error| panic!("{stopped:?}, {next}: {error:#}"));
+            let released = call.await.unwrap();
             let found = by_email.resolve::<String>(&*other, &cipher(), "a@b").await.unwrap().0;
-            let is_left = next == "another";
-            assert_eq!((released, found), (!is_left, is_left.then_some(next)), "{stopped:?}");
+            assert_eq!(found.as_ref(), Some(&next), "{stopped:?}: {released:?}");
+            match (next.as_str(), released) {
+                ("holder", Err(error)) => assert!(deaths::said_by(&error), "{stopped:?}: {error:#}"),
+                ("another", Ok(false)) => {}
+                (_, released) => panic!("{stopped:?}, {next}: {released:?}"),
+            }
         }
     }
 }

@@ -33,7 +33,7 @@
 //! put back as it was read. What a later release had written there in between is lost, as
 //! is the time itself if the process dies before it is back.
 
-use crate::backend::{Backend, Cas, delete_marking, is_permanent, is_refused};
+use crate::backend::{Backend, Cas, delete_marking, is_permanent, is_refused, is_replaced};
 use crate::cipher::Cipher;
 use crate::collection::{Collection, HistoryTimestamp, StoredTimes};
 use crate::doubt::or_look_again;
@@ -377,6 +377,9 @@ impl Collection {
         let refusal = match deleted {
             Ok(Cas::Ok) => return (Remover::Us, Ok(())),
             Ok(Cas::Conflict) => return self.who_changed_time(backend, cipher, (name, version), key).await,
+            Err(error) if is_replaced(&error) => {
+                return self.who_changed_time(backend, cipher, (name, version), key).await;
+            }
             Err(error) if is_permanent(&error) => error,
             // Only the reply may be lost, and then no other sweep finds anything to count.
             Err(error) => {

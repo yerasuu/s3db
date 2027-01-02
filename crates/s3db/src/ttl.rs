@@ -61,11 +61,10 @@ mod move_deadline;
 pub(crate) use move_deadline::move_deadline;
 use move_deadline::{give_up_original, replace_damaged_copy, what_counts};
 
-use crate::backend::{Backend, Cas, delete_marking, is_permanent, noticing_late};
+use crate::backend::{Backend, Cas, delete_marking, is_permanent, is_version_gone, noticing_late};
 use crate::capped::Capped;
 use crate::cipher::Cipher;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, SoftPurge, UPDATE_BASE_BACKOFF};
-use crate::doubt::or_look_again;
 use crate::error::{ErrorKind, is_corrupt};
 use crate::migrate::digest;
 use crate::naming::validate_path;
@@ -921,7 +920,8 @@ pub(crate) async fn take_back_expiry(
 ///
 /// `name` may still expire; call this again. It also fails once a sweep has
 /// begun deleting the entry, which is then past saving, except if it isn't known whether one has:
-/// see [`set_expiry`].
+/// see [`set_expiry`]. [`ErrorKind::Unconfirmed`] too if it can't tell whether it cancelled the deadline that it found, and
+/// there is one again: that one stays, as it may have been set after.
 pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &Collection, name: &str) -> Result<()> {
     clear_deadline(backend, cipher, collection, name, None).await
 }
@@ -935,6 +935,7 @@ async fn clear_deadline(
     only_ms: Option<u64>,
 ) -> Result<()> {
     let entry_key = collection.key(name)?;
+    let mut in_doubt = None;
     for _ in 0..MAX_UPDATE_ATTEMPTS {
         let (found, has_late) = noticing_late(find_to_change(backend, cipher, collection, name)).await;
         let Found {
@@ -961,6 +962,13 @@ async fn clear_deadline(
             }
             return Ok(());
         }
+        // It may have been set after this cancelled the one before, by somebody who counts on it.
+        if let Some(error) = in_doubt {
+            return Err(anyhow::Error::context(
+                error,
+                format!("{name}: cancelling its expiry, which there is another of: it was kept"),
+            ));
+        }
         // The sweep would go on and delete the entry after an `Ok` from here,
         // unless what it is deleting is gone already.
         if is_claimed(backend, cipher, collection, name, &current).await?
@@ -975,9 +983,14 @@ async fn clear_deadline(
         // noticed. Only this marker decides: without it, a due marker left
         // behind is stale and the sweep drops it.
         let kept = (current.fenced || has_late, current.next_twin());
-        if or_look_again(remove_reverse(backend, cipher, &reverse, &etag, kept).await)? == Cas::Ok {
-            drop_replaced_due(backend, collection, name, &current).await;
-            return Ok(());
+        match remove_reverse(backend, cipher, &reverse, &etag, kept).await {
+            Ok(Cas::Ok) => {
+                drop_replaced_due(backend, collection, name, &current).await;
+                return Ok(());
+            }
+            Ok(Cas::Conflict) => {}
+            Err(error) if is_version_gone(&error) => in_doubt = Some(error),
+            Err(error) => return Err(error),
         }
     }
     crate::error::fail!(
@@ -1519,8 +1532,8 @@ struct Purge<'a> {
     due: &'a DueMarker,
     reverse: RecordKey<'a>,
     entry_key: &'a str,
-    /// The claim was started by an earlier sweep, which may have deleted the
-    /// entry it covers.
+    /// The entry that the claim covers may have been deleted: by the earlier sweep that
+    /// started it, or by a delete of this one that is in doubt.
     resumed: bool,
     claim: Claim,
     /// See [`ReverseMarker::due_id`].
@@ -1638,9 +1651,10 @@ impl Purge<'_> {
                         .purge_soft(backend, cipher, &self.due.name, &sealed, &etag)
                         .await?
                 }
-                Some(etag) => match or_look_again(delete_marking(backend, self.entry_key, &etag).await) {
+                Some(etag) => match delete_marking(backend, self.entry_key, &etag).await {
                     Ok(Cas::Ok) => SoftPurge::Confirmed(PurgeState::Purged),
                     Ok(Cas::Conflict) => SoftPurge::Raced,
+                    Err(e) if is_version_gone(&e) => SoftPurge::InDoubt(e),
                     Err(e) => SoftPurge::Unconfirmed(e),
                 },
             };
@@ -1659,6 +1673,9 @@ impl Purge<'_> {
                 // The delete may still land, and a deadline set meanwhile would
                 // not stop it: the claim stays until a sweep knows.
                 SoftPurge::Unconfirmed(e) => return Err(e),
+                // From here on it is as for a sweep that goes on with this claim: the entry it covers may have been
+                // deleted, and what there is now be of a name used again.
+                SoftPurge::InDoubt(_) => self.resumed = true,
                 SoftPurge::Raced => {
                     tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
                     attempt += 1;

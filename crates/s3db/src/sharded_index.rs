@@ -64,6 +64,7 @@
 
 use crate::backend::{
     Backend, Cas, before_removing, creations_ended, delete_marking, is_overtaken, is_permanent, is_unsent,
+    is_version_gone,
 };
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS};
@@ -882,7 +883,8 @@ impl ShardedIndex {
     /// # Errors
     ///
     /// `raw` may still be claimed: the epoch or the entry couldn't be read, so
-    /// there was no telling which keys to delete, or a delete didn't land.
+    /// there was no telling which keys to delete, or a delete didn't land. Or it was released
+    /// and claimed again, for the same value, before this could tell: that claim stays.
     pub async fn release(&self, backend: &dyn Backend, cipher: &Cipher, raw: &str) -> Result<()> {
         let mut epoch = self
             .fetch_epoch(backend, cipher, Read::Uncached, Asker::Lookup(raw))
@@ -1655,16 +1657,32 @@ async fn find_own_write(
 ///
 /// A reservation goes too, whoever it was made for: one made for this entry
 /// would otherwise become a copy of it.
+///
+/// # Errors
+///
+/// [`crate::ErrorKind::Unconfirmed`] too if a delete is in doubt and `releasing` is there again: it may have been claimed after
+/// it, for the same value. That claim stays.
 async fn release_entry(backend: &dyn Backend, cipher: &Cipher, key: &str, releasing: &[u8]) -> Result<()> {
+    let mut in_doubt = None;
     for _ in 0..MAX_UPDATE_ATTEMPTS {
         let Some((sealed, etag)) = before_removing(read_uncached(backend, key)).await? else {
             return Ok(());
         };
-        if open_lenient(cipher, key, sealed).is_some_and(|claim| claim.value != releasing) {
-            return Ok(());
+        match (open_lenient(cipher, key, sealed), in_doubt.take()) {
+            (Some(claim), _) if claim.value != releasing => return Ok(()),
+            (Some(_), Some(error)) => {
+                return Err(anyhow::Error::context(
+                    error,
+                    format!("releasing {key}, which there is another claim of: it was kept"),
+                ));
+            }
+            (_, doubt) => in_doubt = doubt,
         }
-        if or_look_again(delete_marking(backend, key, &etag).await)? == Cas::Ok {
-            return Ok(());
+        match delete_marking(backend, key, &etag).await {
+            Ok(Cas::Ok) => return Ok(()),
+            Ok(Cas::Conflict) => {}
+            Err(error) if is_version_gone(&error) => in_doubt = Some(error),
+            Err(error) => return Err(error),
         }
     }
     crate::error::fail!(Conflict, "{key}: kept changing while it was being released")
