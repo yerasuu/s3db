@@ -521,6 +521,7 @@
 
 ### Several runtimes
 
+- **The future of every public `async fn` is `Send`**, so that `tokio::spawn` takes it, and a test now keeps it so.
 - **An S3 or R2 backend used from several tokio runtimes no longer waits on the connections of one that nobody drives.**
   They looked open, so a request from another runtime was sent over one of them and ended a minute later without an
   answer, once for each. Each runtime now has connections of its own, which it keeps for as long as it uses the backend

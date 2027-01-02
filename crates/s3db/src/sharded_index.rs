@@ -1335,16 +1335,19 @@ impl ShardedIndex {
         metrics: &dyn MetricsRecorder,
     ) -> Result<Vec<usize>> {
         let epoch = self.current_epoch(backend, cipher, Read::Cached, Asker::Count).await?;
-        self.count_shards(backend, metrics, epoch, async |_| {}).await
+        self.count_shards(backend, metrics, epoch, None).await
     }
 
-    /// [`Self::occupancy`] in the layout of `epoch`, with the keys of each shard given to `visit`.
+    /// [`Self::occupancy`] in the layout of `epoch`. With a cipher, strays go too, see [`Self::remove_strays`].
+    ///
+    /// Not an `AsyncFn` for the caller to say what to do with the keys: nothing can ask that its future be `Send`, and
+    /// that of [`Self::maybe_rebalance`] wasn't.
     async fn count_shards(
         &self,
         backend: &dyn Backend,
         metrics: &dyn MetricsRecorder,
         epoch: ShardEpoch,
-        visit: impl AsyncFn(&[String]),
+        removes_strays: Option<&Cipher>,
     ) -> Result<Vec<usize>> {
         let shard_count = 1u32 << epoch.prefix_bits;
         let mut counts = Vec::with_capacity(shard_count as usize);
@@ -1352,7 +1355,9 @@ impl ShardedIndex {
         for shard in 0..shard_count {
             let prefix = self.shard_prefix(shard, epoch.prefix_bits);
             let keys = list_all_keys(backend, &prefix).await?;
-            visit(&keys).await;
+            if let Some(cipher) = removes_strays {
+                self.remove_strays(backend, cipher, epoch, &keys).await;
+            }
             let count = keys.len();
             metrics.gauge(
                 &format!("s3db_shard_occupancy{{kind=\"{kind}\",shard=\"{shard}\"}}"),
@@ -1393,8 +1398,7 @@ impl ShardedIndex {
         if epoch.prefix_bits >= MAX_PREFIX_BITS {
             return Ok(false); // already at the shard ceiling, nothing more to do
         }
-        let visit = async |keys: &[String]| self.remove_strays(backend, cipher, epoch, keys).await;
-        let counts = self.count_shards(backend, metrics, epoch, visit).await?;
+        let counts = self.count_shards(backend, metrics, epoch, Some(cipher)).await?;
         if counts.into_iter().any(|c| c > threshold) {
             self.begin_rebalance(backend, cipher).await?;
             return Ok(true);

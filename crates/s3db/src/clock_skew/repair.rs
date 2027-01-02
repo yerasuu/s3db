@@ -304,7 +304,12 @@ async fn run(backend: &dyn Backend, cipher: &Cipher, options: &RepairOptions, wr
         let (page, stored) = with_stored_times(backend.list_page("", after.as_deref(), PAGE)).await;
         let page = page?;
         let dated = page.entries.iter().filter_map(|(key, _)| Some((key, Dated::of(key)?)));
-        let looks = dated.map(|(key, dated)| pass.look(key, dated, stored.get(key)));
+        // Gathered first: borrowed lazily, the futures leave this one's not `Send`. Boxed once they start, so that those of a
+        // whole page don't take the memory of as many looks.
+        let (pass, stored) = (&pass, &stored);
+        let looks: Vec<_> = dated
+            .map(|(key, dated)| async move { Box::pin(pass.look(key, dated, stored.get(key))).await })
+            .collect();
         let mut looks = futures::stream::iter(looks).buffered(CONCURRENT);
         while let Some(found) = looks.try_next().await? {
             match found {

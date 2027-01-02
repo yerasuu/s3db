@@ -554,12 +554,7 @@ async fn listings_say_when_each_record_was_stored() {
             assert_eq!(put.unwrap(), Cas::Ok);
         }
         WIDGETS.delete(&s3, &cipher, "b").await.unwrap();
-        // Its future isn't `Send`.
-        let found = tokio::task::block_in_place(|| {
-            let options = RepairOptions::default();
-            tokio::runtime::Handle::current().block_on(check(&connect(), &cipher, &options))
-        });
-        let found = found.unwrap();
+        let found = check(&connect(), &cipher, &RepairOptions::default()).await.unwrap();
         println!("{found:?}");
         assert!(found.records >= 3, "{found:?}");
         assert!(
