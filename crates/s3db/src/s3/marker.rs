@@ -434,6 +434,6 @@ impl S3Backend {
             true => Some(content_md5::of_bytes(&body).await?),
             false => None,
         };
-        self.send_put(key, body, md5.as_deref(), expected_etag, None).await
+        self.send_put(key, body, md5.as_ref(), expected_etag, None).await
     }
 }

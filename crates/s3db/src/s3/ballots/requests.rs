@@ -86,7 +86,7 @@ impl S3Backend {
         let len = body.len() as u64;
         let md5 = content_md5::of_bytes(&body).await?;
         let put = self.client().put_object().bucket(&self.bucket).key(&name);
-        let put = put.content_md5(md5).body(ByteStream::from(body)).customize();
+        let put = put.content_md5(md5.header()).body(ByteStream::from(body)).customize();
         let config = without_crc32(Self::conditional_call(len));
         let Err(err) = put.config_override(config).send().await else {
             return Ok(Delivery::Arrived);
@@ -254,7 +254,7 @@ pub(super) async fn store(driver: &S3Backend, key: &str, body: &[u8]) -> Result<
     let body = Bytes::copy_from_slice(body);
     let md5 = content_md5::of_bytes(&body).await?;
     let put = driver.client().put_object().bucket(&driver.bucket).key(key);
-    let put = put.content_md5(md5).body(ByteStream::from(body)).customize();
+    let put = put.content_md5(md5.header()).body(ByteStream::from(body)).customize();
     let config = without_crc32(aws_sdk_s3::Config::builder());
     let stored = put.config_override(config).send().await;
     stored.map(|_| ()).or_else(|err| {

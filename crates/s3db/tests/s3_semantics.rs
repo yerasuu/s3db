@@ -264,6 +264,10 @@ struct Fake {
     before: Mutex<unruly_store::Snapshot>,
     /// Whether etags are the MD5 of what is stored, as on S3, and not a version that tests can count on.
     gives_md5: AtomicBool,
+    /// With that, whether they are as long and the MD5 of something else, as on S3 with a KMS.
+    gives_other_digests: AtomicBool,
+    /// What every answer says that objects are encrypted with.
+    encryption: Mutex<Option<&'static str>>,
     /// Keys in one page of a listing.
     page: AtomicUsize,
     /// How many milliseconds each request takes to get here.
@@ -348,6 +352,8 @@ impl Fake {
             objects: Mutex::default(),
             before: Mutex::default(),
             gives_md5: AtomicBool::new(false),
+            gives_other_digests: AtomicBool::new(false),
+            encryption: Mutex::default(),
             page: AtomicUsize::new(PAGE),
             latency: AtomicU64::new(0),
             old: Mutex::default(),
@@ -404,7 +410,11 @@ impl Fake {
         // digest of the body, so one written over with the same keeps it.
         let version = match key.starts_with(PROBE) {
             _ if self.gives_md5.load(Ordering::Relaxed) => {
-                u128::from_be_bytes(md5::Md5::digest(body).as_slice().try_into().unwrap())
+                let mut digest = md5::Md5::new_with_prefix(body);
+                if self.gives_other_digests.load(Ordering::Relaxed) {
+                    digest.update("encrypted");
+                }
+                u128::from_be_bytes(digest.finalize().into())
             }
             true => {
                 let mut digest = DefaultHasher::new();
@@ -587,6 +597,9 @@ impl Fake {
             let mut out = format!("HTTP/1.1 {} X\r\n", response.status);
             if let Some(etag) = response.etag {
                 out.push_str(&format!("ETag: {etag}\r\n"));
+            }
+            if let Some(encryption) = *self.encryption.lock().unwrap() {
+                out.push_str(&format!("x-amz-server-side-encryption: {encryption}\r\n"));
             }
             out.push_str(&self.clock.lock().unwrap().headers());
             if let Some(range) = response.content_range {

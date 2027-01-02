@@ -7,6 +7,7 @@
 //! every write that is under way at the same time, all but one of which are lost. So the
 //! probe also has several writers meet at one key, for each of the two headers.
 
+use super::content_md5::Etags;
 use super::probing::Probing;
 use super::{
     CONNECT_TIMEOUT, DELETE_PROBE_PREFIX, S3Backend, WRONG_ETAG, is_not_found, is_precondition_failed, raw_status,
@@ -110,6 +111,8 @@ enum Race {
 pub(super) struct ConditionalPut {
     verdict: OnceLock<Verdict>,
     probing: Probing,
+    /// Seen in the answers to the writes of the probe.
+    pub(super) etags: Etags,
 }
 
 impl ConditionalPut {
@@ -359,7 +362,10 @@ impl S3Backend {
             put.customize().config_override(config).send()
         };
         let err = match twice_if(was_signed_wrong, send).await {
-            Ok(stored) => return Ok(Reply::Stored(stored.e_tag)),
+            Ok(stored) => {
+                self.conditional_put.etags.note(&stored, &body);
+                return Ok(Reply::Stored(stored.e_tag));
+            }
             Err(err) => err,
         };
         let status = raw_status(&err);

@@ -8,7 +8,8 @@
 //! And for the uploads of ballots, on whatever server. MEGA S4 was seen to check it, and to take no notice of a CRC32 in
 //! a header. It also refuses what doesn't match the signature, but as it would a wrong credential.
 //!
-//! A download is compared with the ETag, which is the MD5 of an object stored with one `PutObject`.
+//! A download is compared with the ETag, which is the MD5 of an object stored with one `PutObject`. So is an upload with the
+//! ETag in its answer, as the store may keep something else than what it has checked.
 //!
 //! MD5 is enough for damage on the way; against somebody who makes it on purpose there is TLS, and the seal of the
 //! object.
@@ -17,6 +18,7 @@ use crate::blocking;
 use anyhow::{Context, Result};
 use aws_sdk_s3::config::ConfigBag;
 use aws_sdk_s3::operation::get_object::GetObjectOutput;
+use aws_sdk_s3::operation::put_object::PutObjectOutput;
 use aws_sdk_s3::types::ServerSideEncryption;
 use aws_smithy_runtime_api::box_error::BoxError;
 use aws_smithy_runtime_api::client::interceptors::context::BeforeTransmitInterceptorContextMut;
@@ -26,6 +28,7 @@ use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use bytes::Bytes;
 use md5::{Digest, Md5};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What takes longer than a few milliseconds doesn't run on the thread of the caller, which has other tasks to
 /// attend to.
@@ -35,29 +38,38 @@ fn header(digest: Md5) -> String {
     BASE64_STANDARD.encode(digest.finalize())
 }
 
-/// Of a file to be uploaded.
-#[cfg(feature = "streaming")]
+/// Of what is uploaded.
 pub(super) struct Sent([u8; 16]);
 
-#[cfg(feature = "streaming")]
+impl From<[u8; 16]> for Sent {
+    fn from(digest: [u8; 16]) -> Self {
+        Self(digest)
+    }
+}
+
 impl Sent {
     pub(super) fn header(&self) -> String {
         BASE64_STANDARD.encode(self.0)
     }
 
-    /// The ETag of an object that has the bytes of the file, where that is their MD5.
+    /// The ETag of an object that has those bytes, where that is their MD5.
+    #[cfg(feature = "streaming")]
     pub(super) fn etag(&self) -> String {
         format!("\"{:032x}\"", u128::from_be_bytes(self.0))
     }
 }
 
 /// Whether both are an MD5, and of different bytes. One of any other form, as that of an object stored in parts, says
-/// nothing of what it has: a healthy object must never be taken for a damaged one. Neither is of a download, so it is no
-/// matter if something on the way made it weak or took its quotes off.
+/// nothing of what it has: a healthy object must never be taken for a damaged one.
 #[cfg(feature = "streaming")]
 pub(super) fn are_of_different_bytes(one: &str, other: &str) -> bool {
-    let md5 = |etag: &str| md5_in(etag.strip_prefix("W/").unwrap_or(etag).trim_matches('"'));
-    md5(one).zip(md5(other)).is_some_and(|(one, other)| one != other)
+    let (one, other) = (md5_of_stored(one), md5_of_stored(other));
+    one.zip(other).is_some_and(|(one, other)| one != other)
+}
+
+/// Not of a download, so it is no matter if something on the way made it weak or took its quotes off.
+fn md5_of_stored(etag: &str) -> Option<[u8; 16]> {
+    md5_in(etag.strip_prefix("W/").unwrap_or(etag).trim_matches('"'))
 }
 
 fn md5_in(digits: &str) -> Option<[u8; 16]> {
@@ -67,12 +79,12 @@ fn md5_in(digits: &str) -> Option<[u8; 16]> {
     u128::from_str_radix(digits, 16).ok().map(u128::to_be_bytes)
 }
 
-pub(super) async fn of_bytes(body: &Bytes) -> Result<String> {
+pub(super) async fn of_bytes(body: &Bytes) -> Result<Sent> {
     if body.len() <= DIGESTED_HERE {
-        return Ok(header(Md5::new_with_prefix(body)));
+        return Ok(Sent(Md5::digest(body).into()));
     }
     let body = body.clone();
-    blocking::run(move || header(Md5::new_with_prefix(&body)))
+    blocking::run(move || Sent(Md5::digest(&body).into()))
         .await
         .context("computing the MD5 of an upload")
 }
@@ -85,7 +97,35 @@ pub(super) async fn of_file(file: std::sync::Arc<std::fs::File>, len: u64) -> st
     digest.map(|digest| Sent(digest.finalize().into()))
 }
 
-/// The MD5 that the body of a download has if it is as it was stored.
+/// Whether the ETags of this endpoint are the MD5 of what is stored, by those of objects whose body is known. Nothing in
+/// an answer says it, and S3 has never promised that one of 32 digits is.
+#[derive(Debug, Default)]
+pub(super) struct Etags {
+    is_md5: AtomicBool,
+    /// For good: one that isn't is enough for none to prove anything.
+    is_other: AtomicBool,
+}
+
+impl Etags {
+    /// `stored` is the answer to an upload of `body`, a short one.
+    pub(super) fn note(&self, stored: &PutObjectOutput, body: &[u8]) {
+        let is_md5 = Expected::of_upload(stored).is_some_and(|kept| kept.0 == Md5::digest(body)[..]);
+        let seen = if is_md5 { &self.is_md5 } else { &self.is_other };
+        seen.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn are_md5(&self) -> bool {
+        self.is_md5.load(Ordering::Relaxed) && !self.is_other.load(Ordering::Relaxed)
+    }
+}
+
+/// Whether the ETag of an object encrypted like that can be the MD5 of its bytes. Under a key of the caller's or of a KMS
+/// it isn't, and looks the same.
+fn keeps_md5(encryption: Option<&ServerSideEncryption>, customer_algorithm: Option<&str>) -> bool {
+    customer_algorithm.is_none() && encryption.is_none_or(|encryption| *encryption == ServerSideEncryption::Aes256)
+}
+
+/// The MD5 that a body has if it is as it was stored.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Expected([u8; 16]);
 
@@ -97,15 +137,24 @@ impl Expected {
         let is_as_stored = object.content_encoding().is_none_or(str::is_empty)
             && object.content_range().is_none()
             && object.content_length().is_some();
-        let is_encrypted_otherwise = object.sse_customer_algorithm().is_some()
-            || object
-                .server_side_encryption()
-                .is_some_and(|encryption| *encryption != ServerSideEncryption::Aes256);
-        if !is_as_stored || is_encrypted_otherwise {
+        if !is_as_stored || !keeps_md5(object.server_side_encryption(), object.sse_customer_algorithm()) {
             return None;
         }
         let digits = object.e_tag()?.strip_prefix('"')?.strip_suffix('"')?;
         md5_in(digits).map(Expected)
+    }
+
+    /// What the answer to an upload says that the store has. `None` as for [`Self::of`]. Only to be gone by where ETags
+    /// are known to be an MD5.
+    pub(super) fn of_upload(stored: &PutObjectOutput) -> Option<Self> {
+        if !keeps_md5(stored.server_side_encryption(), stored.sse_customer_algorithm()) {
+            return None;
+        }
+        md5_of_stored(stored.e_tag()?).map(Expected)
+    }
+
+    pub(super) fn is_sent(self, sent: &Sent) -> bool {
+        self.0 == sent.0
     }
 
     /// `body`, or `None` if it is damaged.

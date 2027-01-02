@@ -88,12 +88,30 @@ nothing is stored, and it can be sent again: `RetryBackend` does so, and `put_st
 CRC32 of the AWS SDK. With `r2` it is a `Content-MD5`, the one that
 [Cloudflare documents](https://developers.cloudflare.com/r2/api/s3/api/) for `PutObject`, and `put_stream` reads the
 file twice for it, once to compute it and once to send it. With `experimental_arbitration` uploads to `s3` have it too.
-With both, `put_stream` also compares that MD5 with the ETag of what was stored, where that is an MD5. Batch deletes carry the same checksum as uploads, and nothing
+Batch deletes carry the same checksum as uploads, and nothing
 is deleted if they arrive damaged.
 
 Some servers call it `XAmzContentSHA256Mismatch` or `XAmzContentChecksumMismatch`, which is sent again as well. Others
 answer `SignatureDoesNotMatch`, as to a wrong credential. An upload or a batch delete turned down for that is sent once
 more by the driver, and fails if it is turned down again. `RetryBackend` doesn't repeat it then.
+
+A store can also take an upload, keep other bytes and say that all went well. `put_cas` and `put_stream` compare what was
+sent with the ETag of the answer, which takes no other request, and fail with `ErrorKind::Unconfirmed` if it is the MD5 of
+something else. The key has the damaged object then: write it again over the version that is there. That is only done where
+the ETag is known to be an MD5:
+
+| Store | What is compared |
+|---|---|
+| `r2` | the MD5 |
+| `s3`, if the objects that the driver writes to try out conditional writes have their MD5 as ETag | the MD5 |
+| any, if the answer says SSE-KMS or a key of yours | nothing: the ETag may look like an MD5 and not be one |
+| `s3` with any other ETags | nothing |
+
+Where nothing is compared, `put_stream` still checks the length with a `HEAD`, and `put_cas` takes the answer for good.
+Values that this crate seals don't open if they are damaged; anything else would be read as it is.
+
+The one case that would be taken wrong is an endpoint that gives the small objects of that check their MD5, and others an
+ETag of 32 hexadecimal digits that isn't it, without saying that they are encrypted. None is known that does.
 
 Downloads are checked too. With `s3` the SDK compares them with the checksum that the store has of the object, if any.
 With `r2` it is the MD5 in the ETag, where that is one: not for an object uploaded in parts, stored with a
