@@ -350,7 +350,8 @@ async fn it_goes_on_as_soon_as_a_snapshot_makes_room() {
             Instant::now()
         });
         let took = ended - dropped;
-        assert!(took < Duration::from_millis(20), "{took:?} in round {round}");
+        // Not the next look, which is seconds away; some requests, as a store may need several for one record.
+        assert!(took < Duration::from_millis(100), "{took:?} in round {round}");
     }
 }
 
