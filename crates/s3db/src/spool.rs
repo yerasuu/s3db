@@ -1776,9 +1776,6 @@ impl Backend for SpooledBackend {
     }
 
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
-        if crate::backend::is_reaching_own_driver() {
-            return self.inner.delete_cas(key, expected_etag).await;
-        }
         let (inner, key, etag) = (Arc::clone(&self.inner), key.to_string(), expected_etag.to_string());
         let owned = key.clone();
         let delete = async move { inner.delete_cas(&key, &etag).await };

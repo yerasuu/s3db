@@ -364,8 +364,6 @@ tokio::task_local! {
     static NEVER_DELETED: ();
     /// Set while [`delete_marking`] is calling into the driver.
     static MAY_MARK_DELETED: ();
-    /// Set while [`reaching_own_driver`] is calling into the driver.
-    static REACHING_OWN_DRIVER: ();
     /// Set while a key is read, or a prefix listed, by [`before_removing`].
     static BEFORE_REMOVING: ();
     /// Set while a prefix is listed by [`removing_all`].
@@ -505,21 +503,6 @@ pub(crate) async fn delete_marking(backend: &dyn Backend, key: &str, expected_et
 /// Whether the delete being run comes from [`delete_marking`].
 pub(crate) fn may_mark_deleted() -> bool {
     MAY_MARK_DELETED.try_with(|()| ()).is_ok()
-}
-
-/// Runs `delete`, a [`delete_marking`] that is only to find out whether it gets to a driver of this crate. That one
-/// answers [`Cas::Conflict`] and makes no request. The decorators of this crate only pass it on, or they would count,
-/// queue or retry something that isn't sent.
-///
-/// Not a method of [`Backend`], as in [`before_creating`]. If a decorator from outside
-/// this crate runs the call in another task, the driver doesn't see this and deletes as ever.
-pub(crate) async fn reaching_own_driver<F: Future>(delete: F) -> F::Output {
-    REACHING_OWN_DRIVER.scope((), delete).await
-}
-
-/// Whether the delete being run comes from [`reaching_own_driver`].
-pub(crate) fn is_reaching_own_driver() -> bool {
-    REACHING_OWN_DRIVER.try_with(|()| ()).is_ok()
 }
 
 /// Runs `read`, the read that a removal starts with, for a caller that takes the key for removed if there is nothing at

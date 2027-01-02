@@ -8,7 +8,7 @@
 //! one for good. Not its address, which the next one may get, and one that always refuses would then pass for one that
 //! had answered.
 
-use crate::backend::{Backend, Cas, delete_marking, reaching_own_driver};
+use crate::backend::{Backend, Cas, delete_marking};
 use crate::cache::CachedBackend;
 use crate::local::{FilesBackend, LocalBackend, RedbBackend};
 use crate::request_cache::RequestCache;
@@ -112,19 +112,17 @@ pub(crate) async fn ensure_conditional_deletes(
     refusal: &'static str,
 ) -> Result<()> {
     let asked = undecorated(backend);
+    // A driver of this crate can always delete, and only decorators that pass a delete on are above it.
+    if is_own_driver(asked) {
+        return Ok(());
+    }
     let state = DeleteCasCheck::of(asked);
     if state.is_some_and(|state| state.answered.get() == Some(&type_of(asked))) {
         return Ok(());
     }
     // Nothing is ever there. Whatever the answer, that there is one is what counts.
     let key = format!("{prefix}/.delete-check.json");
-    let check = ask_conditional_delete(backend, &key);
-    let answer = if is_own_driver(asked) {
-        // Without a request.
-        reaching_own_driver(check).await
-    } else {
-        check.await
-    };
+    let answer = ask_conditional_delete(backend, &key).await;
     // A `Cas::Ok` given twice is let through, as one to turn down would be a guess, but it mustn't be remembered.
     if let (Cas::Conflict, Some(state)) = (answer.context(refusal)?, state) {
         state.answered.get_or_init(|| type_of(asked));

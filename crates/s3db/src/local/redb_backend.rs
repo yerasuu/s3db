@@ -493,9 +493,6 @@ impl Backend for RedbBackend {
     }
 
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
-        if crate::backend::is_reaching_own_driver() {
-            return Ok(Cas::Conflict);
-        }
         let db = self.writable_database().await?;
         let key = key.to_string();
         let expected_etag = expected_etag.to_string();
