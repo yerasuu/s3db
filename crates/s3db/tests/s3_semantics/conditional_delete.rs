@@ -200,23 +200,42 @@ async fn a_race_write_refused_as_damaged_costs_no_more_than_the_race() {
     }
 }
 
-/// A delete wins each of the races, but no write has competed with it.
+/// A delete wins each of the races, but no write has competed with it. MEGA S4 says `SignatureDoesNotMatch` of a body
+/// damaged on its way.
 #[tokio::test]
 async fn races_whose_writes_are_all_damaged_say_nothing_of_the_server() {
-    let (fake, s3) = Fake::start(Endpoint::DeletesOverlapping).await;
-    for _ in 0..4 {
-        next_probe(&fake, "PUT", 1, Mishap::Answer(400, "BadDigest"));
-        next_probe(&fake, "PUT", 0, Mishap::Answer(400, "BadDigest"));
+    for (status, code) in [(400, "BadDigest"), (403, "SignatureDoesNotMatch")] {
+        let (fake, s3) = Fake::start(Endpoint::DeletesOverlapping).await;
+        for _ in 0..4 {
+            next_probe(&fake, "PUT", 1, Mishap::Answer(status, code));
+            next_probe(&fake, "PUT", 0, Mishap::Answer(status, code));
+        }
+        let etag = fake.store("k", b"v");
+        let error = s3.delete_cas("k", &etag).await.unwrap_err();
+        assert!(!s3db::backend::is_permanent(&error), "{error:#}");
+        assert!(format!("{error:#}").contains(code), "{error:#}");
+        assert_eq!((probe_requests(&fake)[0], fake.keys()), (12, vec!["k".to_string()]));
+
+        // Not remembered.
+        let error = s3.delete_cas("k", &etag).await.unwrap_err();
+        assert!(format!("{error:#}").contains("no conditional delete"), "{error:#}");
+        assert_eq!(fake.keys(), ["k"]);
+    }
+}
+
+/// The write that creates the object of the next race is alone, so what it is told is about the credential.
+#[tokio::test]
+async fn a_credential_that_stops_working_during_the_races_is_still_final() {
+    let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    // Both writes of the first race, and the next object, which is asked for twice.
+    next_probe(&fake, "PUT", 1, Mishap::Answer(403, "SignatureDoesNotMatch"));
+    for _ in 0..3 {
+        next_probe(&fake, "PUT", 0, Mishap::Answer(403, "SignatureDoesNotMatch"));
     }
     let etag = fake.store("k", b"v");
     let error = s3.delete_cas("k", &etag).await.unwrap_err();
-    assert!(!s3db::backend::is_permanent(&error), "{error:#}");
-    assert!(format!("{error:#}").contains("BadDigest"), "{error:#}");
-    assert_eq!((probe_requests(&fake)[0], fake.keys()), (12, vec!["k".to_string()]));
-
-    let error = s3.delete_cas("k", &etag).await.unwrap_err();
-    assert!(format!("{error:#}").contains("no conditional delete"), "{error:#}");
-    assert_eq!(fake.keys(), ["k"]);
+    assert!(s3db::backend::is_permanent(&error), "{error:#}");
+    assert_eq!((probe_requests(&fake)[0], fake.keys()), (5, vec!["k".to_string()]));
 }
 
 /// As MEGA S4 says of a body damaged on its way. The first two are of the objects that the races are for; the writes of a

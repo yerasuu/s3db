@@ -496,7 +496,9 @@
   length, and only failed with `ErrorKind::Unconfirmed`. It does so once, only where conditional writes work, and only if what
   is there has the ETag that the answer to the upload gave.
 - **A write damaged on its way while the server is tried out for conditional deletes costs only that try**, and not the
-  delete: others follow. If all of them are damaged the delete fails as before, and the next one tries again.
+  delete: others follow. If all of them are damaged the delete fails with a passing error, also when they are refused
+  with `SignatureDoesNotMatch`, and the next one tries again. A wrong credential is still a permanent error, from the
+  write of an object that nothing overlaps.
 - **A `BadDigest` while the server is tried out for conditional writes, or while an object for the conditional delete
   check is created, no longer fails the write or delete**: a write that nothing else overlaps is sent once more. Writes
   that race each other aren't, also if refused for their signature: a second attempt came after the others, and what it

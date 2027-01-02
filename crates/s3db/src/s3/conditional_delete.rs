@@ -11,8 +11,8 @@
 use super::conditional_put::{PAUSE, WRITERS};
 use super::probing::Probing;
 use super::{
-    DELETE_PROBE_PREFIX, S3Backend, WRONG_ETAG, is_damaged_on_its_way, is_not_found, raw_status, status_is_permanent,
-    tag_if, twice_if, was_refused_as_damaged,
+    DELETE_PROBE_PREFIX, S3Backend, WRONG_ETAG, is_damaged_on_its_way, is_not_found, is_signed_wrong, raw_status,
+    status_is_permanent, tag_if, twice_if, was_refused_as_damaged,
 };
 use crate::backend::is_permanent;
 use crate::pulse::Pulse;
@@ -257,7 +257,7 @@ impl S3Backend {
             let limits = Self::conditional_call(body.len() as u64);
             let put = self.client().put_object().bucket(&self.bucket).key(key);
             let put = put.if_match(etag).body(ByteStream::from(body)).customize();
-            reply(key, put.config_override(limits).send().await)
+            write_reply(key, put.config_override(limits).send().await)
         });
         let (mut deletes, mut writes) = (Tally::default(), Tally::default());
         let (mut denied, mut failure) = (None, None);
@@ -287,6 +287,18 @@ impl S3Backend {
     }
 }
 
+/// [`reply`] to a write of a race. Refused for its signature, which some stores say of a body damaged on its way, it
+/// isn't final: whether it is the credential, the write that creates an object, which is alone, tells.
+fn write_reply<T, E>(key: &str, sent: Result<T, SdkError<E, HttpResponse>>) -> Result<Reply>
+where
+    E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
+{
+    match sent {
+        Err(err) if is_signed_wrong(&err) => Ok(Reply::Denied(anyhow::Error::new(err).context(probe_context(key)))),
+        sent => reply(key, sent),
+    }
+}
+
 fn reply<T, E>(key: &str, sent: Result<T, SdkError<E, HttpResponse>>) -> Result<Reply>
 where
     E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
@@ -308,12 +320,16 @@ where
     }
 }
 
+fn probe_context(key: &str) -> String {
+    format!("couldn't check for conditional deletes with {key}")
+}
+
 fn probe_error<E>(key: &str, err: SdkError<E, HttpResponse>) -> anyhow::Error
 where
     E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
 {
     let is_final = status_is_permanent(&err);
-    let error = anyhow::Error::new(err).context(format!("couldn't check for conditional deletes with {key}"));
+    let error = anyhow::Error::new(err).context(probe_context(key));
     if is_final {
         crate::backend::permanent(error)
     } else {
