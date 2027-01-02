@@ -7,7 +7,7 @@
 
 use super::super::{
     MAX_RETRY_ATTEMPTS, REMOVAL_TIMEOUT, S3Backend, content_md5, ensure_listable, is_not_found, open_for_one_put,
-    status_is_permanent, tag_if, upload,
+    status_is_permanent, tag_if, twice_if, upload, was_signed_wrong,
 };
 use super::deciding::{Expected, Goal, New, bare};
 use super::names::{Key, upload_name};
@@ -104,16 +104,18 @@ impl S3Backend {
             .with_context(|| format!("computing the MD5 of {}", path.display()))?;
         // Set by the body, which then fails before its last part: the store never has the whole of it.
         let changed = Arc::new(AtomicBool::new(false));
-        let body = blocking::upload_body(Arc::clone(file), *len, Arc::clone(&changed), None);
         let watch = upload::Watch::new(*len);
-        let put = self.client().put_object().bucket(&self.bucket).key(&name);
-        let put = put.content_md5(md5.header()).body(body).customize();
-        let put = put.config_override(without_crc32(Self::conditional_call(*len)));
-        let put = put.interceptor(watch.clone());
+        let send = || {
+            let body = blocking::upload_body(Arc::clone(file), *len, Arc::clone(&changed), None);
+            let put = self.client().put_object().bucket(&self.bucket).key(&name);
+            let put = put.content_md5(md5.header()).body(body).customize();
+            let put = put.config_override(without_crc32(Self::conditional_call(*len)));
+            put.interceptor(watch.clone()).send()
+        };
         let sent = tokio::select! {
             // An answer that arrives with the limit still counts.
             biased;
-            sent = put.send() => sent,
+            sent = twice_if(was_signed_wrong, send) => sent,
             limit = watch.unanswered() => {
                 fail!(Unconfirmed, "uploading {key} to S3: it was sent in full and not answered in {limit:?}")
             }

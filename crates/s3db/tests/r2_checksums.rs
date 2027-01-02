@@ -35,7 +35,8 @@ struct Put {
 }
 
 /// R2 as far as these requests go. It damages the first body for a path that has `damaged` in it, and the first batch
-/// delete of such a key. Of one with `garbled` in it, it keeps other bytes than those that arrived. Of a path with `spoilt` in it, it damages the first download, and with `rotten` all of them.
+/// delete of such a key. Of one with `garbled` in it, it keeps other bytes than those that arrived, and with `mended` only the
+/// first time. Of a path with `spoilt` in it, it damages the first download, and with `rotten` all of them.
 #[derive(Default)]
 struct R2 {
     objects: Mutex<HashMap<String, Vec<u8>>>,
@@ -112,7 +113,8 @@ impl R2 {
                     Some(wanted) => current.as_deref() != Some(wanted),
                     None => header(&head, "if-none-match").is_some() && current.is_some(),
                 };
-                if path.contains("garbled") {
+                let is_first = puts.iter().all(|put| put.path != path);
+                if path.contains("garbled") || path.contains("mended") && is_first {
                     body[0] ^= 1;
                 }
                 let etag = match path.contains("in-parts") {
@@ -344,39 +346,46 @@ fn a_streamed_upload_has_the_md5_of_the_file() {
 
 /// The store says that all went well, and its etag that it has something else.
 #[test]
-fn an_upload_that_the_store_did_not_keep_is_an_error() {
-    let r2 = against_a_stub("an_upload_that_the_store_did_not_keep_is_an_error", async |r2| {
-        let r2 = RetryBackend::new(r2, 2, Duration::from_millis(1));
-        let error = r2.put_cas("garbled", b"value".to_vec(), None).await.unwrap_err();
-        assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");
-        assert!(!s3db::backend::is_permanent(&error), "{error:#}");
-        // Its ETag is no MD5, and says nothing.
-        assert_eq!(r2.put_cas("in-parts", b"value".to_vec(), None).await.unwrap(), Cas::Ok);
-    });
+fn an_upload_that_the_store_did_not_keep_is_sent_once_more_or_an_error() {
+    let r2 = against_a_stub(
+        "an_upload_that_the_store_did_not_keep_is_sent_once_more_or_an_error",
+        async |r2| {
+            let r2 = RetryBackend::new(r2, 2, Duration::from_millis(1));
+            let error = r2.put_cas("garbled", b"value".to_vec(), None).await.unwrap_err();
+            assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");
+            assert!(!s3db::backend::is_permanent(&error), "{error:#}");
+            assert_eq!(r2.put_cas("mended", b"value".to_vec(), None).await.unwrap(), Cas::Ok);
+            assert_eq!(r2.get("mended").await.unwrap().0, b"value");
+            // Its ETag is no MD5, and says nothing.
+            assert_eq!(r2.put_cas("in-parts", b"value".to_vec(), None).await.unwrap(), Cas::Ok);
+        },
+    );
     let Some(r2) = r2 else { return };
-    let expected = ["/b/garbled", "/b/in-parts"].map(|path| (path.to_string(), false));
-    assert_eq!(r2.uploads(), expected);
+    let expected = ["/b/garbled", "/b/garbled", "/b/mended", "/b/mended", "/b/in-parts"];
+    assert_eq!(r2.uploads(), expected.map(|path| (path.to_string(), false)));
 }
 
 /// It is as long as the file, so nothing else tells.
 #[cfg(feature = "streaming")]
 #[test]
-fn a_streamed_upload_that_the_store_did_not_keep_is_an_error() {
+fn a_streamed_upload_that_the_store_did_not_keep_is_sent_once_more_or_an_error() {
     let r2 = against_a_stub(
-        "a_streamed_upload_that_the_store_did_not_keep_is_an_error",
+        "a_streamed_upload_that_the_store_did_not_keep_is_sent_once_more_or_an_error",
         async |r2| {
             let source = tempfile::NamedTempFile::new().unwrap();
             std::fs::write(source.path(), b"value").unwrap();
             let error = r2.put_stream("garbled", source.path()).await.unwrap_err();
             assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");
             assert!(!s3db::backend::is_permanent(&error), "{error:#}");
+            r2.put_stream("mended", source.path()).await.unwrap();
+            assert_eq!(r2.get("mended").await.unwrap().0, b"value");
             // Its ETag is no MD5, and says nothing.
             r2.put_stream("in-parts", source.path()).await.unwrap();
         },
     );
     let Some(r2) = r2 else { return };
-    let expected = ["/b/garbled", "/b/in-parts"].map(|path| (path.to_string(), false));
-    assert_eq!(r2.uploads(), expected);
+    let expected = ["/b/garbled", "/b/garbled", "/b/mended", "/b/mended", "/b/in-parts"];
+    assert_eq!(r2.uploads(), expected.map(|path| (path.to_string(), false)));
 }
 
 /// How many times each path was downloaded.

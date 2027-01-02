@@ -10,7 +10,10 @@
 
 use super::conditional_put::{PAUSE, WRITERS};
 use super::probing::Probing;
-use super::{DELETE_PROBE_PREFIX, S3Backend, WRONG_ETAG, is_not_found, raw_status, status_is_permanent, tag_if};
+use super::{
+    DELETE_PROBE_PREFIX, S3Backend, WRONG_ETAG, is_not_found, raw_status, status_is_permanent, tag_if, twice_if,
+    was_signed_wrong,
+};
 use crate::backend::is_permanent;
 use crate::pulse::Pulse;
 use anyhow::{Context, Result};
@@ -199,8 +202,11 @@ impl S3Backend {
         let mut id = [0u8; 16];
         getrandom::fill(&mut id).context("generating a probe id")?;
         let key = format!("{DELETE_PROBE_PREFIX}/{:032x}", u128::from_be_bytes(id));
-        let put = self.client().put_object().bucket(&self.bucket).key(&key);
-        let created = put.body(ByteStream::from_static(BODY)).send().await;
+        let send = || {
+            let put = self.client().put_object().bucket(&self.bucket).key(&key);
+            put.body(ByteStream::from_static(BODY)).send()
+        };
+        let created = twice_if(was_signed_wrong, send).await;
         let created = created.or_else(|err| {
             let permanent = status_is_permanent(&err);
             tag_if(
@@ -229,6 +235,9 @@ impl S3Backend {
     }
 
     /// Deletes and writes of `key` at once, all of them only if its etag is still `etag`.
+    ///
+    /// None is sent again if it is refused for its signature, as it would come after the others: what it got then would
+    /// pass for what a server does with those that overlap. There are more races for that.
     ///
     /// # Errors
     ///

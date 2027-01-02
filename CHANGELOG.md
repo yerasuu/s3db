@@ -466,8 +466,8 @@
 
 - **Uploads to R2 carry a `Content-MD5`**, so that one damaged on its way is turned down instead of stored. They had no
   checksum, as the CRC32 that the AWS SDK adds isn't one that R2 documents. `put_stream` reads the file twice for it.
-- **`put_stream` fails with `ErrorKind::Unconfirmed` if R2 answers that it stored something else than the file**, going by
-  the MD5 in the ETag of that answer. Only the length was checked. The key may have the damaged object then.
+- **`put_stream` notices if R2 answers that it stored something else than the file**, going by the MD5 in the ETag of that
+  answer, and stores it again: see "Damaged uploads". Only the length was checked.
 - **So do batch deletes**, which still had that CRC32: one damaged on its way is turned down and sent again.
 - **Downloads from R2 are checked against the MD5 in the ETag**, where it is one: not for an object uploaded in parts,
   stored with a `Content-Encoding` or encrypted with a key of yours. They weren't checked at all, as R2 has no checksum
@@ -483,11 +483,15 @@
 - **An upload or a batch delete turned down with `SignatureDoesNotMatch` is sent once more**, by the `s3` and `r2` drivers
   themselves. MEGA S4 was seen to say that of a damaged upload too. Refused again, it fails as it did, so a wrong
   credential costs one more request and no endless retries.
-- **`put_cas` fails with `ErrorKind::Unconfirmed` if the store answers that it has something else than what was sent**, and
-  so does `put_stream` with `s3`, as it already did with `r2`. It was `Cas::Ok`. The key has the damaged object then, and
-  `RetryBackend` doesn't send the write again. It goes by the MD5 in the ETag of the answer, without any other request:
-  on R2, and with `s3` if the objects that the driver writes to check for conditional writes had their MD5 there. Nothing is
-  compared for an object encrypted with SSE-KMS or a key of yours.
+- **So are the objects that the first conditional delete tries the server out with.** One damaged on its way made that
+  delete fail for good.
+- **`put_cas` and `put_stream` store an object again if the store answers that it has something else than what was sent**,
+  on condition that the key still has that damaged object, so that nothing of anybody else is replaced. It was `Cas::Ok`.
+  They do so once. If that doesn't help, or somebody else wrote the key meanwhile, they fail with
+  `ErrorKind::Unconfirmed`: the key may have the damaged object then, and `RetryBackend` doesn't send the write of a
+  `put_cas` again. Without conditional writes `put_stream` only fails. It goes by the MD5 in the ETag of the answer,
+  without any other request: on R2, and with `s3` if the objects that the driver writes to check for conditional writes
+  had their MD5 there. Nothing is compared for an object encrypted with SSE-KMS or a key of yours.
 
 ### Damaged downloads
 
@@ -914,7 +918,8 @@
     Until then others read what there is: a sealed value doesn't open. If somebody else wrote over it before, the write fails
     with `ErrorKind::Unconfirmed`. What it was to replace stays in the bucket until a good one is there.
   - What is damaged on its way to the server is sent again. Each upload goes with a `Content-MD5`, and MEGA S4 refuses one that
-    doesn't match and stores nothing, so it leaves no doubt of whether the value was written. It says nothing of what the
+    doesn't match and stores nothing, so it leaves no doubt of whether the value was written. One
+    refused with `SignatureDoesNotMatch` is sent once more, as without this mode. It says nothing of what the
     server damages once it has checked it. `put_stream` reads the file twice for it, as with `r2`.
   - `put_stream` compares what was uploaded with the MD5 of the file before it has the server copy it to its key. If the
     server kept other bytes and answered that all went well it uploads the file again, and if that goes on it fails with

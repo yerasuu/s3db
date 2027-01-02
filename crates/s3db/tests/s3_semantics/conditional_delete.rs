@@ -179,3 +179,27 @@ async fn a_denied_loser_of_a_race_does_not_condemn_the_server() {
     assert_eq!(s3.delete_cas("k", &etag).await.unwrap(), Cas::Ok);
     assert_eq!(fake.keys(), [""; 0]);
 }
+
+/// As MEGA S4 says of a body damaged on its way. The first two are of the objects that the races are for; the writes of a
+/// race aren't sent again, as there are more races.
+#[tokio::test]
+async fn a_probe_write_refused_for_its_signature_does_not_fail_the_check() {
+    for (earlier, is_sent_again) in [(0, true), (3, true), (1, false), (2, false)] {
+        let (fake, s3) = Fake::start(Endpoint::Aws).await;
+        next_probe(&fake, "PUT", earlier, Mishap::Damage);
+        let etag = fake.store("k", b"v");
+        let deleted = s3.delete_cas("k", &etag).await;
+        assert_eq!(deleted.unwrap(), Cas::Ok, "{earlier}");
+        assert_eq!(probe_requests(&fake)[0], PUTS + usize::from(is_sent_again), "{earlier}");
+        assert_eq!(fake.keys(), [""; 0], "{earlier}");
+    }
+}
+
+/// A wrong credential gets the same answer however often it is asked.
+#[tokio::test]
+async fn a_probe_with_a_wrong_credential_ends_after_two_requests() {
+    let (fake, s3) = Fake::start(Endpoint::Fails(403, "SignatureDoesNotMatch")).await;
+    let error = retrying(s3).delete_cas("k", "\"v1\"").await.unwrap_err();
+    assert!(s3db::backend::is_permanent(&error), "{error:#}");
+    assert_eq!(fake.count("PUT"), 2);
+}

@@ -323,7 +323,9 @@ envió el valor sabe cuál tenía que ser:
 
 *Lo que se daña antes de llegar* no es ninguno de los dos. Cada `PUT` lleva un `Content-MD5`, y MEGA contesta `BadDigest` y no
 guarda nada ([medido](measurements-s3.md#lo-que-se-daña-por-el-camino)). Su autor sabe entonces que esa papeleta no tiene
-valor ni lo tendrá: toma otra, sin la duda de un `PUT` sin respuesta. No cubre lo que el servidor cambie después de
+valor ni lo tendrá: toma otra, sin la duda de un `PUT` sin respuesta. Con `SignatureDoesNotMatch` tampoco se guarda nada, pero
+es también lo que se contesta a una credencial mala: se reenvía una sola vez, con el mismo nombre, y si se repite es un error
+permanente. No cubre lo que el servidor cambie después de
 comprobarlo, ni una copia.
 
 *Lo que sube `put_stream`* llega a la clave con una copia, así que se comprueba dos veces, y siempre contra el fichero:

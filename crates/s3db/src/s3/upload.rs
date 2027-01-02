@@ -66,6 +66,7 @@ impl Watch {
     }
 
     /// Whether an attempt has sent its whole body, so that the store may have the object.
+    #[cfg(feature = "streaming")]
     pub(super) fn was_sent(&self) -> bool {
         self.current.borrow().was_sent
     }

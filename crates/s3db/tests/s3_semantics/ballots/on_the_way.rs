@@ -130,3 +130,77 @@ async fn a_file_that_arrives_damaged_is_uploaded_again() {
     assert_eq!(read(&*connect(&fake), "k").await.as_deref(), Some(&b"value"[..]));
     assert_eq!(uploads(&fake), Vec::<String>::new());
 }
+
+const WRONG_SIGNATURE: Mishap = Mishap::Answer(403, "SignatureDoesNotMatch");
+
+/// A server that looks at the signature first says so of a damaged body, as MEGA S4 does without a `Content-MD5`. The same
+/// ballot still counts, as nothing of it was stored.
+#[tokio::test]
+async fn what_is_refused_for_its_signature_is_sent_once_more() {
+    // The claim, or the value.
+    for earlier in 0..2 {
+        let fake = start().await;
+        let s3 = ready(&fake).await;
+        for _ in 0..earlier {
+            fake.next(&format!("PUT {ROOT}*"), Mishap::Nothing);
+        }
+        fake.next(&format!("PUT {ROOT}*"), WRONG_SIGNATURE);
+        create(&*s3, "k", b"value").await;
+        assert_eq!(requests(&fake), sent(3, 0, 3, 0), "{earlier}");
+        assert_eq!(read(&*connect(&fake), "k").await.as_deref(), Some(&b"value"[..]));
+    }
+}
+
+/// The first writes of a backend, and the batch deletes that take away what is of no more use.
+#[tokio::test]
+async fn what_a_backend_begins_and_ends_with_is_sent_once_more_too() {
+    for request in ["PUT .conf/s3-delete-probe/*", &format!("PUT {MARK}"), "POST *"] {
+        let fake = start().await;
+        fake.next(request, WRONG_SIGNATURE);
+        let s3 = connect(&fake);
+        create(&*s3, "k", b"value").await;
+        assert_eq!(read(&*s3, "k").await.as_deref(), Some(&b"value"[..]), "{request}");
+        let objects = fake.keys();
+        assert_eq!(objects.len(), 3, "{request}: {objects:?}");
+    }
+}
+
+/// It is a permanent error and not one of a store that others keep busy, after which nothing was written.
+#[tokio::test]
+async fn a_credential_that_stops_being_right_is_a_permanent_error_after_two_requests() {
+    // The claim, or the value.
+    for earlier in 0..2 {
+        let fake = start().await;
+        let s3 = retrying(ready(&fake).await);
+        for _ in 0..earlier {
+            fake.next(&format!("PUT {ROOT}*"), Mishap::Nothing);
+        }
+        for _ in 0..2 {
+            fake.next(&format!("PUT {ROOT}*"), WRONG_SIGNATURE);
+        }
+        let error = s3.put_cas("k", b"value".to_vec(), None).await.unwrap_err();
+        assert!(s3db::backend::is_permanent(&error), "{error:#}");
+        assert!(!deaths::said_by(&error), "{error:#}");
+        assert_eq!(fake.count(&format!("PUT {ROOT}")), earlier + 2);
+        assert_eq!(read(&*connect(&fake), "k").await, None);
+    }
+}
+
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn a_file_refused_for_its_signature_is_uploaded_once_more() {
+    let source = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(source.path(), vec![b'v'; 600_000]).unwrap();
+    for (times, is_stored) in [(1, true), (2, false)] {
+        let fake = start().await;
+        let s3 = ready(&fake).await;
+        for _ in 0..times {
+            fake.next(&format!("PUT {UPLOADS}*"), WRONG_SIGNATURE);
+        }
+        let uploaded = s3.put_stream("k", source.path()).await;
+        assert_eq!(uploaded.is_ok(), is_stored, "{uploaded:?}");
+        assert_eq!(fake.count(&format!("PUT {UPLOADS}")), 2);
+        assert_eq!(read(&*connect(&fake), "k").await.is_some(), is_stored);
+        assert_eq!(uploads(&fake), Vec::<String>::new());
+    }
+}

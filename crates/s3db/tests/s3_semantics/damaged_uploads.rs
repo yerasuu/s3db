@@ -147,19 +147,108 @@ fn assert_not_kept(error: &anyhow::Error) {
     assert!(format!("{error:#}").contains("other bytes"), "{error:#}");
 }
 
+/// The condition of the last `PUT` of `key`.
+fn last_if_match(fake: &Fake, key: &str) -> Option<String> {
+    let puts = fake.puts.lock().unwrap();
+    let (_, headers) = puts.iter().rfind(|(put, _)| put == key).unwrap();
+    headers.get("if-match").cloned()
+}
+
+fn has_damaged(body: &[u8]) -> Option<String> {
+    let digest = md5::Md5::digest(garbled(body));
+    let digits: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    Some(format!("\"{digits}\""))
+}
+
 #[tokio::test]
-async fn a_value_that_the_store_did_not_keep_is_an_error() {
+async fn a_value_that_the_store_did_not_keep_is_stored_again_over_it() {
+    for body in [b"value".to_vec(), large()] {
+        let (fake, s3) = with_md5().await;
+        fake.next("PUT k", Mishap::Garble);
+        assert_eq!(s3.put_cas("k", body.clone(), None).await.unwrap(), Cas::Ok);
+        assert!(body_of(&fake, "k") == body);
+        assert_eq!(last_if_match(&fake, "k"), has_damaged(&body));
+
+        let other = [&body[..], b"more"].concat();
+        let etag = s3.get("k").await.unwrap().1;
+        fake.next("PUT k", Mishap::Garble);
+        assert_eq!(s3.put_cas("k", other.clone(), etag.as_deref()).await.unwrap(), Cas::Ok);
+        assert!(body_of(&fake, "k") == other);
+        assert_eq!(last_if_match(&fake, "k"), has_damaged(&other));
+        assert_eq!((fake.count("PUT k"), fake.count("GET k")), (4, 1));
+    }
+}
+
+/// Nobody above sends it again once the store has something of it.
+#[tokio::test]
+async fn what_replaces_a_damaged_object_is_sent_again_if_it_is_damaged_on_its_way() {
+    for refused in [Mishap::Damage, Mishap::Answer(400, "BadDigest")] {
+        let (fake, s3) = with_md5().await;
+        fake.next("PUT k", Mishap::Garble);
+        fake.next("PUT k", refused);
+        assert_eq!(s3.put_cas("k", b"value".to_vec(), None).await.unwrap(), Cas::Ok);
+        assert_eq!((body_of(&fake, "k"), fake.count("PUT k")), (b"value".to_vec(), 3));
+    }
+}
+
+/// Between the damaged object and what is to replace it.
+#[tokio::test]
+async fn a_damaged_object_that_others_have_replaced_or_deleted_is_left_to_them() {
+    let source = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(source.path(), b"value").unwrap();
+    for is_streamed in [false, cfg!(feature = "streaming")] {
+        for (meanwhile, left) in [
+            (Mishap::Write(b"other".to_vec()), Some(b"other".to_vec())),
+            (Mishap::Vanish, None),
+        ] {
+            let (fake, s3) = with_md5().await;
+            fake.next("PUT k", Mishap::Garble);
+            fake.next("PUT k", meanwhile);
+            let s3 = retrying(s3);
+            let error = match is_streamed {
+                true => s3.put_stream("k", source.path()).await.unwrap_err(),
+                false => s3.put_cas("k", b"value".to_vec(), None).await.unwrap_err(),
+            };
+            assert_not_kept(&error);
+            let found = fake.objects.lock().unwrap().get("k").map(|(body, _)| body.clone());
+            assert_eq!((found, fake.count("PUT k")), (left, 2));
+        }
+    }
+}
+
+/// Whatever the second one fails with, the key had the damaged object.
+#[tokio::test]
+async fn a_damaged_object_that_cannot_be_replaced_leaves_the_write_in_doubt() {
+    for (failure, requests) in [
+        (Mishap::Fail, 2),
+        (Mishap::LoseReply, 2),
+        (Mishap::Answer(403, "AccessDenied"), 2),
+    ] {
+        let (fake, s3) = with_md5().await;
+        fake.next("PUT k", Mishap::Garble);
+        fake.next("PUT k", failure);
+        assert_not_kept(&retrying(s3).put_cas("k", b"value".to_vec(), None).await.unwrap_err());
+        assert_eq!(fake.count("PUT k"), requests);
+    }
+}
+
+#[tokio::test]
+async fn a_value_that_the_store_does_not_keep_twice_is_an_error() {
     for encryption in [None, Some("AES256")] {
         for spoil in [|| Mishap::Garble, || Mishap::StoreHalf] {
             for body in [b"value".to_vec(), large()] {
                 let (fake, s3) = with_md5().await;
                 *fake.encryption.lock().unwrap() = encryption;
                 let s3 = retrying(s3);
-                fake.next("PUT k", spoil());
+                for _ in 0..2 {
+                    fake.next("PUT k", spoil());
+                }
                 assert_not_kept(&s3.put_cas("k", body.clone(), None).await.unwrap_err());
-                assert_eq!(fake.count("PUT k"), 1, "it isn't sent again");
+                assert_eq!(fake.count("PUT k"), 2, "it is sent again only once");
 
-                fake.next("PUT k", spoil());
+                for _ in 0..2 {
+                    fake.next("PUT k", spoil());
+                }
                 let etag = current_etag(&fake, "k");
                 let other = [&body[..], b"more"].concat();
                 assert_not_kept(&s3.put_cas("k", other.clone(), Some(&etag)).await.unwrap_err());
@@ -169,7 +258,7 @@ async fn a_value_that_the_store_did_not_keep_is_an_error() {
                 assert!(body_of(&fake, "k") == other);
                 assert_eq!(
                     (fake.count("PUT k"), fake.count("GET k"), fake.count("HEAD k")),
-                    (3, 0, 0)
+                    (5, 0, 0)
                 );
             }
         }
@@ -198,19 +287,29 @@ async fn an_etag_that_is_not_the_md5_says_nothing() {
 
 #[cfg(feature = "streaming")]
 #[tokio::test]
-async fn a_streamed_upload_that_the_store_did_not_keep_is_an_error() {
+async fn a_streamed_upload_that_the_store_did_not_keep_is_stored_again_over_it() {
     for body in [b"value".to_vec(), large()] {
         let source = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(source.path(), &body).unwrap();
         let (fake, s3) = with_md5().await;
         fake.next("PUT k", Mishap::Garble);
+        s3.put_stream("k", source.path()).await.unwrap();
+        assert!(body_of(&fake, "k") == body);
+        assert_eq!(
+            (fake.count("PUT k"), last_if_match(&fake, "k")),
+            (2, has_damaged(&body))
+        );
+
+        for _ in 0..2 {
+            fake.next("PUT k", Mishap::Garble);
+        }
         assert_not_kept(&s3.put_stream("k", source.path()).await.unwrap_err());
-        assert_eq!(fake.count("PUT k"), 1);
+        assert_eq!(fake.count("PUT k"), 4);
 
         // The digest is of the attempt that was stored, and not of those before it.
         fake.next("PUT k", Mishap::Fail);
         s3.put_stream("k", source.path()).await.unwrap();
-        assert_eq!(fake.count("PUT k"), 3);
+        assert_eq!(fake.count("PUT k"), 6);
     }
     let empty = tempfile::NamedTempFile::new().unwrap();
     let (_fake, s3) = with_md5().await;
