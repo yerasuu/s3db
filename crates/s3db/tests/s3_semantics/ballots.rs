@@ -35,6 +35,8 @@ mod overtaken;
 mod queueing;
 #[path = "ballots/review.rs"]
 mod review;
+#[path = "ballots/second_review.rs"]
+mod second_review;
 #[path = "ballots/stored_times.rs"]
 mod stored_times;
 #[cfg(feature = "streaming")]
