@@ -588,9 +588,9 @@ impl Collection {
             // Under the same key, so what was sealed for it still opens.
             let put_back = backend.put_cas(&key, sealed, None).await?;
             // Not over a failed delete, which may be why it is taken.
-            return deleted.map(|_| put_back);
+            return or_look_again(deleted).map(|_| put_back);
         }
-        deleted
+        or_look_again(deleted)
     }
 
     /// Whether the value of that `version` of `name` is there now, also if the store

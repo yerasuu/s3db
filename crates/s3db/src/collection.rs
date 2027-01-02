@@ -2302,7 +2302,8 @@ impl Collection {
     ///
     /// `true` if this call removed the record. `false` if there was nothing to remove,
     /// which is no tombstone or a `Pending` one, or if somebody else removed it
-    /// meanwhile.
+    /// meanwhile. Also if it is gone and [`crate::RetryBackend`] can't tell which of the
+    /// two it was, as the answer of the store was lost.
     ///
     /// Also `false`, with the record still there, if a newer version of s3db wrote the
     /// tombstone of an earlier delete. This version can't tell what that one says, so it

@@ -56,6 +56,8 @@ mod release;
 mod request_cache;
 #[path = "../../storage_faults/restore_times.rs"]
 mod restore_times;
+#[path = "../../storage_faults/retried_deletes.rs"]
+mod retried_deletes;
 #[path = "../../storage_faults/rewrite_records.rs"]
 mod rewrite_records;
 #[path = "../../storage_faults/sharded_index.rs"]

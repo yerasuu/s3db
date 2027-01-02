@@ -48,7 +48,8 @@ pub(crate) fn notice_doubt(body: Vec<u8>) {
 }
 
 /// `changed`, the answer to a conditional write or delete, with [`Cas::Conflict`] for one that [`is_overtaken`]. Over
-/// ballots that takes no more than several callers at once, without any request failing.
+/// ballots that takes no more than several callers at once, without any request failing. [`crate::RetryBackend`] answers
+/// it to a delete without an answer that finds the key gone.
 ///
 /// Only for who looks at the key again on a conflict and goes by what is there, whether its own change came and went or
 /// not, as [`crate::RetryBackend`] asks of it too. Never for who passes the conflict on as that nothing was done.

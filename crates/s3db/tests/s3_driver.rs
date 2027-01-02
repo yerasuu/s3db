@@ -1,9 +1,7 @@
 //! The S3 driver against a loopback HTTP stub: what it does when a response
 //! is lost, never comes, or comes slowly. Nothing here leaves the machine.
 
-#[cfg(feature = "streaming")]
-use s3db::ErrorKind;
-use s3db::{Backend, BackendConfig, Cas, DeleteOutcome, RetryBackend, S3Params, build_backend};
+use s3db::{Backend, BackendConfig, Cas, DeleteOutcome, ErrorKind, RetryBackend, S3Params, build_backend};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -264,10 +262,11 @@ async fn a_landed_write_whose_reply_was_lost_is_ok_through_the_retry_layer() {
 }
 
 #[tokio::test]
-async fn a_landed_delete_whose_reply_was_lost_is_ok_through_the_retry_layer() {
+async fn a_landed_delete_whose_reply_was_lost_is_unconfirmed_through_the_retry_layer() {
     let (stub, s3) = Stub::start(Behaviour::LoseFirstWriteReply, Some(b"old")).await;
-    let result = retrying(s3).delete_cas("k", ETAG).await;
-    assert_eq!(result.unwrap(), Cas::Ok);
+    let error = retrying(s3).delete_cas("k", ETAG).await.unwrap_err();
+    // Somebody else could have deleted it just as well.
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");
     assert_eq!(*stub.object.lock().unwrap(), None);
 }
 

@@ -160,10 +160,18 @@ impl Backend for LoseFirstDeleteReply {
     }
 }
 
-/// The retry of a delete whose reply was lost finds the key gone; that is
-/// its own delete, not a competing writer.
+#[track_caller]
+fn assert_in_doubt(deleted: Result<Cas>) {
+    let error = deleted.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");
+    assert!(!s3db::backend::is_permanent(&error), "{error:#}");
+    assert!(error.to_string().contains("couldn't tell whether"), "{error:#}");
+}
+
+/// The retry of a delete whose reply was lost finds the key gone. Nothing tells it from the next test, where another
+/// one deleted it, so neither may say that this one did.
 #[tokio::test]
-async fn a_retried_delete_whose_first_attempt_landed_reports_ok() {
+async fn a_retried_delete_whose_first_attempt_landed_is_unconfirmed() {
     let dir = tempfile::tempdir().unwrap();
     let [(_, store), _] = engines(dir.path());
     assert_eq!(store.put_cas("k", b"v1".to_vec(), None).await.unwrap(), Cas::Ok);
@@ -174,8 +182,39 @@ async fn a_retried_delete_whose_first_attempt_landed_reports_ok() {
     });
     let retrying = RetryBackend::new(flaky, 2, Duration::from_millis(1));
 
-    assert_eq!(retrying.delete_cas("k", &current).await.unwrap(), Cas::Ok);
+    assert_in_doubt(retrying.delete_cas("k", &current).await);
     assert_eq!(etag(store.as_ref(), "k").await, None);
+    // Asked again, nothing of that one is unknown any more.
+    assert_eq!(retrying.delete_cas("k", &current).await.unwrap(), Cas::Conflict);
+}
+
+/// The first attempt does nothing and gets no answer, as somebody else has deleted that version, or replaced it and
+/// deleted theirs. This call deleted nothing, and said that it had.
+#[tokio::test]
+async fn a_key_that_somebody_else_deleted_is_not_taken_for_this_ones_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    for (engine, store) in engines(dir.path()) {
+        for replaces in [false, true] {
+            assert_eq!(store.put_cas("k", b"v1".to_vec(), None).await.unwrap(), Cas::Ok);
+            let read = etag(store.as_ref(), "k").await.unwrap();
+            let mut theirs = read.clone();
+            if replaces {
+                assert_eq!(store.put_cas("k", b"v2".to_vec(), Some(&read)).await.unwrap(), Cas::Ok);
+                theirs = etag(store.as_ref(), "k").await.unwrap();
+            }
+            let flaky = Arc::new(LoseFirstDeleteReply {
+                inner: Arc::clone(&store),
+                armed: AtomicBool::new(true),
+            });
+            assert_eq!(store.delete_cas("k", &theirs).await.unwrap(), Cas::Ok);
+            let retrying = RetryBackend::new(flaky, 2, Duration::from_millis(1));
+
+            let deleted = retrying.delete_cas("k", &read).await;
+
+            assert!(deleted.is_err(), "{engine} {replaces}: {deleted:?}");
+            assert_in_doubt(deleted);
+        }
+    }
 }
 
 /// Over a circuit breaker that opens with the first failure.
@@ -219,8 +258,7 @@ async fn a_breaker_that_opens_after_a_delete_landed_is_no_proof_that_it_did_not(
     let error = retrying.delete_cas("k", &current).await.unwrap_err();
 
     assert_eq!(etag(store.as_ref(), "k").await, None);
-    assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");
-    assert!(error.to_string().contains("couldn't tell whether"), "{error:#}");
+    assert_in_doubt(Err(error));
 }
 
 /// A backend whose store has no conditional delete, which says so.

@@ -108,7 +108,7 @@ async fn one_of_two_deletes_of_a_version_has_it() {
 }
 
 #[tokio::test]
-async fn a_lost_reply_is_an_error_that_a_retry_explains() {
+async fn a_lost_reply_is_an_error_also_after_a_retry_that_finds_the_key_gone() {
     for endpoint in UNCONDITIONAL {
         let (fake, s3) = Fake::start(endpoint).await;
         let read = fake.store("k", b"v");
@@ -119,7 +119,8 @@ async fn a_lost_reply_is_an_error_that_a_retry_explains() {
         let s3 = retrying(s3);
         let read = fake.store("k", b"v");
         fake.next("PUT k", Mishap::LoseReply);
-        assert_eq!(delete_object_cas(&s3, "k", &read).await.unwrap(), Cas::Ok);
+        let error = delete_object_cas(&s3, "k", &read).await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");
         assert_absent(&s3, "k").await;
 
         // Created again by somebody else before the second attempt.
@@ -154,7 +155,8 @@ async fn every_decorator_lets_it_through_and_forgets_the_key() {
         let (body, current) = top.get("k").await.unwrap();
         assert_eq!(body, b"newer");
         fake.next("PUT k", Mishap::LoseReply);
-        assert_eq!(delete_object_cas(&top, "k", &current.unwrap()).await.unwrap(), Cas::Ok);
+        let error = delete_object_cas(&top, "k", &current.unwrap()).await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");
         assert_absent(&top, "k").await;
 
         // A creation still queued for the key is older than the delete.

@@ -1661,7 +1661,7 @@ async fn remove_stray(backend: &dyn Backend, cipher: &Cipher, key: &str, in_use:
              reindex, or delete it"
         );
     }
-    let _ = delete_marking(backend, key, &etag).await?;
+    let _ = or_look_again(delete_marking(backend, key, &etag).await)?;
     Ok(())
 }
 
@@ -1674,7 +1674,7 @@ async fn move_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_k
     };
     let Stored::Claim(claim) = open_entry(cipher, old_key, &sealed)? else {
         // Left by an earlier rebalance, for an entry that was released.
-        let _ = delete_marking(backend, old_key, &old_etag).await?;
+        let _ = or_look_again(delete_marking(backend, old_key, &old_etag).await)?;
         return Ok(true);
     };
     // A copy that is still one here is of a withdrawn write, and its claimant
@@ -1701,7 +1701,7 @@ async fn move_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_k
                 .await?
                 .is_none_or(|(_, etag)| etag != old_etag)
             {
-                let _ = delete_marking(backend, new_key, &new_etag).await?;
+                let _ = or_look_again(delete_marking(backend, new_key, &new_etag).await)?;
                 return Ok(true);
             }
             let copy = seal_claim(cipher, new_key, &claim)?;
@@ -1717,9 +1717,9 @@ async fn move_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_k
         Stored::Claim(_) => None,
     };
     // On a conflict the old key was released, withdrawn or dropped by another
-    // run. The copy stays as it is: the release deletes it, and the claimant
+    // run, or that can't be told from this delete. The copy stays as it is: the release deletes it, and the claimant
     // that withdrew its write has to recognize it.
-    if delete_marking(backend, old_key, &old_etag).await? == Cas::Ok
+    if or_look_again(delete_marking(backend, old_key, &old_etag).await)? == Cas::Ok
         && is_original
         && let Some(copy) = unfinished_copy
         && let Some((stored, etag)) = read_uncached(backend, new_key).await?

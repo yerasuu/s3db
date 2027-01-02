@@ -1202,3 +1202,19 @@ async fn a_deadline_that_names_no_marker_gets_one() {
         assert_moved(backend, &cipher, created, (!is_never).then_some(5)).await;
     }
 }
+
+/// The originals are deleted last, by a request that gets no answer and that `RetryBackend` repeats.
+#[tokio::test]
+async fn records_whose_delete_landed_are_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher, created) = copied(dir.path()).await;
+    backend.next(Op::DeleteCas, HASHED_DEADLINE, Fault::LandThenFail);
+    backend.next(Op::DeleteCas, "repos/.created/.by-hash/*", Fault::LandThenFail);
+    let retrying = s3db::RetryBackend::new(backend.clone(), 2, Duration::from_millis(1));
+
+    let moved = move_times(&retrying, &cipher).await;
+
+    assert!(!backend.has_faults());
+    assert!(moved.is_complete(), "{moved:?}");
+    assert_moved(backend.as_ref(), &cipher, created, Some(5)).await;
+}

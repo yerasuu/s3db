@@ -152,13 +152,18 @@ async fn a_write_that_cannot_be_read_back_is_unconfirmed() {
     assert_in_doubt(s.retry.put_cas(KEY, b"new".to_vec(), None).await);
 }
 
+/// Unlike a write, which is known by its body: that the key is gone doesn't say who deleted it.
 #[tokio::test]
-async fn a_conditional_delete_that_landed_before_the_refusal_is_ok() {
-    let s = setup(true, Some(b"old")).await;
+async fn a_conditional_delete_that_finds_the_key_gone_after_the_refusal_is_unconfirmed() {
+    for lands in [false, true] {
+        let s = setup(lands, Some(b"old")).await;
+        let etag = s.etag.unwrap();
+        if !lands {
+            assert_eq!(s.store.inner.delete_cas(KEY, &etag).await.unwrap(), Cas::Ok);
+        }
 
-    let deleted = s.retry.delete_cas(KEY, s.etag.as_deref().unwrap()).await;
-
-    assert_eq!(deleted.unwrap(), Cas::Ok);
+        assert_in_doubt(s.retry.delete_cas(KEY, &etag).await);
+    }
 }
 
 #[tokio::test]

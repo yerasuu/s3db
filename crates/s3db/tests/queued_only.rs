@@ -690,7 +690,9 @@ async fn a_delete_whose_answer_was_lost_drops_the_queue_too() {
     let retried = RetryBackend::new(backend.clone(), 3, Duration::from_millis(1));
     let etag = store.get(ENTRY).await.unwrap().1.unwrap();
     store.fail_next(ENTRY, Fault::Unanswered);
-    assert_eq!(retried.delete_cas(ENTRY, &etag).await.unwrap(), Cas::Ok);
+    // Gone, and it can't say by whom.
+    let in_doubt = retried.delete_cas(ENTRY, &etag).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&in_doubt), ErrorKind::Unconfirmed, "{in_doubt:#}");
     let _ = sweep(&backend, dir.path()).await;
     assert!(!store.is_there(ENTRY).await);
 }

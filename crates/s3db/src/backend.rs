@@ -329,6 +329,7 @@ pub(crate) fn is_undecided(err: &anyhow::Error) -> bool {
 
 /// `true` if `err` was made by [`overtaken`]: the key has had a change of somebody else since, which is there for good, and
 /// this one either was carried out before that or never will be. So what is found out about it from now on stays true.
+/// Or it is a delete and the key is gone, by it or by somebody else: there is no such version left for it to delete.
 ///
 /// It isn't enough that there is another value above: until that one is firm, a third process that saw this one may be
 /// about to store it again, over both.

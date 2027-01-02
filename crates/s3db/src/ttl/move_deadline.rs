@@ -30,6 +30,7 @@ use super::{
 use crate::backend::{Backend, Cas, delete_marking, is_clash};
 use crate::cipher::Cipher;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS};
+use crate::doubt::or_look_again;
 use crate::payload::{delete_best_effort, get_record};
 use crate::record_format::open_readable;
 use crate::record_keys::{Layout, RecordKey};
@@ -86,7 +87,7 @@ pub(crate) async fn move_deadline(
                     continue;
                 }
             }
-            if delete_marking(backend, &hashed.key, &etag).await? == Cas::Ok {
+            if or_look_again(delete_marking(backend, &hashed.key, &etag).await)? == Cas::Ok {
                 return Ok(());
             }
             continue;

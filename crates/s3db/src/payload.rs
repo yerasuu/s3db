@@ -10,6 +10,7 @@ use crate::backend::{
 use crate::capped::Capped;
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::db::{may_reach_database, refuse_deleting_databases};
+use crate::doubt::or_look_again;
 use crate::error::{ErrorKind, UnreadableObject, is_corrupt, of_record, undecodable};
 use crate::index_hash::HashedEntry;
 use crate::record_format::{ensure_known, is_newer_record};
@@ -428,7 +429,8 @@ pub async fn delete_object(backend: &dyn Backend, key: &str) -> Result<DeleteOut
 /// any kind. [`ErrorKind::InvalidInput`], from the `s3` and `r2` drivers, if `expected_etag`
 /// can't be the etag of one version, like `*`. After a failure of the store `key` may be gone
 /// or not, as the reply may be all that was lost: read it again before deciding anything. [`crate::RetryBackend`] tries
-/// again and then does that by itself, and takes a key it finds gone for its own delete.
+/// again. If it then finds `key` gone, it can't tell whether this call deleted it or somebody else did, and it is
+/// [`ErrorKind::Unconfirmed`] too: that version is gone, but don't count it as deleted by this call.
 pub async fn delete_object_cas(backend: &dyn Backend, key: &str, expected_etag: &str) -> Result<Cas> {
     delete_marking(backend, key, expected_etag).await
 }
@@ -487,7 +489,7 @@ pub(crate) async fn delete_whatever_is_there(
             Unconditional::Mark => delete_marking(backend, key, &etag).await,
             Unconditional::Delete => backend.delete_cas(key, &etag).await,
         };
-        match deleted {
+        match or_look_again(deleted) {
             Ok(Cas::Ok) => return Ok(()),
             Ok(Cas::Conflict) => {}
             Err(error) if is_permanent(&error) => {}

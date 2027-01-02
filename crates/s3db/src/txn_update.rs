@@ -189,6 +189,7 @@ use crate::capped::Capped;
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::Collection;
 use crate::conditional_deletes::ensure_conditional_deletes;
+use crate::doubt::or_look_again;
 use crate::error::ErrorKind;
 use crate::index::Segment;
 use crate::naming::validate_segment;
@@ -1099,7 +1100,7 @@ async fn release(backend: &dyn Backend, cipher: &Cipher, txn_id: &str, ops: &[Up
 async fn delete_lock(backend: &dyn Backend, key: &str, etag: &str) -> Result<()> {
     // `taking_back`: a lock still on its way that lands after this is freed by its record, or by `free_orphan_lock`.
     // Waiting for it, or refusing this over one that a shutdown cut off, would only keep the key locked for longer.
-    let _ = taking_back(delete_marking(backend, key, etag)).await?;
+    let _ = or_look_again(taking_back(delete_marking(backend, key, etag)).await)?;
     Ok(())
 }
 

@@ -141,7 +141,7 @@ impl Collection {
                 }
             }
             // Changed by a call that had found it before the other one was there.
-            if delete_marking(backend, &hashed.key, &etag).await? == Cas::Ok {
+            if or_look_again(delete_marking(backend, &hashed.key, &etag).await)? == Cas::Ok {
                 return Ok(());
             }
         }

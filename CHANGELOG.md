@@ -281,8 +281,7 @@
     process has queued: the `order` directory of the spool now has the body of each queued creation of up to 4 KiB, as
     sealed as it was given. If there is one that nothing tells the holder of (a longer one, or of 0.8.x), they fail with
     `ErrorKind::Conflict`. `SecondaryIndex::release` drops it.
-  - What is queued goes too when the answer to a delete is lost and `Blob::delete`, or a `RetryBackend` over a
-    `SpooledBackend`, finds the key gone.
+  - What is queued goes too when the answer to a delete is lost and `Blob::delete` finds the key gone.
 - **`clear_unhashed` and `ShardedIndex::complete_rebalance` see to the creations on their way to the old layout** (CWE-367).
   One that landed after them was left where nobody looks, though the report was complete or the rebalance over. They wait
   for those that were given up through a `SpooledBackend`, and fail with `ErrorKind::Conflict`, for up to 31 minutes, over
@@ -428,6 +427,19 @@
     ignore. [More in the wiki](docs/wiki/history-ttl-gc.md#a-clock-that-you-know-was-wrong).
   - A decorator of your own has to forward `max_list_bytes`, which is also how the time gets through.
   - Nothing changes with the `local` engines, and with backends from outside this crate: there is no other clock.
+- **`RetryBackend::delete_cas` no longer takes a key that it finds gone for its own delete.** If an attempt got no answer
+  and the next one was refused or met a conflict, it was `Cas::Ok` as long as the key was gone, **also when somebody else
+  had deleted it, or had replaced that version and deleted theirs**. Two calls could be told that the same delete was
+  theirs. Nothing tells the two cases apart, so it is now `ErrorKind::Unconfirmed`, through `delete_object_cas` too, and
+  also if the delete was its own. **To upgrade**, if you only need that version gone, read the key again on that error: if
+  it isn't there, there is nothing left to do.
+  - `Collection::delete`, `Blob::delete`, `clear_expiry`, the releases of an index, transactions and the rest still go
+    through when that happens: they look at the key, or only need the version gone.
+  - `Collection::forget_tombstone` is then `false`, and `gc::sweep` doesn't count that tombstone. `expire_due` has an entry
+    whose deadline record it can't tell who removed among its failures, and `clear_unhashed` counts it as unconfirmed.
+    `abandon_restore` fails with `Unconfirmed`.
+  - A `RetryBackend` over a `SpooledBackend` leaves what is queued for the key then, as somebody may have queued it after
+    that other delete. The spool sets aside by itself a creation queued before a delete that landed.
 
 ### Security
 
@@ -1072,9 +1084,9 @@
 
 - **A write that may have landed is no longer reported as refused.** If an attempt got no answer and a later one was
   turned down for good, as with a credential revoked in between, `RetryBackend` (part of the resilience stack) returned
-  that `ErrorKind::Refused`, as if nothing had been written. `put_cas` and `delete_cas` now read the key back: `Cas::Ok`
-  if they landed, otherwise `ErrorKind::Unconfirmed`, for which `is_permanent` is `false`. `delete` and `delete_many`
-  fail with `Unconfirmed` too. A refusal of the first attempt is returned as before.
+  that `ErrorKind::Refused`, as if nothing had been written. `put_cas` now reads the key back: `Cas::Ok`
+  if it landed, otherwise `ErrorKind::Unconfirmed`, for which `is_permanent` is `false`. `delete_cas`, `delete` and
+  `delete_many` fail with `Unconfirmed` too. A refusal of the first attempt is returned as before.
 - **The same if the later attempt met a conflict and reading the key back was refused**: `is_permanent` was `true` for
   that error.
 - **Creating an empty object isn't reported as done when the key is absent.** It could be, if the object was deleted

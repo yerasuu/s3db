@@ -56,15 +56,14 @@
 //! the result of a write after retry/throttle have already run, not before.
 
 use crate::backend::{
-    Backend, Cas, DeleteOutcome, TransientDeletes, UnexplainedConflict, is_contended, is_refused, is_unsent, retrying,
-    unsent, watch_delete,
+    Backend, Cas, DeleteOutcome, TransientDeletes, UnexplainedConflict, is_contended, is_refused, is_unsent, overtaken,
+    retrying, unsent, watch_delete,
 };
 use crate::cache::{CacheConfig, CachedBackend};
 use crate::conditional_deletes::NO_ETAG;
 use crate::metrics::SharedMetrics;
 use crate::permits::Permits;
 use crate::pulse::Pulse;
-use crate::queued_at::{Look, noticing_queued};
 use anyhow::Result;
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -484,10 +483,14 @@ pub(crate) fn full_jitter_backoff(base: Duration, attempt: u32) -> Duration {
 ///
 /// A write or a delete can take effect in an attempt whose reply is lost, and a later
 /// attempt then be turned down for good. That refusal isn't returned as such: for
-/// `put_cas` and `delete_cas` the key is read back, which gives [`Cas::Ok`] if it
-/// shows that they landed, and otherwise the error is
-/// [`crate::ErrorKind::Unconfirmed`], as it is for the plain deletes. So an error of
-/// those two that [`crate::backend::is_permanent`] accepts means that nothing was done.
+/// `put_cas` the key is read back, which gives [`Cas::Ok`] if it holds what was written,
+/// and otherwise the error is [`crate::ErrorKind::Unconfirmed`], as it is for the deletes.
+/// So an error of `put_cas` or `delete_cas` that [`crate::backend::is_permanent`] accepts
+/// means that nothing was done.
+///
+/// A `delete_cas` is also `Unconfirmed` if a later attempt meets a conflict and the key is
+/// gone. The earlier one may have deleted it, or somebody else: unlike a write, a delete
+/// leaves nothing to know it by. The version it names isn't there any more, whoever it was.
 pub struct RetryBackend {
     pub(crate) inner: Arc<dyn Backend>,
     max_retries: u32,
@@ -697,22 +700,23 @@ impl RetryBackend {
 
     /// [`Self::run_put_cas`]'s reasoning applied to a delete: after a
     /// transport failure was retried, a `Conflict` may be the first attempt
-    /// having removed the key already. A key now absent is reported as
-    /// `Ok`, since that is the state this delete was meant to leave; one that
-    /// still exists stays `Conflict` so the caller re-reads.
+    /// having removed the key already. But that the key is gone doesn't prove it: another
+    /// process may have deleted it, or replaced that version and deleted its own. `Ok` would tell both
+    /// that it was them, and a count, a claim or a cursor can only go to one. So the answer is
+    /// [`overtaken`], by which whoever only needs that version gone knows that it is, see
+    /// [`crate::doubt::or_look_again`]. A key that still exists stays `Conflict`, so the caller re-reads.
     ///
     /// When the confirming read fails too, that is the answer: the key may or
     /// may not be gone. Its error is flattened into the message so that a
     /// permanent one isn't taken for this delete's: callers read that as "no
     /// conditional delete here" and fall back to an unconditional one. A
-    /// permanent error of an attempt after the first is treated the same way,
-    /// unless the key turns out to be gone.
+    /// permanent error of an attempt after the first is treated the same way.
     ///
     /// As in [`Self::run_put_cas`], an attempt that the circuit breaker didn't let through doesn't count as an earlier
     /// one: a key that is gone wasn't deleted by it.
     ///
     /// Nor is anything read back for [`NO_ETAG`], with which a caller only asks whether there are conditional deletes.
-    /// No attempt can have deleted anything, and that the key isn't there would turn a refusal into an `Ok`.
+    /// No attempt can have deleted anything, and that the key isn't there would put a refusal in doubt.
     async fn run_delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
         if expected_etag == NO_ETAG {
             return self.run(|| self.inner.delete_cas(key, expected_etag)).await;
@@ -722,8 +726,11 @@ impl RetryBackend {
         loop {
             match self.inner.delete_cas(key, expected_etag).await {
                 Ok(Cas::Conflict) if may_have_landed => {
-                    return match self.confirm_absent(key).await {
-                        Ok(true) => Ok(Cas::Ok),
+                    return match self.is_absent(key).await {
+                        Ok(true) => Err(overtaken(
+                            &format!("the delete of {key}"),
+                            &anyhow::anyhow!("it is gone, and somebody else may have deleted it"),
+                        )),
                         Ok(false) => Ok(Cas::Conflict),
                         Err(err) => Err(in_doubt(&format!("the delete of {key}"), &err)),
                     };
@@ -731,8 +738,8 @@ impl RetryBackend {
                 Ok(value) => return Ok(value),
                 Err(err) if may_have_landed && is_final(&err) && !is_refused(&err) => {
                     let what = format!("the delete of {key}");
-                    return match self.confirm_absent(key).await {
-                        Ok(true) => Ok(Cas::Ok),
+                    return match self.is_absent(key).await {
+                        Ok(true) => Err(overtaken(&what, &err)),
                         Ok(false) => Err(in_doubt(&what, &err)),
                         Err(unread) => Err(in_doubt(
                             &what,
@@ -755,28 +762,12 @@ impl RetryBackend {
         }
     }
 
-    /// Whether `key` is gone, retried like [`Self::confirm_own_write`]. A delete that this confirms was answered with an
-    /// error, or with a conflict, so a spool under this layer has kept what is queued for the key: it is dropped here.
-    async fn confirm_absent(&self, key: &str) -> Result<bool> {
-        let mut attempt = 0;
-        loop {
-            let read = self.attempt(self.inner.get(key));
-            let (read, queued) = noticing_queued(Look::ForAny, read).await;
-            let confirmed = match read {
-                Ok((_, Some(_))) => return Ok(false),
-                Ok((_, None)) => queued.drop_all(self.inner.as_ref()).await,
-                Err(err) => Err(err),
-            };
-            match confirmed {
-                Ok(dropped) => return Ok(dropped == Cas::Ok),
-                Err(err) if is_final(&err) => return Err(err),
-                Err(err) if attempt >= self.max_retries => return Err(err),
-                Err(_) => {
-                    tokio::time::sleep(self.backoff_for(attempt)).await;
-                    attempt += 1;
-                }
-            }
-        }
+    /// Whether `key` is gone, retried like [`Self::confirm_own_write`]. What a spool under this layer has queued for it
+    /// stays: it may have been queued after somebody else deleted the key. If this delete did, the spool knows, as it
+    /// notes one before it is sent, and sets aside by itself a creation that was queued before.
+    async fn is_absent(&self, key: &str) -> Result<bool> {
+        let (_, etag) = self.run(|| self.inner.get(key)).await?;
+        Ok(etag.is_none())
     }
 
     /// Re-reads `key` up to `max_retries` times (same backoff as

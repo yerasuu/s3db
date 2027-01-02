@@ -65,6 +65,7 @@ use crate::backend::{Backend, Cas, delete_marking, is_permanent, noticing_late};
 use crate::capped::Capped;
 use crate::cipher::Cipher;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, SoftPurge, UPDATE_BASE_BACKOFF};
+use crate::doubt::or_look_again;
 use crate::error::{ErrorKind, is_corrupt};
 use crate::migrate::digest;
 use crate::naming::validate_path;
@@ -974,7 +975,7 @@ async fn clear_deadline(
         // noticed. Only this marker decides: without it, a due marker left
         // behind is stale and the sweep drops it.
         let kept = (current.fenced || has_late, current.next_twin());
-        if remove_reverse(backend, cipher, &reverse, &etag, kept).await? == Cas::Ok {
+        if or_look_again(remove_reverse(backend, cipher, &reverse, &etag, kept).await)? == Cas::Ok {
             drop_replaced_due(backend, collection, name, &current).await;
             return Ok(());
         }
@@ -1637,7 +1638,7 @@ impl Purge<'_> {
                         .purge_soft(backend, cipher, &self.due.name, &sealed, &etag)
                         .await?
                 }
-                Some(etag) => match delete_marking(backend, self.entry_key, &etag).await {
+                Some(etag) => match or_look_again(delete_marking(backend, self.entry_key, &etag).await) {
                     Ok(Cas::Ok) => SoftPurge::Confirmed(PurgeState::Purged),
                     Ok(Cas::Conflict) => SoftPurge::Raced,
                     Err(e) => SoftPurge::Unconfirmed(e),

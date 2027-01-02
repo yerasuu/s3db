@@ -95,6 +95,7 @@ use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome, as_atomic};
 use crate::backend::{Backend, Cas, delete_marking, is_permanent, is_refused, taking_back};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::conditional_deletes::ensure_conditional_deletes;
+use crate::doubt::or_look_again;
 use crate::nesting::{key_may_nest, may_create};
 use crate::payload::{delete_best_effort, ensure_storable, get_record_or_default, list_all_keys, put_json};
 use crate::record_format::RecordFormat;
@@ -690,7 +691,7 @@ async fn rollback_own(backend: &dyn Backend, writes: impl IntoIterator<Item = Ow
         let Some(etag) = etag else { continue };
         if sealed_hash(&sealed) == write.sealed_hash {
             // `taking_back`: were an earlier attempt's write still on its way, its own record leads a sweep to it.
-            let _ = taking_back(delete_marking(backend, &write.key, &etag)).await?;
+            let _ = or_look_again(taking_back(delete_marking(backend, &write.key, &etag)).await)?;
         }
     }
     Ok(())

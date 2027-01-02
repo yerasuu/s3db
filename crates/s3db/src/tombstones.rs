@@ -244,7 +244,8 @@ impl Filed {
 
     /// Deletes it. `false` if it was gone already: of several calls for one tombstone,
     /// only one gets `true`. On a store without conditional deletes, none does if the
-    /// first of them failed or died halfway, and all may if it can't be read.
+    /// first of them failed or died halfway, and all may if it can't be read. None does
+    /// either if it is gone and [`crate::RetryBackend`] can't tell by whom.
     ///
     /// A shared key may be another delete's by now, if a release up to v0.7.1 still
     /// writes to the bucket: that one stays, and it is `false` too.
@@ -381,7 +382,7 @@ impl Filed {
             delete_confirmed(backend, &self.key).await?;
             return Ok(Attempt::Gone { by_us: true });
         };
-        match backend.delete_cas(&self.key, etag).await {
+        match or_look_again(backend.delete_cas(&self.key, etag).await) {
             Ok(Cas::Ok) => Ok(Attempt::Gone { by_us: true }),
             Ok(Cas::Conflict) => Ok(Attempt::Changed),
             Err(error) if is_permanent(&error) => self.try_remove_claimed(backend, cipher, etag, us).await,
@@ -431,7 +432,7 @@ impl Filed {
         let (Ok(record), Some(etag)) = (&self.record, self.etag()) else {
             return Ok(Cas::Conflict);
         };
-        match backend.delete_cas(&self.key, etag).await {
+        match or_look_again(backend.delete_cas(&self.key, etag).await) {
             Err(error) if is_permanent(&error) => {
                 let claimed = claim(backend, cipher, &self.key, (record, etag), &random_claimant()?).await?;
                 if claimed == Cas::Ok {
@@ -1135,7 +1136,7 @@ async fn copy_shared(
     if is_gone {
         if let Some(etag) = ours {
             // Changed since, it is another run's by now.
-            let _ = delete_marking(backend, own_key, &etag).await?;
+            let _ = or_look_again(delete_marking(backend, own_key, &etag).await)?;
         }
         return Ok(Copied::Undone);
     }
