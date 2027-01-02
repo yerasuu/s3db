@@ -9,6 +9,7 @@ use s3db::{
     run_update,
 };
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -113,6 +114,8 @@ impl Backend for Bucket {
 struct Line {
     bucket: Arc<Bucket>,
     mishap: Mutex<Option<Mishap>>,
+    /// How many creations of `counters/new.json` were sent.
+    creations: AtomicUsize,
 }
 
 impl std::fmt::Debug for Line {
@@ -130,6 +133,9 @@ impl Backend for Line {
         self.bucket.get(key).await
     }
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        if key == "counters/new.json" && expected_etag.is_none() {
+            self.creations.fetch_add(1, Ordering::SeqCst);
+        }
         let mishap = {
             let mut next = self.mishap.lock().unwrap();
             next.take_if(|mishap| mishap.key == key)
@@ -182,6 +188,7 @@ async fn setup_with(bucket: Bucket) -> Setup {
     let line = Arc::new(Line {
         bucket: Arc::clone(&bucket),
         mishap: Mutex::default(),
+        creations: AtomicUsize::default(),
     });
     let backend = Arc::new(RetryBackend::new(line.clone(), 3, Duration::from_millis(1)));
     Setup {
@@ -193,6 +200,17 @@ async fn setup_with(bucket: Bucket) -> Setup {
 }
 
 impl Setup {
+    fn behind_the_whole_stack(self, local_dir: &Path) -> Self {
+        let mut config = ResilienceConfig::default();
+        config.local_dir = local_dir.to_path_buf();
+        config.base_backoff = Duration::from_millis(1);
+        let stack = build_resilient_backend(self.line.clone(), config, Arc::new(s3db::NoopMetrics));
+        Setup {
+            backend: stack.backend,
+            ..self
+        }
+    }
+
     /// The next write of `key` gets no answer.
     fn lose<F>(&self, key: &str, lands: bool, meanwhile: impl FnOnce(Arc<Bucket>) -> F + Send + 'static)
     where
@@ -314,6 +332,96 @@ async fn a_creation_that_landed_and_was_replaced_is_done() {
     assert_eq!(stored, Some(8));
     let created = COUNTERS.created_at(&*s.bucket, &s.cipher, "new").await.unwrap();
     assert!(created.is_some(), "it did create it");
+}
+
+/// Sent again, it would find the key free and undo the delete, which was confirmed.
+#[tokio::test]
+async fn a_creation_that_landed_and_was_deleted_is_not_sent_again() {
+    for collection in [&COUNTERS, &PLAIN] {
+        let s = setup().await;
+        s.lose("counters/new.json", true, |bucket| async move {
+            COUNTERS.delete(&*bucket, &cipher(), "new").await.unwrap();
+        });
+
+        let put = collection.put(&*s.backend, &s.cipher, "new", &4u32, None).await;
+
+        assert_eq!(put.unwrap(), Cas::Ok);
+        let (stored, _) = COUNTERS.get::<u32>(&*s.bucket, &s.cipher, "new").await.unwrap();
+        assert_eq!(stored, None, "it was created twice, over the delete of somebody else");
+    }
+}
+
+#[tokio::test]
+async fn nor_is_one_through_the_whole_stack() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup().await.behind_the_whole_stack(dir.path());
+    s.lose("counters/new.json", true, |bucket| async move {
+        COUNTERS.delete(&*bucket, &cipher(), "new").await.unwrap();
+    });
+
+    let put = COUNTERS.put(&*s.backend, &s.cipher, "new", &4u32, None).await;
+
+    assert_eq!(put.unwrap(), Cas::Ok);
+    let (stored, _) = COUNTERS.get::<u32>(&*s.bucket, &s.cipher, "new").await.unwrap();
+    assert_eq!(stored, None);
+}
+
+/// The write then goes on in another task.
+#[tokio::test]
+async fn nor_is_one_whose_caller_gave_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup().await.behind_the_whole_stack(dir.path());
+    let (reached, landed) = tokio::sync::oneshot::channel();
+    let (go_on, may_go_on) = tokio::sync::oneshot::channel::<()>();
+    s.lose("counters/new.json", true, |bucket| async move {
+        reached.send(()).unwrap();
+        may_go_on.await.unwrap();
+        COUNTERS.delete(&*bucket, &cipher(), "new").await.unwrap();
+    });
+
+    tokio::select! {
+        put = COUNTERS.put(&*s.backend, &s.cipher, "new", &4u32, None) => panic!("{put:?}"),
+        landed = landed => landed.unwrap(),
+    }
+    go_on.send(()).unwrap();
+
+    // It waits for the write that was given up, and finds nothing.
+    COUNTERS.delete(&*s.backend, &s.cipher, "new").await.unwrap();
+    let sent = s.line.creations.load(Ordering::SeqCst);
+    assert_eq!(sent, 1, "it was sent again");
+}
+
+#[tokio::test]
+async fn a_creation_that_did_not_land_is_sent_again() {
+    for other_etags in [false, true] {
+        let s = setup_with(Bucket {
+            has_other_etags: other_etags,
+            ..Bucket::default()
+        })
+        .await;
+        s.lose("counters/new.json", false, |_| async {});
+
+        let put = COUNTERS.put(&*s.backend, &s.cipher, "new", &4u32, None).await;
+
+        assert_eq!(put.unwrap(), Cas::Ok);
+        let (stored, _) = COUNTERS.get::<u32>(&*s.bucket, &s.cipher, "new").await.unwrap();
+        assert_eq!(stored, Some(4));
+    }
+}
+
+#[tokio::test]
+async fn a_creation_is_not_sent_again_if_the_history_cannot_be_read() {
+    let s = setup().await;
+    s.lose("counters/new.json", true, |bucket| async move {
+        COUNTERS.delete(&*bucket, &cipher(), "new").await.unwrap();
+        bucket.hides_history.store(true, Ordering::SeqCst);
+    });
+
+    let put = COUNTERS.put(&*s.backend, &s.cipher, "new", &4u32, None).await;
+
+    assert_unconfirmed(put);
+    let (stored, _) = COUNTERS.get::<u32>(&*s.bucket, &s.cipher, "new").await.unwrap();
+    assert_eq!(stored, None);
 }
 
 /// Made again, it would bring back an entry that was deleted with the change in it.
@@ -585,6 +693,7 @@ async fn nor_if_the_transaction_died_and_was_finished_by_the_recovery() {
     s.lose("counters/c.json", true, |bucket| async move {
         let dying = Line {
             bucket: Arc::clone(&bucket),
+            creations: AtomicUsize::default(),
             mishap: Mutex::new(Some(Mishap {
                 key: "counters/c.json".into(),
                 lands: false,
@@ -639,16 +748,8 @@ async fn a_coalesced_write_in_doubt_is_unconfirmed() {
 /// The doubt has to get through every layer from where it comes up.
 #[tokio::test]
 async fn it_holds_through_the_whole_stack() {
-    let s = setup().await;
     let dir = tempfile::tempdir().unwrap();
-    let mut config = ResilienceConfig::default();
-    config.local_dir = dir.path().to_path_buf();
-    config.base_backoff = Duration::from_millis(1);
-    let stack = build_resilient_backend(s.line.clone(), config, Arc::new(s3db::NoopMetrics));
-    let s = Setup {
-        backend: stack.backend.clone(),
-        ..s
-    };
+    let s = setup().await.behind_the_whole_stack(dir.path());
     s.lose("counters/c.json", true, add_hundred);
 
     let (added, runs) = s.add_one().await;

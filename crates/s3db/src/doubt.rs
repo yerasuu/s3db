@@ -25,6 +25,27 @@ use std::future::Future;
 tokio::task_local! {
     /// Set while a write is sent by [`noticing_doubt`], to its body once it is in doubt.
     static IN_DOUBT: RefCell<Option<Vec<u8>>>;
+
+    /// Set while the creation of an entry is sent: its history tells whether it landed. Only for a body sealed for this
+    /// one write: any other may be in the history from before.
+    static CREATING: (Collection, String);
+}
+
+/// The entry that the [`Backend::put_cas`] being run creates, if [`put_entry`] sent it. To be asked when the call
+/// starts: one that its caller gives up on may go on in another task, where this isn't known.
+pub(crate) fn entry_being_created() -> Option<(Collection, String)> {
+    CREATING.try_with(Clone::clone).ok()
+}
+
+/// Whether `sealed`, a creation of that entry at `key`, landed and was replaced or deleted since. `false` also if no
+/// trace of it was kept, as after [`Collection::delete_without_archive`] or where the etags aren't the MD5 of the body.
+pub(crate) async fn was_created_and_replaced(
+    backend: &dyn Backend,
+    (collection, name, key): (&Collection, &str, &str),
+    sealed: &[u8],
+) -> Result<bool> {
+    let archived = collection.history_key(name, &md5_etag(sealed))?;
+    Ok(backend.get_uncached(&archived).await?.1.is_some() || was_kept(backend, key, sealed).await?)
 }
 
 /// Runs `write`, a [`Backend::put_cas`], and also gives back its body if it ended in a conflict that may come from an
@@ -111,7 +132,7 @@ fn is_live(live: &Result<(Vec<u8>, Option<String>)>, sealed: &[u8]) -> bool {
 }
 
 /// [`put_for_sure`] of the entry `name` of `collection`, which is at `key`: [`Cas::Ok`] also if it was written and
-/// replaced or deleted since.
+/// replaced or deleted since. [`crate::RetryBackend`] doesn't send a creation again that the history tells of.
 pub(crate) async fn put_entry(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -119,7 +140,12 @@ pub(crate) async fn put_entry(
     sealed: Vec<u8>,
     expected_etag: Option<&str>,
 ) -> Result<Cas> {
-    match noticing_doubt(backend.put_cas(key, sealed, expected_etag)).await {
+    let write = noticing_doubt(backend.put_cas(key, sealed, expected_etag));
+    let written = match expected_etag {
+        Some(_) => write.await,
+        None => CREATING.scope((collection.clone(), name.to_string()), write).await,
+    };
+    match written {
         (Ok(Cas::Conflict), Some(sealed)) => settle(backend, cipher, (collection, name, key), &sealed)
             .await
             .map_err(|error| unknown(key, &error)),

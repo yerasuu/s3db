@@ -251,7 +251,7 @@ async fn a_delete_that_landed_leaves_the_entry_that_was_created_after_it() {
 /// attempt to create the key lands, somebody else deletes what it created, and the second attempt finds the key as it
 /// expected it and creates it once more. The delete was confirmed, and what it deleted is back.
 #[tokio::test]
-#[ignore = "#900: a retried creation whose first attempt landed brings back what somebody else deleted since"]
+#[ignore = "#903: waits for the owner, entries are in write_in_doubt: a retried creation whose first attempt landed brings back what somebody else deleted since"]
 async fn a_creation_that_landed_and_was_deleted_is_not_carried_out_again() {
     const KEY: &str = "raw/k.json";
     let dir = tempfile::tempdir().unwrap();

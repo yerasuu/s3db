@@ -194,6 +194,16 @@
     find it too **if its op is from the new `Collection::put_op`**. With `UpdateOp::update` the change can still be made
     twice: that leaves no trace.
   - `Backend::put_cas`, `put_json` and `SecondaryIndex::put_raw` still return `Cas::Conflict`.
+- **`Collection::put` no longer brings back an entry that somebody else deleted** (CWE-362). If a creation landed without
+  an answer and the entry was deleted before `RetryBackend` sent it again, it was created once more, over a delete that had
+  been confirmed. The same went for an `update` of an entry that isn't there. The history of the entry is now looked at
+  first, two reads that only a repeated creation takes: if the value is there, `put` is `Cas::Ok` and the entry stays
+  deleted. If the history can't be read, it fails with `ErrorKind::Unconfirmed`, new in that case.
+  - **It can still come back** where the history has no such copy: after `delete_without_archive` or an expiry that isn't
+    `soft`, if `reencrypt` or a migration had stored the entry again, with etags that aren't the MD5 of the body (SSE-KMS,
+    SSE-C, the `local` engines), or if the first attempt lands only while the second is on its way.
+  - So can any other key that is created through `RetryBackend`: with `Backend::put_cas`, `put_json`, a `Singleton`, the
+    claim of an index or a transaction. The ballots of servers that take simultaneous conditional writes don't do this.
 - **A `delete` without an answer keeps its key from being written for up to 31 minutes, with the `s3` and `r2` drivers**
   (CWE-367). A `delete` or `delete_many` that timed out or lost its connection may still be carried out by the store, also
   when a retry succeeded. It then took a later write of the key, whose writer had been told that it was stored. Now

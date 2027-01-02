@@ -485,6 +485,10 @@ pub(crate) fn full_jitter_backoff(base: Duration, attempt: u32) -> Duration {
 /// So an error of `put_cas` or `delete_cas` that [`crate::backend::is_permanent`] accepts
 /// means that nothing was done.
 ///
+/// **A creation that is repeated can bring back what somebody else deleted**: if the first attempt
+/// landed and the key was deleted before the next one, that one finds it free. An entry that
+/// [`crate::Collection::put`] creates isn't sent again if its history shows that it had landed.
+///
 /// A `delete_cas` is also `Unconfirmed` if a later attempt meets a conflict and the key is
 /// gone. The earlier one may have deleted it, or somebody else: unlike a write, a delete
 /// leaves nothing to know it by. The version it names isn't there any more, whoever it was.
@@ -646,10 +650,31 @@ impl RetryBackend {
     ///
     /// An attempt that the circuit breaker didn't let through can't have landed, so it doesn't
     /// count as an earlier one.
+    ///
+    /// The key of a creation that landed may be free again, by the delete of somebody else, and sending it once more
+    /// would undo that. An entry of a collection leaves a copy in its history, which is looked for first; if it can't be
+    /// read the answer is [`crate::ErrorKind::Unconfirmed`]. Nothing tells for any other key, nor if the earlier attempt
+    /// lands and is deleted after that look.
     async fn run_put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        let entry = match expected_etag {
+            Some(_) => None,
+            None => crate::doubt::entry_being_created(),
+        };
         let mut attempt = 0;
         let mut may_have_landed = false;
         loop {
+            if may_have_landed && let Some((collection, name)) = &entry {
+                let look =
+                    || crate::doubt::was_created_and_replaced(self.inner.as_ref(), (collection, name, key), &body);
+                match self.run(look).await {
+                    Ok(true) => return Ok(Cas::Ok),
+                    Ok(false) => {}
+                    Err(err) => {
+                        let err = err.context("its history can't be read");
+                        return Err(in_doubt(&format!("the write to {key}"), &err));
+                    }
+                }
+            }
             match self.inner.put_cas(key, body.clone(), expected_etag).await {
                 Ok(Cas::Conflict) if may_have_landed => {
                     // The confirming read matters more here than an

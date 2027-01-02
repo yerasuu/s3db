@@ -838,6 +838,11 @@ impl Collection {
     /// it if its op is from [`Self::put_op`]. An [`UpdateOp::update`] doesn't, and is refused for that
     /// reason, but for the entries that [`crate::txn_update`] lists: **there it leaves no trace**, and
     /// this can end as a `Conflict`.
+    ///
+    /// A creation without an answer looks there too before it is sent again: if it had landed and somebody
+    /// deleted the entry since, it is `Ok` and the entry stays deleted, and if the history can't be read it is
+    /// [`ErrorKind::Unconfirmed`]. Where the history can't tell, as above or after
+    /// [`Self::delete_without_archive`], **it is sent again and the entry is back**.
     pub async fn put<T: Serialize>(
         &self,
         backend: &dyn Backend,

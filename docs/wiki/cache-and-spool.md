@@ -52,6 +52,11 @@ version is gone in any case, so read the key and go on if it isn't there; just d
 `SecondaryIndex::put_raw`, look before deriving a change again.
 The same goes for `delete_many`, with the bare driver too. An `Ok` from it isn't enough: when a request fails after
 others of the same call, its keys only count as unconfirmed, so call `ensure_complete` on the outcome.
+
+**A repeated creation can bring back a deleted key**, if the first attempt landed without an answer and somebody else
+deleted the key before the next one. `Collection::put` looks in the history of the entry first, and then leaves it
+deleted. Over any other key, and after a delete that keeps no copy, nothing tells.
+
 `MetricsRecorder` (two methods, `counter` and `gauge`) connects your own metrics system.
 
 ## Cache
