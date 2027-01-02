@@ -84,6 +84,8 @@ async fn simultaneous_writes_that_are_taken_are_seen_next_to_one_that_fails() {
             next_probe(&fake, race, mishap());
             assert_refused_for_overlaps(s3.put_cas("k", b"v".to_vec(), None).await, header);
             assert_eq!(fake.keys(), [""; 0]);
+            // By the race that had the failure: no other was held for that header.
+            assert_eq!(probe_puts(&fake), PROBE);
         }
     }
 }
@@ -97,6 +99,7 @@ async fn a_server_that_turns_simultaneous_writes_away_is_not_refused() {
         assert_eq!(s3.put_cas("k", b"v".to_vec(), None).await.unwrap(), Cas::Ok);
         assert_eq!(s3.put_cas("k", b"w".to_vec(), None).await.unwrap(), Cas::Conflict);
         assert_eq!(fake.keys(), ["k"], "{code}");
+        assert!(fake.turned_away() >= 2, "{code}: one in the race of each header");
     }
 }
 

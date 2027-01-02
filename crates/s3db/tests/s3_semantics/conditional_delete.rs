@@ -44,6 +44,8 @@ async fn a_delete_never_takes_a_version_written_meanwhile() {
         let (deleted, written) = tokio::join!(delete_object_cas(&*s3, "k", &read), write);
         assert_eq!((deleted.unwrap(), written), (Cas::Ok, Cas::Conflict));
         assert_eq!(s3.get("k").await.unwrap(), (Vec::new(), None));
+        // A server that overlaps gets none, whatever became of this one.
+        assert_eq!(fake.count("DELETE k"), usize::from(endpoint == Endpoint::Aws));
     }
 }
 
@@ -75,6 +77,8 @@ async fn a_race_that_both_win_is_seen_next_to_a_request_that_fails() {
         let error = s3.delete_cas("k", "\"v1\"").await.unwrap_err();
         assert!(format!("{error:#}").contains("no conditional delete"), "{error:#}");
         assert_eq!(fake.keys(), [""; 0]);
+        // Seen by the race of the request that failed, and not by a later one.
+        assert_eq!(probe_requests(&fake), [3, 4]);
     }
 }
 
@@ -132,6 +136,7 @@ async fn a_server_that_turns_simultaneous_requests_away_has_conditional_deletes(
         let etag = fake.store("k", b"v");
         assert_eq!(s3.delete_cas("k", &etag).await.unwrap(), Cas::Ok, "{code}");
         assert_eq!(fake.keys(), [""; 0], "{code}");
+        assert!(fake.turned_away() >= 2, "{code}: one in each race");
     }
 }
 

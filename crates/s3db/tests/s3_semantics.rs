@@ -82,6 +82,8 @@ mod log_capture;
 mod markers;
 #[path = "s3_semantics/object_cas.rs"]
 mod object_cas;
+#[path = "s3_semantics/races.rs"]
+mod races;
 #[path = "s3_semantics/stated_clock.rs"]
 mod stated_clock;
 #[path = "s3_semantics/stored_times.rs"]
@@ -109,6 +111,8 @@ enum Endpoint {
     RefusesConditionalDelete,
     /// `If-Match` on `DELETE` is checked when the request arrives and not again when the object
     /// is removed: right for one request after another, and a version stored in between goes.
+    /// Such a delete is under way until a write of its key is answered, and the writes of the
+    /// driver's races wait for it to have looked: see [`Fake::answer_overlapping`].
     DeletesOverlapping,
     /// As `DeletesAnyway`, and a `403` for the delete the driver tries that out with.
     DeniesDeletingProbes,
@@ -123,7 +127,8 @@ enum Endpoint {
     /// another, and every one of those that overlap is stored.
     TakesOverlapping(&'static str),
     /// A `PUT`, or a `DELETE` with `If-Match`, for a key that another one is under way for is
-    /// answered with this.
+    /// answered with this. One of a race is under way until another has been: see
+    /// [`Fake::answer_one_at_a_time`].
     TakesOneAtATime(u16, &'static str),
     /// A failed condition of a `PUT` is this answer instead of a `412`.
     ConflictIs(u16, &'static str),
@@ -302,6 +307,8 @@ struct Fake {
     writes: AtomicUsize,
     /// Keys with a `PUT` under way.
     writing: Mutex<HashSet<String>>,
+    /// What the requests of races wait for each other by.
+    races: tokio::sync::watch::Sender<races::Races>,
     /// Keys of which the next body is stored by [`Mishap::StoreHalf`].
     halved: Mutex<HashSet<String>>,
     /// The same for [`Mishap::Garble`].
@@ -383,6 +390,7 @@ impl Fake {
             seems_older: AtomicU64::new(0),
             writes: AtomicUsize::new(1),
             writing: Mutex::default(),
+            races: Default::default(),
             halved: Mutex::default(),
             garbled: Mutex::default(),
             clock: Mutex::default(),
@@ -603,6 +611,7 @@ impl Fake {
                 }
                 _ => self.answer_in_time(&request).await,
             };
+            self.note_answered(&request);
             if matches!(mishap, Some(Mishap::LoseReply)) {
                 response = error(500, "InternalError");
             }
@@ -670,28 +679,25 @@ impl Fake {
         {
             *self.before.lock().unwrap() = self.snapshot();
         }
-        let found = self.objects.lock().unwrap().get(&request.key).cloned();
         match self.endpoint {
             Endpoint::TakesOverlapping(header) if request.method == "PUT" && request.headers.contains_key(header) => {
+                let found = self.objects.lock().unwrap().get(&request.key).cloned();
                 tokio::time::sleep(WRITE_TAKES).await;
                 self.answer(request, found)
             }
-            Endpoint::DeletesOverlapping if request.method == "DELETE" && request.headers.contains_key("if-match") => {
-                tokio::time::sleep(WRITE_TAKES).await;
-                self.answer(request, found)
+            Endpoint::DeletesOverlapping if request.headers.contains_key("if-match") => {
+                self.answer_overlapping(request).await
             }
             Endpoint::TakesOneAtATime(status, code)
                 if request.method == "PUT"
                     || (request.method == "DELETE" && request.headers.contains_key("if-match")) =>
             {
-                if !self.writing.lock().unwrap().insert(request.key.clone()) {
-                    return error(status, code);
-                }
-                tokio::time::sleep(WRITE_TAKES).await;
-                self.writing.lock().unwrap().remove(&request.key);
+                self.answer_one_at_a_time(request, status, code).await
+            }
+            _ => {
+                let found = self.objects.lock().unwrap().get(&request.key).cloned();
                 self.answer(request, found)
             }
-            _ => self.answer(request, found),
         }
     }
 
@@ -970,9 +976,6 @@ async fn read_request(
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         head.push(socket.read_u8().await.ok()?);
-        // A turn for each byte, as off the socket: requests sent at once arrive the shorter first, which tests of races
-        // count on.
-        tokio::task::consume_budget().await;
     }
     let head = String::from_utf8(head).unwrap();
     let mut lines = head.lines();
