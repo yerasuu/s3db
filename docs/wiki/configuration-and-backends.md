@@ -94,7 +94,8 @@ is deleted if they arrive damaged.
 
 Some servers call it `XAmzContentSHA256Mismatch` or `XAmzContentChecksumMismatch`, which is sent again as well. Others
 answer `SignatureDoesNotMatch`, as to a wrong credential. An upload or a batch delete turned down for that is sent once
-more by the driver, and fails if it is turned down again. `RetryBackend` doesn't repeat it then.
+more by the driver, and fails if it is turned down again. `RetryBackend` doesn't repeat it then. That goes for
+`experimental_arbitration` too.
 
 A store can also take an upload, keep other bytes and say that all went well. `put_cas` and `put_stream` compare what was
 sent with the ETag of the answer, which takes no other request, and fail with `ErrorKind::Unconfirmed` if it is the MD5 of

@@ -916,7 +916,8 @@
     Until then others read what there is: a sealed value doesn't open. If somebody else wrote over it before, the write fails
     with `ErrorKind::Unconfirmed`. What it was to replace stays in the bucket until a good one is there.
   - What is damaged on its way to the server is sent again. Each upload goes with a `Content-MD5`, and MEGA S4 refuses one that
-    doesn't match and stores nothing, so it leaves no doubt of whether the value was written. It says nothing of what the
+    doesn't match and stores nothing, so it leaves no doubt of whether the value was written. One
+    refused with `SignatureDoesNotMatch` is sent once more, as without this mode. It says nothing of what the
     server damages once it has checked it. `put_stream` reads the file twice for it, as with `r2`.
   - `put_stream` compares what was uploaded with the MD5 of the file before it has the server copy it to its key. If the
     server kept other bytes and answered that all went well it uploads the file again, and if that goes on it fails with

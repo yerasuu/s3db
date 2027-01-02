@@ -3,7 +3,7 @@
 use super::super::{
     DELETE_BATCH_SIZE, RESPONSE_TIMEOUT, Retries, S3Backend, attempts_of, body, content_md5, is_damaged_on_its_way,
     is_not_found, listed_entries, listing, no_such_object, past_the_end, raw_status, rejects_key, status_is_permanent,
-    tag_if,
+    tag_if, twice_if, was_signed_wrong,
 };
 use super::deciding::bare;
 use super::names::Key;
@@ -77,7 +77,8 @@ impl S3Backend {
         Objects::read(key, listed, is_cut)
     }
 
-    /// Sends it once: without an answer it may still land, and then it has to be the only one that does.
+    /// Sends it once: without an answer it may still land, and then it has to be the only one that does. One that was
+    /// refused for its signature never will, so [that one goes again](twice_if).
     ///
     /// # Errors
     ///
@@ -85,10 +86,13 @@ impl S3Backend {
     pub(super) async fn put_once(&self, key: &Key, name: String, body: Bytes) -> Result<Delivery> {
         let len = body.len() as u64;
         let md5 = content_md5::of_bytes(&body).await?;
-        let put = self.client().put_object().bucket(&self.bucket).key(&name);
-        let put = put.content_md5(md5.header()).body(ByteStream::from(body)).customize();
-        let config = without_crc32(Self::conditional_call(len));
-        let Err(err) = put.config_override(config).send().await else {
+        let send = || {
+            let put = self.client().put_object().bucket(&self.bucket).key(&name);
+            let put = put.content_md5(md5.header()).body(ByteStream::from(body.clone()));
+            let config = without_crc32(Self::conditional_call(len));
+            put.customize().config_override(config).send()
+        };
+        let Err(err) = twice_if(was_signed_wrong, send).await else {
             return Ok(Delivery::Arrived);
         };
         if is_damaged_on_its_way(&err) {
@@ -205,8 +209,11 @@ impl S3Backend {
             .build()
             .context("building the delete request")?;
         // One that is repeated does no harm, nor does one that lands late: nothing is stored there again.
-        let request = self.client().delete_objects().bucket(&self.bucket).delete(delete);
-        let answer = request.send().await;
+        let send = || {
+            let request = self.client().delete_objects().bucket(&self.bucket);
+            request.delete(delete.clone()).send()
+        };
+        let answer = twice_if(was_signed_wrong, send).await;
         let answer = answer.with_context(|| format!("removing what is left of {key}"))?;
         let gone: HashSet<&str> = answer.deleted().iter().filter_map(|deleted| deleted.key()).collect();
         let left = names.iter().filter(|name| !gone.contains(name.as_str())).count();
@@ -253,10 +260,13 @@ pub(super) fn without_crc32(config: Builder) -> Builder {
 pub(super) async fn store(driver: &S3Backend, key: &str, body: &[u8]) -> Result<()> {
     let body = Bytes::copy_from_slice(body);
     let md5 = content_md5::of_bytes(&body).await?;
-    let put = driver.client().put_object().bucket(&driver.bucket).key(key);
-    let put = put.content_md5(md5.header()).body(ByteStream::from(body)).customize();
-    let config = without_crc32(aws_sdk_s3::Config::builder());
-    let stored = put.config_override(config).send().await;
+    let send = || {
+        let put = driver.client().put_object().bucket(&driver.bucket).key(key);
+        let put = put.content_md5(md5.header()).body(ByteStream::from(body.clone()));
+        let config = without_crc32(aws_sdk_s3::Config::builder());
+        put.customize().config_override(config).send()
+    };
+    let stored = twice_if(was_signed_wrong, send).await;
     stored.map(|_| ()).or_else(|err| {
         let permanent = status_is_permanent(&err);
         let err = Err(err).with_context(|| format!("couldn't write {key} to S3"));
