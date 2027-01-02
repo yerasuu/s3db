@@ -108,6 +108,9 @@ pub enum Bug {
     GarbledValueTakenForNone,
     /// A value of which the store only kept part counts as any other.
     CutValueCounts,
+    /// A write that sees what it sent last cut says that it never was there, without minding that it had sent it before under
+    /// another ballot.
+    CutOnceTakenForNeverThere,
     /// Cleaning leaves what is cut above the last value.
     LeavesCutContent,
     /// The store shows what there was before the last request that it answered.
@@ -116,7 +119,7 @@ pub enum Bug {
 
 /// Everything that loses, repeats or undoes a write. Of the others, two are in [`NOT_NEEDED`], and
 /// [`Bug::LeavesContentWithoutClaim`] and [`Bug::LeavesCutContent`] leave content that nobody needs in the bucket.
-const HARMFUL: [Bug; 33] = [
+const HARMFUL: [Bug; 34] = [
     Bug::ValueCountsWithoutClaim,
     Bug::WritesAgainWithoutLooking,
     Bug::AbsentTakenForSameAbsent,
@@ -149,6 +152,7 @@ const HARMFUL: [Bug; 33] = [
     Bug::GarbledValueTakenForSent,
     Bug::GarbledValueTakenForNone,
     Bug::CutValueCounts,
+    Bug::CutOnceTakenForNeverThere,
     Bug::ListingsLagBehind,
 ];
 
@@ -808,6 +812,31 @@ fn a_value_that_is_cut_does_not_count() {
         ..cutting(&[(replace(A, B), 2)])
     };
     assert!(is_broken(scenario, NEVER_NAMED));
+}
+
+/// Nobody can have read anything of it, nor copied it.
+#[test]
+fn a_write_whose_values_were_all_cut_says_that_it_was_not_done() {
+    let fails: Situation = |_, state| state.processes[0].last_answer == Some(Answer::Failed);
+    let conflicts: Situation = |_, state| state.has_damaged() && is_told_that_it_missed(&Scenario::default(), state);
+    for initial in [None, A] {
+        holds(Scenario {
+            cuts: 2,
+            reaches: vec![("it gives up", fails), ("somebody got ahead of it", conflicts)],
+            initial,
+            ..cutting(&[(replace(initial, B), 2), (replace(initial, C), 1)])
+        });
+    }
+}
+
+#[test]
+fn a_write_that_was_cut_may_have_been_sent_before() {
+    let scenario = Scenario {
+        timeouts: 1,
+        ..cutting(&[(replace(A, B), 2), (Task::Read(0), 1)])
+    };
+    holds(scenario.clone());
+    breaks(scenario, Bug::CutOnceTakenForNeverThere);
 }
 
 #[test]

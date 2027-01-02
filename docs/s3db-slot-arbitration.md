@@ -291,9 +291,11 @@ como si ese `PUT` no hubiera llegado, que es un caso de los de siempre.
 
 - Nadie lo lee, tampoco si quien lo escribía muere justo ahí: la clave sigue con lo que tenía, entero, porque nada se
   limpia hasta que hay uno entero encima. Si no tenía nada, sigue ausente.
-- Su autor lo vuelve a enviar con otra papeleta y el mismo `o`. Si alguien se ha adelantado, lo sabe como con cualquier otro
-  valor que no llegó a estar: por la regla O, `Conflict`, o no se sabe si los dos creaban la clave. Si tras las papeletas de
-  una llamada el servidor sigue cortándolo, `Unconfirmed`, y la clave tiene lo de antes.
+- Su autor lo vuelve a enviar con otra papeleta y el mismo `o`. Si todo lo que ha enviado se ha visto cortado, sabe que no ha
+  contado ni contará: nadie ha podido leerlo ni copiarlo. Si alguien se ha adelantado es `Conflict`, también si los dos
+  creaban la clave, y si tras las papeletas de una llamada el servidor sigue cortándolo, `Refused`: no se ha escrito nada, y
+  la clave tiene lo de antes. Si algún envío anterior no se vio, ni cortado ni entero, pudo contar, y vale lo de siempre: las
+  reglas R y O, y `Unconfirmed` si no se sabe.
 - Si era la copia del valor de otro, vale el original, y se copia otra vez. Da igual cuántas páginas de `p` haya en medio: una
   página en la que solo hay una copia cortada es una página sin ningún valor (B4).
 - Se borra con lo demás, también por encima del último valor: su `p` puede ser de alguien vivo, pero ese `a` ya no servirá.
@@ -661,7 +663,8 @@ recorren los casos más pequeños en medio minuto; los demás están en las que 
   sin valor; leer las demás páginas solo después de la propia `p`; dar un `o` nuevo a la ausencia que deja quien no
   encuentra nada; no dar por no hecha una copia cuya fuente ha desaparecido si otra anterior no tuvo respuesta; volver a
   listar una clave partida entre dos páginas; no contar un valor cortado; no dar por enviado uno que se ve con otros bytes, ni
-  por no escrito uno así que otro ha sustituido; cerrar también las `p` por encima del valor antes de olvidar una clave de
+  por no escrito uno así que otro ha sustituido; no dar por no escrito lo que se ve cortado si antes se envió con
+  otra papeleta; cerrar también las `p` por encima del valor antes de olvidar una clave de
   datos; en la regla O, esperar a que el valor sea firme, también con el turno ya tomado y para contestar que no se sabe, y
   no tomar por la misma dos ausencias, ni dar por no escrito el propio sin buscarlo antes en `r`; en la R, no
   cambiar de papeleta por volver a proponer el valor propio que ya se ve; y S1.

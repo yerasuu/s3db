@@ -869,7 +869,7 @@
     finishing it, which **made its change twice** without any request failing.
   - A value that the server stored cut short while it answered that all went well is never read: the key has what it had
     before, also if the process that was writing it dies then. Who wrote it sends it again, and if the server keeps cutting
-    it short the write fails with `ErrorKind::Unconfirmed`.
+    it short the write fails with `ErrorKind::Refused`, as nothing was written.
   - If the server keeps as many bytes as were sent and not the same ones, only who wrote it can tell, and sends it again.
     Until then others read what there is: a sealed value doesn't open. If somebody else wrote over it before, the write fails
     with `ErrorKind::Unconfirmed`. What it was to replace stays in the bucket until a good one is there.

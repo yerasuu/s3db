@@ -227,8 +227,9 @@ async fn a_copy_that_is_cut_short_is_made_again() {
             assert_eq!(read(&*s3, KEY).await.as_deref(), Some(&b"value"[..]));
         } else {
             let error = uploaded.unwrap_err();
-            assert!(deaths::said_by(&error), "{error:#}");
+            assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
             assert!(format!("{error:#}").contains("2 bytes of 5"), "{error:#}");
+            assert_eq!(read(&*s3, KEY).await, None);
         }
     }
 }

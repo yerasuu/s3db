@@ -7,7 +7,7 @@ use super::super::{Retries, S3Backend};
 use super::names::{Ballot, Key, Origin, Part, Replaced, Source};
 use super::objects::{Content, CutShort, Objects, Value, View};
 use super::requests::{Copied, copy_time};
-use crate::backend::{is_permanent, overtaken, undecided};
+use crate::backend::{is_permanent, overtaken, permanent, undecided};
 use crate::doubt::md5_etag;
 use crate::error::{ErrorKind, fail, is_corrupt};
 use crate::resilience::full_jitter_backoff;
@@ -129,6 +129,10 @@ struct Sent {
     mends: bool,
     /// Whether the store was seen to have this one with other bytes too.
     is_garbled: bool,
+    /// Whether it was sent under an earlier ballot too, and wasn't seen to be cut there: it may have counted under that one.
+    is_elsewhere: bool,
+    /// Whether all that the store ever had of it was seen to be cut. Then it never counted, and nobody has copied it.
+    is_cut: bool,
 }
 
 impl Sent {
@@ -172,7 +176,7 @@ impl Sent {
 enum Fate {
     /// The last value, or one before it, took its place.
     Landed,
-    /// Another took the place of what it was to replace.
+    /// Another took the place of what it was to replace, or the store never had all of it.
     Missed,
     /// Nothing tells until the last value is firm.
     Untold,
@@ -269,6 +273,8 @@ impl S3Backend {
         };
         let decided = call.run().await;
         let decided = decided.map_err(|error| match call.sent {
+            // As if nothing had been sent.
+            Some(Sent { is_cut: true, .. }) => error,
             Some(_) if call.is_overtaken => overtaken(&format!("the change of {key}"), &error),
             Some(_) => undecided(&format!("the change of {key}"), &error),
             None => error,
@@ -372,7 +378,14 @@ impl Call<'_> {
             .is_some_and(|sent| view.origin() == Some(sent.origin))
         {
             let is_garbled = !self.is_own(view.content());
-            self.sent.iter_mut().for_each(|sent| sent.is_garbled = is_garbled);
+            self.sent.iter_mut().for_each(|sent| {
+                sent.is_garbled = is_garbled;
+                sent.is_cut = false;
+            });
+        }
+        if let Some(sent) = &mut self.sent {
+            // What it mends did count.
+            sent.is_cut |= !sent.mends && !sent.is_elsewhere && objects.cut_short(sent.ballot).is_some();
         }
         Ok(objects)
     }
@@ -415,7 +428,7 @@ impl Call<'_> {
             Some(Fate::Untold) => return Ok(None),
             None => {}
         }
-        if let Some(sent) = &self.sent {
+        if let Some(sent) = self.sent.as_ref().filter(|sent| !sent.is_cut) {
             let is_there = view.origin().is_some_and(|origin| sent.is_of_the_same_call(origin));
             let is_written = view.is_firm && is_there && self.is_own(view.content());
             return Ok(is_written.then_some(Answer::Written));
@@ -431,6 +444,12 @@ impl Call<'_> {
         let key = self.key;
         if self.ballots_left == 0 || self.began.elapsed() > self.max_time() {
             if let Some(CutShort { size, stored, .. }) = self.cut_short {
+                if self.sent.as_ref().is_some_and(|sent| sent.is_cut) {
+                    // It was given every chance already, and none of it can land any more.
+                    return Err(permanent(anyhow::anyhow!(
+                        "the store says that it stored {key}, and only ever had {stored} bytes of {size}: nothing was written"
+                    )));
+                }
                 fail!(
                     Unconfirmed,
                     "the store says that it stored {key}, and has {stored} bytes of {size}"
@@ -509,7 +528,10 @@ impl Call<'_> {
                     let origin = known.filter(|known| over != Some(*known)).unwrap_or(ballot.random);
                     let replaced = Replaced::by_what_goes_over(view.top.map(|(_, last)| last.source));
                     self.send_own(ballot, Source { origin, replaced }, new).await?;
+                    let before = self.sent.as_ref().filter(|sent| sent.origin == origin);
                     self.sent = Some(Sent {
+                        is_elsewhere: before.is_some_and(|before| !before.is_cut),
+                        is_cut: false,
                         origin,
                         ballot,
                         over,
@@ -517,7 +539,7 @@ impl Call<'_> {
                         is_garbled: false,
                     });
                     return Ok(Turn::Sent(Then::Written, None));
-                } else if known.is_some() {
+                } else if self.sent.as_ref().is_some_and(|sent| !sent.is_cut) {
                     Then::Undecided
                 } else {
                     Then::Conflict
@@ -651,6 +673,9 @@ impl Call<'_> {
         let Some(sent) = self.sent.as_ref().filter(|sent| sent.is_lost(objects, view)) else {
             return Ok(None);
         };
+        if sent.is_cut {
+            return Ok(Some(Fate::Missed));
+        }
         match view.top.and_then(|(_, last)| sent.fate(last)) {
             // What was there and was replaced is what the store had made of it: neither its value, nor nothing.
             Some(Fate::Landed) if is_firm && sent.is_garbled => Err(self.lost_track()),

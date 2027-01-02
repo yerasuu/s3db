@@ -155,6 +155,10 @@ struct Sent {
     mends: bool,
     /// Whether the store was seen not to have this one as it was sent either.
     is_garbled: bool,
+    /// Whether it was sent under an earlier ballot too, and wasn't seen to be cut there.
+    is_elsewhere: bool,
+    /// Whether all that the store ever had of it was seen to be cut, so it never counted.
+    is_cut: bool,
 }
 
 /// What became of a write, as told by what the last one replaced.
@@ -439,6 +443,9 @@ fn lost_track(sent: Sent, by: CallId, objects: &Objects, view: &View, bug: Optio
 /// What the last value says of one that was sent, for which [`lost_track`]. It only holds once that value is firm: until
 /// then it may be the one that never counts.
 fn fate(sent: Sent, by: CallId, view: &View, bug: Option<Bug>) -> Option<Fate> {
+    if sent.is_cut {
+        return Some(Fate::Missed);
+    }
     let mut replaced = view.over().iter();
     if bug == Some(Bug::NotLookedForBeforeWhatItReplaced) && view.over().iter().any(|other| Some(other) == sent.over) {
         return Some(Fate::Missed);
@@ -624,6 +631,7 @@ impl Scenario {
         // Then nothing is known of the key but that it takes a ballot to find out.
         let is_unknown = listing.is_cut && view.top.is_none() && self.bug != Some(Bug::TakesACutPageForAll);
         running.notice_garbled(&view, self.bug);
+        running.notice_cut(objects, self.bug);
         let is_written = running.is_own(&view) && running.is_as_sent(&view, self.bug);
         let is_sure = view.is_firm || self.bug == Some(Bug::GoesByALooseValue);
         if let Some(sent) = running.sent
@@ -642,12 +650,13 @@ impl Scenario {
                 _ => {}
             }
         }
-        let give_up = match running.sent {
+        let sent = running.sent.filter(|sent| !sent.is_cut);
+        let give_up = match sent {
             Some(_) if running.is_overtaken => Answer::Overtaken,
             Some(_) => Answer::Unconfirmed,
             None => Answer::Failed,
         };
-        match (running.call, running.sent) {
+        match (running.call, sent) {
             _ if is_unknown => {}
             (Some(Call::Read), _) if view.is_firm => {
                 let Some((ballot, _)) = view.top.filter(|_| self.fetches) else {
@@ -769,6 +778,7 @@ impl Scenario {
     ) -> Option<Done> {
         let view = objects.view(self.bug);
         running.notice_garbled(&view, self.bug);
+        running.notice_cut(objects, self.bug);
         // Whoever has nothing to write has come this far to leave something on top.
         let settles = gathered || running.call.is_none();
         let mut waits_for_another = false;
@@ -787,7 +797,7 @@ impl Scenario {
                 _ => waits_for_another = true,
             }
         }
-        let has_sent = running.sent.is_some();
+        let has_sent = running.sent.is_some_and(|sent| !sent.is_cut);
         let (written, then) = match running.call {
             Some(Call::Write { .. }) if waits_for_another => (None, None),
             Some(Call::Write { expected, new }) => {
@@ -818,11 +828,14 @@ impl Scenario {
                     }
                     (Some(own), Some(Answer::Written))
                 } else if is_own || !mends && expected.is_met(view.body()) {
+                    let before = running.sent.filter(|_| !is_own);
                     running.sent = Some(Sent {
                         ballot,
                         over: view.by(),
                         mends: is_own,
                         is_garbled: false,
+                        is_elsewhere: before.is_some_and(|before| !before.is_cut),
+                        is_cut: false,
                     });
                     (Some(own), Some(Answer::Written))
                 } else if has_sent && self.bug != Some(Bug::ConflictAfterSending) {
@@ -891,6 +904,7 @@ impl Scenario {
         let is_highest = objects.highest_claim().is_none_or(|highest| highest <= ballot);
         let view = objects.view(self.bug);
         running.notice_garbled(&view, self.bug);
+        running.notice_cut(objects, self.bug);
         let is_there = entry.value.is_some() && (!entry.is_cut() || self.bug == Some(Bug::CutValueCounts));
         // What is below goes now, and that may be the only good one.
         let hides_a_good_one = !view.is_firm && view.top.is_some_and(|(top, _)| top == ballot);
@@ -1193,6 +1207,14 @@ impl Running {
         let is_garbled = !self.is_as_sent(view, bug);
         if let Some(sent) = self.sent.as_mut().filter(|_| view.by() == Some(self.by)) {
             sent.is_garbled = is_garbled;
+        }
+    }
+
+    fn notice_cut(&mut self, objects: &Objects, bug: Option<Bug>) {
+        if let Some(sent) = self.sent.as_mut().filter(|_| bug != Some(Bug::CutValueCounts)) {
+            let is_elsewhere = sent.is_elsewhere && bug != Some(Bug::CutOnceTakenForNeverThere);
+            // What it mends did count.
+            sent.is_cut |= !sent.mends && !is_elsewhere && objects.entry(sent.ballot).is_cut();
         }
     }
 
