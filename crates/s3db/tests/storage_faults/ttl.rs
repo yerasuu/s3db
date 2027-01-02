@@ -1,4 +1,5 @@
 use super::faulty::{Fault, Faulty, Marking, Op};
+use super::tombstone_races::dies;
 use s3db::ErrorKind;
 use s3db::backup::{
     BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,
@@ -160,9 +161,16 @@ async fn an_expiry_that_failed_halfway_is_finished_by_the_next_sweep() {
 async fn an_expiry_cancelled_halfway_is_finished_by_the_next_sweep() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = due_entry(dir.path()).await;
-    backend.next(Op::DeleteCas, ENTRY, Fault::After(Box::pin(std::future::pending())));
-    let cancelled = tokio::time::timeout(Duration::from_secs(1), sweep(&backend, &cipher, &hard())).await;
-    assert!(cancelled.is_err());
+    // Not after some time: on a busy machine it could be over before the sweep gets to the delete, and the next one would
+    // be the one to wait there, for ever.
+    let (stop, reached) = dies();
+    backend.next(Op::DeleteCas, ENTRY, stop);
+    let config = hard();
+    tokio::select! {
+        ended = sweep(&backend, &cipher, &config) => panic!("it was meant to be cancelled: {ended:?}"),
+        _ = reached => {}
+    }
+    assert!(!backend.has_faults());
     assert_eq!(value(&backend, &cipher, "a").await, Some(1));
 
     assert_expires_now(&backend, &cipher, &hard()).await;
