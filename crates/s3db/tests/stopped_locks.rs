@@ -160,6 +160,31 @@ fn a_read_left_halfway_in_the_files_engine_keeps_nobody_out() {
     });
 }
 
+/// Nobody has written with that backend before, which over ballots is when it tries the store out, one call for all.
+#[test]
+fn a_first_write_left_halfway_keeps_nobody_out() {
+    for step in (1..).step_by(9) {
+        let dir = tempfile::tempdir().unwrap();
+        let (stopped, driven) = (single(), single());
+        let db = local(dir.path(), LocalEngine::Redb);
+        let own = db.clone();
+        let mut left: Call<_> = Box::pin(async move { own.put_cas("left", vec![1], None).await });
+        let ended = (0..step).find_map(|_| one_step(&stopped, &mut left, PATIENCE));
+        let what = format!("left after {step} steps:");
+        let written = ends(&driven, &format!("{what} a write"), db.put_cas("k", vec![2], None));
+        assert_eq!(written.unwrap(), Cas::Ok, "{what}");
+        let has_ended = ended.is_some();
+        let late = ended.unwrap_or_else(|| ends(&stopped, &format!("{what} what is left"), left));
+        assert_eq!(late.unwrap(), Cas::Ok, "{what}");
+        for (key, value) in [("left", 1), ("k", 2)] {
+            assert_eq!(ends(&driven, "a read", db.get(key)).unwrap().0, [value], "{what} {key}");
+        }
+        if has_ended {
+            return;
+        }
+    }
+}
+
 crate::not_over_ballots! {
     "it takes a lock file of the files engine",
 /// They are first in line, so the lock goes to one of them once it is free.
