@@ -4,12 +4,13 @@ use super::{PART, ends_at, read_part, run_io};
 use aws_sdk_s3::primitives::{ByteStream, SdkBody};
 use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
+use md5::{Digest, Md5};
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
@@ -65,20 +66,48 @@ pub(crate) async fn fold_file<T: Send + 'static>(
 /// `ByteStream::from_path`, which reads on the pool alone and opens the path anew each time.
 ///
 /// Fails, and sets `changed`, instead of passing on the last part of a file that isn't `len` bytes long any more.
-pub(crate) fn upload_body(file: Arc<File>, len: u64, changed: Arc<AtomicBool>) -> ByteStream {
+pub(crate) fn upload_body(
+    file: Arc<File>,
+    len: u64,
+    changed: Arc<AtomicBool>,
+    passed_on: Option<PassedOn>,
+) -> ByteStream {
     ByteStream::new(SdkBody::retryable(move || {
-        SdkBody::from_body_1_x(FileBody {
+        let mut body = FileBody {
             file: Arc::clone(&file),
             changed: Arc::clone(&changed),
             len,
             left: len,
             reading: None,
-        })
+            digest: passed_on.as_ref().map(|_| Md5::new()),
+            passed_on: passed_on.clone(),
+        };
+        // Nobody asks an empty one for a part.
+        body.tell_if_done();
+        SdkBody::from_body_1_x(body)
     }))
 }
 
+/// The MD5 of what the last attempt of an [`upload_body`] passed on, once that was all of it. Taken on the way, as the
+/// file would have to be read twice otherwise, and may be another one the second time.
+#[derive(Clone, Default)]
+pub(crate) struct PassedOn(Arc<Mutex<Option<[u8; 16]>>>);
+
+impl PassedOn {
+    pub(crate) fn md5(&self) -> Option<[u8; 16]> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set(&self, md5: [u8; 16]) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(md5);
+    }
+}
+
+/// What is read of a file for one frame, and the digest up to there.
+type Part = (Vec<u8>, Option<Md5>);
+
 /// The part of `file` that has `left` bytes to go of `len`. `None` if the file changed its length.
-async fn body_part(file: Arc<File>, len: u64, left: u64) -> io::Result<Option<Vec<u8>>> {
+async fn body_part(file: Arc<File>, len: u64, left: u64, mut digest: Option<Md5>) -> io::Result<Option<Part>> {
     run_io(move || {
         let mut part = vec![0; left.min(PART as u64) as usize];
         match file.read_exact_at(&mut part, len - left) {
@@ -89,7 +118,10 @@ async fn body_part(file: Arc<File>, len: u64, left: u64) -> io::Result<Option<Ve
         if part.len() as u64 == left && !ends_at(&file, len)? {
             return Ok(None);
         }
-        Ok(Some(part))
+        if let Some(digest) = &mut digest {
+            digest.update(&part);
+        }
+        Ok(Some((part, digest)))
     })
     .await
 }
@@ -99,7 +131,20 @@ struct FileBody {
     changed: Arc<AtomicBool>,
     len: u64,
     left: u64,
-    reading: Option<Job<Option<Vec<u8>>>>,
+    reading: Option<Job<Option<Part>>>,
+    /// Of what was passed on, if it has to be told.
+    digest: Option<Md5>,
+    passed_on: Option<PassedOn>,
+}
+
+impl FileBody {
+    fn tell_if_done(&mut self) {
+        if self.left == 0
+            && let (Some(passed_on), Some(digest)) = (&self.passed_on, self.digest.take())
+        {
+            passed_on.set(digest.finalize().into());
+        }
+    }
 }
 
 impl Body for FileBody {
@@ -112,16 +157,19 @@ impl Body for FileBody {
             return Poll::Ready(None);
         }
         let (file, len, left) = (&this.file, this.len, this.left);
+        let digest = &mut this.digest;
         let reading = this
             .reading
-            .get_or_insert_with(|| Box::pin(body_part(Arc::clone(file), len, left)));
+            .get_or_insert_with(|| Box::pin(body_part(Arc::clone(file), len, left, digest.take())));
         let part = ready!(reading.as_mut().poll(cx));
         this.reading = None;
-        let Some(part) = part? else {
+        let Some((part, digest)) = part? else {
             this.changed.store(true, Ordering::Relaxed);
             return Poll::Ready(Some(Err(io::Error::other("the source changed while it was sent"))));
         };
+        this.digest = digest;
         this.left -= part.len() as u64;
+        this.tell_if_done();
         Poll::Ready(Some(Ok(Frame::data(part.into()))))
     }
 

@@ -1,8 +1,9 @@
 //! The requests that the ballots take. None has a condition, and no object is written twice.
 
 use super::super::{
-    BAD_DIGEST, DELETE_BATCH_SIZE, RESPONSE_TIMEOUT, Retries, S3Backend, attempts_of, body, content_md5, is_not_found,
-    listed_entries, listing, no_such_object, past_the_end, raw_status, rejects_key, status_is_permanent, tag_if,
+    DELETE_BATCH_SIZE, RESPONSE_TIMEOUT, Retries, S3Backend, attempts_of, body, content_md5, is_damaged_on_its_way,
+    is_not_found, listed_entries, listing, no_such_object, past_the_end, raw_status, rejects_key, status_is_permanent,
+    tag_if,
 };
 use super::deciding::bare;
 use super::names::Key;
@@ -11,7 +12,6 @@ use crate::error::{check, fail};
 use anyhow::{Context, Result};
 use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::{Builder, RequestChecksumCalculation};
-use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{Delete, ObjectIdentifier};
 use bytes::Bytes;
@@ -86,12 +86,12 @@ impl S3Backend {
         let len = body.len() as u64;
         let md5 = content_md5::of_bytes(&body).await?;
         let put = self.client().put_object().bucket(&self.bucket).key(&name);
-        let put = put.content_md5(md5).body(ByteStream::from(body)).customize();
+        let put = put.content_md5(md5.header()).body(ByteStream::from(body)).customize();
         let config = without_crc32(Self::conditional_call(len));
         let Err(err) = put.config_override(config).send().await else {
             return Ok(Delivery::Arrived);
         };
-        if err.code() == Some(BAD_DIGEST) {
+        if is_damaged_on_its_way(&err) {
             tracing::warn!(
                 target: "s3db::s3",
                 %key,
@@ -254,7 +254,7 @@ pub(super) async fn store(driver: &S3Backend, key: &str, body: &[u8]) -> Result<
     let body = Bytes::copy_from_slice(body);
     let md5 = content_md5::of_bytes(&body).await?;
     let put = driver.client().put_object().bucket(&driver.bucket).key(key);
-    let put = put.content_md5(md5).body(ByteStream::from(body)).customize();
+    let put = put.content_md5(md5.header()).body(ByteStream::from(body)).customize();
     let config = without_crc32(aws_sdk_s3::Config::builder());
     let stored = put.config_override(config).send().await;
     stored.map(|_| ()).or_else(|err| {

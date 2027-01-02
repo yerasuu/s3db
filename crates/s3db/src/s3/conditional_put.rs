@@ -7,16 +7,18 @@
 //! every write that is under way at the same time, all but one of which are lost. So the
 //! probe also has several writers meet at one key, for each of the two headers.
 
+use super::content_md5::Etags;
 use super::probing::Probing;
 use super::{
     CONNECT_TIMEOUT, DELETE_PROBE_PREFIX, S3Backend, WRONG_ETAG, is_not_found, is_precondition_failed, raw_status,
-    status_is_permanent, tag_if,
+    status_is_permanent, tag_if, twice_if, was_signed_wrong,
 };
 use crate::backend::{is_permanent, permanent};
 use crate::pulse::Pulse;
 use anyhow::{Context, Result};
 use aws_sdk_s3::config::timeout::TimeoutConfig;
 use aws_sdk_s3::primitives::ByteStream;
+use bytes::Bytes;
 use futures::future::join_all;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -109,6 +111,8 @@ enum Race {
 pub(super) struct ConditionalPut {
     verdict: OnceLock<Verdict>,
     probing: Probing,
+    /// Seen in the answers to the writes of the probe.
+    pub(super) etags: Etags,
 }
 
 impl ConditionalPut {
@@ -346,18 +350,22 @@ impl S3Backend {
 
     /// One attempt to write `key` if its etag is `expected`, or if it is absent.
     async fn send(&self, key: &str, body: Vec<u8>, expected: Option<&str>) -> Result<Reply> {
-        let len = body.len() as u64;
-        let put = self.client().put_object().bucket(&self.bucket).key(key);
-        let put = match expected {
-            None => put.if_none_match("*"),
-            Some(etag) => put.if_match(etag),
+        let body = Bytes::from(body);
+        let send = || {
+            let put = self.client().put_object().bucket(&self.bucket).key(key);
+            let put = match expected {
+                None => put.if_none_match("*"),
+                Some(etag) => put.if_match(etag),
+            };
+            let config = Self::conditional_call(body.len() as u64);
+            let put = put.body(ByteStream::from(body.clone()));
+            put.customize().config_override(config).send()
         };
-        let put = put
-            .body(ByteStream::from(body))
-            .customize()
-            .config_override(Self::conditional_call(len));
-        let err = match put.send().await {
-            Ok(stored) => return Ok(Reply::Stored(stored.e_tag)),
+        let err = match twice_if(was_signed_wrong, send).await {
+            Ok(stored) => {
+                self.conditional_put.etags.note(&stored, &body);
+                return Ok(Reply::Stored(stored.e_tag));
+            }
             Err(err) => err,
         };
         let status = raw_status(&err);

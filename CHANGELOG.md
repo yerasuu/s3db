@@ -478,6 +478,16 @@
 
 - **A write that a store turns down as damaged on its way (`BadDigest`) is sent again**, by `RetryBackend` and by
   `put_stream`, on S3 as well as on R2. It was taken for a request that can never succeed.
+- **So is one turned down with `XAmzContentSHA256Mismatch` or `XAmzContentChecksumMismatch`**, which is how some servers
+  call it.
+- **An upload or a batch delete turned down with `SignatureDoesNotMatch` is sent once more**, by the `s3` and `r2` drivers
+  themselves. MEGA S4 was seen to say that of a damaged upload too. Refused again, it fails as it did, so a wrong
+  credential costs one more request and no endless retries.
+- **`put_cas` fails with `ErrorKind::Unconfirmed` if the store answers that it has something else than what was sent**, and
+  so does `put_stream` with `s3`, as it already did with `r2`. It was `Cas::Ok`. The key has the damaged object then, and
+  `RetryBackend` doesn't send the write again. It goes by the MD5 in the ETag of the answer, without any other request:
+  on R2, and with `s3` if the objects that the driver writes to check for conditional writes had their MD5 there. Nothing is
+  compared for an object encrypted with SSE-KMS or a key of yours.
 
 ### Damaged downloads
 

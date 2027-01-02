@@ -53,6 +53,8 @@ mod clock_verdict;
 mod conditional_delete;
 #[path = "s3_semantics/conditional_put.rs"]
 mod conditional_put;
+#[path = "s3_semantics/damaged_uploads.rs"]
+mod damaged_uploads;
 #[path = "s3_semantics/destroyed_databases.rs"]
 mod destroyed_databases;
 #[path = "s3_semantics/directory_keys.rs"]
@@ -280,6 +282,10 @@ struct Fake {
     before: Mutex<unruly_store::Snapshot>,
     /// Whether etags are the MD5 of what is stored, as on S3, and not a version that tests can count on.
     gives_md5: AtomicBool,
+    /// With that, whether they are as long and the MD5 of something else, as on S3 with a KMS.
+    gives_other_digests: AtomicBool,
+    /// What every answer says that objects are encrypted with.
+    encryption: Mutex<Option<&'static str>>,
     /// Keys in one page of a listing.
     page: AtomicUsize,
     /// How many milliseconds each request takes to get here.
@@ -366,6 +372,8 @@ impl Fake {
             objects: Mutex::default(),
             before: Mutex::default(),
             gives_md5: AtomicBool::new(false),
+            gives_other_digests: AtomicBool::new(false),
+            encryption: Mutex::default(),
             page: AtomicUsize::new(PAGE),
             latency: AtomicU64::new(0),
             removal_time: AtomicU64::new(0),
@@ -423,7 +431,11 @@ impl Fake {
         // digest of the body, so one written over with the same keeps it.
         let version = match key.starts_with(PROBE) {
             _ if self.gives_md5.load(Ordering::Relaxed) => {
-                u128::from_be_bytes(md5::Md5::digest(body).as_slice().try_into().unwrap())
+                let mut digest = md5::Md5::new_with_prefix(body);
+                if self.gives_other_digests.load(Ordering::Relaxed) {
+                    digest.update("encrypted");
+                }
+                u128::from_be_bytes(digest.finalize().into())
             }
             true => {
                 let mut digest = DefaultHasher::new();
@@ -610,6 +622,9 @@ impl Fake {
             let mut out = format!("HTTP/1.1 {} X\r\n", response.status);
             if let Some(etag) = response.etag {
                 out.push_str(&format!("ETag: {etag}\r\n"));
+            }
+            if let Some(encryption) = *self.encryption.lock().unwrap() {
+                out.push_str(&format!("x-amz-server-side-encryption: {encryption}\r\n"));
             }
             out.push_str(&self.clock.lock().unwrap().headers());
             if let Some(range) = response.content_range {
@@ -1149,11 +1164,12 @@ async fn a_failed_probe_deletes_nothing_and_is_repeated() {
     assert!(fake.keys().is_empty());
 }
 
-/// `RequestTimeout` is a 400 about a slow connection and `BadDigest` about a body that
+/// `RequestTimeout` is a 400 about a slow connection and the rest about a body that
 /// arrived damaged, and the conditional calls get no retry from the SDK.
 #[tokio::test]
 async fn a_conditional_write_that_arrived_late_or_damaged_is_retried() {
-    for code in ["RequestTimeout", "BadDigest"] {
+    let damaged = ["BadDigest", "XAmzContentSHA256Mismatch", "XAmzContentChecksumMismatch"];
+    for code in ["RequestTimeout"].into_iter().chain(damaged) {
         let (fake, s3) = Fake::start(Endpoint::FailsOnce(400, code)).await;
         assert_eq!(retrying(s3).put_cas("k", b"v".to_vec(), None).await.unwrap(), Cas::Ok);
         assert_eq!(fake.count("PUT k"), 2, "{code}");

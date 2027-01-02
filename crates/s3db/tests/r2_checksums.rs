@@ -342,6 +342,22 @@ fn a_streamed_upload_has_the_md5_of_the_file() {
     );
 }
 
+/// The store says that all went well, and its etag that it has something else.
+#[test]
+fn an_upload_that_the_store_did_not_keep_is_an_error() {
+    let r2 = against_a_stub("an_upload_that_the_store_did_not_keep_is_an_error", async |r2| {
+        let r2 = RetryBackend::new(r2, 2, Duration::from_millis(1));
+        let error = r2.put_cas("garbled", b"value".to_vec(), None).await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");
+        assert!(!s3db::backend::is_permanent(&error), "{error:#}");
+        // Its ETag is no MD5, and says nothing.
+        assert_eq!(r2.put_cas("in-parts", b"value".to_vec(), None).await.unwrap(), Cas::Ok);
+    });
+    let Some(r2) = r2 else { return };
+    let expected = ["/b/garbled", "/b/in-parts"].map(|path| (path.to_string(), false));
+    assert_eq!(r2.uploads(), expected);
+}
+
 /// It is as long as the file, so nothing else tells.
 #[cfg(feature = "streaming")]
 #[test]

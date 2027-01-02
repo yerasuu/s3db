@@ -5,4 +5,4 @@ mod stream;
 
 pub(crate) use s3db_crypto::blocking::*;
 #[cfg(feature = "streaming")]
-pub(crate) use stream::{copy_to, fold_file, upload_body};
+pub(crate) use stream::{PassedOn, copy_to, fold_file, upload_body};

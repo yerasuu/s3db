@@ -125,6 +125,15 @@
 //! documentation has, as with `experimental_arbitration`. As that goes before the body, [`Backend::put_stream`] reads the file twice
 //! there. Batch deletes carry the same as uploads.
 //!
+//! Some servers say of a damaged upload that its signature doesn't match, as of a wrong credential. So an upload or a batch
+//! delete refused for that is sent once more, and fails for good if it is refused again.
+//!
+//! That a server keeps other bytes than it was sent, and says that all went well, is found out by the ETag of its answer,
+//! where that is the MD5 of the object: on R2, and on any other endpoint if it was so for what this driver stored to try
+//! out conditional writes. Then [`Backend::put_cas`] and [`Backend::put_stream`] fail with [`ErrorKind::Unconfirmed`],
+//! and the key has the damaged object. It can't be told for an object encrypted with a KMS or a key of the
+//! caller's, nor where the ETag is something else: then only the length of a [`Backend::put_stream`] is checked.
+//!
 //! What arrives damaged isn't returned either. The SDK compares downloads with the checksum that S3
 //! has of the object. R2 gives none, so there it is the MD5 in the ETag, unless that has another
 //! form, as for an object uploaded in parts. With both, [`Backend::get`] fails, for a decorator to retry,
@@ -198,7 +207,7 @@ use crate::backend::{download_refused, open_upload, upload_changed};
 #[cfg(feature = "streaming")]
 use crate::blocking;
 #[cfg(feature = "streaming")]
-use crate::blocking::Replacement;
+use crate::blocking::{PassedOn, Replacement};
 use crate::config::{
     Arbitration, MIN_MAX_GET_BYTES, MIN_MAX_LIST_BYTES, R2Params, S3Params, ensure_max_get_bytes, ensure_max_list_bytes,
 };
@@ -216,6 +225,7 @@ use aws_sdk_s3::operation::delete_objects::DeleteObjectsOutput;
 use aws_sdk_s3::operation::get_object::GetObjectOutput;
 use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output;
 use aws_sdk_s3::operation::list_objects_v2::builders::ListObjectsV2FluentBuilder;
+use aws_sdk_s3::operation::put_object::PutObjectOutput;
 use aws_sdk_s3::primitives::{ByteStream, DateTime};
 use aws_sdk_s3::types::{Delete, EncodingType, ObjectIdentifier};
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
@@ -230,7 +240,6 @@ use md5::Md5;
 use sha2::{Digest, Sha256};
 #[cfg(feature = "streaming")]
 use std::path::Path;
-#[cfg(feature = "streaming")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -277,7 +286,12 @@ const MAX_KEY_BYTES: usize = 1024;
 /// one being a directory on their disks.
 const MAX_SEGMENT_BYTES: usize = 255;
 /// What the store answers, with a 400, to a body that isn't the one its checksum is of.
-const BAD_DIGEST: &str = "BadDigest";
+///
+/// The first is that of S3 for any of its checksums. The second is about the SHA-256 in the signature. The last is how
+/// MinIO calls it for the CRC32.
+const DAMAGED: [&str; 3] = ["BadDigest", "XAmzContentSHA256Mismatch", "XAmzContentChecksumMismatch"];
+/// What the store answers to a wrong credential, and some, as MEGA S4, also to a body that isn't the one that was signed.
+const WRONG_SIGNATURE: &str = "SignatureDoesNotMatch";
 /// Where [`S3Backend::conditional_delete`] and
 /// [`S3Backend::ensure_conditional_put`] put their objects.
 const DELETE_PROBE_PREFIX: &str = ".conf/s3-delete-probe";
@@ -628,7 +642,7 @@ impl S3Backend {
         &self,
         key: &str,
         body: Bytes,
-        md5: Option<&str>,
+        md5: Option<&content_md5::Sent>,
         expected_etag: Option<&str>,
         kind: Kind,
     ) -> Result<Cas> {
@@ -644,28 +658,34 @@ impl S3Backend {
         &self,
         key: &str,
         body: Bytes,
-        md5: Option<&str>,
+        md5: Option<&content_md5::Sent>,
         expected_etag: Option<&str>,
         flight: Option<&Flight>,
     ) -> Result<Cas> {
-        let body_len = body.len() as u64;
-        let req = self
-            .client()
-            .put_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .set_content_md5(md5.map(str::to_string))
-            .body(ByteStream::from(body));
-        let req = match expected_etag {
-            Some(etag) => req.if_match(etag),
-            None => req.if_none_match("*"),
+        let send = || {
+            let req = self
+                .client()
+                .put_object()
+                .bucket(&self.bucket)
+                .key(key)
+                .set_content_md5(md5.map(content_md5::Sent::header))
+                .body(ByteStream::from(body.clone()));
+            let req = match expected_etag {
+                Some(etag) => req.if_match(etag),
+                None => req.if_none_match("*"),
+            };
+            let config = Self::conditional_call(body.len() as u64);
+            let mut req = req.customize().config_override(config);
+            if let Some(flight) = flight {
+                req = req.interceptor(flight.attempts());
+            }
+            req.send()
         };
-        let mut req = req.customize().config_override(Self::conditional_call(body_len));
-        if let Some(flight) = flight {
-            req = req.interceptor(flight.attempts());
-        }
-        match req.send().await {
-            Ok(_) => Ok(Cas::Ok),
+        match twice_if(was_signed_wrong, send).await {
+            Ok(stored) => {
+                self.ensure_kept(key, &stored, &body, md5).await?;
+                Ok(Cas::Ok)
+            }
             Err(err) if is_precondition_failed(&err) => Ok(Cas::Conflict),
             // What S3 answers to `If-Match` when the object was deleted since
             // it was read: a lost race like any other.
@@ -684,6 +704,39 @@ impl S3Backend {
                 tag_if(permanent, Err(err))
             }
         }
+    }
+
+    /// What `stored`, the answer to an upload, says that the store has now, if that can be told.
+    fn kept_md5(&self, stored: &PutObjectOutput) -> Option<content_md5::Expected> {
+        let are_md5 = self.uses_md5 || self.conditional_put.etags.are_md5();
+        content_md5::Expected::of_upload(stored).filter(|_| are_md5)
+    }
+
+    /// By the answer and not by reading it back: that takes another request, and somebody else may have written the key.
+    ///
+    /// # Errors
+    ///
+    /// If the store has other bytes than `body`. Nobody may send the write again: its own damaged object would be taken
+    /// for that of somebody else, and the caller told that nothing was written.
+    async fn ensure_kept(
+        &self,
+        key: &str,
+        stored: &PutObjectOutput,
+        body: &Bytes,
+        md5: Option<&content_md5::Sent>,
+    ) -> Result<()> {
+        let Some(kept) = self.kept_md5(stored) else {
+            return Ok(());
+        };
+        let is_kept = match md5 {
+            Some(sent) => kept.is_sent(sent),
+            None => kept.is_sent(&content_md5::of_bytes(body).await?),
+        };
+        if is_kept {
+            return Ok(());
+        }
+        let error = anyhow::anyhow!("the S3 provider acknowledged it, and has other bytes than those that were sent");
+        Err(crate::backend::undecided(&format!("the write to {key}"), &error))
     }
 
     /// `DeleteObject` with `If-Match`, for an endpoint that honours it.
@@ -730,23 +783,33 @@ impl S3Backend {
             .context("building the delete request")?;
         let named: Arc<[String]> = keys.iter().map(|key| key.to_string()).collect();
         let flight = self.unanswered.begin(named, Kind::Delete, || true)?;
-        let attempts = attempts::Attempts::default();
-        let mut req = self
-            .client()
-            .delete_objects()
-            .bucket(&self.bucket)
-            .delete(delete)
-            .customize()
-            .interceptor(attempts.clone())
-            .interceptor(flight.attempts());
-        if self.uses_md5 {
-            req = req.interceptor(content_md5::InsteadOfCrc32);
-        }
-        Self::leave_retries_above(req).send().await.map_err(|err| {
+        // One that was refused for its signature did nothing, so sending it again isn't what puts it in doubt.
+        let is_repeated = &AtomicBool::new(false);
+        let send = || {
+            let attempts = attempts::Attempts::default();
+            let mut req = self
+                .client()
+                .delete_objects()
+                .bucket(&self.bucket)
+                .delete(delete.clone())
+                .customize()
+                .interceptor(attempts.clone())
+                .interceptor(flight.attempts());
+            if self.uses_md5 {
+                req = req.interceptor(content_md5::InsteadOfCrc32);
+            }
+            let sent = Self::leave_retries_above(req).send();
+            async move {
+                let answer = sent.await;
+                is_repeated.fetch_or(attempts.is_repeated(), Ordering::Relaxed);
+                answer
+            }
+        };
+        twice_if(was_signed_wrong, send).await.map_err(|err| {
             let permanent = status_is_permanent(&err);
             let err = anyhow::Error::new(err).context("deleting objects from S3");
             match permanent {
-                true if attempts.is_repeated() => {
+                true if is_repeated.load(Ordering::Relaxed) => {
                     crate::resilience::in_doubt(&format!("a repeated delete of {} keys", keys.len()), &err)
                 }
                 true => crate::backend::permanent(err),
@@ -1024,7 +1087,7 @@ impl Backend for S3Backend {
             true => Some(content_md5::of_bytes(&body).await?),
             false => None,
         };
-        let md5 = md5.as_deref();
+        let md5 = md5.as_ref();
         let kind = match expected_etag {
             Some(_) => Kind::Replace,
             None if crate::backend::is_never_deleted() => Kind::CreateForGood,
@@ -1357,6 +1420,7 @@ impl Backend for S3Backend {
         // Also if it can't be told: the upload goes on as it can, and is noted if it gets no answer.
         let honours_conditions = self.ensure_conditional_put().await.is_ok();
         let mut conflicts = 0;
+        let mut is_signed_again = false;
         let (stored, sent) = loop {
             // Each time: an attempt without an answer may be what is there now.
             let (condition, kind) = match honours_conditions && conflicts < MAX_UPLOAD_CONFLICTS {
@@ -1378,7 +1442,8 @@ impl Backend for S3Backend {
             };
             // Streams the file straight off disk instead of reading it into a
             // `Vec` first — bounded memory regardless of `source`'s size.
-            let body = blocking::upload_body(Arc::clone(&file), expected_len, Arc::clone(&changed));
+            let passed_on = (md5.is_none() && self.conditional_put.etags.are_md5()).then(PassedOn::default);
+            let body = blocking::upload_body(Arc::clone(&file), expected_len, Arc::clone(&changed), passed_on.clone());
             let watch = upload::Watch::new(expected_len);
             let sent = watch.clone();
             let flight = self
@@ -1409,7 +1474,7 @@ impl Backend for S3Backend {
                 // An answer that arrives with the limit still counts.
                 biased;
                 sent = request.send() => match sent {
-                    Ok(stored) => break (stored, md5),
+                    Ok(stored) => break (stored, md5.or_else(|| Some(passed_on?.md5()?.into()))),
                     Err(_) if changed.load(Ordering::Relaxed) => {
                         let error = upload_changed(key, source);
                         if may_have_landed || watch.was_sent() {
@@ -1430,7 +1495,13 @@ impl Backend for S3Backend {
                         continue;
                     }
                     // Damaged on its way, and nothing was stored. The SDK takes it for a fault of the request.
-                    Err(err) if err.code() == Some(BAD_DIGEST) && attempts_left > watch.attempts() => None,
+                    Err(err) if is_damaged_on_its_way(&err) && attempts_left > watch.attempts() => None,
+                    Err(err)
+                        if is_signed_wrong(&err) && !is_signed_again && attempts_left > watch.attempts() =>
+                    {
+                        is_signed_again = true;
+                        None
+                    }
                     Err(err) => {
                         let clashes = is_in_the_way(&err);
                         let err = anyhow::Error::new(err).context(format!("uploading {key} to S3"));
@@ -1454,8 +1525,8 @@ impl Backend for S3Backend {
             }
         };
         // By the answer, as by the time of the `HEAD` below somebody else may have written the key.
-        if let (Some(stored), Some(sent)) = (stored.e_tag(), sent)
-            && content_md5::are_of_different_bytes(stored, &sent.etag())
+        if let (Some(kept), Some(sent)) = (self.kept_md5(&stored), sent)
+            && !kept.is_sent(&sent)
         {
             crate::error::fail!(
                 Unconfirmed,
@@ -1818,10 +1889,33 @@ pub fn is_precondition_failed<E: ProvideErrorMetadata>(err: &SdkError<E, HttpRes
 /// the status code only exists on the original `SdkError`.
 fn status_is_permanent<E: ProvideErrorMetadata>(err: &SdkError<E, HttpResponse>) -> bool {
     // Each a 400, but about how the request arrived, too slowly or damaged, not what it said.
-    !matches!(err.code(), Some("RequestTimeout" | BAD_DIGEST))
+    err.code() != Some("RequestTimeout")
+        && !is_damaged_on_its_way(err)
         // Nor is it known what wasn't found.
         && !(raw_status(err) == Some(404) && is_unread(err))
         && raw_status(err).is_some_and(crate::backend::is_permanent_status)
+}
+
+/// Whether what arrived isn't what was sent, of which the store has done nothing.
+fn is_damaged_on_its_way<E: ProvideErrorMetadata>(err: &SdkError<E, HttpResponse>) -> bool {
+    err.code().is_some_and(|code| DAMAGED.contains(&code))
+}
+
+fn is_signed_wrong<E: ProvideErrorMetadata>(err: &SdkError<E, HttpResponse>) -> bool {
+    err.code() == Some(WRONG_SIGNATURE)
+}
+
+/// [`is_signed_wrong`] of an answer, for [`twice_if`].
+fn was_signed_wrong<T, E: ProvideErrorMetadata>(answer: &Result<T, SdkError<E, HttpResponse>>) -> bool {
+    answer.as_ref().is_err_and(is_signed_wrong)
+}
+
+/// The answer to a request with a body, sent once more if it is refused for its signature: that is also what some stores
+/// say of a body damaged on its way, and nothing was done. Only once, and the second answer stays what it is, a permanent
+/// error: for a wrong credential it is the same however often it is asked, and nobody above may go on.
+async fn twice_if<A, Sent: Future<Output = A>>(is_signed_wrong: impl Fn(&A) -> bool, send: impl Fn() -> Sent) -> A {
+    let answer = send().await;
+    if is_signed_wrong(&answer) { send().await } else { answer }
 }
 
 /// Whether the answer broke off, or was longer than [`answer_limit`] allows, before it could be told what it says.

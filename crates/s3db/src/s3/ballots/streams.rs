@@ -104,7 +104,7 @@ impl S3Backend {
             .with_context(|| format!("computing the MD5 of {}", path.display()))?;
         // Set by the body, which then fails before its last part: the store never has the whole of it.
         let changed = Arc::new(AtomicBool::new(false));
-        let body = blocking::upload_body(Arc::clone(file), *len, Arc::clone(&changed));
+        let body = blocking::upload_body(Arc::clone(file), *len, Arc::clone(&changed), None);
         let watch = upload::Watch::new(*len);
         let put = self.client().put_object().bucket(&self.bucket).key(&name);
         let put = put.content_md5(md5.header()).body(body).customize();
