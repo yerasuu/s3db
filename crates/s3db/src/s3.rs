@@ -1357,7 +1357,7 @@ impl Backend for S3Backend {
         // Also if it can't be told: the upload goes on as it can, and is noted if it gets no answer.
         let honours_conditions = self.ensure_conditional_put().await.is_ok();
         let mut conflicts = 0;
-        loop {
+        let (stored, sent) = loop {
             // Each time: an attempt without an answer may be what is there now.
             let (condition, kind) = match honours_conditions && conflicts < MAX_UPLOAD_CONFLICTS {
                 true => match self.upload_condition(key).await {
@@ -1409,7 +1409,7 @@ impl Backend for S3Backend {
                 // An answer that arrives with the limit still counts.
                 biased;
                 sent = request.send() => match sent {
-                    Ok(_) => break,
+                    Ok(stored) => break (stored, md5),
                     Err(_) if changed.load(Ordering::Relaxed) => {
                         let error = upload_changed(key, source);
                         if may_have_landed || watch.was_sent() {
@@ -1452,6 +1452,15 @@ impl Backend for S3Backend {
                     "uploading {key} to S3: it was sent in full and not answered in {limit:?}"
                 );
             }
+        };
+        // By the answer, as by the time of the `HEAD` below somebody else may have written the key.
+        if let (Some(stored), Some(sent)) = (stored.e_tag(), sent)
+            && content_md5::are_of_different_bytes(stored, &sent.etag())
+        {
+            crate::error::fail!(
+                Unconfirmed,
+                "damaged upload of {key}: the S3 provider acknowledged it, and has other bytes than those of the file"
+            );
         }
         // `put_object` returning Ok only means the endpoint accepted and
         // acknowledged the request — it doesn't guarantee the object it now

@@ -454,6 +454,8 @@
 
 - **Uploads to R2 carry a `Content-MD5`**, so that one damaged on its way is turned down instead of stored. They had no
   checksum, as the CRC32 that the AWS SDK adds isn't one that R2 documents. `put_stream` reads the file twice for it.
+- **`put_stream` fails with `ErrorKind::Unconfirmed` if R2 answers that it stored something else than the file**, going by
+  the MD5 in the ETag of that answer. Only the length was checked. The key may have the damaged object then.
 - **So do batch deletes**, which still had that CRC32: one damaged on its way is turned down and sent again.
 - **Downloads from R2 are checked against the MD5 in the ETag**, where it is one: not for an object uploaded in parts,
   stored with a `Content-Encoding` or encrypted with a key of yours. They weren't checked at all, as R2 has no checksum
