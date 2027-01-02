@@ -865,6 +865,8 @@
     is replaced before its writer sees it there. The next write to the key tells whether it was, so that only happens if
     there have been two or more since, or if the key was being created. `Collection::put` and `update` then find out from
     the history. `put_cas`, `Singleton::update` and collections `without_history()` can't.
+  - Calls that others keep from going on, as with many writers of one key, don't count as failures for the circuit breaker:
+    the store answered them all. By default, five in a row stopped every other read, write or listing for 10 seconds.
   - `Collection::put` and `update` don't take a write for one that was never there while another process may still be
     finishing it, which **made its change twice** without any request failing.
   - A value that the server stored cut short while it answered that all went well is never read: the key has what it had
@@ -1160,6 +1162,14 @@
   or a delete that needed it never returned. After some 5 seconds it now fails with `ErrorKind::Conflict`, with nothing
   done, as the store may still get what that call sent. Go on with it or drop its runtime, and try again. A write that is
   only slow is still waited for.
+- **What is queued over an `s3` or `r2` driver inside a decorator of your own is only delivered to its bucket.** The file
+  of the queue didn't say which one it was for, so any backend that shared the directory delivered it to its own, also
+  to a bucket written with `experimental_arbitration`, or from one.
+  - The decorator has to forward `max_list_bytes`. Otherwise, or with several drivers in it, all stays as it was.
+  - It now takes what the same driver queued without the decorator too. **If yours changes the keys or the bodies, give it
+    a directory to itself**, as until now, or deliver first what was queued before you put it in.
+  - Files that earlier versions left still name no bucket, and any backend takes them: call `recover_pending` before
+    you point that directory at another one.
 - **A batch or a `put_stream` counts as a change of its keys for what is queued.** After a transaction that deleted a key,
   `recover_pending` could create it again from a write that had been queued earlier.
 

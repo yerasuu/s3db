@@ -220,11 +220,15 @@ pub(crate) fn is_unexplained_conflict(err: &anyhow::Error) -> bool {
 /// The error of a request that the circuit breaker didn't let through. Any other error that
 /// isn't [`is_permanent`] may be of one that was carried out.
 #[derive(Debug)]
-struct Unsent(String);
+struct Unsent {
+    message: String,
+    /// See [`is_contended`].
+    is_contended: bool,
+}
 
 impl std::fmt::Display for Unsent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -232,7 +236,18 @@ impl std::error::Error for Unsent {}
 
 /// An error of class [`ErrorKind::Unconfirmed`] that [`is_unsent`] tells from the rest.
 pub(crate) fn unsent(message: String) -> anyhow::Error {
-    ErrorKind::Unconfirmed.tag(anyhow::Error::new(Unsent(message)))
+    ErrorKind::Unconfirmed.tag(anyhow::Error::new(Unsent {
+        message,
+        is_contended: false,
+    }))
+}
+
+/// [`unsent`] for a change that ended in `err`, of which only the text stays, and whether it [`is_contended`].
+pub(crate) fn unsent_after(err: &anyhow::Error) -> anyhow::Error {
+    ErrorKind::Unconfirmed.tag(anyhow::Error::new(Unsent {
+        message: format!("{err:#}"),
+        is_contended: is_contended(err),
+    }))
 }
 
 /// `true` if the `put_cas` or `delete_cas` that ended in `err` sent nothing, so that nothing of it can land.
@@ -240,6 +255,31 @@ pub(crate) fn unsent(message: String) -> anyhow::Error {
 /// and doesn't for the others.
 pub(crate) fn is_unsent(err: &anyhow::Error) -> bool {
     crate::error::find::<Unsent>(err).is_some()
+}
+
+/// The error of a call that others kept from going on, each time that it tried, on a store that answered every request.
+#[derive(Debug)]
+struct Contended(String);
+
+impl std::fmt::Display for Contended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Contended {}
+
+/// An error of class [`ErrorKind::Unconfirmed`] that [`is_contended`] tells from the rest.
+pub(crate) fn contended(message: String) -> anyhow::Error {
+    ErrorKind::Unconfirmed.tag(anyhow::Error::new(Contended(message)))
+}
+
+/// `true` if `err` comes from one that [`contended`] made. Another attempt may work, as after any that a store didn't
+/// answer, but it says nothing against the store, so the circuit breaker mustn't count it.
+pub(crate) fn is_contended(err: &anyhow::Error) -> bool {
+    crate::error::find::<Contended>(err).is_some()
+        || crate::error::find::<Unsent>(err).is_some_and(|unsent| unsent.is_contended)
+        || crate::error::find::<Undecided>(err).is_some_and(|undecided| undecided.is_contended)
 }
 
 /// The error of a change that may have been carried out, by a driver that has already done what there is to find out.
@@ -251,6 +291,8 @@ struct Undecided {
     message: String,
     /// See [`is_overtaken`].
     is_overtaken: bool,
+    /// See [`is_contended`].
+    is_contended: bool,
 }
 
 impl std::fmt::Display for Undecided {
@@ -276,6 +318,7 @@ fn undecided_as(what: &str, err: &anyhow::Error, is_overtaken: bool) -> anyhow::
     ErrorKind::Unconfirmed.tag(anyhow::Error::new(Undecided {
         message: format!("couldn't tell whether {what} landed: {err:#}"),
         is_overtaken,
+        is_contended: is_contended(err),
     }))
 }
 
@@ -307,7 +350,7 @@ tokio::task_local! {
     /// The keys a driver couldn't delete for a reason a retry might fix.
     /// Not a field of [`DeleteOutcome`], which `Backend`s outside this crate
     /// build by hand.
-    static TRANSIENT_DELETE: RefCell<Vec<String>>;
+    static TRANSIENT_DELETE: RefCell<TransientDeletes>;
     /// Set while a decorator that retries the call is calling into the driver.
     static RETRIED_ABOVE: ();
     /// Set while a key is read by [`before_creating`].
@@ -345,11 +388,32 @@ tokio::task_local! {
     static SECOND_KEY: (String, String);
 }
 
+/// The deletes that a driver gave [`report_transient_delete`] or [`report_contended_delete`].
+#[derive(Debug, Default)]
+pub(crate) struct TransientDeletes {
+    pub(crate) keys: Vec<String>,
+    /// Whether the store failed at any of them. Otherwise others were in the way of them all: see [`is_contended`].
+    pub(crate) has_failed: bool,
+}
+
 /// Tells the decorators above a driver that a delete it is reporting as
 /// unconfirmed is worth another attempt.
 pub(crate) fn report_transient_delete(key: &str) {
+    report_deletes([key.to_string()], true);
+}
+
+/// [`report_transient_delete`] of one whose error [`is_contended`].
+pub(crate) fn report_contended_delete(key: &str) {
+    report_deletes([key.to_string()], false);
+}
+
+fn report_deletes(keys: impl IntoIterator<Item = String>, has_failed: bool) {
     // Nobody is listening when the driver is used bare.
-    let _ = TRANSIENT_DELETE.try_with(|reported| reported.borrow_mut().push(key.to_string()));
+    let _ = TRANSIENT_DELETE.try_with(|reported| {
+        let mut reported = reported.borrow_mut();
+        reported.keys.extend(keys);
+        reported.has_failed |= has_failed;
+    });
 }
 
 /// Runs `call` on behalf of a decorator that will retry it, so that the driver
@@ -708,18 +772,16 @@ pub(crate) fn at_second_key(key: &str, second: &str) -> anyhow::Error {
     ))
 }
 
-/// Runs `delete` and returns the keys it gave [`report_transient_delete`],
+/// Runs `delete` and returns what it gave [`report_transient_delete`] and [`report_contended_delete`],
 /// which it also passes on to whoever is watching from further out.
-pub(crate) async fn watch_delete<F: Future>(delete: F) -> (F::Output, Vec<String>) {
+pub(crate) async fn watch_delete<F: Future>(delete: F) -> (F::Output, TransientDeletes) {
     let (output, transient) = TRANSIENT_DELETE
-        .scope(RefCell::new(Vec::new()), async {
+        .scope(RefCell::default(), async {
             let output = delete.await;
             (output, TRANSIENT_DELETE.with(RefCell::take))
         })
         .await;
-    for key in &transient {
-        report_transient_delete(key);
-    }
+    report_deletes(transient.keys.iter().cloned(), transient.has_failed);
     (output, transient)
 }
 
@@ -994,7 +1056,8 @@ pub trait Backend: std::any::Any + Send + Sync + std::fmt::Debug {
     /// [`max_list_bytes`](crate::S3Params::max_list_bytes) of `s3`. The provided body gives 1 GiB. A
     /// decorator has to forward it, or the limit that the application has set isn't the one used. It is
     /// also how the `s3` and `r2` drivers let this crate know the time of the store, see
-    /// [`crate::clock_skew`]: without it, what is written has that of this machine, however wrong.
+    /// [`crate::clock_skew`]: without it, what is written has that of this machine, however wrong. And how they tell
+    /// [`crate::SpooledBackend`] which store its queue is for.
     fn max_list_bytes(&self) -> u64 {
         crate::config::DEFAULT_MAX_LIST_BYTES
     }

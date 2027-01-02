@@ -412,9 +412,9 @@ async fn the_time_comes_through_the_whole_stack() {
 /// From outside this crate. Runs each call in a task of its own if it is told to, and only then forwards what isn't
 /// required of it.
 #[derive(Debug, Clone)]
-struct Decorator {
-    inner: Arc<dyn Backend>,
-    in_a_task: bool,
+pub(super) struct Decorator {
+    pub(super) inner: Arc<dyn Backend>,
+    pub(super) in_a_task: bool,
 }
 
 impl Decorator {

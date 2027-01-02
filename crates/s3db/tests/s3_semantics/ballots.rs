@@ -7,6 +7,8 @@ use super::*;
 mod buried;
 #[path = "ballots/concurrent.rs"]
 mod concurrent;
+#[path = "ballots/contended.rs"]
+mod contended;
 #[path = "ballots/cut_short.rs"]
 mod cut_short;
 #[path = "ballots/damage.rs"]
@@ -23,6 +25,8 @@ mod late;
 mod listing;
 #[path = "ballots/mode.rs"]
 mod mode;
+#[path = "ballots/opening.rs"]
+mod opening;
 #[path = "ballots/overtaken.rs"]
 mod overtaken;
 #[path = "ballots/queueing.rs"]

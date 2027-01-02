@@ -39,7 +39,10 @@ mod sweep;
 
 use super::probing::Probing;
 use super::{MAX_SINGLE_PUT_BYTES, S3Backend, ensure_listable, expected_etag};
-use crate::backend::{Cas, DeleteOutcome, is_permanent, is_undecided, unsent};
+use crate::backend::{
+    Cas, DeleteOutcome, contended, is_contended, is_permanent, is_undecided, report_contended_delete,
+    report_transient_delete, unsent_after,
+};
 use crate::error::{fail, is_corrupt};
 use anyhow::Result;
 use bytes::Bytes;
@@ -74,15 +77,28 @@ fn is_turned_down(error: &anyhow::Error) -> bool {
 fn marked_unsent(error: anyhow::Error) -> anyhow::Error {
     match is_turned_down(&error) {
         true => error,
-        false => unsent(format!("{error:#}")),
+        false => unsent_after(&error),
     }
+}
+
+/// That another attempt at the delete of `name` may work.
+fn report_delete(name: &str, is_contended: bool) {
+    match is_contended {
+        true => report_contended_delete(name),
+        false => report_transient_delete(name),
+    }
+}
+
+/// For a read that found another value each time, and never got to it.
+fn always_replaced(key: &Key) -> anyhow::Error {
+    contended(format!("{key} was replaced each time it was about to be read"))
 }
 
 /// Of a delete that only its outcome tells of.
 fn note_failed_delete(name: &str, key: &Key, error: &anyhow::Error) {
     // To delete again what may be deleted already could take what somebody has written since.
     if !is_turned_down(error) && !is_undecided(error) {
-        crate::backend::report_transient_delete(name);
+        report_delete(name, is_contended(error));
     }
     tracing::warn!(target: "s3db::s3", %key, cause = %crate::redact::cause(error.as_ref()), "couldn't delete object from S3");
 }
@@ -121,7 +137,7 @@ impl S3Backend {
                 None => {}
             }
         }
-        fail!(Unconfirmed, "{key} was replaced each time it was about to be read")
+        Err(always_replaced(&key))
     }
 
     pub(super) async fn get_range_by_ballots(
@@ -142,7 +158,7 @@ impl S3Backend {
                 return Ok(bytes);
             }
         }
-        fail!(Unconfirmed, "{key} was replaced each time it was about to be read")
+        Err(always_replaced(&key))
     }
 
     /// Whether a read that found nothing at `key` can say so to a removal, which takes that for its end: what somebody is

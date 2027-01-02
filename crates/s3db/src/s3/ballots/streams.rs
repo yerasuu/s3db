@@ -12,7 +12,7 @@ use super::super::{
 use super::deciding::{Expected, Goal, New, bare};
 use super::names::{Key, upload_name};
 use super::objects::Content;
-use super::{Ballots, MAX_LOOKS};
+use super::{Ballots, MAX_LOOKS, always_replaced};
 use crate::backend::{Cas, is_permanent, upload_changed};
 use crate::blocking;
 use crate::error::{check, fail};
@@ -169,6 +169,6 @@ impl S3Backend {
             );
             return Ok(object);
         }
-        fail!(Unconfirmed, "{key} was replaced each time it was about to be read")
+        Err(always_replaced(&key))
     }
 }

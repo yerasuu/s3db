@@ -9,8 +9,9 @@ use super::deciding::Goal;
 use super::names::{Key, before_objects, past_objects};
 use super::objects::{Content, Objects};
 use super::{Ballots, MAX_LOOKS};
-use crate::backend::{ListPage, is_before_removing, is_noticing_creations, notice_creations, tell_stored_time};
-use crate::error::fail;
+use crate::backend::{
+    ListPage, contended, is_before_removing, is_noticing_creations, notice_creations, tell_stored_time,
+};
 use crate::gathered::Gathered;
 use anyhow::{Context, Result};
 use futures::{StreamExt, TryStreamExt};
@@ -204,10 +205,9 @@ impl S3Backend {
                 found => return Ok(found),
             }
         }
-        fail!(
-            Unconfirmed,
+        Err(contended(format!(
             "{key} was written each time it was about to be listed as absent"
-        )
+        )))
     }
 
     /// The keys under `prefix` and after `after` that one page of `limit` objects has. If they aren't all, and the page

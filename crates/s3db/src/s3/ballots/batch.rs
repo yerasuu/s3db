@@ -3,8 +3,8 @@
 
 use super::deciding::Goal;
 use super::names::Key;
-use super::{S3Backend, is_turned_down, note_failed_delete};
-use crate::backend::{DeleteOutcome, is_undecided, report_transient_delete};
+use super::{S3Backend, is_turned_down, note_failed_delete, report_delete};
+use crate::backend::{DeleteOutcome, is_contended, is_undecided};
 use anyhow::{Error, Result};
 use futures::StreamExt;
 
@@ -42,9 +42,11 @@ impl S3Backend {
             }
             outcome.confirmed += confirmed;
             if confirmed == 0 {
-                if failed.iter().any(|(_, error)| !is_turned_down(error)) {
+                let mut transient = failed.iter().filter(|(_, error)| !is_turned_down(error)).peekable();
+                if transient.peek().is_some() {
+                    let is_contended = transient.all(|(_, error)| is_contended(error));
                     for name in &names[begin + keys.len()..] {
-                        report_transient_delete(name);
+                        report_delete(name, is_contended);
                     }
                 }
                 break;

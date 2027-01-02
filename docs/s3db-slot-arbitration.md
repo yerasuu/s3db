@@ -459,6 +459,11 @@ que
 `is_permanent` no reconoce: hace falta una marca nueva, distinta de «no se hizo nada», que es lo que hoy significa
 permanente. Si no se ha enviado ningún `a`, el error es de los que se repiten.
 
+Una llamada que gasta todas sus papeletas porque otros le quitan el turno, sin que falle ninguna petición, también da
+`Unconfirmed` y se puede repetir, pero no cuenta para el cortacircuitos: el servidor contesta. Lo lleva marcado el error
+(`is_contended`, en `backend.rs`), como el de una lectura a la que siempre le cambian el valor. Si no se contestó alguna de
+sus escrituras, o se le acabó el tiempo antes que las papeletas, cuenta como cualquier otro fallo.
+
 ## 8. Relación con lo que ya hay
 
 ### 8.1 Dudas (`doubt.rs`)
@@ -511,7 +516,9 @@ seguir escribiendo con la vieja.
   otra. La forma `s3-<16 hex>` no cambia, que es la que comprueba `spool_owner_in`: el protocolo entra en lo que se
   resume.
 - Las esperas de `SpooledBackend` por borrados siguen; sobran, y no hacen daño.
-- El driver tiene que seguir recogiendo el directorio en `max_list_bytes` (`landing::take`).
+- El driver tiene que seguir recogiendo el directorio en `max_list_bytes` (`landing::take`). Por ahí dice también su
+  `spool_owner`, que un decorador de fuera oculta con su tipo: sin él, lo encolado con uno y sin el modo se entregaba en
+  la otra disposición. Con un decorador que no reenvía `max_list_bytes` sigue sin saberse.
 - Una creación encolada puede seguir resucitando una clave borrada, como dice `spool.rs`: es de la cola, no del
   servidor.
 
