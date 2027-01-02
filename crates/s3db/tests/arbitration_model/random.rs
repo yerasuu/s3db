@@ -39,13 +39,13 @@ struct Rates {
     unanswered: usize,
     late: usize,
     crash: usize,
-    /// Of the values that arrive, those that the store only keeps part of.
-    cut: usize,
+    /// Of the values that arrive, those that the store doesn't keep as they are.
+    damaged: usize,
 }
 
 pub struct Run {
     pub actions: Vec<Action>,
-    /// Whether the answers can be explained, and what was overtaken stayed so.
+    /// Whether the answers can be explained, what was overtaken stayed so, and nobody named a value that is cut.
     pub is_right: bool,
     pub unconfirmed: usize,
 }
@@ -53,25 +53,29 @@ pub struct Run {
 pub fn run(seed: u64, bug: Option<Bug>) -> Run {
     let mut dice = Dice(seed);
     // Of their own, so that each seed is still the run that it was without them.
-    let mut cuts = Dice(!seed);
-    let scenario = Scenario {
+    let mut damages = Dice(!seed);
+    let (cuts, garbles) = damages.pick(&[(0, 0), (0, 1), (0, 4), (1, 0), (4, 0), (2, 2)]);
+    let mut scenario = Scenario {
         bug,
-        cuts: cuts.pick(&[0, 0, 1, 4]),
+        cuts,
+        garbles,
         ..scenario(&mut dice)
     };
-    // See `Scenario::cuts`.
-    let can_be_cut = scenario.page == usize::MAX;
+    // See `Scenario::garbles`.
+    if scenario.page != usize::MAX {
+        scenario.garbles = 0;
+    }
     let rates = Rates {
         unanswered: dice.pick(&[0, 50, 200]),
         late: dice.pick(&[20, 150, 400]),
         crash: dice.pick(&[0, 10, 40]),
-        cut: if can_be_cut { 300 } else { 0 },
+        damaged: 300,
     };
     let last = scenario.processes.len() - 1;
     let mut walk = Walk {
         state: scenario.start(),
         scenario,
-        cuts,
+        damages,
         actions: Vec::new(),
         unconfirmed: 0,
     };
@@ -144,7 +148,7 @@ fn task(dice: &mut Dice, keys: usize, bodies: usize) -> Task {
 struct Walk {
     scenario: Scenario,
     state: State,
-    cuts: Dice,
+    damages: Dice,
     actions: Vec<Action>,
     unconfirmed: usize,
 }
@@ -156,20 +160,26 @@ impl Walk {
     }
 
     fn is_right(&self) -> bool {
-        self.state.is_explained() && self.state.is_overtaken_for_good()
+        let state = &self.state;
+        state.is_explained() && state.is_overtaken_for_good() && state.names_nothing_cut()
     }
 
     fn arrive(&mut self, key: usize, request: Request, rates: &Rates) {
-        let is_cut = self.state.can_be_cut(request) && self.cuts.hits(rates.cut);
-        self.take(match is_cut {
-            true => Action::ArriveCut(key, request),
-            false => Action::Arrive(key, request),
+        let damages: Vec<Value> = self.state.damages(request).collect();
+        let is_damaged = !damages.is_empty() && self.damages.hits(rates.damaged);
+        let damage = is_damaged.then(|| self.damages.pick(&damages));
+        self.take(match damage {
+            Some(body) => Action::ArriveAs(key, request, body),
+            None => Action::Arrive(key, request),
         });
     }
 
-    /// Every number once, in no order.
+    /// Every number once, in no order. Not the one that the ballots there were at the beginning have.
     fn new_tie(&self) -> i16 {
-        (self.actions.len() as u16).wrapping_mul(40503) as i16
+        match (self.actions.len() as u16).wrapping_mul(40503) as i16 {
+            0 => i16::MIN,
+            tie => tie,
+        }
     }
 
     fn go_on(&mut self, left: &[usize], rates: &Rates, dice: &mut Dice) {

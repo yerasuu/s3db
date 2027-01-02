@@ -108,20 +108,18 @@ struct Recorded {
     next: AtomicUsize,
     /// How many values there have been, none of which is used twice.
     values: AtomicUsize,
-    /// Whether the store cuts some of them short.
-    cuts: bool,
+    /// Whether the store has other bytes in place of some of them. One that it cuts short nobody may see.
+    garbles: bool,
 }
 
-/// How often a value is repeated in what is stored, so that it can be told from a part of it.
+/// How often a value is repeated in what is stored, so that it can be told from what the store made of it.
 const REPEATED: usize = 8;
-/// Of a value that isn't whole.
-const IS_CUT: u8 = 1 << 7;
+/// Of a value with other bytes than those that were sent: see [`garbled`].
+const IS_GARBLED: u8 = 1 << 7;
 
 fn value(body: &[u8]) -> u8 {
-    match body.len() {
-        REPEATED => body[0],
-        _ => body[0] | IS_CUT,
-    }
+    assert_eq!(body.len(), REPEATED, "a part of a value was read");
+    body[REPEATED - 1]
 }
 
 impl Recorded {
@@ -130,17 +128,17 @@ impl Recorded {
         let mut history = self.history.lock().unwrap();
         history.begin(id, call);
         if let Call::Write { new: Some(new), .. } = call
-            && self.cuts
+            && self.garbles
         {
-            history.cut(id, Some(new | IS_CUT));
+            history.garble(id, Some(new | IS_GARBLED));
         }
         id
     }
 
     fn end(&self, id: u8, answer: Answer) {
-        // One that was replaced before its caller saw it may have been cut, which nothing tells any more.
+        // One that was replaced before its caller saw it may have been garbled, which nothing tells any more.
         let answer = match answer {
-            Answer::Written if self.cuts => Answer::WrittenOver,
+            Answer::Written if self.garbles => Answer::WrittenOver,
             answer => answer,
         };
         let mut history = self.history.lock().unwrap();
@@ -227,15 +225,19 @@ async fn run(seed: u64) {
     let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let mut held = Vec::new();
     drop(ready(&fake).await);
-    let cuts = seed.is_multiple_of(3);
+    let damage: Option<fn() -> Mishap> = match seed % 3 {
+        0 => Some(|| Mishap::StoreHalf),
+        1 => Some(|| Mishap::Garble),
+        _ => None,
+    };
     for _ in 0..12 {
         for _ in 0..random.below(8) {
             fake.next(&format!("PUT {ROOT}*"), Mishap::Nothing);
         }
-        let mishap = match random.below(if cuts { 9 } else { 3 }) {
-            3.. => Mishap::StoreHalf,
-            0 => Mishap::CutRequest,
-            1 => Mishap::CutReply,
+        let mishap = match (random.below(if damage.is_some() { 9 } else { 3 }), damage) {
+            (3.., Some(damage)) => damage(),
+            (0, _) => Mishap::CutRequest,
+            (1, _) => Mishap::CutReply,
             _ => {
                 let (hold, late) = unruly_store::hold();
                 held.push(late);
@@ -248,7 +250,7 @@ async fn run(seed: u64) {
         history: Mutex::new(History::new(None)),
         next: AtomicUsize::new(0),
         values: AtomicUsize::new(0),
-        cuts,
+        garbles: seed % 3 == 1,
     });
     let clients = (0..3u64).map(|client| {
         let random = Random(random.below(u64::MAX) | (client + 1));

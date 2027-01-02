@@ -4,9 +4,9 @@ use super::super::Listed;
 use super::deciding::bare;
 use super::names::{Ballot, Key, Origin, Part, Source, parse};
 use crate::backend::StoredAt;
-use crate::error::check;
+use crate::error::{check, fail};
 use anyhow::Result;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// What is stored under one ballot.
 #[derive(Debug, Clone, Default)]
@@ -14,6 +14,35 @@ struct Entry {
     /// With the ballot that it names as firm.
     claim: Option<Option<Ballot>>,
     value: Option<Value>,
+    /// Instead of the value, one that isn't all there.
+    cut_short: Option<CutShort>,
+}
+
+impl Entry {
+    fn part(&self) -> Option<Part> {
+        let cut_short = self.cut_short.as_ref().map(CutShort::part);
+        self.value.as_ref().map(Value::part).or(cut_short)
+    }
+}
+
+/// A value that isn't as long as its name says, and so was never there to anybody. It counts as one that hasn't arrived,
+/// and nothing else can come under its name.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CutShort {
+    source: Source,
+    /// Of what was sent.
+    pub(super) size: u64,
+    /// What the store has of it. Something on the way may also have added to it.
+    pub(super) stored: u64,
+}
+
+impl CutShort {
+    fn part(&self) -> Part {
+        Part::Value {
+            size: self.size,
+            source: self.source,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -45,8 +74,11 @@ impl Content {
 
 impl Value {
     fn part(&self) -> Part {
-        match self.content {
-            Some(_) => Part::Value(self.source),
+        match &self.content {
+            Some(content) => Part::Value {
+                size: content.size,
+                source: self.source,
+            },
             None => Part::Deletion(self.source),
         }
     }
@@ -65,16 +97,16 @@ pub(super) struct Objects {
 pub(super) struct View<'a> {
     /// The last value that counts.
     pub(super) top: Option<(Ballot, &'a Value)>,
-    /// All of it: see [`Objects::whole`].
-    whole: Option<&'a Content>,
+    /// See [`Objects::original`].
+    original: Option<&'a Content>,
     /// Whether nothing can come to take its place without having seen it. So is a key without any value. Not if it isn't
-    /// whole, or what it was copied from would be removed for being below.
+    /// like its original, which would be removed for being below.
     pub(super) is_firm: bool,
 }
 
 impl<'a> View<'a> {
     pub(super) fn content(&self) -> Option<&'a Content> {
-        self.whole
+        self.original
     }
 
     pub(super) fn origin(&self) -> Option<Origin> {
@@ -98,25 +130,76 @@ impl Objects {
             let (ballot, part) = parse(key, &object.key)?;
             check!(
                 Corrupt,
-                object.size == 0 || matches!(part, Part::Value(_)),
+                object.size == 0 || matches!(part, Part::Value { .. }),
                 "{key}: one of its claims or deletions isn't empty"
             );
             let entry = entries.entry(ballot).or_default();
             let is_repeated = match part {
-                Part::Claim(firm) => entry.claim.replace(firm).is_some(),
-                Part::Deletion(source) => entry.value.replace(Value { source, content: None }).is_some(),
-                Part::Value(source) => {
-                    let content = Some(content(key, object, source.origin == ballot.random)?);
-                    entry.value.replace(Value { source, content }).is_some()
-                }
+                Part::Claim(_) => entry.claim.is_some(),
+                Part::Value { .. } | Part::Deletion(_) => entry.part().is_some(),
             };
             check!(Corrupt, !is_repeated, "{key}: one of its ballots was used twice");
+            match part {
+                Part::Claim(firm) => entry.claim = Some(firm),
+                Part::Deletion(source) => entry.value = Some(Value { source, content: None }),
+                Part::Value { size, source } => {
+                    let content = content(key, object, source.origin == ballot.random)?;
+                    let stored = content.size;
+                    if stored == size {
+                        let content = Some(content);
+                        entry.value = Some(Value { source, content });
+                    } else {
+                        // Who reads the key hears of it nowhere else.
+                        tracing::warn!(
+                            target: "s3db::s3",
+                            %key,
+                            stored,
+                            sent = size,
+                            "the store doesn't have a value as long as it was sent, so it doesn't count"
+                        );
+                        entry.cut_short = Some(CutShort { source, size, stored });
+                    }
+                }
+            }
         }
-        Ok(Objects {
+        let objects = Objects {
             entries,
             is_cut,
             recalled: None,
-        })
+        };
+        objects.ensure_they_agree(key)?;
+        Ok(objects)
+    }
+
+    /// What no single object tells.
+    fn ensure_they_agree(&self, key: &Key) -> Result<()> {
+        let mut sizes = HashMap::new();
+        for part in self.entries.values().filter_map(Entry::part) {
+            if let Part::Value { size, source } = part {
+                let known = *sizes.entry(source.origin).or_insert(size);
+                check!(
+                    Corrupt,
+                    known == size,
+                    "{key}: the names of two copies of one of its values give it different sizes"
+                );
+            }
+        }
+        let top = self.view().ballot();
+        for firm in self
+            .claims()
+            .filter_map(|(_, firm)| firm)
+            .filter(|firm| Some(*firm) > top)
+        {
+            // Whoever named it had seen all of it, and may have removed what was below. Any other that is cut is as if it had
+            // never arrived, and what there was before it is still there.
+            if let Some(CutShort { size, stored, .. }) = self.cut_short(firm) {
+                fail!(
+                    Corrupt,
+                    "{key}: its value had {size} bytes, and the store has {stored} of them now"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Takes into account the content of a write that its caller has seen, and that may be further down than the page goes.
@@ -124,32 +207,30 @@ impl Objects {
         self.recalled = seen;
     }
 
-    /// What the write `origin` stored. Whoever finishes it copies it, and a store that cuts a copy short says all the same
-    /// that it is there: so of several that differ it is the longest, and if they are as long the first one, which the
-    /// others come from.
-    fn whole(&self, origin: Origin) -> Option<&Content> {
+    /// What the write `origin` stored first, which the others were copied from by whoever finished it. They are as long, and
+    /// a store could still have other bytes in one of them.
+    fn original(&self, origin: Origin) -> Option<&Content> {
         let values = self.entries.values().rev().filter_map(|entry| entry.value.as_ref());
         let stored = values.filter(|value| value.source.origin == origin);
         let stored = stored.filter_map(|value| value.content.as_ref());
         let recalled = self.recalled.as_ref().filter(|(of, _)| *of == origin);
-        // The last one of the longest.
-        stored
-            .chain(recalled.map(|(_, content)| content))
-            .max_by_key(|content| content.size)
+        stored.chain(recalled.map(|(_, content)| content)).last()
     }
 
     /// Adds those of the `next` page of the same key. They were there later than these, which only whoever has a claim
     /// above all of them can take together: nothing that isn't firm yet can become so any more.
     pub(super) fn join(&mut self, key: &Key, next: Objects) -> Result<()> {
-        for (ballot, Entry { claim, value }) in next.entries {
+        for (ballot, next) in next.entries {
             let entry = self.entries.entry(ballot).or_default();
-            let is_repeated = claim.is_some() && entry.claim.is_some() || value.is_some() && entry.value.is_some();
+            let is_repeated =
+                next.claim.is_some() && entry.claim.is_some() || next.part().is_some() && entry.part().is_some();
             check!(Corrupt, !is_repeated, "{key}: one of its ballots was used twice");
-            entry.claim = entry.claim.or(claim);
-            entry.value = entry.value.take().or(value);
+            entry.claim = entry.claim.or(next.claim);
+            entry.value = entry.value.take().or(next.value);
+            entry.cut_short = entry.cut_short.or(next.cut_short);
         }
         self.is_cut = next.is_cut;
-        Ok(())
+        self.ensure_they_agree(key)
     }
 
     /// The name of the last of them, in the order of a listing.
@@ -167,15 +248,19 @@ impl Objects {
         self.entries.is_empty()
     }
 
-    /// A value only counts if its claim is there. That is what makes one that lands late harmless.
+    /// A value only counts if its claim is there, which is what makes one that lands late harmless, and if all of it is.
     pub(super) fn view(&self) -> View<'_> {
         let claimed = self.entries.iter().rev().filter(|(_, entry)| entry.claim.is_some());
         let top = claimed
             .filter_map(|(ballot, entry)| Some((*ballot, entry.value.as_ref()?)))
             .next();
         let stored = top.and_then(|(_, value)| value.content.as_ref());
-        let whole = stored.and(top).and_then(|(_, value)| self.whole(value.source.origin));
-        let is_whole = stored.zip(whole).is_none_or(|(stored, whole)| stored.is_like(whole));
+        let original = stored
+            .and(top)
+            .and_then(|(_, value)| self.original(value.source.origin));
+        let is_good = stored
+            .zip(original)
+            .is_none_or(|(stored, original)| stored.is_like(original));
         let is_named = top.is_none_or(|(top, _)| {
             let above = self.claims().take_while(|(ballot, _)| *ballot > top);
             let mut named = above.map(|(_, firm)| firm == Some(top)).peekable();
@@ -183,8 +268,8 @@ impl Objects {
         });
         View {
             top,
-            whole,
-            is_firm: is_named && is_whole,
+            original,
+            is_firm: is_named && is_good,
         }
     }
 
@@ -236,6 +321,11 @@ impl Objects {
         entries.any(|entry| entry.claim.is_some() && entry.value.is_none())
     }
 
+    /// What there is of the value of `ballot`, if the store didn't keep all of it.
+    pub(super) fn cut_short(&self, ballot: Ballot) -> Option<CutShort> {
+        self.entries.get(&ballot)?.cut_short
+    }
+
     /// The value of `ballot`, if it counts and nobody has taken a higher one.
     pub(super) fn settled(&self, ballot: Ballot) -> Option<&Value> {
         let value = self.entries.get(&ballot)?.value.as_ref()?;
@@ -243,15 +333,20 @@ impl Objects {
     }
 
     /// What nobody needs any more once the value of `ballot` is firm: all that is below, and every value without its
-    /// claim. Nobody can take such a value for anything, but if it stayed, and the counters began again once the key is
-    /// gone, its ballot could be above all the new ones and nothing would ever take it away.
+    /// claim, or that isn't all there. Nobody can take such a value for anything, but if it stayed, and the counters began
+    /// again once the key is gone, its ballot could be above all the new ones and nothing would ever take it away.
     ///
     /// Claims above may be of somebody who is about to write.
     pub(super) fn outdated(&self, key: &Key, ballot: Ballot) -> Vec<String> {
         let entries = self.entries.iter();
         entries
-            .filter(|(other, entry)| **other < ballot || entry.claim.is_none())
-            .flat_map(|(other, entry)| Self::names(key, *other, entry))
+            .flat_map(|(other, entry)| {
+                let is_useless = *other < ballot || entry.claim.is_none();
+                let cut_short = entry.cut_short.filter(|_| !is_useless);
+                let names = is_useless.then(|| Self::names(key, *other, entry));
+                let cut_short = cut_short.map(|value| key.name(*other, &value.part()));
+                names.into_iter().flatten().chain(cut_short)
+            })
             .collect()
     }
 
@@ -270,8 +365,11 @@ impl Objects {
 
     fn names(key: &Key, ballot: Ballot, entry: &Entry) -> impl Iterator<Item = String> {
         let claim = entry.claim.map(Part::Claim);
-        let value = entry.value.as_ref().map(Value::part);
-        value.into_iter().chain(claim).map(move |part| key.name(ballot, &part))
+        entry
+            .part()
+            .into_iter()
+            .chain(claim)
+            .map(move |part| key.name(ballot, &part))
     }
 }
 

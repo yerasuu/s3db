@@ -18,11 +18,11 @@ fn claim(fake: &Fake, key: &str, counter: u64, firm: Option<u64>) {
 }
 
 fn value(fake: &Fake, key: &str, counter: u64, body: &[u8]) {
-    fake.store(&name(key, &ballot(counter, 1), &of('a', counter.into())), body);
+    fake.store(&name(key, &ballot(counter, 1), &value_of(counter.into(), body)), body);
 }
 
 fn deletion(fake: &Fake, key: &str, counter: u64) {
-    fake.store(&name(key, &ballot(counter, 1), &of('d', counter.into())), b"");
+    fake.store(&name(key, &ballot(counter, 1), &deletion_of(counter.into())), b"");
 }
 
 /// A bucket of ballots with nothing in it, whose listings say when each object was stored.

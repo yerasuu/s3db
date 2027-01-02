@@ -223,6 +223,8 @@ enum Mishap {
     ListWithout(Vec<String>),
     /// Of what a `PUT` was to store only the first half is, and the answer is that all went well.
     StoreHalf,
+    /// The same, and what is stored is as long, and isn't the same: see [`garbled`].
+    Garble,
     /// Only the first half of the body arrives, before the connection is closed.
     #[cfg(feature = "streaming")]
     CutBody,
@@ -268,6 +270,8 @@ struct Fake {
     writing: Mutex<HashSet<String>>,
     /// Keys of which the next body is stored by [`Mishap::StoreHalf`].
     halved: Mutex<HashSet<String>>,
+    /// The same for [`Mishap::Garble`].
+    garbled: Mutex<HashSet<String>>,
     /// What time it is here.
     clock: Mutex<wrong_clock::Clock>,
     /// The `time_servers` of whoever connects.
@@ -298,6 +302,15 @@ impl Drop for Served {
     }
 }
 
+/// `body` with another last byte, if that one is ASCII. Done twice it is the same as once.
+fn garbled(body: &[u8]) -> Vec<u8> {
+    let mut garbled = body.to_vec();
+    if let Some(last) = garbled.last_mut() {
+        *last |= 1 << 7;
+    }
+    garbled
+}
+
 /// As the lenient servers take an `If-Match`: a list, and `*` with quotes or without.
 fn is_met(if_match: &str, current: Option<&str>) -> bool {
     if_match
@@ -326,6 +339,7 @@ impl Fake {
             writes: AtomicUsize::new(1),
             writing: Mutex::default(),
             halved: Mutex::default(),
+            garbled: Mutex::default(),
             clock: Mutex::default(),
             time_servers: Mutex::default(),
             seen: Mutex::default(),
@@ -386,6 +400,9 @@ impl Fake {
     fn store_as(&self, key: &str, body: &[u8], version: u128) -> String {
         if self.halved.lock().unwrap().remove(key) {
             return self.store(key, &body[..body.len() / 2]);
+        }
+        if self.garbled.lock().unwrap().remove(key) {
+            return self.store(key, &garbled(body));
         }
         self.old.lock().unwrap().remove(key);
         let now = self.clock.lock().unwrap().now();
@@ -495,6 +512,9 @@ impl Fake {
             // Nobody sees the whole of it in between.
             if matches!(mishap, Some(Mishap::StoreHalf)) {
                 self.halved.lock().unwrap().insert(request.key.clone());
+            }
+            if matches!(mishap, Some(Mishap::Garble)) {
+                self.garbled.lock().unwrap().insert(request.key.clone());
             }
             let mut response = match &mishap {
                 Some(Mishap::Fail) => error(500, "InternalError"),

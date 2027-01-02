@@ -42,11 +42,11 @@ fn claim(fake: &Fake, key: &str, counter: u64, firm: Option<u64>) {
 }
 
 fn value(fake: &Fake, key: &str, counter: u64, body: &[u8]) {
-    fake.store(&name(key, &ballot(counter, 1), &of('a', counter.into())), body);
+    fake.store(&name(key, &ballot(counter, 1), &value_of(counter.into(), body)), body);
 }
 
 fn deletion(fake: &Fake, key: &str, counter: u64) {
-    fake.store(&name(key, &ballot(counter, 1), &of('d', counter.into())), b"");
+    fake.store(&name(key, &ballot(counter, 1), &deletion_of(counter.into())), b"");
 }
 
 /// Keys in each state that a process that died, or one halfway, can leave, all of it firm.
@@ -276,8 +276,8 @@ async fn a_listing_finishes_what_was_left_halfway() {
 /// A listing without its key would say that there is none.
 #[tokio::test]
 async fn an_object_that_is_of_no_key_makes_the_listing_corrupt() {
-    let good = format!("{}{}", ballot(1, 1), of('a', 1));
-    let long = "k".repeat(1024 - ROOT.len() - 1 - ballot(1, 1).len() - of('a', 1).len());
+    let good = format!("{}{}", ballot(1, 1), value_of(1, b""));
+    let long = "k".repeat(1024 - ROOT.len() - 1 - ballot(1, 1).len() - value_of(1, b"").len());
     let hostile_names = [
         // No key at all, or nothing after it.
         "k".to_string(),

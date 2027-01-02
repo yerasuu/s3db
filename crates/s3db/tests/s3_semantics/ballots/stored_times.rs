@@ -58,7 +58,10 @@ async fn what_a_clock_that_was_ahead_has_stored_is_put_right() {
 async fn what_another_process_finished_says_no_time() {
     // As it is named then: under a ballot that isn't the one that it was written with first.
     let (fake, s3) = written_ahead(|key| match key.split_once(".a") {
-        Some((ballot, _)) if key.starts_with(ROOT) => format!("{ballot}{}", of('a', 7)),
+        Some((ballot, end)) if key.starts_with(ROOT) => {
+            let (size, _) = end.split_once('-').unwrap();
+            format!("{ballot}.a{size}-{:032x}--", 7)
+        }
         _ => key.to_string(),
     })
     .await;

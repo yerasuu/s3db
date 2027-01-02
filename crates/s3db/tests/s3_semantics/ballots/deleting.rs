@@ -15,7 +15,7 @@ async fn stored(count: usize) -> (Served, Arc<dyn Backend>, Vec<String>) {
     let keys = keys(count);
     for key in &keys {
         fake.store(&name(key, &ballot(1, 1), ".p-"), b"");
-        fake.store(&name(key, &ballot(1, 1), &of('a', 1)), b"v");
+        fake.store(&name(key, &ballot(1, 1), &value_of(1, b"v")), b"v");
     }
     let s3 = ready(&fake).await;
     (fake, s3, keys)
@@ -56,7 +56,10 @@ async fn a_key_with_very_many_ballots_goes_with_the_rest() {
     fake.page.store(10, Ordering::Relaxed);
     for counter in 1..=40 {
         fake.store(&name("many", &ballot(counter, 1), ".p-"), b"");
-        fake.store(&name("many", &ballot(counter, 1), &of('a', counter.into())), b"v");
+        fake.store(
+            &name("many", &ballot(counter, 1), &value_of(counter.into(), b"v")),
+            b"v",
+        );
     }
     keys.push("many".to_string());
     assert_eq!(told(s3.delete_many(&keys).await.unwrap()), (4, 4));
