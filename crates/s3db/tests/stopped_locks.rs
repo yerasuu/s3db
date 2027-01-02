@@ -40,17 +40,26 @@ fn single() -> Runtime {
     Builder::new_current_thread().enable_all().build().unwrap()
 }
 
-/// Goes on with `call` in `runtime` as many times as `steps` says, each once what it waited for on a thread is done.
-/// What it returned, if it ended.
+/// Goes on with `call` in `runtime` as many times as `steps` says, each once it is woken or after a moment, as it may
+/// wait for something that doesn't come. What it returned, if it ended.
 fn begin<T>(runtime: &Runtime, call: &mut Call<T>, steps: usize) -> Option<T> {
-    for _ in 0..steps {
-        let polled = runtime.block_on(std::future::poll_fn(|context| Poll::Ready(call.as_mut().poll(context))));
-        if let Poll::Ready(done) = polled {
-            return Some(done);
-        }
-        std::thread::sleep(Duration::from_millis(3));
-    }
-    None
+    (0..steps).find_map(|_| one_step(runtime, call, Duration::from_millis(3)))
+}
+
+/// Polls `call` once, and then drives `runtime` without it until it is woken, `limit` at most. What wakes it may be a
+/// task of that runtime, such as the connection to a server that it asked something: on a thread that only slept, that
+/// one would never get to send the request.
+fn one_step<T>(runtime: &Runtime, call: &mut Call<T>, limit: Duration) -> Option<T> {
+    runtime.block_on(async {
+        let mut is_polled = false;
+        let step = std::future::poll_fn(|context| {
+            if std::mem::replace(&mut is_polled, true) {
+                return Poll::Ready(None);
+            }
+            call.as_mut().poll(context).map(Some)
+        });
+        tokio::time::timeout(limit, step).await.ok().flatten()
+    })
 }
 
 #[track_caller]
@@ -76,7 +85,8 @@ fn is_left_at_every_step(engine: LocalEngine, begins: impl Fn(Arc<LocalBackend>,
             db.get("n/k").await.unwrap().1.unwrap()
         });
         let mut left = begins(db.clone(), etag.clone());
-        if begin(&stopped, &mut left, step).is_some() {
+        // Nothing that it waits for fails to come, so a busy machine only makes the steps longer, not more.
+        if (0..step).any(|_| one_step(&stopped, &mut left, PATIENCE).is_some()) {
             return;
         }
         let what = format!("{engine:?}, left after {step} steps:");
@@ -115,34 +125,23 @@ fn a_write_of_the_same_version(engine: LocalEngine) {
     });
 }
 
-crate::not_over_ballots! {
-    "it steps a call of a local engine through to its end, which a request to a server does not reach in as many",
 #[test]
 fn a_write_left_halfway_in_the_files_engine_keeps_nobody_out() {
     a_write_of_the_same_version(LocalEngine::Files);
 }
-}
 
-crate::not_over_ballots! {
-    "it steps a call of a local engine through to its end, which a request to a server does not reach in as many",
 #[test]
 fn a_write_left_halfway_in_the_redb_engine_keeps_nobody_out() {
     a_write_of_the_same_version(LocalEngine::Redb);
 }
-}
 
-crate::not_over_ballots! {
-    "it steps a call of a local engine through to its end, which a request to a server does not reach in as many",
 #[test]
 fn a_delete_left_halfway_in_the_files_engine_keeps_nobody_out() {
     is_left_at_every_step(LocalEngine::Files, |db, etag| {
         Box::pin(async move { Ok(db.delete_cas("n/k", &etag).await? == Cas::Ok) })
     });
 }
-}
 
-crate::not_over_ballots! {
-    "it steps a call of a local engine through to its end, which a request to a server does not reach in as many",
 /// Of the lock of the whole bucket too, which a creation takes for its directory.
 #[test]
 fn a_creation_left_halfway_in_the_files_engine_keeps_nobody_out() {
@@ -153,16 +152,12 @@ fn a_creation_left_halfway_in_the_files_engine_keeps_nobody_out() {
         })
     });
 }
-}
 
-crate::not_over_ballots! {
-    "it steps a call of a local engine through to its end, which a request to a server does not reach in as many",
 #[test]
 fn a_read_left_halfway_in_the_files_engine_keeps_nobody_out() {
     is_left_at_every_step(LocalEngine::Files, |db, _| {
         Box::pin(async move { db.get("n/k").await.map(|_| false) })
     });
-}
 }
 
 crate::not_over_ballots! {
