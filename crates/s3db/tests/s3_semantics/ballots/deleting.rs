@@ -230,3 +230,26 @@ async fn no_deletion_goes_before_what_is_below_it_is_confirmed() {
         assert_eq!(left(&fake).await, [""; 0]);
     }
 }
+
+/// MEGA S4 removes objects one by one, so many of them take longer than the few of a key do. What is left under a deletion
+/// stays until a sweep a day later.
+#[tokio::test]
+async fn what_many_objects_leave_is_removed_from_a_store_that_takes_a_while_for_each() {
+    const CLAIMS: u64 = 400;
+    let together = async {
+        let (fake, s3, keys) = stored(100).await;
+        fake.removal_time.store(30, Ordering::Relaxed);
+        assert_eq!(told(s3.delete_many(&keys).await.unwrap()), (100, 100));
+        assert_eq!(fake.keys(), [MARK]);
+    };
+    let of_one_key = async {
+        let (fake, s3, keys) = stored(1).await;
+        for counter in 2..2 + CLAIMS {
+            fake.store(&name(&keys[0], &ballot(counter, 1), ".p-"), b"");
+        }
+        fake.removal_time.store(30, Ordering::Relaxed);
+        assert_eq!(s3.delete(&keys[0]).await.unwrap().confirmed, 1);
+        assert_eq!(fake.keys(), [MARK]);
+    };
+    tokio::join!(together, of_one_key);
+}

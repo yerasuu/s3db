@@ -242,6 +242,12 @@ impl Objects {
         self.is_cut && self.view().top.is_none()
     }
 
+    /// How many of them the page had.
+    pub(super) fn count(&self) -> usize {
+        let of_each = |entry: &Entry| usize::from(entry.claim.is_some()) + usize::from(entry.part().is_some());
+        self.entries.values().map(of_each).sum()
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

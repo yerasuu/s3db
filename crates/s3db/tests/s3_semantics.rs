@@ -266,6 +266,8 @@ struct Fake {
     page: AtomicUsize,
     /// How many milliseconds each request takes to get here.
     latency: AtomicU64,
+    /// How many more a `DeleteObjects` takes for each of its objects.
+    removal_time: AtomicU64,
     /// Those that listings say were stored at midnight, when it is noon. They say nothing of the rest.
     old: Mutex<HashSet<String>>,
     /// When each was stored, by the clock of here, which listings only say if this is on.
@@ -348,6 +350,7 @@ impl Fake {
             gives_md5: AtomicBool::new(false),
             page: AtomicUsize::new(PAGE),
             latency: AtomicU64::new(0),
+            removal_time: AtomicU64::new(0),
             old: Mutex::default(),
             stored_at: Mutex::default(),
             says_stored_at: AtomicBool::new(false),
@@ -483,7 +486,11 @@ impl Fake {
                 .lock()
                 .unwrap()
                 .push(format!("{} {}", request.method, request.key));
-            let latency = self.latency.load(Ordering::Relaxed);
+            let mut latency = self.latency.load(Ordering::Relaxed);
+            if request.method == "POST" {
+                let objects = String::from_utf8_lossy(&request.body).matches("<Key>").count();
+                latency += objects as u64 * self.removal_time.load(Ordering::Relaxed);
+            }
             if latency > 0 {
                 tokio::time::sleep(Duration::from_millis(latency)).await;
             }
