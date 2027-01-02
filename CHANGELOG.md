@@ -466,6 +466,8 @@
 
 - **Uploads to R2 carry a `Content-MD5`**, so that one damaged on its way is turned down instead of stored. They had no
   checksum, as the CRC32 that the AWS SDK adds isn't one that R2 documents. `put_stream` reads the file twice for it.
+- **`put_stream` fails with `ErrorKind::Unconfirmed` if R2 answers that it stored something else than the file**, going by
+  the MD5 in the ETag of that answer. Only the length was checked. The key may have the damaged object then.
 - **So do batch deletes**, which still had that CRC32: one damaged on its way is turned down and sent again.
 - **Downloads from R2 are checked against the MD5 in the ETag**, where it is one: not for an object uploaded in parts,
   stored with a `Content-Encoding` or encrypted with a key of yours. They weren't checked at all, as R2 has no checksum
@@ -891,6 +893,10 @@
   - What is damaged on its way to the server is sent again. Each upload goes with a `Content-MD5`, and MEGA S4 refuses one that
     doesn't match and stores nothing, so it leaves no doubt of whether the value was written. It says nothing of what the
     server damages once it has checked it. `put_stream` reads the file twice for it, as with `r2`.
+  - `put_stream` compares what was uploaded with the MD5 of the file before it has the server copy it to its key. If the
+    server kept other bytes and answered that all went well it uploads the file again, and if that goes on it fails with
+    `ErrorKind::Unconfirmed` and the key has what it had. It returned `Ok`, and the key had the damaged value. The copy is
+    compared with the file too. An ETag that isn't an MD5 tells nothing, and isn't an error.
   - Whoever can write to the bucket can stop a key by making up a claim with the last number that a ballot can have. Its
     calls fail with `ErrorKind::Corrupt` and say so, and deleting that object by hand is enough to have the key back.
   - A conditional delete that fails before it has written anything doesn't count as one that may have been carried out:

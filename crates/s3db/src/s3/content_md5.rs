@@ -35,6 +35,38 @@ fn header(digest: Md5) -> String {
     BASE64_STANDARD.encode(digest.finalize())
 }
 
+/// Of a file to be uploaded.
+#[cfg(feature = "streaming")]
+pub(super) struct Sent([u8; 16]);
+
+#[cfg(feature = "streaming")]
+impl Sent {
+    pub(super) fn header(&self) -> String {
+        BASE64_STANDARD.encode(self.0)
+    }
+
+    /// The ETag of an object that has the bytes of the file, where that is their MD5.
+    pub(super) fn etag(&self) -> String {
+        format!("\"{:032x}\"", u128::from_be_bytes(self.0))
+    }
+}
+
+/// Whether both are an MD5, and of different bytes. One of any other form, as that of an object stored in parts, says
+/// nothing of what it has: a healthy object must never be taken for a damaged one. Neither is of a download, so it is no
+/// matter if something on the way made it weak or took its quotes off.
+#[cfg(feature = "streaming")]
+pub(super) fn are_of_different_bytes(one: &str, other: &str) -> bool {
+    let md5 = |etag: &str| md5_in(etag.strip_prefix("W/").unwrap_or(etag).trim_matches('"'));
+    md5(one).zip(md5(other)).is_some_and(|(one, other)| one != other)
+}
+
+fn md5_in(digits: &str) -> Option<[u8; 16]> {
+    if digits.len() != 32 || !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+        return None;
+    }
+    u128::from_str_radix(digits, 16).ok().map(u128::to_be_bytes)
+}
+
 pub(super) async fn of_bytes(body: &Bytes) -> Result<String> {
     if body.len() <= DIGESTED_HERE {
         return Ok(header(Md5::new_with_prefix(body)));
@@ -48,9 +80,9 @@ pub(super) async fn of_bytes(body: &Bytes) -> Result<String> {
 /// Of the first `len` bytes of the file, read once more to be sent: the header goes before them. If the file is
 /// changed in between, the store refuses it.
 #[cfg(feature = "streaming")]
-pub(super) async fn of_file(file: std::sync::Arc<std::fs::File>, len: u64) -> std::io::Result<String> {
+pub(super) async fn of_file(file: std::sync::Arc<std::fs::File>, len: u64) -> std::io::Result<Sent> {
     let digest = blocking::fold_file(file, len, Md5::new(), |digest, part| digest.update(part)).await;
-    digest.map(header)
+    digest.map(|digest| Sent(digest.finalize().into()))
 }
 
 /// The MD5 that the body of a download has if it is as it was stored.
@@ -73,12 +105,7 @@ impl Expected {
             return None;
         }
         let digits = object.e_tag()?.strip_prefix('"')?.strip_suffix('"')?;
-        if digits.len() != 32 || !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
-            return None;
-        }
-        u128::from_str_radix(digits, 16)
-            .ok()
-            .map(|md5| Expected(md5.to_be_bytes()))
+        md5_in(digits).map(Expected)
     }
 
     /// `body`, or `None` if it is damaged.

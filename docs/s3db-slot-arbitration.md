@@ -326,6 +326,19 @@ guarda nada ([medido](measurements-s3.md#lo-que-se-daña-por-el-camino)). Su aut
 valor ni lo tendrá: toma otra, sin la duda de un `PUT` sin respuesta. No cubre lo que el servidor cambie después de
 comprobarlo, ni una copia.
 
+*Lo que sube `put_stream`* llega a la clave con una copia, así que se comprueba dos veces, y siempre contra el fichero:
+
+- **Lo subido, antes de copiarlo.** El `HEAD` tiene que dar el tamaño del fichero y, si su `ETag` tiene la forma de un MD5,
+  el del fichero, que ya se ha calculado para el `Content-MD5`. Si no, no se copia: se sube otra vez con otro nombre, hasta
+  cuatro veces en total, y después es `Unconfirmed` sin haber escrito nada. La clave sigue con lo que tenía.
+- **La copia,** en el listado del paso 5, como cualquier valor propio: su `ETag` se compara con el MD5 del fichero y no con
+  el de lo subido.
+- Un `ETag` que falta o que no tiene forma de MD5, como el de un objeto subido por partes, no dice nada y no es un fallo.
+  Si es así solo en el `HEAD`, lo dañado se ve después de copiarlo, y se trata como un valor propio con otros bytes. Si
+  también lo es en el listado de la copia, no se ve: queda solo el tamaño.
+- Todo esto vale lo que valga el `ETag`. Si el servidor guarda otros bytes y da el MD5 de los enviados, solo lo ve quien
+  descargue el valor.
+
 Para que lo viera cualquiera haría falta el MD5 en el nombre, entero o una parte: serían al menos 17 bytes más, con 16
 cifras, que se quitan de la clave.
 
@@ -419,7 +432,7 @@ En los dos protocolos, `L` es el listado de una clave. Lo que hace hoy el driver
 | `delete_cas` | Lo mismo, proponiendo la ausencia, y después quien lo ha escrito lo quita del todo (4.3, regla Q). No usa `marker.rs`, y vale para todos, no solo para `delete_marking` |
 | `delete` | Un borrado sin condición: propone la ausencia sobre lo que haya. Sin objetos, no hace nada más. Si solo hay una `p` de alguien, propone igual: así su valor ya no puede aparecer después |
 | `delete_many` | `delete` de cada clave, con hasta 16 a la vez, y los borrados físicos de cada 100 claves juntos: un `DeleteObjects` para lo de debajo de todas y, solo con ese confirmado entero, otro para los borrados firmes. **Mucho más caro que hoy**: 5 peticiones por clave en vez de una por cada 1 000. Si de 100 claves no se puede borrar ninguna, el resto no se intenta. Para lo que tiene nombre propio y nunca se reescribe (`sst/`, `blob/`, `ckpt/`, trozos) valdría borrar los objetos listados sin más, con un aviso interno como `never_deleted`. Es una mejora aparte |
-| `put_stream` | Se sube a `.s3db-ballots-data/<azar>` con un solo `PutObject`, y con eso hecho se pide turno y se copia con `CopyObject` a `a(b)`: durante una subida de minutos cualquiera quitaría el turno. Sin condición: sustituye a lo que haya. Cada intento de subir va a otro nombre, para que uno que llegue tarde no cambie lo que se está copiando, y antes de pedir turno un `HEAD` comprueba que está entero. Al acabar se borra todo lo subido, salga bien o mal; una copia sin respuesta que llegue después guarda el valor entero o nada. El tope es el de siempre, 5 GiB, que también es el de `CopyObject`, así que no hay subidas por partes. Lo que tarda una copia antes de darla por perdida crece con el tamaño |
+| `put_stream` | Se sube a `.s3db-ballots-data/<azar>` con un solo `PutObject`, y con eso hecho se pide turno y se copia con `CopyObject` a `a(b)`: durante una subida de minutos cualquiera quitaría el turno. Sin condición: sustituye a lo que haya. Cada intento de subir va a otro nombre, para que uno que llegue tarde no cambie lo que se está copiando, y antes de pedir turno un `HEAD` comprueba que está entero y que su `ETag`, si es un MD5, es el del fichero (B10). Al acabar se borra todo lo subido, salga bien o mal; una copia sin respuesta que llegue después guarda el valor entero o nada. El tope es el de siempre, 5 GiB, que también es el de `CopyObject`, así que no hay subidas por partes. Lo que tarda una copia antes de darla por perdida crece con el tamaño |
 | `get_stream`, `get_stream_to` | `L` y la descarga de hoy del objeto que diga. Con un `404` se empieza otra vez desde `L`, antes de haber escrito nada. Una vez empezada, es de un solo objeto, cuyo nombre no se repite: o acaba entera, aunque la clave ya sea otra, o falla. Tamaño y `ETag` tienen que ser los del listado, y el MD5 se comprueba |
 | `list_prefix`, `list_page` | Listado de la raíz más el prefijo escapado, agrupado por clave. Dos objetos por clave, así que el doble de páginas. La regla V necesita un solo listado, así que de la última clave de una página cortada no se lee nada: la página siguiente empieza por ella, o se lista sola si llena la página. Lo que no sea firme se resuelve como al leer. Los borrados no salen. Un nombre que no es de ninguna clave hace fallar el listado entero, con `Corrupt`. `next_after` es la clave de verdad, y el siguiente listado empieza tras todos sus objetos |
 | `max_list_bytes` | Sin cambios; cuenta las claves de verdad |

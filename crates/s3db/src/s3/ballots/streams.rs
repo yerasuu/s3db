@@ -107,7 +107,7 @@ impl S3Backend {
         let body = blocking::upload_body(Arc::clone(file), *len, Arc::clone(&changed));
         let watch = upload::Watch::new(*len);
         let put = self.client().put_object().bucket(&self.bucket).key(&name);
-        let put = put.content_md5(md5).body(body).customize();
+        let put = put.content_md5(md5.header()).body(body).customize();
         let put = put.config_override(without_crc32(Self::conditional_call(*len)));
         let put = put.interceptor(watch.clone());
         let sent = tokio::select! {
@@ -137,10 +137,21 @@ impl S3Backend {
             "incomplete upload of {key}: the S3 provider acknowledged the upload but the object ended up at \
              {stored:?} bytes, {len} were uploaded (check the S3 endpoint/proxy, this isn't a local network issue)"
         );
+        // Once it is copied only this call could tell that it has other bytes, and others may have read them by then.
+        let sent = md5.etag();
+        let is_garbled = head
+            .e_tag()
+            .is_some_and(|stored| content_md5::are_of_different_bytes(stored, &sent));
+        check!(
+            Unconfirmed,
+            !is_garbled,
+            "damaged upload of {key}: the S3 provider acknowledged it, and has other bytes than those of the file"
+        );
         Ok(Content {
             name,
             size: *len,
-            etag: head.e_tag.unwrap_or_default(),
+            // And not the one that the store gives it, so that the copy is compared with the file whatever that says.
+            etag: sent,
             // Nobody lists it under this name.
             stored_at: None,
         })

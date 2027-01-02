@@ -66,9 +66,7 @@ pub(super) struct Content {
 impl Content {
     /// Whether both have the same bytes, going by what the store says of them.
     pub(super) fn is_like(&self, other: &Content) -> bool {
-        // Only an upload can come without one.
-        let is_known = !self.etag.is_empty() && !other.etag.is_empty();
-        self.size == other.size && (!is_known || bare(&self.etag) == bare(&other.etag))
+        self.size == other.size && bare(&self.etag) == bare(&other.etag)
     }
 }
 
